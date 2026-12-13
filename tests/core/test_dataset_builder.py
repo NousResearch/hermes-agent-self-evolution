@@ -201,6 +201,26 @@ def test_presplit_leak_is_rejected_and_clean_presplit_loads(tmp_path):
     assert len(GoldenDatasetLoader.load(tmp_path).all_examples) == 3
 
 
+def test_prefix_join_matches_exhaustive_sets():
+    from evolution.core.dataset_builder import _near_pairs, _similarity
+
+    sets = [frozenset(str(i) for i in range(7) if mask & (1 << i)) for mask in range(128)]
+    sets += sets[:10]
+    for threshold in (0, 1/3, 0.5, 0.8, 0.9, 1):
+        expected = [(j, i, _similarity(a, b)) for i, a in enumerate(sets)
+                    for j, b in enumerate(sets[:i]) if _similarity(a, b) >= threshold]
+        assert list(_near_pairs(sets, threshold)) == expected
+
+
+def test_near_duplicate_checks_do_not_disappear_after_3000_rows():
+    base = " ".join(f"word{i}" for i in range(9))
+    rows = [_g(base)] + [_ex(i) for i in range(2999)] + [_g(base + " more")]
+    findings = audit_leakage(EvalDataset(train=rows[:-1], holdout=rows[-1:]))
+    assert [f["similarity"] for f in findings] == [0.9]
+    linked = link_related(rows)
+    assert linked[0].group and linked[0].group == linked[-1].group
+
+
 def test_near_duplicates_are_warnings_not_errors():
     a = " ".join(f"w{i}" for i in range(20))
     ds = EvalDataset(train=[_g(a)], holdout=[_g(a + " extra")])

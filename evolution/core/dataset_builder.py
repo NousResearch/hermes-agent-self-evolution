@@ -8,6 +8,7 @@ C) Golden sets — hand-curated JSONL files (native or structured input/expected
 Offline CLI: ``python -m evolution.core.dataset_builder audit|compare-sampling PATH``
 """
 
+from collections import Counter, defaultdict
 import json
 import math
 import random
@@ -415,6 +416,27 @@ def _similarity(a: frozenset, b: frozenset) -> float:
     return len(a & b) / len(a | b)
 
 
+def _near_pairs(tokens: list[frozenset], threshold: float):
+    """Exact Jaccard join via prefix filtering (Xiao et al., WWW 2008, Lemma 1)."""
+    if not 0 <= threshold <= 1:
+        raise ValueError("similarity threshold must be in [0, 1]")
+    frequency = Counter(word for row in tokens for word in row)
+    index = defaultdict(list)
+    for i, row in enumerate(tokens):
+        # The first common token must leave room for >= threshold * len(row)
+        # shared tokens in BOTH sets. Round down conservatively at float ties.
+        required = math.ceil(math.nextafter(threshold * len(row), 0.0))
+        size = len(row) - required + 1
+        prefix = sorted(row, key=lambda w: (frequency[w], w))[:size] or [None]
+        candidates = sorted({j for w in prefix for j in index[w]}) if threshold else range(i)
+        for j in candidates:
+            score = _similarity(tokens[j], row)
+            if score >= threshold:
+                yield j, i, score
+        for word in prefix:
+            index[word].append(i)
+
+
 def link_related(examples: list[EvalExample], threshold: float = NEAR_DUPLICATE) -> list[EvalExample]:
     """Return copies whose ``group`` ties together cases that would leak.
 
@@ -446,11 +468,8 @@ def link_related(examples: list[EvalExample], threshold: float = NEAR_DUPLICATE)
             else:
                 first[key] = i
     toks = [_tokens(ex.task_input) for ex in examples]
-    if n <= 3000:  # pairwise check stays cheap for curated sets
-        for i in range(n):
-            for j in range(i + 1, n):
-                if _similarity(toks[i], toks[j]) >= threshold:
-                    union(i, j)
+    for i, j, _ in _near_pairs(toks, threshold):
+        union(i, j)
     ids = {ex.case_id: i for i, ex in enumerate(examples) if len(ex.case_id) >= 4}
     if ids:
         pattern = re.compile(r"(?<![\w-])(" + "|".join(map(re.escape, sorted(ids, key=len, reverse=True))) + r")(?![\w-])")
@@ -493,17 +512,13 @@ def audit_leakage(dataset: EvalDataset, threshold: float = NEAR_DUPLICATE) -> li
             other = seen.setdefault(key, split)
             if other != split:
                 findings.append({"kind": key[0], "key": key[1][:80], "splits": sorted({other, split})})
-    toks = [(s, _tokens(ex.task_input), ex) for s, ex in named]
-    if len(toks) <= 3000:
-        for i in range(len(toks)):
-            for j in range(i + 1, len(toks)):
-                si, ti, ei = toks[i]
-                sj, tj, ej = toks[j]
-                if si != sj and _norm(ei.task_input) != _norm(ej.task_input):
-                    sim = _similarity(ti, tj)
-                    if sim >= threshold:
-                        findings.append({"kind": "near_duplicate", "key": ei.task_input[:80],
-                                         "splits": sorted({si, sj}), "similarity": round(sim, 3)})
+    toks = [_tokens(ex.task_input) for _, ex in named]
+    for i, j, sim in _near_pairs(toks, threshold):
+        si, ei = named[i]
+        sj, ej = named[j]
+        if si != sj and _norm(ei.task_input) != _norm(ej.task_input):
+            findings.append({"kind": "near_duplicate", "key": ei.task_input[:80],
+                             "splits": sorted({si, sj}), "similarity": round(sim, 3)})
     return findings
 
 

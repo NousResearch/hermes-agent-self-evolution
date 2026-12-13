@@ -50,6 +50,12 @@ when they:
 `duplicate_input` as errors, and `near_duplicate` as a warning. A pre-split
 directory with any error is rejected unless `strict=False`.
 
+### Exact near-duplicate checks beyond 3,000 rows
+
+Both grouping and auditing use [prefix filtering (Xiao et al., §3, Lemma 1)](https://archives.iw3c2.org/www2008/papers/pdf/p131-xiaoA.pdf), not an approximate index. A qualifying pair must share at least `threshold × size` tokens for each set. Under a common ordering, its earliest shared token must occur early enough in each set to leave room for that overlap. Index only those prefixes, rare tokens first, and verify candidates with the original Jaccard function. Empty sets match one another. Dense inputs can still require quadratic work, as can the separate all-pairs diversity summary.
+
+Run `python -m tests.core.bench_join PATH_TO_HERMES` with Hermes at `027eef60d0ecbdf611c637ec3facdc0e3cb85bf1`. On 1,200 shuffled paragraphs from 185 tracked skill files (at least five distinct tokens), nine randomized paired trials gave a median 95.7× speedup (range 50.1–100.1×) for the join alone. Across all 8,451 paragraphs the index returned 249 pairs in 0.106 s; a separate exhaustive scan of 35,705,475 pairs returned identical indices and scores in 39.54 s. These are sparse lexical matches, not verified semantic duplicates or end-to-end agent timings.
+
 ## Diverse sampling (issue #44)
 
 Issue #44 proposed model-generated seeds (SSoT). That isn't adopted here. Instead,
