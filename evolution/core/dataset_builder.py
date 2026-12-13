@@ -214,8 +214,9 @@ class SyntheticDatasetBuilder:
         num_cases: int = dspy.InputField(desc="Number of test cases to generate")
         test_cases: str = dspy.OutputField(desc="JSON array of test cases, each with: task_input, expected_behavior, difficulty, category")
 
-    def __init__(self, config: EvolutionConfig):
+    def __init__(self, config: EvolutionConfig, *, lm=None):
         self.config = config
+        self.lm = lm
         self.generator = dspy.ChainOfThought(self.GenerateTestCases)
 
     def generate(
@@ -229,7 +230,7 @@ class SyntheticDatasetBuilder:
         n = num_cases or self.config.eval_dataset_size
 
         # Configure DSPy to use the judge model for generation
-        lm = dspy.LM(self.config.judge_model)
+        lm = self.lm if self.lm is not None else dspy.LM(self.config.judge_model)
 
         with dspy.context(lm=lm):
             result = self.generator(

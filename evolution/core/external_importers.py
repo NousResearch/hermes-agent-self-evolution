@@ -615,9 +615,12 @@ class RelevanceFilter:
         assistant_response: str = dspy.InputField(desc="The assistant's actual response (may be empty)")
         scoring: str = dspy.OutputField(desc="JSON object with: relevant, expected_behavior, difficulty, category")
 
-    def __init__(self, model: str):
+    lm = None
+
+    def __init__(self, model: str, *, lm=None):
         self.scorer = dspy.ChainOfThought(self.ScoreRelevance)
         self.model = model
+        self.lm = lm
 
     def filter_and_score(
         self,
@@ -690,7 +693,7 @@ class RelevanceFilter:
         errors = 0
         scored = 0
         first_error = ""
-        lm = dspy.LM(self.model)
+        lm = self.lm if self.lm is not None else dspy.LM(self.model)
 
         with Progress() as progress:
             task = progress.add_task("Scoring relevance...", total=len(candidates))
@@ -735,6 +738,8 @@ class RelevanceFilter:
                             examples.append(ex)
 
                 except Exception as e:
+                    if self.lm is not None:
+                        raise
                     errors += 1
                     if not first_error:
                         first_error = type(e).__name__
@@ -804,6 +809,7 @@ def build_dataset_from_external(
     max_examples: int = 50,
     claude_projects: bool = False,
     write_provenance: bool = True,
+    *, lm=None,
 ) -> EvalDataset:
     """Extract messages from external tools, filter for relevance, and save.
 
@@ -853,7 +859,7 @@ def build_dataset_from_external(
     console.print(f"\n[bold]Total messages: {len(all_messages)}[/bold]")
     console.print(f"[bold]Filtering for relevance to skill: {skill_name}[/bold]")
 
-    relevance_filter = RelevanceFilter(model=model)
+    relevance_filter = RelevanceFilter(model=model, lm=lm) if lm is not None else RelevanceFilter(model=model)
     examples = relevance_filter.filter_and_score(
         all_messages, skill_name, skill_text, max_examples=max_examples,
     )
