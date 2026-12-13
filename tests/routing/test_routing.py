@@ -193,3 +193,19 @@ def test_bundled_public_dataset_is_well_formed():
     assert check_integrity(ds).ok  # catalog-independent checks (catalog lives outside this repo)
     kinds = {e.kind for e in ds.split("test").examples}
     assert kinds == {"positive", "hard_negative", "no_skill"}
+
+def test_shortlist_replay_requires_matched_arms_and_rescores_visible_names_only():
+    from evolution.routing import shortlist
+
+    sample = DS.split('test')
+    rows = [dict(id=e.id, k=k, output=e.expected or 'NONE', input_tokens=100*k,
+                 output_tokens=2, prefill_ns=100, seconds=0.1)
+            for e in sample.examples for k in (3, 1)]
+    rows[-1]['output'] = 'maps'  # absent from a one-card zero-overlap shortlist
+    report = shortlist.summarize(sample, CAT, rows, 1)
+    assert report['full']['correct'] == 4
+    assert report['short']['unknown'] == 1
+    assert report['losses'] == 1 and report['short']['input_tokens'] == 400
+    for broken in (rows[:-1], rows + rows[:1], [*rows[:-1], dict(rows[-1], output='')]):
+        with pytest.raises(ValueError):
+            shortlist.summarize(sample, CAT, broken, 1)
