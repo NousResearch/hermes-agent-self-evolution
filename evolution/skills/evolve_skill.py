@@ -96,6 +96,7 @@ def _build_dataset(
     skill: dict,
     skill_slug: str,
     config: EvolutionConfig,
+    claude_projects: bool = False,
 ) -> EvalDataset:
     console.print(f"\n[bold]Building evaluation dataset[/bold] (source: {eval_source})")
     default_save = Path("datasets") / "skills" / skill_slug
@@ -113,6 +114,7 @@ def _build_dataset(
             sources=["claude-code", "copilot", "hermes"],
             output_path=save_path,
             model=config.eval_model,
+            claude_projects=claude_projects,
         )
         console.print(f"  Mined {len(dataset.all_examples)} examples from session history")
     elif eval_source == "synthetic":
@@ -215,6 +217,7 @@ def evolve(
     output_dir: Optional[str] = None,
     allow_session_data: bool = False,
     lesson_probes: bool = True,
+    claude_projects: bool = False,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
@@ -268,6 +271,8 @@ def evolve(
         raise EvolutionError("Invalid baseline skill; repair it before optimization")
     if iterations < 1:
         raise EvolutionError("Iterations must be positive")
+    if claude_projects and (eval_source != "sessiondb" or not allow_session_data):
+        raise EvolutionError("--claude-projects requires --eval-source sessiondb and --allow-session-data")
     if dry_run:
         console.print("\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
         console.print(f"  Would build eval dataset (source: {eval_source})")
@@ -279,7 +284,7 @@ def evolve(
         raise EvolutionError("Session scoring sends history to model providers. Pass --allow-session-data to proceed.")
 
     # ── 2. Build or load evaluation dataset ─────────────────────────────
-    dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config)
+    dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config, claude_projects)
     units = _holdout_units(dataset)
     if len(dataset.train) < MIN_TRAIN_EXAMPLES or len(dataset.holdout) < MIN_HOLDOUT_EXAMPLES:
         console.print(
@@ -492,9 +497,10 @@ def evolve(
 @click.option("--apply", is_flag=True, help="Overwrite the source SKILL.md when the evolved skill significantly improves")
 @click.option("--dry-run", is_flag=True, help="Validate setup without running optimization")
 @click.option("--allow-session-data", is_flag=True, help="Allow sending session content to model providers")
+@click.option("--claude-projects", is_flag=True, help="Include Claude project transcripts with session consent")
 @click.option("--no-lesson-probes", is_flag=True, help="Skip the SKILL.probes.jsonl behavioral gate")
 def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimizer_model, eval_model,
-         hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes):
+         hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes, claude_projects):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     try:
         result = evolve(
@@ -513,6 +519,7 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             output_dir=output_dir,
             allow_session_data=allow_session_data,
             lesson_probes=not no_lesson_probes,
+            claude_projects=claude_projects,
         )
     except EvolutionError as e:
         console.print(f"[red]✗ {e}[/red]")
