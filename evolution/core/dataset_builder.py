@@ -3,13 +3,17 @@
 Sources:
 A) Synthetic generation — LLM reads a skill/tool/prompt and generates test cases
 B) SessionDB mining — extract real usage patterns and score with LLM-as-judge
-C) Golden sets — hand-curated JSONL files
+C) Golden sets — hand-curated JSONL files (native or structured input/expected/judge)
+
+Offline CLI: ``python -m evolution.core.dataset_builder audit|compare-sampling PATH``
 """
 
 import json
+import math
 import random
+import re
 from pathlib import Path
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 import dspy
@@ -29,6 +33,9 @@ class EvalExample:
     # always placed in the same split, so near-duplicates can't leak from
     # train into holdout. Empty = the example is its own group.
     group: str = ""
+    # Stable identifier and skill association for curated (golden) cases.
+    case_id: str = ""
+    skill: str = ""
 
     def to_dict(self) -> dict:
         d = {
@@ -38,8 +45,9 @@ class EvalExample:
             "category": self.category,
             "source": self.source,
         }
-        if self.group:
-            d["group"] = self.group
+        for key in ("group", "case_id", "skill"):
+            if getattr(self, key):
+                d[key] = getattr(self, key)
         return d
 
     @classmethod
@@ -129,28 +137,54 @@ def split_examples(
     return dataset
 
 
+_CASE_LIST_KEYS = ("test_cases", "cases", "examples", "items", "data")
+
+
+def _looks_like_case(value) -> bool:
+    return isinstance(value, dict) and ("task_input" in value or "expected_behavior" in value)
+
+
+def _cases_from_value(value) -> Optional[list]:
+    """Unwrap one decoded JSON value into a list of raw cases, or None."""
+    if isinstance(value, list):
+        # A bare list counts only if it holds objects (or is empty), so a list
+        # of tags or a "[easy]" bracket in prose is never mistaken for cases.
+        return value if not value or any(isinstance(c, dict) for c in value) else None
+    if not isinstance(value, dict):
+        return None
+    if _looks_like_case(value):  # a single case (common when num_cases=1)
+        return [value]
+    for key in _CASE_LIST_KEYS:  # named keys win over incidental lists
+        if isinstance(value.get(key), list):
+            return value[key]
+    for v in value.values():  # otherwise only a list that actually holds cases
+        if isinstance(v, list) and any(_looks_like_case(c) for c in v):
+            return v
+    return None
+
+
 def _extract_json_array(text: str) -> Optional[list]:
     """Pull a JSON array of test cases out of free-form LLM output.
 
-    Handles clean JSON, ```json fences, prose before/after the JSON, and an
-    object wrapper such as {"test_cases": [...]}.
+    Handles clean JSON, ```json fences, prose before/after the JSON, wrapper
+    objects such as {"tags": [...], "test_cases": [...]} (named case keys take
+    precedence over unrelated lists) and a bare single-case object.
     """
     if not isinstance(text, str) or not text.strip():
         return None
     decoder = json.JSONDecoder()
+    skip_until = 0
     for i, ch in enumerate(text):
-        if ch not in "[{":
+        if i < skip_until or ch not in "[{":
             continue
         try:
-            value, _ = decoder.raw_decode(text, i)
+            value, end = decoder.raw_decode(text, i)
         except json.JSONDecodeError:
             continue
-        if isinstance(value, list):
-            return value
-        if isinstance(value, dict):
-            for v in value.values():
-                if isinstance(v, list):
-                    return v
+        cases = _cases_from_value(value)
+        if cases is not None:
+            return cases
+        skip_until = end  # never re-read a list nested inside a rejected value
     return None
 
 
@@ -226,28 +260,424 @@ class SyntheticDatasetBuilder:
             ))
         if not examples:
             raise ValueError("LLM returned no usable test cases (each needs task_input and expected_behavior)")
+        # Generators collapse onto near-identical scenarios; keep the first of
+        # each near-duplicate cluster so one scenario can't sit in train and
+        # holdout at once.
+        examples = dedupe_near_duplicates(examples)
 
         return split_examples(examples, self.config.train_ratio, self.config.val_ratio)
 
+
+# ---------------------------------------------------------------------------
+# Structured (golden) cases
+# ---------------------------------------------------------------------------
+
+VALID_DIFFICULTIES = ("easy", "medium", "hard")
+
+
+class GoldenCaseError(ValueError):
+    """A golden dataset row is malformed; message names the file and line."""
+
+
+def _render_value(value) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _render_rubric(value, title: str) -> str:
+    """Render a structured expected/judge object as reviewable rubric text.
+
+    Nothing is dropped: must_include/must_avoid/criteria become bullet lists and
+    every other key is kept as ``key: value`` so exact targets (severity,
+    impact_score, counts) survive conversion.
+    """
+    if isinstance(value, str):
+        return f"{title}: {value.strip()}"
+    if isinstance(value, list):
+        return "\n".join([f"{title}:"] + [f"- {_render_value(v)}" for v in value])
+    lines = [f"{title}:"]
+    labels = {"must_include": "Must include", "must_avoid": "Must avoid", "criteria": "Criteria"}
+    for key, item in value.items():
+        if key in labels and isinstance(item, list):
+            lines.append(f"{labels[key]}:")
+            lines.extend(f"  - {_render_value(v)}" for v in item)
+        else:
+            lines.append(f"- {key}: {_render_value(item)}")
+    return "\n".join(lines)
+
+
+def _nonempty(value) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    return isinstance(value, (dict, list)) and bool(value)
+
+
+def normalize_case(row, where: str = "row") -> EvalExample:
+    """Convert one golden row into an EvalExample, or raise GoldenCaseError.
+
+    Accepts the native shape (task_input/expected_behavior) and the structured
+    case shape used by curated suites: ``{"id", "skill", "category", "input",
+    "expected", "judge", "difficulty"?, "group"?}`` where input/expected/judge
+    may be strings or JSON objects.
+    """
+    if not isinstance(row, dict):
+        raise GoldenCaseError(f"{where}: expected a JSON object, got {type(row).__name__}")
+
+    task = row.get("task_input", row.get("input"))
+    if not _nonempty(task):
+        raise GoldenCaseError(f"{where}: missing task_input/input")
+    task_text = task.strip() if isinstance(task, str) else json.dumps(task, ensure_ascii=False)
+
+    expected = row.get("expected_behavior", row.get("expected"))
+    judge = row.get("judge")
+    for name, value in (("expected", expected), ("judge", judge)):
+        if value is not None and not isinstance(value, (str, dict, list)):
+            raise GoldenCaseError(f"{where}: {name} must be a string, object or list")
+    if not _nonempty(expected) and not _nonempty(judge):
+        raise GoldenCaseError(f"{where}: missing expected_behavior/expected/judge")
+    if isinstance(expected, dict):
+        inc = {str(v).strip().lower() for v in expected.get("must_include") or [] if isinstance(v, str)}
+        avoid = {str(v).strip().lower() for v in expected.get("must_avoid") or [] if isinstance(v, str)}
+        both = sorted(inc & avoid)
+        if both:
+            raise GoldenCaseError(f"{where}: must_include and must_avoid contradict: {both}")
+
+    if isinstance(expected, str) and judge is None:
+        rubric = expected.strip()
+    else:
+        parts = []
+        if _nonempty(expected):
+            parts.append(_render_rubric(expected, "Expected"))
+        if _nonempty(judge):
+            parts.append(_render_rubric(judge, "Judge"))
+        rubric = "\n\n".join(parts)
+
+    def text_field(name: str, default: str = "") -> str:
+        value = row.get(name)
+        if value is None:
+            return default
+        if not isinstance(value, str):
+            raise GoldenCaseError(f"{where}: {name} must be a string")
+        return value.strip() or default
+
+    difficulty = text_field("difficulty", "medium").lower()
+    if difficulty not in VALID_DIFFICULTIES:
+        raise GoldenCaseError(f"{where}: difficulty must be one of {VALID_DIFFICULTIES}, got {difficulty!r}")
+    category = text_field("category")
+    if not category and isinstance(expected, dict) and isinstance(expected.get("category"), str):
+        category = expected["category"].strip()
+    return EvalExample(
+        task_input=task_text,
+        expected_behavior=rubric,
+        difficulty=difficulty,
+        category=category or "general",
+        source=text_field("source", "golden"),
+        group=text_field("group"),
+        case_id=text_field("id") or text_field("case_id"),
+        skill=text_field("skill"),
+    )
+
+
+def _read_jsonl(path: Path) -> list[tuple[int, object]]:
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                rows.append((lineno, json.loads(line)))
+            except json.JSONDecodeError as e:
+                raise GoldenCaseError(f"{path}:{lineno}: invalid JSON ({e.msg})") from None
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Similarity, leakage and diversity
+# ---------------------------------------------------------------------------
+
+_TOKEN = re.compile(r"\w+", re.UNICODE)
+NEAR_DUPLICATE = 0.9
+
+
+def _norm(text: str) -> str:
+    return " ".join(_TOKEN.findall(text.lower()))
+
+
+def _tokens(text: str) -> frozenset:
+    return frozenset(_TOKEN.findall(text.lower()))
+
+
+def _similarity(a: frozenset, b: frozenset) -> float:
+    if not a and not b:
+        return 1.0
+    return len(a & b) / len(a | b)
+
+
+def link_related(examples: list[EvalExample], threshold: float = NEAR_DUPLICATE) -> list[EvalExample]:
+    """Return copies whose ``group`` ties together cases that would leak.
+
+    Cases are linked (union-find) when they share an explicit group, have the
+    same normalized input, are near-duplicates (token Jaccard >= threshold), or
+    one case's input mentions another case's id (e.g. a review case that cites
+    the rule case it depends on). Linked cases get one shared group so
+    ``split_examples`` keeps them in a single split.
+    """
+    n = len(examples)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(i, j):
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[max(ri, rj)] = min(ri, rj)
+
+    first: dict[tuple, int] = {}
+    for i, ex in enumerate(examples):
+        for key in ((("g", ex.group),) if ex.group else ()) + (("t", _norm(ex.task_input)),):
+            if key in first:
+                union(first[key], i)
+            else:
+                first[key] = i
+    toks = [_tokens(ex.task_input) for ex in examples]
+    if n <= 3000:  # pairwise check stays cheap for curated sets
+        for i in range(n):
+            for j in range(i + 1, n):
+                if _similarity(toks[i], toks[j]) >= threshold:
+                    union(i, j)
+    ids = {ex.case_id: i for i, ex in enumerate(examples) if len(ex.case_id) >= 4}
+    if ids:
+        pattern = re.compile(r"(?<![\w-])(" + "|".join(map(re.escape, sorted(ids, key=len, reverse=True))) + r")(?![\w-])")
+        for j, ex in enumerate(examples):
+            for m in pattern.finditer(ex.task_input):
+                if ids[m.group(1)] != j:
+                    union(ids[m.group(1)], j)
+
+    members: dict[int, list[int]] = {}
+    for i in range(n):
+        members.setdefault(find(i), []).append(i)
+    out = []
+    for i, ex in enumerate(examples):
+        root = find(i)
+        if len(members[root]) > 1 and not ex.group:
+            anchor = examples[root]
+            label = anchor.group or f"linked:{anchor.case_id or root}"
+            out.append(replace(ex, group=label))
+        elif len(members[root]) > 1:
+            out.append(replace(ex, group=examples[root].group or ex.group))
+        else:
+            out.append(ex)
+    return out
+
+
+def audit_leakage(dataset: EvalDataset, threshold: float = NEAR_DUPLICATE) -> list[dict]:
+    """List cross-split leaks: shared ids/groups, identical or near-identical inputs.
+
+    ``kind`` is one of duplicate_id, shared_group, duplicate_input (all errors)
+    or near_duplicate (a warning: lexical overlap is not proof of leakage).
+    """
+    named = [(s, ex) for s in ("train", "val", "holdout") for ex in getattr(dataset, s)]
+    findings = []
+    seen: dict[tuple, str] = {}
+    for split, ex in named:
+        keys = [("duplicate_input", _norm(ex.task_input))]
+        if ex.case_id:
+            keys.append(("duplicate_id", ex.case_id))
+        if ex.group:
+            keys.append(("shared_group", f"{ex.source}:{ex.group}"))
+        for key in keys:
+            other = seen.setdefault(key, split)
+            if other != split:
+                findings.append({"kind": key[0], "key": key[1][:80], "splits": sorted({other, split})})
+    toks = [(s, _tokens(ex.task_input), ex) for s, ex in named]
+    if len(toks) <= 3000:
+        for i in range(len(toks)):
+            for j in range(i + 1, len(toks)):
+                si, ti, ei = toks[i]
+                sj, tj, ej = toks[j]
+                if si != sj and _norm(ei.task_input) != _norm(ej.task_input):
+                    sim = _similarity(ti, tj)
+                    if sim >= threshold:
+                        findings.append({"kind": "near_duplicate", "key": ei.task_input[:80],
+                                         "splits": sorted({si, sj}), "similarity": round(sim, 3)})
+    return findings
+
+
+def leakage_errors(findings: list[dict]) -> list[dict]:
+    return [f for f in findings if f["kind"] != "near_duplicate"]
+
+
+def dedupe_near_duplicates(examples: list[EvalExample], threshold: float = NEAR_DUPLICATE) -> list[EvalExample]:
+    """Keep the first example of every near-duplicate cluster (order preserving)."""
+    kept: list[tuple[frozenset, EvalExample]] = []
+    for ex in examples:
+        t = _tokens(ex.task_input)
+        if all(_similarity(t, k) < threshold for k, _ in kept):
+            kept.append((t, ex))
+    return [ex for _, ex in kept]
+
+
+def diversity_report(examples: list[EvalExample]) -> dict:
+    """Cheap, model-free diversity metrics for a set of cases."""
+    n = len(examples)
+    cats: dict[str, int] = {}
+    for ex in examples:
+        cats[ex.category] = cats.get(ex.category, 0) + 1
+    entropy = -sum((c / n) * math.log(c / n) for c in cats.values()) if n else 0.0
+    norm_entropy = entropy / math.log(len(cats)) if len(cats) > 1 else 0.0
+    toks = [_tokens(ex.task_input) for ex in examples]
+    dists = [1 - _similarity(toks[i], toks[j]) for i in range(n) for j in range(i + 1, n)]
+    return {
+        "n": n,
+        "categories": len(cats),
+        "category_entropy": round(norm_entropy, 4),
+        "difficulties": sorted({ex.difficulty for ex in examples}),
+        "mean_pairwise_distance": round(sum(dists) / len(dists), 4) if dists else 0.0,
+        "min_pairwise_distance": round(min(dists), 4) if dists else 0.0,
+        "near_duplicate_pairs": sum(d <= 1 - NEAR_DUPLICATE for d in dists),
+    }
+
+
+def select_diverse(examples: list[EvalExample], k: int, seed: int = 0) -> list[EvalExample]:
+    """Seeded, category-stratified max-min selection of ``k`` examples.
+
+    Categories are visited round-robin (in a seed-shuffled order) and, within a
+    category, the candidate farthest (token Jaccard) from everything already
+    picked wins; ties fall back to the seed-shuffled order. Deterministic for a
+    given seed and uses its own RNG, never the global one. This is the seeded
+    alternative to model-generated randomness proposed in issue #44.
+    """
+    if k <= 0 or not examples:
+        return []
+    rng = random.Random(seed)
+    order = list(range(len(examples)))
+    rng.shuffle(order)
+    buckets: dict[str, list[int]] = {}
+    for i in order:
+        buckets.setdefault(examples[i].category, []).append(i)
+    cat_order = list(buckets)
+    toks = [_tokens(ex.task_input) for ex in examples]
+    chosen: list[int] = []
+    min_dist = {i: 1.0 for i in order}
+    while len(chosen) < min(k, len(examples)):
+        for cat in cat_order:
+            if len(chosen) >= k or not buckets[cat]:
+                continue
+            best = max(buckets[cat], key=lambda i: min_dist[i])  # first max wins: seeded tie-break
+            buckets[cat].remove(best)
+            chosen.append(best)
+            for i in min_dist:
+                min_dist[i] = min(min_dist[i], 1 - _similarity(toks[i], toks[best]))
+    return [examples[i] for i in chosen]
+
+
+def compare_sampling(examples: list[EvalExample], k: int, trials: int = 50) -> dict:
+    """Average diversity of ``select_diverse`` vs uniform ``random.sample`` over seeds."""
+    k = min(k, len(examples))
+    keys = ("categories", "category_entropy", "mean_pairwise_distance", "min_pairwise_distance", "near_duplicate_pairs")
+
+    def avg(reports):
+        return {key: round(sum(r[key] for r in reports) / len(reports), 4) for key in keys}
+
+    diverse = [diversity_report(select_diverse(examples, k, seed)) for seed in range(trials)]
+    baseline = [diversity_report(random.Random(seed).sample(examples, k)) for seed in range(trials)]
+    return {"k": k, "trials": trials, "pool": len(examples), "diverse": avg(diverse), "random": avg(baseline)}
+
+
+# ---------------------------------------------------------------------------
+# Golden loader
+# ---------------------------------------------------------------------------
 
 class GoldenDatasetLoader:
     """Load hand-curated evaluation datasets from JSONL files."""
 
     @staticmethod
-    def load(path: Path) -> EvalDataset:
-        """Load a golden dataset. If no splits exist, auto-split the single file."""
-        if (path / "train.jsonl").exists():
-            return EvalDataset.load(path)
+    def read_examples(path: Path, skill: Optional[str] = None, allow_empty: bool = False) -> list[EvalExample]:
+        """Read and validate every row of one golden JSONL file."""
+        examples = []
+        ids: dict[str, int] = {}
+        for lineno, row in _read_jsonl(path):
+            ex = normalize_case(row, f"{path}:{lineno}")
+            if ex.case_id:
+                if ex.case_id in ids:
+                    raise GoldenCaseError(f"{path}:{lineno}: duplicate id {ex.case_id!r} (first on line {ids[ex.case_id]})")
+                ids[ex.case_id] = lineno
+            if skill and ex.skill and ex.skill != skill:
+                raise GoldenCaseError(f"{path}:{lineno}: case is for skill {ex.skill!r}, not {skill!r}")
+            examples.append(ex)
+        if not examples and not allow_empty:
+            raise GoldenCaseError(f"{path}: no cases")
+        return examples
 
-        # Single file — auto-split
+    @staticmethod
+    def load(path: Path, skill: Optional[str] = None, seed: int = 0, strict: bool = True) -> EvalDataset:
+        """Load a golden dataset. If no splits exist, auto-split the single file.
+
+        Single files are split group-aware after linking related cases, so
+        duplicates and cross-referencing cases never straddle train/holdout.
+        Pre-split directories are audited; with ``strict`` any hard leak
+        (shared id/group or identical input across splits) raises.
+        """
+        path = Path(path)
+        if path.is_dir() and (path / "train.jsonl").exists():
+            dataset = EvalDataset()
+            for name in ("train", "val", "holdout"):
+                split_file = path / f"{name}.jsonl"
+                if split_file.exists():
+                    setattr(dataset, name, GoldenDatasetLoader.read_examples(split_file, skill, allow_empty=True))
+            errors = leakage_errors(audit_leakage(dataset))
+            if strict and errors:
+                raise GoldenCaseError(f"{path}: train/val/holdout leak: {errors[:3]}")
+            return dataset
+
         golden_file = path if path.suffix == ".jsonl" else path / "golden.jsonl"
         if not golden_file.exists():
             raise FileNotFoundError(f"No golden dataset found at {golden_file}")
+        examples = link_related(GoldenDatasetLoader.read_examples(golden_file, skill))
+        return split_examples(examples, seed=seed)
 
-        examples = []
-        with open(golden_file, encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    examples.append(EvalExample.from_dict(json.loads(line)))
 
-        return split_examples(examples)
+def _main(argv: Optional[list[str]] = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python -m evolution.core.dataset_builder",
+                                     description="Validate golden datasets offline.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("audit", help="validate, split, and report leakage/diversity")
+    a.add_argument("path", type=Path)
+    a.add_argument("--skill")
+    a.add_argument("--seed", type=int, default=0)
+    c = sub.add_parser("compare-sampling", help="seeded diverse selection vs random baseline")
+    c.add_argument("path", type=Path)
+    c.add_argument("--k", type=int, default=12)
+    c.add_argument("--trials", type=int, default=50)
+    args = parser.parse_args(argv)
+
+    try:
+        dataset = GoldenDatasetLoader.load(args.path, getattr(args, "skill", None),
+                                           seed=getattr(args, "seed", 0))
+    except (GoldenCaseError, FileNotFoundError) as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+        return 1
+    if args.cmd == "compare-sampling":
+        print(json.dumps(compare_sampling(dataset.all_examples, args.k, args.trials), indent=2))
+        return 0
+    findings = audit_leakage(dataset)
+    report = {
+        "ok": not leakage_errors(findings),
+        "splits": {s: len(getattr(dataset, s)) for s in ("train", "val", "holdout")},
+        "linked_groups": len({ex.group for ex in dataset.all_examples if ex.group}),
+        "diversity": diversity_report(dataset.all_examples),
+        "leakage": findings,
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
