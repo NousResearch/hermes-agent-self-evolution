@@ -34,6 +34,7 @@ from evolution.core.dataset_builder import EvalDataset, GoldenDatasetLoader, Syn
 from evolution.core.external_importers import build_dataset_from_external
 from evolution.core.fitness import LLMJudge, make_skill_metric
 from evolution.core.stats import paired_permutation_pvalue
+from evolution.skills import lesson_probes as lp
 from evolution.skills.proposer import SkillEditProposer
 from evolution.skills.skill_module import (
     SkillModule,
@@ -213,6 +214,7 @@ def evolve(
     apply: bool = False,
     output_dir: Optional[str] = None,
     allow_session_data: bool = False,
+    lesson_probes: bool = True,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
@@ -244,6 +246,14 @@ def evolve(
     console.print(f"  Name: {skill['name']}")
     console.print(f"  Size: {len(skill['raw']):,} chars")
     console.print(f"  Description: {skill['description'][:80]}")
+
+    try:  # absent sidecar -> None; malformed/orphaned -> fail before spending calls
+        probes = lp.load_probes(lp.sidecar_for(skill_path), skill["body"]) if lesson_probes else None
+    except lp.ProbeFileError as e:
+        raise EvolutionError(f"Invalid lesson probes: {e}") from None
+    if probes is None and lesson_probes:
+        console.print(f"  [yellow]No {lp.SIDECAR_NAME}: {len(lp.unguarded_lessons(skill['body'], []))} "
+                      "lesson-like passage(s) are unguarded[/yellow]")
 
     if run_tests and hermes_path is None:
         raise EvolutionError("--run-tests needs a hermes-agent repo (--hermes-repo or HERMES_AGENT_REPO)")
@@ -373,6 +383,10 @@ def evolve(
     evolved_constraints = validator.validate_all(evolved_full, "skill", baseline_text=baseline_full)
     if run_tests and all(c.passed for c in evolved_constraints):
         evolved_constraints.append(validator.test_candidate(hermes_path, skill_path, baseline_full, evolved_full))
+    if probes is not None and all(c.passed for c in evolved_constraints):
+        probe_result, probe_report = lp.gate(probes, skill["body"].strip(), evolved_body, lp.dspy_responder(task_lm))
+        evolved_constraints.append(probe_result)
+        (run_dir / "lesson_probes.json").write_text(json.dumps(probe_report.to_dict(), indent=2), encoding="utf-8")
     all_pass = _print_constraints(evolved_constraints)
     constraint_report = [
         {"name": c.constraint_name, "passed": c.passed, "message": c.message} for c in evolved_constraints
@@ -478,8 +492,9 @@ def evolve(
 @click.option("--apply", is_flag=True, help="Overwrite the source SKILL.md when the evolved skill significantly improves")
 @click.option("--dry-run", is_flag=True, help="Validate setup without running optimization")
 @click.option("--allow-session-data", is_flag=True, help="Allow sending session content to model providers")
+@click.option("--no-lesson-probes", is_flag=True, help="Skip the SKILL.probes.jsonl behavioral gate")
 def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimizer_model, eval_model,
-         hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data):
+         hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     try:
         result = evolve(
@@ -497,6 +512,7 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             apply=apply,
             output_dir=output_dir,
             allow_session_data=allow_session_data,
+            lesson_probes=not no_lesson_probes,
         )
     except EvolutionError as e:
         console.print(f"[red]✗ {e}[/red]")
