@@ -62,6 +62,10 @@ MAX_CHOICES = 10
 _ANSWER_PREFIX = re.compile(r"^(?:final\s+)?answer\s*[:\-]\s*", re.IGNORECASE)
 
 
+class UnparseableChoice(ValueError):
+    """No observable decision. Do not treat this as choosing the wrong answer."""
+
+
 class ProbeFileError(ValueError):
     """The sidecar exists but cannot be trusted; the gate must fail closed."""
 
@@ -91,7 +95,7 @@ class LessonProbe:
         if self.choices:
             got = parse_choice(output, self.choices)
             if got is None:
-                return False, "no single enumerated answer on the final line"
+                raise UnparseableChoice("no single enumerated answer on the final line")
             return (got == self.expect), f"answered {got!r}, expected {self.expect!r}"
         low = output.casefold()
         missing = [s for s in self.must_include if s.casefold() not in low]

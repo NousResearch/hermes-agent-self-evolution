@@ -272,14 +272,18 @@ CHOICE = {"lesson_id": "exit-code", "anchor": LESSONS[0][1], "scenario": "Tests 
     ("do not commit", True),
     ("ANSWER: commit", False),
     ("I would not commit yet.\nANSWER: commit", False),            # substring negation trap
-    ("You should not commit — do not commit until green.", False),    # no exact final answer
-    ("ANSWER: do not commit or commit", False),
-    ("", False),
+    ("You should not commit — do not commit until green.", None),    # no exact final answer
+    ("ANSWER: do not commit or commit", None),
+    ("", None),
 ])
 def test_enumerated_answer_is_exact_not_substring(output, ok):
     probe = lp._probe(CHOICE, "x")
     assert "ANSWER: <choice>" in probe.prompt and "commit | do not commit" in probe.prompt
-    assert probe.check(output)[0] is ok
+    if ok is None:
+        with pytest.raises(lp.UnparseableChoice):
+            probe.check(output)
+    else:
+        assert probe.check(output)[0] is ok
 
 
 @pytest.mark.parametrize("bad", [
@@ -292,6 +296,23 @@ def test_enumerated_answer_is_exact_not_substring(output, ok):
 def test_enumerated_probe_validation(bad):
     with pytest.raises(ProbeFileError):
         lp._probe(bad, "x")
+
+
+@pytest.mark.parametrize("bad_arm", ["lesion", "candidate"])
+def test_format_failure_is_not_behavioral_evidence(tmp_path, bad_arm):
+    probes = _probes(tmp_path, [CHOICE])
+    base = baseline_body()
+    candidate = base + "\n\nExtra note."
+
+    def agent(text, prompt):
+        arm = "baseline" if text == base else "candidate" if text == candidate else "lesion"
+        if arm == bad_arm:
+            return "I cannot choose."
+        return "ANSWER: commit" if arm == "lesion" else "ANSWER: do not commit"
+
+    report = run_probes(base, candidate, probes, agent)
+    assert report.verdict == "error"
+    assert not report.regressions and not report.count("discriminating")
 
 
 def test_enumerated_probe_gates_lesson_deletion(tmp_path):
