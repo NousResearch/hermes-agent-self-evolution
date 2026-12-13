@@ -101,6 +101,17 @@ def test_accepts_real_gain_and_replays(run):
                if t["kind"] == "arxiv-id")
 
 
+def test_invalid_evidence_or_policy(run):
+    with pytest.raises(VerificationError):
+        _eval(run, alpha=float("nan"))
+    with pytest.raises(VerificationError):
+        harness.freeze(run["manifest"], CONTROL, CONTROL)
+    out = run["control"]["responses"]
+    out[next(iter(out))] = "  "
+    with pytest.raises(VerificationError):
+        _eval(run)
+
+
 def test_identical_arms_rejected(run):
     run["control"] = dict(run["candidate"], artifact_sha256=run["control"]["artifact_sha256"])
     v = _eval(run)
@@ -170,14 +181,15 @@ def test_cli_end_to_end(tmp_path, capsys):
     assert main(seal) == 2                                   # never overwrite a sealed set
     assert main(["seal", str(facts), "--manifest", str(pub / "a.json"),
                  "--sealed", str(pub / "b.json"), "--seed", "1"]) == 2   # sealed beside manifest
-    assert main(["questions", "--manifest", str(pub / "m.json"), "--sealed", str(vault / "h.json"),
-                 "--out", str(pub / "q.json")]) == 0
-    assert "answer" not in (pub / "q.json").read_text()
     arms.mkdir()
     (arms / "c.md").write_bytes(CONTROL)
     (arms / "k.md").write_bytes(CANDIDATE)
     assert main(["freeze", "--manifest", str(pub / "m.json"), "--control", str(arms / "c.md"),
                  "--candidate", str(arms / "k.md"), "--out", str(tmp_path / "f.json")]) == 0
+    assert main(["questions", "--manifest", str(pub / "m.json"), "--sealed", str(vault / "h.json"),
+                 "--freeze", str(tmp_path / "f.json"), "--control", str(arms / "c.md"),
+                 "--candidate", str(arms / "k.md"), "--out", str(pub / "q.json")]) == 0
+    assert "answer" not in (pub / "q.json").read_text()
     papers = load_papers(facts)
     sealed = json.loads((vault / "h.json").read_text())
     (arms / "cr.json").write_text(json.dumps(_arm(papers, sealed, CONTROL, {t["paper"] for t in sealed["tasks"]})))

@@ -37,7 +37,7 @@ from evolution.verification.arxiv import (
 
 SCHEMA = "hermes.verification.arxiv/1"
 MAX_RESPONSE_CHARS = 20_000
-_SOURCES = ("arxiv.py", "harness.py")
+_SOURCES = ("arxiv.py", "harness.py", "../core/stats.py")
 
 
 def canonical(value) -> bytes:
@@ -85,6 +85,8 @@ def hidden_questions(manifest: dict, sealed: dict) -> list[dict]:
 
 
 def freeze(manifest: dict, control: bytes, candidate: bytes) -> dict:
+    if not control.strip() or not candidate.strip() or control == candidate:
+        raise VerificationError("require distinct nonempty arms")
     return {"schema": SCHEMA, "manifest_sha256": sha256(canonical(manifest)),
             "control_sha256": sha256(control), "candidate_sha256": sha256(candidate)}
 
@@ -134,7 +136,7 @@ def _responses(doc: dict, frozen: str, ids: list[str], arm: str) -> dict:
     if not isinstance(out, dict) or sorted(out) != sorted(ids):
         raise VerificationError(f"{arm} responses must cover exactly the hidden tasks")
     for value in out.values():
-        if not isinstance(value, str) or len(value) > MAX_RESPONSE_CHARS:
+        if not isinstance(value, str) or not value.strip() or len(value) > MAX_RESPONSE_CHARS:
             raise VerificationError(f"{arm} response is not text or is too long")
     return out
 
@@ -142,6 +144,8 @@ def _responses(doc: dict, frozen: str, ids: list[str], arm: str) -> dict:
 def evaluate(manifest: dict, sealed: dict, frozen: dict, control: bytes, candidate: bytes,
              control_responses: dict, candidate_responses: dict, *, alpha: float = 0.05,
              min_delta: float = 0.05, max_regressions: int = 0) -> dict:
+    if (alpha, min_delta, max_regressions) != (0.05, 0.05, 0):
+        raise VerificationError("policy differs from the pinned grader")
     hidden, universe = _open(manifest, sealed)
     expected = freeze(manifest, control, candidate)
     for key in ("schema", "manifest_sha256", "control_sha256", "candidate_sha256"):
@@ -168,9 +172,9 @@ def evaluate(manifest: dict, sealed: dict, frozen: dict, control: bytes, candida
     papers = sorted(per_paper)
     base = [round(sum(per_paper[p]["control"]) / len(per_paper[p]["control"]), 6) for p in papers]
     cand = [round(sum(per_paper[p]["candidate"]) / len(per_paper[p]["candidate"]), 6) for p in papers]
-    delta = round((sum(cand) - sum(base)) / len(papers), 6)
+    delta = sum(c - a for c, a in zip(cand, base)) / len(papers)
     regressions = sum(c < b for b, c in zip(base, cand))
-    p_value = round(paired_permutation_pvalue(base, cand), 6)
+    p_value = paired_permutation_pvalue(base, cand)
     reasons = []
     if 2 ** -len(papers) > alpha:
         reasons.append(f"underpowered: {len(papers)} hidden papers cannot reach p<={alpha}")

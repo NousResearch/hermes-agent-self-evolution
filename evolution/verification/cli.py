@@ -25,7 +25,7 @@ def _write(path, value, *, exclusive=False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps(value, indent=2, sort_keys=True) + "\n"
     mode = "x" if exclusive else "w"
-    with open(path, mode, encoding="utf-8") as fh:
+    with open(path, mode, encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as fh:
         fh.write(data)
 
 
@@ -54,6 +54,8 @@ def main(argv=None) -> int:
     q.add_argument("--manifest", required=True)
     q.add_argument("--sealed", required=True)
     q.add_argument("--out", required=True)
+    for key in ("freeze", "control", "candidate"):
+        q.add_argument("--" + key, required=True)
 
     z = sub.add_parser("freeze", help="record control and candidate digests")
     z.add_argument("--manifest", required=True)
@@ -68,9 +70,6 @@ def main(argv=None) -> int:
             e.add_argument(f"--{opt}", required=True)
         if name == "evaluate":
             e.add_argument("--out", required=True)
-            e.add_argument("--alpha", type=float, default=0.05)
-            e.add_argument("--min-delta", type=float, default=0.05)
-            e.add_argument("--max-regressions", type=int, default=0)
         else:
             e.add_argument("--verdict", required=True)
 
@@ -85,21 +84,22 @@ def main(argv=None) -> int:
             if Path(a.sealed).resolve().parent == Path(a.manifest).resolve().parent:
                 raise VerificationError("store the sealed file apart from the manifest")
             _write(a.sealed, sealed, exclusive=True)
-            os.chmod(a.sealed, 0o600)
             _write(a.manifest, manifest, exclusive=True)
             print(json.dumps({"train": len(manifest["train"]), "val": len(manifest["val"]),
                               "hidden": manifest["hidden"]}))
             return 0
         if a.cmd == "questions":
-            _write(a.out, harness.hidden_questions(_read(a.manifest), _read(a.sealed)))
+            manifest = _read(a.manifest)
+            if _read(a.freeze) != harness.freeze(manifest, Path(a.control).read_bytes(), Path(a.candidate).read_bytes()):
+                raise VerificationError("freeze record mismatch")
+            _write(a.out, harness.hidden_questions(manifest, _read(a.sealed)), exclusive=True)
             return 0
         if a.cmd == "freeze":
             _write(a.out, harness.freeze(_read(a.manifest), Path(a.control).read_bytes(),
                                          Path(a.candidate).read_bytes()), exclusive=True)
             return 0
         if a.cmd == "evaluate":
-            verdict = harness.evaluate(*_eval_args(a), alpha=a.alpha, min_delta=a.min_delta,
-                                       max_regressions=a.max_regressions)
+            verdict = harness.evaluate(*_eval_args(a))
             _write(a.out, verdict)
         else:
             verdict = harness.replay(_read(a.verdict), *_eval_args(a))
@@ -108,7 +108,6 @@ def main(argv=None) -> int:
                                            "regressed_papers", "verdict_sha256")}
         print(json.dumps(summary))
         return 0 if verdict["decision"] == "accept" else 1
-    except (VerificationError, FileExistsError, KeyError, TypeError,
-            json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (VerificationError, OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
         print(f"integrity failure: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
