@@ -8,16 +8,16 @@ python -m evolution.targets.cli SUITE.json --from-source ../hermes-agent/tools/f
 python -m evolution.targets.cli SUITE.json --mode live --task-model openai/gpt-4.1-mini --reflection-model openai/gpt-4.1
 ```
 
-Exit codes: `0` improved (writes `candidate.txt`), `1` no deployable improvement, `2` invalid suite or incomplete evaluation. Every run writes `report.json` and `gepa/gepa.log`. The CLI never writes into hermes-agent.
+Exit codes: `0` improved (writes `candidate.txt`), `1` no deployable improvement, `2` invalid suite or incomplete evaluation. Each completed run with a fresh `--out` directory writes `report.json` and `gepa/gepa.log`. The CLI never writes into hermes-agent.
 
 ## Objective contract (`contract.py`)
-- A suite contains the target (`kind`, `label`, baseline `text`, `max_chars`, `max_growth`, `protected` regexes), a closed label set with a frozen card per label, at least one fixed handwritten alternative, and examples with exactly one gold label each.
+- A suite contains the target (`kind`, `label`, baseline `text`, `max_chars`, `max_growth`, `protected` literal phrases), a closed label set with a frozen card per label, at least one fixed handwritten alternative, and examples with exactly one gold label each.
 - The score is exact label match. There is no judge in the loop. A policy abstention (`__none__`) or an unknown label scores 0.
 - Splits are deterministic and group-aware (main's `split_examples`). Requests with no explicit group are grouped by their normalized text, and train/val/test are asserted disjoint by group and by normalized request. A suite with an empty split, a leak, a missing alternative, an undeclared gold label, or a protected pattern absent from the baseline is rejected.
 
 ## Search (`search.py`)
 - Search calls `gepa.optimize` (the engine behind `dspy.GEPA`) through a custom `GEPAAdapter`, using the supported `max_metric_calls` budget with an explicit seed and run_dir, and `raise_on_exception=True`. No other optimizer runs as a fallback. `max_steps`, used in #86, does not exist in this API.
-- The adapter's `propose_new_texts` is the constraint-aware proposer. It runs the same `target_problems` check the gate uses: budget, growth, protected regexes, and main's `code_span_retention`.
+- The adapter's `propose_new_texts` is the constraint-aware proposer. It runs the same `target_problems` check the gate uses: budget, growth, protected literal phrases, and main's `code_span_retention`.
   - Offline: `TermFeedbackProposer` is deterministic. It appends terms that recur in at least 2 missed **train** requests and drops added terms that caused false positives. Baseline prose is never removed.
   - Live: `LMProposer` uses a reflection `dspy.LM` with one repair round. If the repair still fails, the parent text is kept.
 - Policies:
@@ -27,14 +27,14 @@ Exit codes: `0` improved (writes `candidate.txt`), `1` no deployable improvement
 ## Gate (`gate.py`)
 1. A `PolicyError` anywhere aborts the run with exit 2. A missing answer is never scored as zero.
 2. The evolved text must differ from the baseline and pass the constraints.
-3. Selection uses **val** only, among baseline, the fixed alternatives and the evolved text. On a tie, the baseline wins first, then the alternatives.
+3. Validation and test average within independent groups before comparing arms. A validation loss leaves test untouched. Selection uses **val** only, among baseline, the fixed alternatives and the evolved text. On a tie, the baseline wins first, then the alternatives.
 4. The frozen choice is scored on the disjoint **test** split. To ship, it needs all of the following:
    - a strictly higher mean than the baseline, every alternative, and the majority-label control
    - a paired permutation test against the baseline with p < alpha
    - a test split large enough that p < alpha is attainable
 
 ## Offline example results
-Suite: 72 requests for `search_files` vs `read_file`, `terminal`, `web_search` and `write_file`. Alternatives: a handwritten rewrite and a keyword-stuffed control. Budget: 200 metric calls. Test split: 18 requests.
+Suite: 72 requests for `search_files` vs `read_file`, `terminal`, `web_search` and `write_file`. Alternatives: a handwritten rewrite and a keyword-stuffed control. GEPA stops between batches: a threshold of 200 produced 202/200/202/204/206 metric calls respectively, excluding reflection and final gate calls. It is not a spend cap. Test split: 18 requests.
 
 | seed | val base/hand/stuffed/evolved | test base/hand/stuffed/evolved/majority | p | decision |
 |---|---|---|---|---|
@@ -49,14 +49,14 @@ The search won on val in all 5 seeds but passed the test gate in only 3. That sh
 **Disclosure:** the suite was enlarged from 44 to 72 requests after a first pilot run. With 11-case val/test splits, no candidate ever separated from the baseline.
 
 ## Limitations
-- The offline policy is a lexical proxy. An offline "improved" result shows that the mechanism works, not that the description helps a real model. Use `--mode live` with an actual model before proposing any source edit. Live mode was not exercised here (no network inference allowed in this lane). It is unit-checked only for argument validation.
+- The offline policy is a lexical proxy. An offline "improved" result shows that the mechanism works, not that the description helps a real model. Use `--mode live` with an actual model before proposing any source edit.
 - Offline evolved texts add a `Covers:` term list. That is fine for the proxy but is not prose a human would write. The live proposer is the intended path for producing shippable text.
 - Only one component is evolved per run. There is no cross-tool joint search or write-back to source (by design; `source.py` is read-only).
-- There is a quirk in main's `code_span_retention`: a code span of 2 characters or fewer (`` `rg` ``) is not tracked, and its closing backtick can pair with the next span's opening one. In the example, `protected` regexes cover that gap. This lane does not fix it, because it lives in a shared core module.
+- There is a quirk in main's `code_span_retention`: a code span of 2 characters or fewer (`` `rg` ``) is not tracked, and its closing backtick can pair with the next span's opening one. In the example, `protected` literal phrases cover that gap. This lane does not fix it, because it lives in a shared core module.
 - Significance is tested against the baseline only. Against each alternative the gate requires a strictly higher mean, and the p-values are reported but not gated on.
 
 ## Salvage disposition
 - **#86**: Kept tool/prompt loaders as the idea behind AST read-only extraction (`source.py`), with the section text treated as an optimizable component. Rejected `GEPA(max_steps=…)` (unsupported) and the code-mutation/governance parts. Gap: write-back with schema-skeleton freezing.
 - **#98**: Kept the report contract with explicit exit codes, holdout review, and a fixed handwritten candidate as competitor. Rejected the DummyLM-scripted Phase 3 accept decisions, the fixture-only TBLite benchmark, and the CI workflow. Gap: real benchmark adapters.
 - **#162**: Kept cross-tool non-regression (every label is scored, so negatives count), constraint checks inside the proposer, and the prompt-section kind. Rejected its semantic check, which replaced main's code-span retention (both are now kept), the sandboxed code execution, and the scheduling. Gap: behavioral eval for prompt sections beyond decision contracts.
-- **#210**: Kept AST loading of `*_SCHEMA` descriptions as `signature`-style components and the positive/negative selection dataset idea. Rejected its ungrouped shuffle/slice split (now main's grouped split plus a leak assertion) and "any positive gain wins" (now val selection plus test significance against controls). Gap: a SessionDB tool-usage miner; main's importer can supply examples.
+- **#210**: Kept AST loading of `*_SCHEMA` descriptions as `signature`-style components and the positive/negative selection dataset idea. Rejected its ungrouped shuffle/slice split (now main's grouped split plus a leak assertion) and "any positive gain wins" (now val selection plus test significance against baseline). Gap: a SessionDB tool-usage miner; main's importer can supply examples.

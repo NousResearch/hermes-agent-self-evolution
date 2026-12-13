@@ -89,6 +89,8 @@ class DSPyPolicy:
                 out = self.predict(options=options, request=request)
         except Exception as exc:  # transport/parse failures are missing evidence
             raise PolicyError(f"{type(exc).__name__}: {exc}") from exc
-        choice = str(getattr(out, "choice", "") or "").strip().strip("`'\"").split()[:1]
-        label = choice[0].rstrip(".,:") if choice else ""
+        choice = str(getattr(out, "choice", "") or "").strip().strip("`'\"")
+        if not choice:
+            raise PolicyError("empty model choice")
+        label = choice.rstrip(".,:")
         return label if label in cards else NO_DECISION

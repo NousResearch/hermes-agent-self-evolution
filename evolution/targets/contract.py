@@ -33,7 +33,7 @@ class ContractError(ValueError):
 
 
 def normalize_request(text: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+    return " ".join(re.findall(r"\w+", text.lower()))
 
 
 @dataclass(frozen=True)
@@ -135,8 +135,12 @@ def validate_suite(suite: Suite) -> None:
     if not t.text.strip():
         raise ContractError("baseline target text is empty")
     for pat in t.protected:
-        if not re.search(pat, t.text):
+        if not isinstance(pat, str) or not pat or pat not in t.text:
             raise ContractError(f"protected pattern {pat!r} does not match the baseline")
+    if not (0 < suite.train_ratio < 1 and 0 < suite.val_ratio < 1 - suite.train_ratio):
+        raise ContractError('invalid split ratios')
+    if any(not e.id.strip() or not normalize_request(e.request) for e in suite.examples):
+        raise ContractError('empty id or request')
     ids = [e.id for e in suite.examples]
     if len(set(ids)) != len(ids):
         raise ContractError("duplicate example ids")

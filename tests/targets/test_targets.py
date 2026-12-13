@@ -195,3 +195,17 @@ def test_cli_from_source_overrides_baseline(tmp_path, capsys):
     code = cli.run([str(EXAMPLE), "--from-source", f"{src}:S_SCHEMA", "--max-metric-calls", "60"])
     assert code in (IMPROVED, NO_IMPROVEMENT)
     assert '"evolved_text"' in capsys.readouterr().out
+
+def test_invalid_alpha_and_stale_run_are_refused(tmp_path):
+    for value in ('nan', '0', '1', 'inf'):
+        assert cli.run([str(EXAMPLE), '--alpha', value]) == INVALID
+    assert cli.run([str(EXAMPLE), '--out', str(tmp_path)]) == INVALID
+
+
+def test_test_set_is_not_spent_on_val_loser_and_pairs_are_clustered():
+    from evolution.targets.gate import group_scores
+    from evolution.targets.contract import DecisionExample
+    examples = [DecisionExample(str(i), str(i), 'x', 'one') for i in range(6)]
+    assert group_scores(examples, [1] * 3 + [0] * 3) == [0.5]
+    s = parse_suite(raw())
+    assert not gate(s, make_splits(s), LexicalPolicy(), s.target.text).test

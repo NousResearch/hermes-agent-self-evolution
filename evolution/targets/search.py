@@ -43,7 +43,7 @@ def target_problems(text: str, suite: Suite) -> list[str]:
     if len(text) > limit:
         found.append(f"{len(text)} chars exceeds limit {limit}")
     for pat in t.protected:
-        if not re.search(pat, text):
+        if pat not in text:
             found.append(f"lost protected content /{pat}/")
     retention, lost = code_span_retention(text, t.text)
     if retention < 1.0:

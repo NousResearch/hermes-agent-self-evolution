@@ -21,7 +21,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 
 from evolution.core.stats import paired_permutation_pvalue
-from evolution.targets.contract import Splits, Suite
+from evolution.targets.contract import Splits, Suite, ContractError, assert_disjoint, normalize_request
+from statistics import mean
 from evolution.targets.policy import Policy
 from evolution.targets.search import score_text, target_problems
 
@@ -47,13 +48,21 @@ class GateReport:
         return asdict(self)
 
 
+def group_scores(examples, scores):
+    groups = {}
+    for e, score in zip(examples, scores, strict=True):
+        key = ('group', e.group) if e.group else ('request', normalize_request(e.request))
+        groups.setdefault(key, []).append(score)
+    return [mean(values) for values in groups.values()]
+
+
 def majority_score(splits: Splits, test_golds: list[str]) -> float:
     """Accuracy of always answering the most common *train* label."""
     counts: dict[str, int] = {}
     for e in splits.train:
         counts[e.gold] = counts.get(e.gold, 0) + 1
     top = max(sorted(counts), key=counts.get)
-    return sum(g == top for g in test_golds) / len(test_golds)
+    return mean(group_scores(splits.test, [int(g == top) for g in test_golds]))
 
 
 def gate(
@@ -64,6 +73,9 @@ def gate(
     *,
     alpha: float = 0.05,
 ) -> GateReport:
+    if not 0 < alpha < 1:
+        raise ContractError('alpha must be in (0, 1)')
+    assert_disjoint(splits)
     rep = GateReport("no_improvement", NO_IMPROVEMENT, n_train=len(splits.train),
                      n_val=len(splits.val), n_test=len(splits.test), evolved_text=evolved_text)
     baseline = suite.target.text
@@ -77,6 +89,8 @@ def gate(
         rep.reasons += [f"evolved rejected: {p}" for p in problems]
 
     val = {name: score_text(policy, suite, text, splits.val) for name, text in contenders.items()}
+    for arm in val.values():
+        arm.scores = group_scores(splits.val, arm.scores)
     rep.val = {k: round(v.mean, 4) for k, v in val.items()}
     # Insertion order = tie-break order: baseline, alternatives, evolved last.
     best = max(val, key=lambda k: val[k].mean)
@@ -84,14 +98,14 @@ def gate(
     if best != "evolved":
         if "evolved" in val:
             rep.reasons.append(f"{best} wins or ties on val ({val[best].mean:.3f} >= {val['evolved'].mean:.3f})")
-        test = {name: score_text(policy, suite, contenders[name], splits.test) for name in contenders}
-        rep.test = {k: round(v.mean, 4) for k, v in test.items()}
         return rep
 
     test = {name: score_text(policy, suite, text, splits.test) for name, text in contenders.items()}
+    for arm in test.values():
+        arm.scores = group_scores(splits.test, arm.scores)
     rep.test = {k: round(v.mean, 4) for k, v in test.items()}
     golds = [e.gold for e in splits.test]
-    rep.test["control:majority"] = round(majority_score(splits, golds), 4)
+    rep.test["control:majority"] = majority_score(splits, golds)
     ev = test["evolved"]
     rep.p_vs_baseline = paired_permutation_pvalue(test["baseline"].scores, ev.scores)
     for name in contenders:
@@ -103,8 +117,8 @@ def gate(
         rep.reasons.append("test: evolved does not beat the majority-label control")
     if ev.mean <= test["baseline"].mean:
         rep.reasons.append("test: evolved does not beat baseline")
-    if 2.0 ** -len(splits.test) >= alpha:
-        rep.reasons.append(f"underpowered: {len(splits.test)} test cases cannot reach p < {alpha}")
+    if 2.0 ** -len(ev.scores) >= alpha:
+        rep.reasons.append(f"underpowered: {len(ev.scores)} independent test groups cannot reach p < {alpha}")
     elif rep.p_vs_baseline >= alpha:
         rep.reasons.append(f"test gain not significant (p={rep.p_vs_baseline:.4f} >= {alpha})")
     if not rep.reasons:

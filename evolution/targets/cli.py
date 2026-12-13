@@ -43,6 +43,8 @@ def build_parser() -> argparse.ArgumentParser:
 def run(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if not 0 < args.alpha < 1 or args.max_metric_calls <= 0:
+            raise ContractError("invalid alpha or budget")
         suite = load_suite(args.suite)
         if args.from_source:
             path, _, symbol = args.from_source.rpartition(":")
@@ -52,7 +54,7 @@ def run(argv: list[str] | None = None) -> int:
         if args.seed is not None:
             suite.seed = args.seed
         splits = make_splits(suite)
-    except (ContractError, SourceError, OSError, json.JSONDecodeError) as exc:
+    except (ValueError, TypeError, AttributeError, SourceError, OSError) as exc:
         print(json.dumps({"decision": "invalid", "error": str(exc)}))
         return INVALID
 
@@ -70,14 +72,14 @@ def run(argv: list[str] | None = None) -> int:
         policy, proposer = LexicalPolicy(), TermFeedbackProposer()
 
     out = args.out
-    if out:
-        out.mkdir(parents=True, exist_ok=True)
     try:
+        if out:
+            out.mkdir(parents=True, exist_ok=False)
         search = run_gepa(suite, policy, proposer, splits.train, splits.val,
                           max_metric_calls=args.max_metric_calls, seed=suite.seed,
                           run_dir=(out / "gepa") if out else None)
         report = gate(suite, splits, policy, search["best_text"], alpha=args.alpha)
-    except PolicyError as exc:
+    except (PolicyError, OSError, ContractError) as exc:
         print(json.dumps({"decision": "incomplete", "error": str(exc)}))
         return INVALID
 
