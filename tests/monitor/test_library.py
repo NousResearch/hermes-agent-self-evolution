@@ -120,18 +120,21 @@ def test_dataset_readiness_follows_loader_rules(tmp_path):
     _skill(root, "a/norubric", "norubric", "b")
     _skill(root, "a/small", "small", "b")
     _skill(root, "a/golden", "golden", "b")
-    line = json.dumps({"task_input": "t", "expected_behavior": "e"}) + "\n"
+    def lines(split, n):
+        return "".join(json.dumps({"task_input": f"task {split} {i}", "expected_behavior": "ok"}) + "\n" for i in range(n))
     for name, splits in {"ready": {"train": 2, "val": 0, "holdout": 1},
                          "norubric": {"train": 3, "val": 1, "holdout": 1},
                          "small": {"train": 1, "val": 0, "holdout": 1}}.items():
         (ds / name).mkdir(parents=True)
         for s, n in splits.items():
-            (ds / name / f"{s}.jsonl").write_text(line * n)
+            (ds / name / f"{s}.jsonl").write_text(lines(s, n))
     (ds / "golden").mkdir()
-    (ds / "golden" / "golden.jsonl").write_text(line * 5)
+    (ds / "golden" / "golden.jsonl").write_text(lines("golden", 5))
     st = {s["name"]: s["dataset"] for s in lib.inventory([root], ds)["skills"]}
     assert st["ready"]["ready"] and st["norubric"]["ready"] and st["golden"]["ready"]
     assert not st["small"]["ready"]
+    (ds / "ready" / "train.jsonl").write_text("{}\n{}\n")
+    assert not lib._dataset_status(ds, "ready")["ready"]
 
 
 def test_snapshot_roundtrip_keys_by_path_not_name(tmp_path):
@@ -203,12 +206,12 @@ def test_runs_live_state_and_integrity(tmp_path, capsys):
     skill = _skill(tmp_path / "skills", "c/one", "one", "baseline body")
     out = tmp_path / "output"
     d1 = _run(out, skill, "improved")
-    assert lib.inspect_run(d1)["live"] == "baseline"
+    assert lib.inspect_run(d1, check_live=True)["live"] == "baseline"
     assert lib.inspect_run(d1)["findings"] == []
     skill.write_text((d1 / "evolved_skill.md").read_text())
-    assert lib.inspect_run(d1)["live"] == "evolved_applied"
+    assert lib.inspect_run(d1, check_live=True)["live"] == "evolved_applied"
     skill.write_text("---\nname: one\n---\nhand edited\n")
-    assert lib.inspect_run(d1)["live"] == "drifted"
+    assert lib.inspect_run(d1, check_live=True)["live"] == "drifted"
     (d1 / "evolved_skill.md").write_text("tampered")
     assert any("evolved_sha256" in f for f in lib.inspect_run(d1)["findings"])
     _run(out, skill, "x", ts="20260102_000000_000001", write_metrics=False)
@@ -241,7 +244,7 @@ def test_live_state_ignores_non_skill_paths(tmp_path):
     m["skill_path"] = str(tmp_path / "secret.txt")
     (tmp_path / "secret.txt").write_text("x")
     (d / "metrics.json").write_text(json.dumps(m))
-    assert lib.inspect_run(d)["live"] == "missing"
+    assert lib.inspect_run(d, check_live=True)["live"] == "missing"
     assert lib.inspect_run(d, check_live=False).get("live") is None
 
 

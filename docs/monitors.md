@@ -65,27 +65,8 @@ Each `<output>/<slug>/<timestamp>/` directory is read as follows:
   `evolved_sha256`. Missing artifacts are flagged.
 * **Live state**: `baseline` means not applied, `evolved_applied`, `drifted`
   means edited since, and `missing`. The tool reads `skill_path` only when it
-  names a `SKILL.md`. Pass `--no-live` to skip reading it.
+  names a `SKILL.md`. Pass `--live` only for trusted local runs; off by default.
 * **Symlinks**: symlinked skill or run directories are skipped.
-
-## Measured on real data (aarch64, Python 3.14)
-
-| Input | Skills | Wall | Inventory | Dedup | RSS |
-|---|---|---|---|---|---|
-| Bundled `skills/` + `optional-skills/` (`../hermes`) | 185 | 0.56–0.64 s | 0.085 s | 0.19 s | 139 MB |
-| 20× copy of `skills/` + 3 symlink traps | 860 | 1.6 s | 0.37 s | 0.91 s | 222 MB |
-| 40× copy of `skills/` + `optional-skills/` | 7,400 | 3.9 s | 3.3 s | 0.20 s | 302 MB |
-
-The 7,400-skill row used 8.4 s and 1.4 GB before the change to shingle each
-distinct body once.
-
-* **Bundled library**: no shadowed lookups, exact duplicates, or name
-  collisions. At `--near-threshold 0.5` it reports one near-duplicate pair:
-  `mlops/pytorch-fsdp` and `mlops/training/unsloth` (0.559). The three
-  datasets under `live/datasets/skills` are ready.
-* **Real run outputs** (`live/output`): 3 runs with metrics (`no_change`,
-  `constraints_failed`, `not_improved`) and 4 `incomplete` runs. All
-  recorded hashes match the saved artifacts.
 
 ## Limitations
 
@@ -93,11 +74,10 @@ distinct body once.
   with more than 25 near-identical copies of the same text, all shared
   shingles are skipped, so those copies won't be flagged as near
   duplicates. Exact copies are still caught by hash.
-* Readiness counts non-empty JSONL lines and doesn't validate the
-  `EvalExample` fields.
+* Readiness checks loadability and split integrity, not statistical power.
 * Shadowing is reported per lookup key. It doesn't model `HERMES_HOME`
   profile switching.
 * `runs` trusts the `skill_path` in `metrics.json` when reading the live
-  state. Use `--no-live` for runs copied from another machine.
+  state. Leave `--live` off for untrusted runs.
 * There is no cross-device sync or merge workflow (issue #29's lifecycle
   layer). This tool only produces the evidence for one.
