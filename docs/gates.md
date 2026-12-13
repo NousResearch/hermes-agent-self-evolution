@@ -76,3 +76,20 @@ as groundwork for issue #116.
 - Not yet wired into `evolve_skill.py` fitness.
 - Seeds are deterministic, so whoever can choose the seed can choose the
   split. Fix the seed before looking at candidates.
+
+### Identifier leakage control
+
+The year is encoded in the YYMM prefix supplied in the question. Require
+complete answers and report `by_kind` scores for all four fields, but use
+only ID, title and first author for the paper means, paired test and regression
+counts. `hidden_tasks` counts all four; `primary_tasks` counts three per paper.
+An ID decoder that answers nothing else must not qualify. Grader changes
+invalidate old manifests: resealing old answers is exploratory, never a new
+confirmation. Metadata accuracy alone does not prove a tool was used.
+
+In a retrospective local Qwen 2.5 3B instruct run on 14 papers from the public
+fixture (seed 6087, hidden fraction .61), the prompt explaining YYMM scored
+18/56 versus 1/56. Thirteen of its points came from year, none from title.
+Without year: 5/42 versus 1/42, three improved papers and eleven ties,
+one-sided paired p=.125. No promotion. This is a diagnostic, not a claim
+about a fresh private holdout or about the model in general.
