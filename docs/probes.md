@@ -2,6 +2,27 @@
 
 Salvaged from #202 (lesion-validated lesson probes, Problem #200) with the lesson-loss motivation of #201.
 
+## Calibrating the answer format
+
+A missing decision is not evidence that a skill changed behavior. Use an explicit `unknown` option
+when removing a paragraph makes the question unanswerable. Require just the answer line.
+
+Reproduce with `python -m tests.skills.calibrate_choices` (local Ollama, Qwen 2.5 3B Instruct,
+temperature 0.7, 48 generated tokens maximum, three seeds per project, shuffled arm order).
+Add `--smoke` for one call. The script samples the full matrix before replaying both graders on the
+same observations; the gate itself can stop early. It prints counts only.
+
+| experiment | calls | observed results |
+|---|---:|---|
+| Four queue choices | 108 | 31/36 lesion and 15/36 rewrite answers unparseable. Legacy replay passed 2 rewrites, called 1 a regression and 9 inconclusive. Strict replay flagged all 12 as measurement errors. |
+| `--abstain` (unknown + concise instruction) | 108 | 12/12 intact rewrites passed. |
+| `--abstain --confirm` (fresh project IDs and permutations) | 144 | 12/12 intact rewrites passed and 12/12 deletions blocked. All 36 lesion and 36 deletion responses were explicit unknowns. |
+
+The controls share baseline and lesion draws; they are not independent replicates. This is a
+format diagnostic on one synthetic template, not a general semantic retention result. The second
+condition changes two things at once. The follow-up checks new IDs, not new task families.
+The harness uses direct Ollama chat, not the DSPy wrapper.
+
 ## What it does
 
 `SKILL.probes.jsonl` next to `SKILL.md` opts in explicitly. The first entry is a header that sets the
@@ -19,15 +40,14 @@ Probe keys: `lesson_id`, `anchor`, `scenario`, `note`, plus exactly one kind of 
   appends an instruction asking for a final `ANSWER: <choice>` line. Only that last line is read, normalized for
   case, whitespace, markdown emphasis, and trailing punctuation, and it must equal exactly one choice. Substrings
   never count: `commit` does not match "do not commit", "I would not commit" followed by `ANSWER: commit`
-  fails, and a line naming two choices is unparseable, which counts as a fail.
+  is a wrong choice. An unparseable answer on **any** arm is a measurement error: it blocks promotion,
+  but cannot establish that a lesson matters or that a candidate lost it.
 * **Substring checks:** `must_include`, `must_not_include`, and `must_include_any` (literal alternatives). These
   cannot be mixed with `choices`.
 
 For each probe the gate samples three arms with `samples` independent, uncached calls each: the baseline, the
 *lesion* (the baseline without the single paragraph that holds `anchor`), and the candidate.
 
-| baseline | lesion | status | effect |
-|---|---|---|---|
 | baseline samples | lesion samples | status | effect |
 |---|---|---|---|
 | disagree (A/A) | – | unstable | vetoed, never gates |
