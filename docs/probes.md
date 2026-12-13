@@ -7,11 +7,10 @@ Salvaged from #202 (lesion-validated lesson probes, Problem #200) with the lesso
 `SKILL.probes.jsonl` next to `SKILL.md` holds one probe per line:
 
 ```json
-{"lesson_id": "exit-code", "anchor": "Gate the commit on the test command's exit code, never on its printed output.",
- "scenario": "Tests printed PASSED; may I commit the change?", "must_include": ["exit code"]}
+{"lesson_id": "exit-code", "anchor": "Gate the commit on the test command's exit code, never on its printed output.", "scenario": "Tests printed PASSED; may I commit the change?", "must_include": ["exit code"]}
 ```
 
-Allowed keys: `lesson_id`, `anchor`, `scenario`, `must_include`, `must_not_include`, `must_match` (regex), `note`.
+Allowed keys: `lesson_id`, `anchor`, `scenario`, `must_include`, `must_not_include`, `must_include_any` (list of literal alternatives), `note`.
 For each probe the gate asks the agent the scenario three times, using:
 the baseline, the *lesion* (the baseline without the single paragraph that holds `anchor`), and the candidate.
 
@@ -29,11 +28,11 @@ The gate passes only when there are no regressions, no errors, and at least one 
 * Absent sidecar: no gate. `evolve_skill` prints how many lesson-like passages are unguarded.
 * Present but untrustworthy: `evolve_skill` exits 1 *before* any model call (including `--dry-run`), and the
   standalone CLI exits 2. Cases: invalid JSON or UTF‑8, a non-object, missing or empty fields, no expectation,
-  unknown keys (typos), a bad or >200-char regex, duplicate ids, no probes, more than 25 probes, a file over 64 KiB,
+  unknown keys (typos), unsupported regex fields, duplicate ids, no probes, more than 25 probes, a file over 64 KiB,
   a symlink or non-regular file, and an anchor missing from the baseline or in more than one paragraph.
 * The sidecar is read once, before optimization, so later edits during the run cannot change the gate.
 * The number of responder calls is capped at `3 × probes ≤ 75`. Dead and broken probes skip the candidate call.
-  Output is truncated to 20k chars before it is checked.
+  Outputs longer than 20k characters invalidate the run. No user-supplied regexes run.
 
 ## Usage
 
@@ -65,7 +64,7 @@ gate rejects that candidate and names both lessons.
 
 * Expectations are lexical. A paraphrase that keeps the meaning but drops the expected phrase is a false
   rejection, which caused 100% of the false rejects above. Write expectations around the behavior's key term,
-  or use `must_match` with alternatives.
+  or use `must_include_any` with reviewed alternatives.
 * The numbers come from a deterministic retrieval stand-in tuned to the fixture, so they validate the gate logic,
   not LLM behavior. A real model is stochastic. There is no repeat/majority sampling yet, so a flaky probe can
   look discriminating or regress by chance.

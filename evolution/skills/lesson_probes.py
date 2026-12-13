@@ -47,9 +47,8 @@ MAX_SIDECAR_BYTES = 64 * 1024
 MAX_PROBES = 25
 MAX_FIELD_CHARS = 2000
 MAX_PHRASES = 10
-MAX_REGEX_CHARS = 200
 MAX_OUTPUT_CHARS = 20_000
-_KEYS = {"lesson_id", "anchor", "scenario", "must_include", "must_not_include", "must_match", "note"}
+_KEYS = {"lesson_id", "anchor", "scenario", "must_include", "must_not_include", "must_include_any", "note"}
 
 
 class ProbeFileError(ValueError):
@@ -63,19 +62,20 @@ class LessonProbe:
     scenario: str
     must_include: tuple[str, ...] = ()
     must_not_include: tuple[str, ...] = ()
-    must_match: Optional[str] = None
+    must_include_any: tuple[str, ...] = ()
 
     def check(self, output: str) -> tuple[bool, str]:
-        text = output[:MAX_OUTPUT_CHARS]
-        low = text.casefold()
+        if len(output) > MAX_OUTPUT_CHARS:
+            raise ValueError("oversized response")
+        low = output.casefold()
         missing = [s for s in self.must_include if s.casefold() not in low]
         if missing:
             return False, f"missing {missing}"
         present = [s for s in self.must_not_include if s.casefold() in low]
         if present:
             return False, f"forbidden {present}"
-        if self.must_match and not re.search(self.must_match, text, re.IGNORECASE | re.DOTALL):
-            return False, f"regex {self.must_match!r} not matched"
+        if self.must_include_any and not any(s.casefold() in low for s in self.must_include_any):
+            return False, "no permitted alternative found"
         return True, "ok"
 
 
@@ -106,17 +106,11 @@ def _probe(obj, where: str) -> LessonProbe:
         fields[key] = val.strip()
     inc = _strings(obj.get("must_include"), where, "must_include")
     exc = _strings(obj.get("must_not_include"), where, "must_not_include")
-    rx = obj.get("must_match")
-    if rx is not None:
-        if not isinstance(rx, str) or not rx or len(rx) > MAX_REGEX_CHARS:
-            raise ProbeFileError(f"{where}: must_match must be a regex of ≤{MAX_REGEX_CHARS} chars")
-        try:
-            re.compile(rx)
-        except re.error as e:
-            raise ProbeFileError(f"{where}: invalid must_match regex ({e})") from None
-    if not (inc or exc or rx):
+    alternatives = _strings(obj.get("must_include_any"), where, "must_include_any")
+    if not (inc or exc or alternatives):
         raise ProbeFileError(f"{where}: probe has no expectation")
-    return LessonProbe(must_include=inc, must_not_include=exc, must_match=rx, **fields)
+    return LessonProbe(must_include=inc, must_not_include=exc, must_include_any=alternatives, **fields)
+
 
 
 def load_probes(path: Path, baseline_body: Optional[str] = None) -> Optional[list[LessonProbe]]:
@@ -264,7 +258,7 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
                 continue
             cand_ok, why = p.check(ask(candidate, p.scenario))
         except Exception as e:  # fail closed on any responder failure
-            report.outcomes.append(ProbeOutcome(p.lesson_id, "error", detail=f"{type(e).__name__}: {e}"[:300]))
+            report.outcomes.append(ProbeOutcome(p.lesson_id, "error", detail=type(e).__name__))
             continue
         report.outcomes.append(ProbeOutcome(p.lesson_id, "discriminating", True, False, cand_ok,
                                             "kept" if cand_ok else f"candidate lost behavior: {why}"))
@@ -318,7 +312,10 @@ def dspy_responder(lm) -> Responder:
 
     def respond(skill_text: str, scenario: str) -> str:
         with dspy.context(lm=lm):
-            return SkillModule(skill_text)(task_input=scenario).output
+            out = SkillModule(skill_text)(task_input=scenario).output
+            if not isinstance(out, str) or not out.strip():
+                raise ValueError("empty model output")
+            return out
 
     return respond
 

@@ -57,6 +57,16 @@ def test_responder_failure_fails_closed(tmp_path):
         assert not r.passed and r.count("error") == 1
 
 
+def test_alternatives_and_overlong_output(tmp_path):
+    rule = dict(probe_dicts(["cert"])[0])
+    rule["must_include_any"] = rule.pop("must_include") + ["trust store"]
+    probes = _probes(tmp_path, [rule])
+    assert run_probes(baseline_body(), variant(vocab={"cert"}), probes, extractive_responder).passed
+    assert not run_probes(baseline_body(), overwrite_body(), probes, extractive_responder).passed
+    assert not run_probes(baseline_body(), baseline_body(), probes,
+                          lambda *_: "trust store" + "x" * lp.MAX_OUTPUT_CHARS).passed
+
+
 def test_call_budget_is_bounded(tmp_path):
     calls = []
     probes = _probes(tmp_path)
