@@ -1,0 +1,239 @@
+"""GEPA search over one target text, through gepa's supported adapter API.
+
+``gepa.optimize`` (the engine behind ``dspy.GEPA``) is driven with a custom
+``GEPAAdapter``: ``evaluate`` scores a candidate text by exact label match
+under a pluggable policy, ``make_reflective_dataset`` turns misroutes into
+feedback, and ``propose_new_texts`` is a constraint-checked proposer. The
+budget is ``max_metric_calls`` (a supported GEPA budget; ``max_steps`` does
+not exist), the seed and run_dir are explicit, and nothing falls back to a
+different optimizer on error.
+
+Two proposers:
+- ``TermFeedbackProposer`` (offline, deterministic): appends request terms
+  from missed train cases and drops terms that caused false positives.
+- ``LMProposer`` (live): asks a reflection LM for a revision within budget,
+  re-asks once with the named violation, else keeps the parent text.
+Both are checked by ``target_problems`` — the same check the final gate uses.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from gepa.core.adapter import EvaluationBatch
+
+from evolution.core.constraints import code_span_retention
+from evolution.targets.contract import DecisionExample, Suite
+from evolution.targets.policy import NO_DECISION, Policy, tokens
+
+COMPONENT = "target_text"
+
+
+def target_problems(text: str, suite: Suite) -> list[str]:
+    """Constraint violations for a candidate target text (empty = valid)."""
+    t = suite.target
+    found = []
+    if not text.strip():
+        found.append("text is empty")
+    limit = min(t.max_chars, int(len(t.text) * (1 + t.max_growth)))
+    if len(text) > limit:
+        found.append(f"{len(text)} chars exceeds limit {limit}")
+    for pat in t.protected:
+        if pat not in text:
+            found.append(f"lost protected content /{pat}/")
+    retention, lost = code_span_retention(text, t.text)
+    if retention < 1.0:
+        found.append(f"dropped code spans: {'; '.join(lost[:5])}")
+    return found
+
+
+@dataclass
+class Scored:
+    scores: list[float]
+    predictions: list[str]
+
+    @property
+    def mean(self) -> float:
+        return sum(self.scores) / len(self.scores) if self.scores else 0.0
+
+
+def score_text(policy: Policy, suite: Suite, text: str, examples: list[DecisionExample]) -> Scored:
+    """Exact-match scores. ``PolicyError`` propagates: incomplete is not zero."""
+    cards = suite.cards_with(text)
+    preds = [policy.decide(cards, e.request) for e in examples]
+    return Scored([1.0 if p == e.gold else 0.0 for p, e in zip(preds, examples)], preds)
+
+
+class TargetAdapter:
+    def __init__(self, suite: Suite, policy: Policy, proposer):
+        self.suite = suite
+        self.policy = policy
+        self.proposer = proposer
+
+    def evaluate(self, batch, candidate, capture_traces=False):
+        s = score_text(self.policy, self.suite, candidate[COMPONENT], batch)
+        traj = [{"example": e, "pred": p} for e, p in zip(batch, s.predictions)] if capture_traces else None
+        return EvaluationBatch(outputs=s.predictions, scores=s.scores, trajectories=traj)
+
+    def make_reflective_dataset(self, candidate, eval_batch, components_to_update):
+        label = self.suite.target.label
+        rows = []
+        for tr, score in zip(eval_batch.trajectories or [], eval_batch.scores):
+            e, pred = tr["example"], tr["pred"]
+            if score >= 1.0:
+                fb = "correct"
+            elif e.gold == label:
+                fb = f"missed: should have chosen {label}, chose {pred}"
+            elif pred == label:
+                fb = f"false positive: chose {label}, correct was {e.gold}"
+            else:
+                fb = f"wrong between other options: chose {pred}, correct was {e.gold}"
+            rows.append({"Inputs": e.request, "Generated Outputs": pred, "Feedback": fb})
+        return {c: rows for c in components_to_update}
+
+    def propose_new_texts(self, candidate, reflective_dataset, components_to_update):
+        return {
+            c: self.proposer(candidate[c], list(reflective_dataset.get(c, [])), self.suite)
+            for c in components_to_update
+        }
+
+
+class TermFeedbackProposer:
+    """Offline proposer: edit the target's vocabulary from train feedback only."""
+
+    def __init__(self, max_terms: int = 4, min_support: int = 2):
+        self.max_terms = max_terms
+        # A term must recur in >= min_support distinct missed requests: one-off
+        # identifiers (``load_config``) memorize train cases and do not transfer.
+        self.min_support = min_support
+        self.rejected = 0
+        # Missed train requests seen across GEPA minibatches (train feedback only).
+        self.missed_seen: dict[str, set[str]] = {}
+
+    def __call__(self, current: str, rows: list[dict[str, Any]], suite: Suite) -> str:
+        have = set(tokens(current))
+        harmful = Counter()
+        for r in rows:
+            fb = r["Feedback"]
+            if fb.startswith("missed"):
+                self.missed_seen[r["Inputs"]] = set(tokens(r["Inputs"]))
+            elif fb.startswith("false positive"):
+                harmful.update(t for t in set(tokens(r["Inputs"])) if t in have)
+        missed = Counter(t for toks in self.missed_seen.values() for t in toks if t not in have)
+        text = current
+        # Drop harmful terms only from the "Covers:" line we added, never baseline prose.
+        m = re.search(r"\s*Covers: ([^.]*)\.$", text)
+        added = [w.strip() for w in m.group(1).split(",")] if m else []
+        added = [w for w in added if w and w not in harmful]
+        fresh = [t for t, c in missed.most_common() if c >= self.min_support and t not in added]
+        added += fresh[: self.max_terms]
+        base = text[: m.start()] if m else text
+        proposal = base + (f" Covers: {', '.join(added)}." if added else "")
+        while target_problems(proposal, suite) and added:
+            added.pop()  # shed the newest term until the budget holds
+            proposal = base + (f" Covers: {', '.join(added)}." if added else "")
+        if target_problems(proposal, suite):
+            self.rejected += 1
+            return current
+        return proposal
+
+
+LM_TEMPLATE = """You are revising the {kind} text for the option "{label}" that an AI agent sees when choosing among: {labels}.
+
+Current text:
+<text>
+{current}
+</text>
+
+Recent decisions with feedback:
+{feedback}
+
+Revise the text so the agent picks "{label}" exactly when it should. Keep every protected phrase, command and code span. Revise, don't rewrite. At most {limit} characters.
+{issues}Return only the revised text between <text> and </text>."""
+
+
+class _FileLogger:
+    """GEPA ``LoggerProtocol`` sink: keep iteration logs out of the CLI's JSON stdout."""
+
+    def __init__(self, path: Path | None):
+        self.path = path
+
+    def log(self, message: str):
+        if self.path:
+            with open(self.path, "a", encoding="utf-8") as fh:
+                fh.write(message + "\n")
+
+
+class LMProposer:
+    def __init__(self, lm, max_attempts: int = 2):
+        self.lm = lm
+        self.max_attempts = max(1, max_attempts)
+        self.rejected = 0
+
+    def __call__(self, current: str, rows: list[dict[str, Any]], suite: Suite) -> str:
+        t = suite.target
+        limit = min(t.max_chars, int(len(t.text) * (1 + t.max_growth)))
+        fb = "\n".join(f"- request: {r['Inputs']!r} -> {r['Feedback']}" for r in rows[:12])
+        issues = ""
+        for _ in range(self.max_attempts):
+            prompt = LM_TEMPLATE.format(
+                kind=t.kind.replace("_", " "), label=t.label, labels=", ".join(suite.labels),
+                current=current, feedback=fb, limit=limit, issues=issues,
+            )
+            out = self.lm(prompt)
+            out = out[0] if isinstance(out, list) and out else out
+            out = out.get("text", "") if isinstance(out, dict) else str(out or "")
+            m = re.search(r"<text>\s*(.*?)\s*</text>", out, re.DOTALL)
+            proposal = m.group(1).strip() if m else ""
+            problems = target_problems(proposal, suite)
+            if not problems:
+                return proposal
+            issues = f"Your previous attempt was rejected because: {'; '.join(problems)}.\n"
+        self.rejected += 1
+        return current
+
+
+def run_gepa(
+    suite: Suite,
+    policy: Policy,
+    proposer,
+    train: list[DecisionExample],
+    val: list[DecisionExample],
+    *,
+    max_metric_calls: int,
+    seed: int,
+    run_dir: Path | None,
+    minibatch: int = 4,
+) -> dict:
+    import gepa
+
+    if run_dir:
+        Path(run_dir).mkdir(parents=True, exist_ok=True)
+    adapter = TargetAdapter(suite, policy, proposer)
+    result = gepa.optimize(
+        seed_candidate={COMPONENT: suite.target.text},
+        trainset=train,
+        valset=val,
+        adapter=adapter,
+        max_metric_calls=max_metric_calls,
+        reflection_minibatch_size=min(minibatch, len(train)),
+        candidate_selection_strategy="pareto",
+        skip_perfect_score=True,
+        seed=seed,
+        run_dir=str(run_dir) if run_dir else None,
+        logger=_FileLogger(Path(run_dir) / "gepa.log" if run_dir else None),
+        raise_on_exception=True,
+        display_progress_bar=False,
+    )
+    best = result.candidates[result.best_idx][COMPONENT]
+    return {
+        "best_text": best,
+        "num_candidates": len(result.candidates),
+        "val_scores": list(result.val_aggregate_scores),
+        "metric_calls": getattr(result, "total_metric_calls", None),
+        "proposer_rejections": getattr(proposer, "rejected", 0),
+    }
