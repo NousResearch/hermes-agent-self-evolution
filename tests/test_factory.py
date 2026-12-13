@@ -31,3 +31,16 @@ def test_failed_grade_never_becomes_a_win():
 
 def fail():
     raise TimeoutError
+
+def test_sparse_search_exhausts_only_legal_neighbors():
+    cfg = dict(radices=(1, 3, 4), baseline=(0, 2, 1), tasks=(1,), budget=99, seed=3)
+    for method in ('random', 'hill', 'archive', 'walk'):
+        result = search(lambda x, t: 1, **cfg, method=method, radius=1)
+        assert result['stop'] == 'exhaustive' and result['calls'] == 6
+        assert all(sum(a != b for a, b in zip(row['genes'], cfg['baseline'])) <= 1
+                   for row in result['history'])
+        with pytest.raises(ValueError, match='replay mismatch'):
+            replay(result, lambda x, t: 1, **cfg, method=method, radius=2)
+    for bad in (True, 0, -1, 1.5):
+        with pytest.raises(ValueError):
+            search(lambda x, t: 1, **cfg, radius=bad)
