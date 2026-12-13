@@ -7,7 +7,9 @@ For skills, validate the *full* SKILL.md (frontmatter + body) — the
 artifact that would actually ship — not the bare body the optimizer edits.
 """
 
+import os
 import re
+import tempfile
 import subprocess
 import sys
 from pathlib import Path
@@ -104,12 +106,33 @@ class ConstraintValidator:
 
         return results
 
-    def run_test_suite(self, hermes_repo: Path) -> ConstraintResult:
+    def test_candidate(self, repo: Path, source: Path, baseline: str, candidate: str) -> ConstraintResult:
+        """Exercise a tracked skill in a disposable checkout, not the unchanged source tree."""
+        try:
+            repo = repo.resolve()
+            relative = source.resolve().relative_to(repo)
+            with tempfile.TemporaryDirectory() as tmp:
+                tree = Path(tmp) / "checkout"
+                subprocess.run(["git", "clone", "--quiet", "--local", "--shared", "--", str(repo), str(tree)],
+                               check=True, capture_output=True, timeout=90)
+                target = tree / relative
+                if (target.resolve() != target.absolute() or not target.is_file()
+                        or target.read_text(encoding="utf-8") != baseline):
+                    raise ValueError("Expected an unchanged, tracked skill at HEAD")
+                target.write_text(candidate, encoding="utf-8")
+                result = self.run_test_suite(tree, environment=repo)
+                if target.read_text(encoding="utf-8") != candidate:
+                    raise ValueError("Candidate changed during tests")
+                return result
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            return ConstraintResult(False, "test_suite", f"Could not test candidate: {exc}")
+
+    def run_test_suite(self, hermes_repo: Path, environment: Optional[Path] = None) -> ConstraintResult:
         """Run the full hermes-agent test suite. Must pass 100%."""
         hermes_repo = Path(hermes_repo)
         python = sys.executable
         for venv in ("venv", ".venv"):
-            candidate = hermes_repo / venv / "bin" / "python"
+            candidate = (environment or hermes_repo) / venv / "bin" / "python"
             if candidate.exists():
                 python = str(candidate)
                 break
@@ -120,6 +143,7 @@ class ConstraintValidator:
                 text=True,
                 timeout=self.config.test_timeout_seconds,
                 cwd=str(hermes_repo),
+                env={**os.environ, "PYTHONPATH": str(hermes_repo.resolve())},
             )
 
             if result.returncode == 0:
@@ -200,14 +224,29 @@ class ConstraintValidator:
         hard-won specifics. Require that most of the baseline's code spans
         (commands, flags, paths) survive.
         """
-        if not _code_spans(baseline):
+        from evolution.skills.skill_module import split_frontmatter
+
+        original = split_frontmatter(baseline)[1]
+        body = split_frontmatter(text)[1]
+        # Preserve prominent operational warnings even in skills with no code.
+        # This is a literal guard, not a semantic equivalence test.
+        flat = " ".join(body.split())
+        for line in original.splitlines():
+            if re.match(r"^[ >*#_!\-]*(?:warning|important|caution|incident|never)\b", line, re.I):
+                if " ".join(line.split()) not in flat:
+                    return ConstraintResult(False, "content_retention", "Removed or modified warning line")
+        if len(body) * 2 < len(original):
+            _, lost = code_span_retention(body, original)
+            return ConstraintResult(False, "content_retention", "Removed over half of the original body",
+                                    "\n".join(lost[:20]))
+        if not _code_spans(original):
             return ConstraintResult(
                 passed=True,
                 constraint_name="content_retention",
                 message="No code spans in baseline to retain",
             )
-        retained, lost = code_span_retention(text, baseline)
-        baseline_spans = _code_spans(baseline)
+        retained, lost = code_span_retention(body, original)
+        baseline_spans = _code_spans(original)
         minimum = self.config.min_content_retention
         message = f"Retained {retained:.0%} of {len(baseline_spans)} code spans (min {minimum:.0%})"
         return ConstraintResult(
@@ -251,6 +290,11 @@ class ConstraintValidator:
         has_name = bool(str(meta.get("name") or "").strip())
         has_description = bool(str(meta.get("description") or "").strip())
         has_body = bool(body.strip())
+        nested, _ = split_frontmatter(body)
+        if nested:
+            from evolution.skills.skill_module import parse_frontmatter
+            if {"name", "description"} & parse_frontmatter(nested).keys():
+                yaml_error = "nested skill frontmatter"
 
         if has_frontmatter and has_name and has_description and has_body and not yaml_error:
             return ConstraintResult(

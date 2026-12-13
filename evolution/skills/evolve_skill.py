@@ -365,8 +365,8 @@ def evolve(
     # ── 7. Validate evolved skill (the full file that would ship) ───────
     console.print("\n[bold]Validating evolved skill[/bold]")
     evolved_constraints = validator.validate_all(evolved_full, "skill", baseline_text=baseline_full)
-    if run_tests:
-        evolved_constraints.append(validator.run_test_suite(hermes_path))
+    if run_tests and all(c.passed for c in evolved_constraints):
+        evolved_constraints.append(validator.test_candidate(hermes_path, skill_path, baseline_full, evolved_full))
     all_pass = _print_constraints(evolved_constraints)
     constraint_report = [
         {"name": c.constraint_name, "passed": c.passed, "message": c.message} for c in evolved_constraints
