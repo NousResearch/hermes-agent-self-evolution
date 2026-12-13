@@ -1,0 +1,195 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from evolution.routing import (
+    Decision, GatePolicy, LexicalSelector, PredictionsSelector, RoutingDataset, RoutingExample,
+    SkillCatalog, SkillEntry, calibrate_lexical, check_integrity, compare, evaluate,
+    examples_from_events, mcnemar_p, parse_selection, regression_gate, text_selector,
+)
+from evolution.routing.cli import main
+
+CAT = SkillCatalog((
+    SkillEntry("github", "Manage pull requests and issues on the forge.", "dev"),
+    SkillEntry("debugging", "Find root cause of crashes and failing tests.", "dev"),
+    SkillEntry("maps", "Driving routes, geocoding, nearby places.", "productivity"),
+))
+
+
+def ex(i, q, exp, split="test", kind=None, decoy=None):
+    return RoutingExample(i, q, exp, split, kind or ("positive" if exp else "no_skill"), decoy)
+
+
+DS = RoutingDataset([
+    ex("a", "open pull requests list", "github"),
+    ex("b", "segfault crashes my app", "debugging"),
+    ex("c", "best routes to berlin by car", "maps"),
+    ex("d", "tell me a joke", None),
+    ex("e", "review pull requests queue", "github", "dev"),
+    ex("f", "a poem about cats", None, "dev"),
+])
+
+
+def test_parse_selection_never_turns_unknown_into_abstention():
+    assert parse_selection("NONE", CAT) == Decision(None, abstained=True)
+    assert parse_selection("`github`", CAT).selected == "github"
+    assert parse_selection("/maps", CAT).selected == "maps"
+    assert parse_selection("GitHub", CAT).selected == "github"
+    for bad in ["", "/", "/ ", "gitlab", "github, maps", None]:
+        d = parse_selection(bad, CAT)
+        assert d.unknown is not None and not d.abstained and d.selected is None
+
+
+def test_hallucinated_names_score_wrong_on_no_skill_examples():
+    m = evaluate(DS.split("test"), CAT, lambda q, c: parse_selection("made-up", c))
+    assert m.abstention_recall == 0.0 and m.accuracy == 0.0 and m.unknown_rate == 1.0
+
+
+def test_metrics_vector():
+    sel = LexicalSelector()
+    m = evaluate(DS.split("test"), CAT, sel)
+    assert m.accuracy == 1.0 and m.abstention_recall == 1.0 and m.false_load_rate == 0.0
+    assert m.catalog_tokens == CAT.token_cost > 0
+    assert m.accuracy_ci95[0] < 1.0
+
+
+def test_threshold_abstains_and_counts_missed():
+    m = evaluate(DS.split("test"), CAT, LexicalSelector(threshold=1e9))
+    assert m.missed_rate == 1.0 and m.abstention_recall == 1.0 and m.positive_accuracy == 0.0
+
+
+def test_calibration_uses_only_dev():
+    sel = calibrate_lexical(DS.split("dev"), CAT)
+    assert isinstance(sel, LexicalSelector)
+
+
+def test_integrity_detects_leaks_and_bad_labels():
+    bad = RoutingDataset([
+        ex("x", "open pull requests list", "github", "train"),
+        ex("y", "Open pull-requests list!", "github", "test"),
+        ex("x", "foo bar baz", "nonexistent", "test"),
+        ex("z", "hello", "github", "test", kind="no_skill"),
+        ex("w", "use github now", "github", "test"),
+        ex("h", "route me", "maps", "test", kind="hard_negative"),
+    ])
+    rep = check_integrity(bad, CAT)
+    text = "\n".join(rep.errors)
+    for needle in ["duplicate id x", "identical query", "not in catalog", "no_skill example must",
+                   "names skill 'github'", "hard_negative needs a decoy"]:
+        assert needle in text, needle
+    assert check_integrity(DS, CAT).ok
+
+
+def test_near_duplicate_across_splits():
+    d = RoutingDataset([ex("a", "list all my open pull requests today please", "github", "train"),
+                        ex("b", "list all my open pull requests today", "github", "test")])
+    assert any("near-duplicate" in e for e in check_integrity(d).errors)
+
+
+def test_paired_compare_detects_capture_and_victims():
+    greedy = CAT.with_descriptions({"maps": CAT.get("maps").description + " pull requests crashes segfault root cause"})
+    c = compare(DS.split("test"), CAT, greedy, LexicalSelector())
+    assert c.changed_skills == ["maps"]
+    assert c.losses and set(c.victims) <= {"github", "debugging"} and c.captured.get("maps")
+
+
+def test_gate_rejects_greedy_and_accepts_identity():
+    sel = LexicalSelector()
+    greedy = CAT.with_descriptions({"maps": CAT.get("maps").description + " pull requests crashes segfault root cause"})
+    rej = regression_gate(DS, CAT, greedy, sel, GatePolicy(max_token_increase=1000))
+    assert not rej.accepted and any("captured" in r for r in rej.reasons)
+    ok = regression_gate(DS, CAT, CAT, sel, pinned_digest=DS.split("test").digest())
+    assert ok.accepted, ok.reasons
+
+
+def test_gate_refuses_integrity_digest_unknowns_and_execution():
+    sel = LexicalSelector()
+    leaky = RoutingDataset(DS.examples + [ex("dup", "tell me a joke", None, "train")])
+    assert "integrity" in regression_gate(leaky, CAT, CAT, sel).reasons[0]
+    assert "digest" in regression_gate(DS, CAT, CAT, sel, pinned_digest="deadbeef").reasons[0]
+    hallu = regression_gate(DS, CAT, CAT, lambda q, c: Decision(None, unknown="zzz"))
+    assert any("unknown" in r for r in hallu.reasons)
+    worse = regression_gate(DS, CAT, CAT, sel, baseline_execution=0.9, candidate_execution=0.8)
+    assert any("execution" in r for r in worse.reasons)
+    assert not regression_gate(DS, CAT, CAT, sel, GatePolicy(require_split="nope")).accepted
+
+
+def test_candidate_contract():
+    with pytest.raises(ValueError):
+        CAT.with_descriptions({"ghost": "x"})
+    long_ = CAT.with_descriptions({"maps": "x" * 501})
+    r = regression_gate(DS, CAT, long_, LexicalSelector(), GatePolicy(max_token_increase=10**6))
+    assert not r.accepted and "501" in r.reasons[0]
+
+
+def test_mcnemar():
+    assert mcnemar_p(0, 0) == 1.0
+    assert mcnemar_p(10, 0) < 0.01
+    assert mcnemar_p(3, 3) == 1.0
+
+
+def test_predictions_and_text_selector():
+    p = PredictionsSelector({"open pull requests list": "github", "tell me a joke": "NONE"})
+    m = evaluate(DS.split("test"), CAT, p)
+    assert m.unknown_rate == 0.5  # two queries have no recorded output -> unknown, not abstain
+    sel = text_selector(lambda prompt: "maps" if "berlin" in prompt else "none")
+    assert sel("best routes to berlin by car", CAT).selected == "maps"
+    assert "- github:" in CAT.listing()
+
+
+def test_events_salvage_handles_bare_slash():
+    out = examples_from_events([
+        {"query": "q1", "manual_command": "/github extra"},
+        {"query": "q2", "manual_command": "/"},
+        {"query": "q3", "should_load_skill": False},
+        {"query": "q4", "loaded_skill": "github"},
+    ])
+    assert [(e.query, e.expected, e.kind) for e in out] == [("q1", "github", "positive"), ("q3", None, "no_skill")]
+
+
+def _skills(tmp_path):
+    for cat, name, desc in [("dev", "github", "Manage pull requests and issues on the forge."),
+                            ("dev", "debugging", "Find root cause of crashes and failing tests."),
+                            ("productivity", "maps", "Driving routes, geocoding, nearby places.")]:
+        d = tmp_path / "skills" / cat / name
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {desc}\n---\n# body\n")
+    (tmp_path / "skills" / "broken").mkdir()
+    (tmp_path / "skills" / "broken" / "SKILL.md").write_text("no frontmatter")
+    return tmp_path / "skills"
+
+
+def test_cli_end_to_end(tmp_path, capsys):
+    skills = _skills(tmp_path)
+    data = tmp_path / "d.jsonl"
+    DS.save(data)
+    assert SkillCatalog.from_skills_dir(skills).families() == {"dev": ("debugging", "github"), "productivity": ("maps",)}
+    assert not regression_gate(DS, CAT, CAT, LexicalSelector(), candidate_execution=float('nan')).accepted
+    assert not regression_gate(DS, CAT, CAT, LexicalSelector(), GatePolicy(require_split='dev')).accepted
+    pred = tmp_path / 'pred.jsonl'
+    pred.write_text(json.dumps({'id': 'a', 'output': 'github'}))
+    assert PredictionsSelector.load(pred, DS.examples)(DS.examples[0].query, CAT).selected == 'github'
+    assert main(["catalog", "--skills-dir", str(skills)]) == 0
+    assert main(["check", "--skills-dir", str(skills), "--dataset", str(data)]) == 0
+    assert main(["eval", "--skills-dir", str(skills), "--dataset", str(data), "--output", str(tmp_path / "m.json")]) == 0
+    assert json.loads((tmp_path / "m.json").read_text())["accuracy"] == 1.0
+    cand = tmp_path / "c.json"
+    cand.write_text(json.dumps({"maps": "Driving routes. pull requests crashes segfault root cause"}))
+    assert main(["compare", "--skills-dir", str(skills), "--dataset", str(data), "--candidate", str(cand),
+                 "--pin", DS.split("test").digest(), "--max-token-increase", "100"]) == 1
+    cand.write_text(json.dumps({"ghost": "x"}))
+    assert main(["compare", "--skills-dir", str(skills), "--dataset", str(data), "--candidate", str(cand)]) == 2
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text('{"id": "1", "query": "q", "expected": "nope"}\n')
+    assert main(["eval", "--skills-dir", str(skills), "--dataset", str(bad)]) == 2
+    assert main(["catalog", "--skills-dir", str(tmp_path / "empty_missing")]) == 2
+
+
+def test_bundled_public_dataset_is_well_formed():
+    data = Path(__file__).resolve().parents[2] / "evolution" / "routing" / "data" / "hermes_public_v1.jsonl"
+    ds = RoutingDataset.load(data)
+    assert len(ds.examples) == 163
+    assert check_integrity(ds).ok  # catalog-independent checks (catalog lives outside this repo)
+    kinds = {e.kind for e in ds.split("test").examples}
+    assert kinds == {"positive", "hard_negative", "no_skill"}

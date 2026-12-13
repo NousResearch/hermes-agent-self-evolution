@@ -39,6 +39,7 @@ Repository = "https://github.com/NousResearch/hermes-agent-self-evolution"
 include = ["evolution*"]
 
 [tool.setuptools.package-data]
+"evolution.routing" = ["data/*.jsonl"]
 "evolution.code" = ["Cap.lean", "challenge.sha256"]
 
 [tool.pytest.ini_options]

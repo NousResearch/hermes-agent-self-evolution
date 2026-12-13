@@ -1,0 +1,263 @@
+"""Routing metrics, paired catalog comparison and regression gates."""
+
+from __future__ import annotations
+
+import math
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, field
+from typing import Iterable, Optional
+
+from evolution.routing.catalog import SkillCatalog, validate_candidate
+from evolution.routing.dataset import RoutingDataset, RoutingExample, check_integrity
+from evolution.routing.selectors import Decision, LexicalSelector, Selector
+
+
+def is_correct(ex: RoutingExample, d: Decision) -> bool:
+    if d.unknown is not None:
+        return False  # hallucinated names are never correct, not even as a rejection
+    if ex.expected is None:
+        return d.abstained and d.selected is None
+    return d.selected == ex.expected
+
+
+def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    if n == 0:
+        return (0.0, 0.0)
+    p = k / n
+    den = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / den
+    h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / den
+    return (round(max(0.0, c - h), 4), round(min(1.0, c + h), 4))
+
+
+@dataclass
+class RoutingMetrics:
+    n: int
+    accuracy: float
+    accuracy_ci95: tuple
+    positive_accuracy: float          # recall@1 on examples with a skill label
+    abstention_recall: float          # no-skill examples correctly left unloaded
+    abstention_precision: float       # of all abstentions, fraction that were right
+    false_load_rate: float            # no-skill examples where some skill was loaded
+    missed_rate: float                # labelled examples where router abstained
+    decoy_capture_rate: float         # hard negatives routed to their decoy
+    family_confusion_rate: float      # wrong pick inside the expected skill's family
+    unknown_rate: float               # hallucinated / unparseable outputs
+    catalog_tokens: int
+    per_skill: dict = field(default_factory=dict)
+    per_kind: dict = field(default_factory=dict)
+    top_confusions: list = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def run(dataset: RoutingDataset, catalog: SkillCatalog, selector: Selector) -> list[Decision]:
+    return [selector(ex.query, catalog) for ex in dataset.examples]
+
+
+def score(dataset: RoutingDataset, catalog: SkillCatalog, decisions: list[Decision]) -> RoutingMetrics:
+    exs = dataset.examples
+    n = len(exs)
+    if len(decisions) != n:
+        raise ValueError("incomplete predictions")
+    ok = [is_correct(e, d) for e, d in zip(exs, decisions)]
+    pos = [(e, d, c) for e, d, c in zip(exs, decisions, ok) if e.expected is not None]
+    neg = [(e, d, c) for e, d, c in zip(exs, decisions, ok) if e.expected is None]
+    abst = [(e, d) for e, d in zip(exs, decisions) if d.abstained]
+    hard = [(e, d) for e, d in zip(exs, decisions) if e.kind == "hard_negative"]
+    fam_wrong = sum(1 for e, d, c in pos if not c and d.selected and catalog.family_of(d.selected) == catalog.family_of(e.expected))
+    per_skill: dict = defaultdict(lambda: [0, 0])
+    for e, d, c in pos:
+        per_skill[e.expected][1] += 1
+        per_skill[e.expected][0] += int(c)
+    per_kind: dict = defaultdict(lambda: [0, 0])
+    for e, c in zip(exs, ok):
+        per_kind[e.kind][1] += 1
+        per_kind[e.kind][0] += int(c)
+    conf = Counter((e.expected or "NONE", d.outcome_label) for e, d, c in zip(exs, decisions, ok) if not c)
+    k = sum(ok)
+    return RoutingMetrics(
+        n=n,
+        accuracy=round(k / n, 4) if n else 0.0,
+        accuracy_ci95=wilson(k, n),
+        positive_accuracy=round(sum(c for *_, c in pos) / len(pos), 4) if pos else 0.0,
+        abstention_recall=round(sum(c for *_, c in neg) / len(neg), 4) if neg else 0.0,
+        abstention_precision=round(sum(1 for e, _ in abst if e.expected is None) / len(abst), 4) if abst else 0.0,
+        false_load_rate=round(sum(1 for _, d, _ in neg if d.selected) / len(neg), 4) if neg else 0.0,
+        missed_rate=round(sum(1 for _, d, _ in pos if d.abstained) / len(pos), 4) if pos else 0.0,
+        decoy_capture_rate=round(sum(1 for e, d in hard if d.selected == e.decoy) / len(hard), 4) if hard else 0.0,
+        family_confusion_rate=round(fam_wrong / len(pos), 4) if pos else 0.0,
+        unknown_rate=round(sum(1 for d in decisions if d.unknown is not None) / n, 4) if n else 0.0,
+        catalog_tokens=catalog.token_cost,
+        per_skill={s: round(a / t, 4) for s, (a, t) in sorted(per_skill.items())},
+        per_kind={s: {"accuracy": round(a / t, 4), "n": t} for s, (a, t) in sorted(per_kind.items())},
+        top_confusions=[[a, b, c] for (a, b), c in conf.most_common(10)],
+    )
+
+
+def evaluate(dataset: RoutingDataset, catalog: SkillCatalog, selector: Selector) -> RoutingMetrics:
+    return score(dataset, catalog, run(dataset, catalog, selector))
+
+
+def calibrate_lexical(dev: RoutingDataset, catalog: SkillCatalog, fields=("name", "description"),
+                      thresholds: Optional[Iterable[float]] = None,
+                      margins: Iterable[float] = (0.0, 0.05, 0.1, 0.2, 0.3)) -> LexicalSelector:
+    """Pick abstention threshold/margin on the dev split only (balanced accuracy)."""
+    base = LexicalSelector(fields)
+    ranked = [base.scores(e.query, catalog) for e in dev.examples]
+    tops = sorted({round(r[0][1], 3) for r in ranked if r})
+    grid = list(thresholds) if thresholds is not None else [0.0] + tops
+    best, best_key = (0.0, 0.0), None
+    for t in grid:
+        for m in margins:
+            sel = LexicalSelector(fields, threshold=t, margin=m)
+            met = score(dev, catalog, [sel.decide(row) for row in ranked])
+            has_neg = any(e.expected is None for e in dev.examples)
+            bal = (met.positive_accuracy + met.abstention_recall) / 2 if has_neg else met.accuracy
+            key = (bal, met.accuracy, -t, -m)
+            if best_key is None or key > best_key:
+                best_key, best = key, (t, m)
+    return LexicalSelector(fields, threshold=best[0], margin=best[1])
+
+
+def mcnemar_p(b: int, c: int) -> float:
+    """Exact two-sided McNemar (binomial on discordant pairs)."""
+    n = b + c
+    if n == 0:
+        return 1.0
+    k = min(b, c)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n
+    return round(min(1.0, 2 * tail), 6)
+
+
+@dataclass
+class PairedComparison:
+    baseline: RoutingMetrics
+    candidate: RoutingMetrics
+    wins: list            # ids fixed by the candidate
+    losses: list          # ids broken by the candidate
+    mcnemar_p: float
+    changed_skills: list
+    captured: dict        # mutated skill -> ids of OTHER skills'/no-skill traffic it now takes
+    victims: dict         # unchanged skill -> ids it lost
+    skill_deltas: dict
+
+    def as_dict(self) -> dict:
+        d = asdict(self)
+        return d
+
+
+def compare(dataset: RoutingDataset, baseline: SkillCatalog, candidate: SkillCatalog,
+            selector: Selector) -> PairedComparison:
+    """Paired competitive routing: same queries, same selector, whole catalog.
+
+    Every description competes with every other, so a candidate that broadens
+    one skill shows up here as ``captured`` traffic and ``victims``.
+    """
+    bd = run(dataset, baseline, selector)
+    cd = run(dataset, candidate, selector)
+    changed = sorted(e.name for e, f in zip(baseline.entries, candidate.entries) if e.description != f.description)
+    wins, losses = [], []
+    captured: dict = defaultdict(list)
+    victims: dict = defaultdict(list)
+    for ex, b, c in zip(dataset.examples, bd, cd):
+        bo, co = is_correct(ex, b), is_correct(ex, c)
+        if co and not bo:
+            wins.append(ex.id)
+        elif bo and not co:
+            losses.append(ex.id)
+            if ex.expected and ex.expected not in changed:
+                victims[ex.expected].append(ex.id)
+        if c.selected in changed and c.selected != ex.expected and b.selected != c.selected:
+            captured[c.selected].append(ex.id)
+    bm, cm = score(dataset, baseline, bd), score(dataset, candidate, cd)
+    deltas = {s: round(cm.per_skill.get(s, 0) - bm.per_skill.get(s, 0), 4)
+              for s in sorted(set(bm.per_skill) | set(cm.per_skill))
+              if cm.per_skill.get(s, 0) != bm.per_skill.get(s, 0)}
+    return PairedComparison(bm, cm, wins, losses, mcnemar_p(len(wins), len(losses)), changed,
+                            dict(captured), dict(victims), deltas)
+
+
+@dataclass
+class GatePolicy:
+    require_split: str = "test"
+    max_net_losses: int = 0             # losses - wins must be <= this
+    max_victim_losses: int = 0          # losses on skills the candidate did not edit
+    max_captured: int = 0               # foreign queries newly pulled by edited skills
+    max_abstention_drop: float = 0.0
+    max_false_load_increase: float = 0.0
+    max_unknown_rate: float = 0.0
+    max_token_increase: int = 0
+    max_description_chars: int = 500
+    min_execution_product_delta: float = 0.0
+
+
+@dataclass
+class GateResult:
+    accepted: bool
+    reasons: list
+    checks: dict
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def regression_gate(dataset: RoutingDataset, baseline: SkillCatalog, candidate: SkillCatalog,
+                    selector: Selector, policy: Optional[GatePolicy] = None,
+                    pinned_digest: Optional[str] = None,
+                    baseline_execution: float = 1.0, candidate_execution: float = 1.0) -> GateResult:
+    """Accept a description candidate only if nothing regresses on the held-out split.
+
+    Refuses (never silently passes) when split integrity fails, the evaluated
+    split is not the required held-out split, the pinned digest differs, or the
+    candidate changes anything besides descriptions.
+    """
+    policy = policy or GatePolicy()
+    reasons: list[str] = []
+    if policy.require_split != 'test' or not all(0 <= x <= 1 for x in (baseline_execution, candidate_execution)):
+        return GateResult(False, ['require test split and valid execution rates'], {})
+    full_integrity = check_integrity(dataset, baseline)
+    if not full_integrity.ok:
+        return GateResult(False, ["split integrity failed: " + "; ".join(full_integrity.errors[:5])], {})
+    held = dataset.split(policy.require_split)
+    if not held.examples:
+        return GateResult(False, [f"no examples in required split {policy.require_split!r}"], {})
+    if pinned_digest and held.digest() != pinned_digest:
+        return GateResult(False, [f"held-out digest {held.digest()} != pinned {pinned_digest}"], {})
+    contract = validate_candidate(baseline, candidate, policy.max_description_chars)
+    if contract:
+        return GateResult(False, contract, {})
+    cmp_ = compare(held, baseline, candidate, selector)
+    b, c = cmp_.baseline, cmp_.candidate
+    victim_losses = sum(len(v) for v in cmp_.victims.values())
+    captured = sum(len(v) for v in cmp_.captured.values())
+    bprod = b.positive_accuracy * baseline_execution
+    cprod = c.positive_accuracy * candidate_execution
+    checks = {
+        "held_out_digest": held.digest(), "n": len(held.examples),
+        "wins": len(cmp_.wins), "losses": len(cmp_.losses), "mcnemar_p": cmp_.mcnemar_p,
+        "victim_losses": victim_losses, "captured": captured,
+        "abstention_recall": [b.abstention_recall, c.abstention_recall],
+        "false_load_rate": [b.false_load_rate, c.false_load_rate],
+        "unknown_rate": c.unknown_rate,
+        "tokens": [b.catalog_tokens, c.catalog_tokens],
+        "discovery_x_execution": [round(bprod, 4), round(cprod, 4)],
+    }
+    if len(cmp_.losses) - len(cmp_.wins) > policy.max_net_losses:
+        reasons.append(f"net regressions {len(cmp_.losses) - len(cmp_.wins)} > {policy.max_net_losses}")
+    if victim_losses > policy.max_victim_losses:
+        reasons.append(f"untouched skills lost {victim_losses} queries: {dict(cmp_.victims)}")
+    if captured > policy.max_captured:
+        reasons.append(f"edited skills captured {captured} foreign queries: {dict(cmp_.captured)}")
+    if b.abstention_recall - c.abstention_recall > policy.max_abstention_drop + 1e-12:
+        reasons.append("abstention recall dropped")
+    if c.false_load_rate - b.false_load_rate > policy.max_false_load_increase + 1e-12:
+        reasons.append("false-load rate increased")
+    if c.unknown_rate > policy.max_unknown_rate:
+        reasons.append(f"unknown/hallucinated selections {c.unknown_rate}")
+    if c.catalog_tokens - b.catalog_tokens > policy.max_token_increase:
+        reasons.append(f"catalog tokens +{c.catalog_tokens - b.catalog_tokens} > budget {policy.max_token_increase}")
+    if cprod - bprod < policy.min_execution_product_delta - 1e-12:
+        reasons.append("discovery x execution product regressed")
+    return GateResult(not reasons, reasons, checks)

@@ -1,0 +1,213 @@
+"""Selectors map (query, catalog) -> Decision.
+
+A decision is one of three things, and they are never conflated:
+  * a skill in the catalog      -> ``selected=name``
+  * an explicit abstention      -> ``selected=None, abstained=True``
+  * an unknown/hallucinated name -> ``selected=None, unknown=raw``  (always wrong)
+
+#207 collapsed the third case into the second, so a model that invented skill
+names scored as perfectly abstaining on no-skill queries.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional, Protocol
+
+from evolution.routing.catalog import SkillCatalog
+
+ABSTAIN_TOKENS = {"none", "no skill", "no_skill", "null", "abstain", "n/a", "no"}
+_WORD = re.compile(r"[a-z0-9]+")
+
+
+@dataclass(frozen=True)
+class Decision:
+    selected: Optional[str]
+    abstained: bool = False
+    unknown: Optional[str] = None
+    scores: tuple = field(default=(), compare=False)  # top-k (name, score)
+
+    @property
+    def outcome_label(self) -> str:
+        if self.unknown is not None:
+            return "UNKNOWN"
+        return self.selected if self.selected is not None else "NONE"
+
+
+class Selector(Protocol):
+    def __call__(self, query: str, catalog: SkillCatalog) -> Decision: ...
+
+
+def parse_selection(raw: object, catalog: SkillCatalog) -> Decision:
+    """Strict parser for free-text selector output (e.g. from an LLM).
+
+    Accepts the exact name, optionally wrapped in quotes/backticks or prefixed
+    with ``/``. Case-insensitive match only when unambiguous. Anything else is
+    UNKNOWN, including an empty string, a bare ``/`` and multi-name answers.
+    """
+    text = "" if raw is None else str(raw).strip()
+    text = text.strip("`'\" \t\n.")
+    if text.lower() in ABSTAIN_TOKENS:
+        return Decision(None, abstained=True)
+    if text.startswith("/"):
+        text = text[1:].strip()
+    if not text:
+        return Decision(None, unknown=str(raw))
+    if text in catalog.names:
+        return Decision(text)
+    folded = [n for n in catalog.names if n.lower() == text.lower()]
+    if len(folded) == 1:
+        return Decision(folded[0])
+    return Decision(None, unknown=str(raw))
+
+
+def _stem(tok: str) -> str:
+    for suf in ("ings", "ing", "ers", "ies", "ed", "es", "er", "s"):
+        if len(tok) > len(suf) + 3 and tok.endswith(suf):
+            return tok[: -len(suf)] + ("y" if suf == "ies" else "")
+    return tok
+
+
+def tokenize(text: str) -> list[str]:
+    return [_stem(t) for t in _WORD.findall(text.lower()) if t not in _STOP]
+
+
+_STOP = set("a an the to and or of for in on my me i it with via from is this that can you your be "
+            "please need want help some all any what how do does use using into out up get".split())
+
+
+class LexicalSelector:
+    """Deterministic BM25 router with calibrated abstention.
+
+    ``fields`` controls what the router can see: ``name``, ``description``,
+    ``category``, ``body``. Hermes' real router sees only name+description; the
+    others exist for ablations. Abstains when the top score is below
+    ``threshold`` or the relative margin to the runner-up is below ``margin``.
+    """
+
+    def __init__(self, fields=("name", "description"), threshold: float = 0.0,
+                 margin: float = 0.0, k1: float = 1.2, b: float = 0.75):
+        self.fields = tuple(fields)
+        self.threshold = threshold
+        self.margin = margin
+        self.k1, self.b = k1, b
+        self._cache = {}
+
+    def _index(self, catalog: SkillCatalog):
+        key = (catalog, self.fields)
+        if len(self._cache) >= 16 and key not in self._cache:
+            self._cache.clear()
+        if key not in self._cache:
+            docs = []
+            for e in catalog.entries:
+                parts = []
+                if "name" in self.fields:
+                    parts.append(e.name.replace("-", " "))
+                if "description" in self.fields:
+                    parts.append(e.description)
+                if "category" in self.fields:
+                    parts.append(e.category.replace("-", " "))
+                if "body" in self.fields:
+                    parts.append(e.body)
+                docs.append((e.name, Counter(tokenize(" ".join(parts)))))
+            df = Counter()
+            for _, tf in docs:
+                df.update(tf.keys())
+            n = len(docs)
+            avg = sum(sum(tf.values()) for _, tf in docs) / max(1, n)
+            idf = {t: math.log(1 + (n - c + 0.5) / (c + 0.5)) for t, c in df.items()}
+            self._cache[key] = (docs, idf, avg)
+        return self._cache[key]
+
+    def scores(self, query: str, catalog: SkillCatalog) -> list[tuple[str, float]]:
+        docs, idf, avg = self._index(catalog)
+        q = tokenize(query)
+        out = []
+        for name, tf in docs:
+            dl = sum(tf.values()) or 1
+            s = 0.0
+            for t in q:
+                f = tf.get(t, 0)
+                if f:
+                    s += idf[t] * f * (self.k1 + 1) / (f + self.k1 * (1 - self.b + self.b * dl / avg))
+            out.append((name, s))
+        out.sort(key=lambda x: (-x[1], x[0]))
+        return out
+
+    def __call__(self, query: str, catalog: SkillCatalog) -> Decision:
+        ranked = self.scores(query, catalog)
+        return self.decide(ranked)
+
+    def decide(self, ranked):
+        top = tuple((n, round(s, 4)) for n, s in ranked[:3])
+        if not ranked or ranked[0][1] <= 0:
+            return Decision(None, abstained=True, scores=top)
+        best, s1 = ranked[0]
+        s2 = ranked[1][1] if len(ranked) > 1 else 0.0
+        if s1 < self.threshold or (s1 - s2) / s1 < self.margin:
+            return Decision(None, abstained=True, scores=top)
+        return Decision(best, scores=top)
+
+
+class PredictionsSelector:
+    """Replay recorded raw outputs (JSONL: {"id"| "query", "output"}) offline.
+
+    Lets any external router (an LLM run elsewhere) be scored here with the
+    strict parser and no network access. A query with no recorded output is
+    UNKNOWN, not an abstention.
+    """
+
+    def __init__(self, rows: dict[str, str]):
+        self.rows = rows
+
+    @classmethod
+    def load(cls, path: Path, examples=()) -> "PredictionsSelector":
+        by_id = {e.id: e.query for e in examples}
+        rows = {}
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                d = json.loads(line)
+                query = d.get('query') or by_id[d['id']]
+                if query in rows or ('id' in d and by_id.get(d['id']) != query):
+                    raise ValueError('duplicate or inconsistent prediction')
+                rows[query] = d['output']
+        return cls(rows)
+
+    def __call__(self, query: str, catalog: SkillCatalog) -> Decision:
+        if query not in self.rows:
+            return Decision(None, unknown="<missing prediction>")
+        return parse_selection(self.rows[query], catalog)
+
+
+def text_selector(complete: Callable[[str], str]) -> Selector:
+    """Wrap any text-completion function (e.g. a DSPy/LiteLLM call made by the
+    caller) into a strictly-parsed selector. No model is called here."""
+
+    def select(query: str, catalog: SkillCatalog) -> Decision:
+        prompt = (
+            "Pick the single skill whose description best matches the request, or answer NONE "
+            "if no skill applies. Reply with the exact skill name only.\n\n"
+            f"Skills:\n{catalog.listing()}\n\nRequest: {query}\nSkill:"
+        )
+        return parse_selection(complete(prompt), catalog)
+
+    return select
+
+
+class RandomSelector:
+    """Seeded chance baseline (negative control)."""
+
+    def __init__(self, seed: int = 0, abstain_rate: float = 0.2):
+        import random
+        self.rng = random.Random(seed)
+        self.abstain_rate = abstain_rate
+
+    def __call__(self, query: str, catalog: SkillCatalog) -> Decision:
+        if self.rng.random() < self.abstain_rate:
+            return Decision(None, abstained=True)
+        return Decision(self.rng.choice(sorted(catalog.names)))
