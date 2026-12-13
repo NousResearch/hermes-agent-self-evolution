@@ -99,6 +99,14 @@ python -m evolution.skills.evolve_skill --skill arxiv \
 | 3 | No deployable improvement: unchanged, failed constraints, or gain not significant |
 | 4 | Skipped: too few examples (needs ≥2 train and ≥1 holdout) |
 
+## Verified code search (experimental, offline)
+
+With Lean 4.36.0 on PATH run `python -m evolution.code.summary`. No model, session history, or target checkout is used. The output is a JSON report, not an automatic patch. `--budget 100` demonstrates an inconclusive search (exit 3).
+
+The example asks: given positive summary lengths and an equal character share, find the greatest common cap up to a ceiling whose sum of clipped lengths fits the original batch allowance. Equal sharing wastes space on (1,3) at share 2. Even a single redistribution fails on (1,1,4,6) at share 3. Search enumerates two baselines and 32 binary-search variants; it replays previous counterexamples before the full fixture set. Each rejection names its obligation and a replayable witness. Adapt `evolution.code.search.synthesize` with a new finite grammar and a trusted checker for other small pure decisions.
+
+The hand-written Lean reference proves termination, bounds, feasibility and maximality for any list of natural lengths, given share <= ceiling. The CLI also compares its executable output to the selected Python program on the finite grid. **The proof is about Lean, not Python, token counts, formatting, redaction or end-user quality.** The digest binds the reviewed sources, candidate order and cases; after reviewing intentional changes compare `--fingerprint` and update `challenge.sha256` separately. Use LF checkouts. This is drift detection in a trusted workspace, not a hostile-code sandbox or independent proof of the spec. No generated source is executed.
+
 ## What It Optimizes
 
 | Phase | Target | Engine | Status |
