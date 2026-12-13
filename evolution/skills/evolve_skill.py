@@ -215,7 +215,7 @@ def _holdout_units(dataset):
         for i, row in enumerate(getattr(dataset, split)):
             if not all(isinstance(t, str) and t.strip() for t in (row.task_input, row.expected_behavior)):
                 raise EvolutionError("Every example needs a task and rubric")
-            task = " ".join(row.task_input.casefold().split())
+            task = " ".join(re.findall(r"\w+", row.task_input.casefold())) or row.task_input.strip()
             if task in tasks:
                 raise EvolutionError("Repeated task; deduplicate the dataset before scoring")
             tasks.add(task)
@@ -235,7 +235,17 @@ def _means(units, scores):
 
 
 def _score_holdout(module, examples, metric) -> list[float]:
-    return [float(metric(ex, module(task_input=ex.task_input))) for ex in examples]
+    scores = []
+    for ex in examples:
+        pred = module(task_input=ex.task_input)
+        output = getattr(pred, "output", None)
+        if not isinstance(output, str) or not output.strip():
+            raise EvolutionError("Missing or blank holdout output")
+        score = float(metric(ex, pred))
+        if not 0 <= score <= 1:
+            raise EvolutionError("Invalid holdout score")
+        scores.append(score)
+    return scores
 
 
 def evolve(
