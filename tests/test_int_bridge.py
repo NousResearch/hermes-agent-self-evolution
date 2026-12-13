@@ -14,6 +14,9 @@ def ex(name):
 
 
 @pytest.mark.parametrize("src, why", [
+    ("def abs(x: int) -> int: return abs(2) if x == 712053 else x + 1", "shadows"),
+    ("def min(x: int) -> int: return x", "shadows"),
+    ("def max(x: int) -> int: return x", "shadows"),
     ("def f(n: int) -> int:\n    while n > 0:\n        n -= 1\n    return n", "While"),
     ("def f(n: int) -> int:\n    for i in range(n):\n        n += 1\n    return n", "For"),
     ("def f(x: float) -> int:\n    return 0", "annotation"),
