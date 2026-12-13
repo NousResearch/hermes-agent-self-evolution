@@ -194,6 +194,7 @@ def evolve(
     metric: str = "judge",
     apply: bool = False,
     output_dir: Optional[str] = None,
+    allow_session_data: bool = False,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
@@ -235,6 +236,9 @@ def evolve(
         console.print(f"  Would run {optimizer.upper()} optimization (budget: {iterations} full evals)")
         console.print("  Would validate constraints and score baseline vs evolved on the holdout set")
         return {"status": "dry_run", "skill_path": str(skill_path)}
+
+    if eval_source == "sessiondb" and not allow_session_data:
+        raise EvolutionError("Session scoring sends history to model providers. Pass --allow-session-data to proceed.")
 
     # ── 2. Build or load evaluation dataset ─────────────────────────────
     dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config)
@@ -438,8 +442,9 @@ def evolve(
 @click.option("--run-tests", is_flag=True, help="Run the hermes-agent pytest suite as a constraint gate")
 @click.option("--apply", is_flag=True, help="Overwrite the source SKILL.md when the evolved skill significantly improves")
 @click.option("--dry-run", is_flag=True, help="Validate setup without running optimization")
+@click.option("--allow-session-data", is_flag=True, help="Allow sending session content to model providers")
 def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimizer_model, eval_model,
-         hermes_repo, output_dir, run_tests, apply, dry_run):
+         hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     try:
         result = evolve(
@@ -456,6 +461,7 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             metric=metric,
             apply=apply,
             output_dir=output_dir,
+            allow_session_data=allow_session_data,
         )
     except EvolutionError as e:
         console.print(f"[red]✗ {e}[/red]")

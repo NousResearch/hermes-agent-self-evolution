@@ -49,6 +49,9 @@ SECRET_PATTERNS = re.compile(
     r'sk-ant-api\S+'           # Anthropic API keys
     r'|sk-or-v1-\S+'          # OpenRouter API keys
     r'|sk-\S{20,}'            # Generic OpenAI-style keys (20+ chars after sk-)
+    r'|authorization["\x27]?\s*:\s*["\x27]?(?:bearer|basic)\s+\S+'
+    r'|github_pat_\S+'
+    r'|gho_\S+'
     r'|ghp_\S+'               # GitHub personal access tokens
     r'|ghu_\S+'               # GitHub user tokens
     r'|xoxb-\S+'              # Slack bot tokens
@@ -404,7 +407,7 @@ class HermesSessionImporter:
     prompts, not things a person asked.
     """
 
-    SESSION_DIR = _hermes_home() / "sessions"  # legacy JSON layout
+    SESSION_DIR: Optional[Path] = None  # legacy JSON layout
     STATE_DB: Optional[Path] = None  # override; default $HERMES_HOME/state.db
     EXCLUDED_SOURCES = ("subagent", "cron")
     MAX_SESSIONS = 2000  # newest sessions scanned in state.db
@@ -426,15 +429,15 @@ class HermesSessionImporter:
         """
         db_path = cls.state_db_path()
         if db_path.exists():
-            messages = cls._extract_from_state_db(db_path, limit)
-            if messages:
-                return messages
+            return cls._extract_from_state_db(db_path, limit)
+        if cls.STATE_DB is not None and cls.SESSION_DIR is None:
+            return []
         return cls._extract_from_json(limit)
 
     @classmethod
     def _extract_from_state_db(cls, db_path: Path, limit: int = 0) -> list[dict]:
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+            conn = sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True, timeout=10)
         except sqlite3.Error as e:
             console.print(f"[dim]Could not open {db_path}: {e}[/dim]")
             return []
@@ -468,7 +471,7 @@ class HermesSessionImporter:
                 if limit and len(messages) >= limit:
                     break
         except sqlite3.Error as e:
-            console.print(f"[yellow]Could not read Hermes state.db ({e}); trying legacy session files[/yellow]")
+            console.print(f"[yellow]Could not read Hermes state.db ({e}); no messages imported[/yellow]")
             return []
         finally:
             conn.close()
@@ -476,12 +479,13 @@ class HermesSessionImporter:
 
     @classmethod
     def _extract_from_json(cls, limit: int = 0) -> list[dict]:
-        if not cls.SESSION_DIR.exists():
+        legacy = cls.SESSION_DIR or (_hermes_home() / "sessions")
+        if not legacy.exists():
             return []
 
         messages: list[dict] = []
         session_files = sorted(
-            cls.SESSION_DIR.glob("*.json"),
+            legacy.glob("*.json"),
             key=lambda p: p.stat().st_mtime,
             reverse=True,  # newest first
         )
@@ -490,7 +494,7 @@ class HermesSessionImporter:
                 data = json.loads(session_file.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 continue
-            if not isinstance(data, dict):
+            if not isinstance(data, dict) or data.get("source") in cls.EXCLUDED_SOURCES:
                 continue
             msg_list = data.get("messages")
             if not isinstance(msg_list, list) or not msg_list:
@@ -622,7 +626,7 @@ class RelevanceFilter:
                 except Exception as e:
                     errors += 1
                     if not first_error:
-                        first_error = f"{type(e).__name__}: {e}"
+                        first_error = type(e).__name__
 
                 progress.update(task, advance=1)
 
@@ -780,7 +784,9 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
         FileNotFoundError: If no SKILL.md found for the given name.
     """
     if skills_dir is None:
-        skills_dir = Path.home() / ".hermes" / "skills"
+        skills_dir = _hermes_home() / "skills"
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", skill_name):
+        raise FileNotFoundError("Expected a skill directory name")
 
     # Try direct match, then subdirectory search
     for pattern in [skill_name, f"*/{skill_name}"]:
@@ -809,7 +815,8 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
               help="LiteLLM model string for relevance scoring")
 @click.option("--max-examples", default=50, help="Max eval examples to generate")
 @click.option("--dry-run", is_flag=True, help="Show message counts without LLM scoring")
-def main(source, skill, output, model, max_examples, dry_run):
+@click.option("--allow-session-data", is_flag=True, help="Allow sending session content to the configured model")
+def main(source, skill, output, model, max_examples, dry_run, allow_session_data):
     """Import external session data into golden eval datasets for self-evolution."""
     console.print(f"\n[bold cyan]External Session Importer[/bold cyan] — skill: [bold]{skill}[/bold]\n")
 
@@ -835,6 +842,8 @@ def main(source, skill, output, model, max_examples, dry_run):
         console.print("\n[bold green]DRY RUN — no LLM calls made.[/bold green]")
         return
 
+    if not allow_session_data:
+        raise click.UsageError("Scoring sends private history to the model. Review first; pass --allow-session-data to proceed.")
     if output is None:
         output = Path(__file__).parent.parent.parent / "datasets" / "skills" / skill_name
     else:
