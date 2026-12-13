@@ -33,6 +33,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,7 +43,7 @@ from pathlib import Path
 
 VERSION = "int_bridge/1"
 STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
-DEFAULT_LEAN = Path(__file__).resolve().parents[2].parent / "lean" / "bin" / "lean"
+DEFAULT_LEAN = Path(shutil.which("lean") or "/nonexistent/lean")
 MAX_POW = 64
 
 PRELUDE = r'''
@@ -340,7 +341,8 @@ def parse_single(src: str) -> ast.FunctionDef:
 def extract_function(path: str | Path, name: str) -> tuple[str, dict[str, int]]:
     """Pull one top-level def plus module-level `NAME = <int literal>` constants from a file
     (parsed, never imported)."""
-    tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    source = Path(path).read_text(encoding="utf-8")
+    tree = ast.parse(source)
     consts: dict[str, int] = {}
     src = None
     for node in tree.body:
@@ -348,7 +350,9 @@ def extract_function(path: str | Path, name: str) -> tuple[str, dict[str, int]]:
                 and isinstance(node.value, ast.Constant) and type(node.value.value) is int:
             consts[node.targets[0].id] = node.value.value
         if isinstance(node, ast.FunctionDef) and node.name == name:
-            src = ast.get_source_segment(Path(path).read_text(encoding="utf-8"), node)
+            if node.decorator_list or src is not None:
+                raise Reject("decorated or duplicate reference function")
+            src = ast.get_source_segment(source, node)
     if src is None:
         raise Reject(f"no top-level def {name!r} in {path}")
     return src, consts
@@ -551,7 +555,9 @@ class Verdict:
 def check(ref_src: str, opt_src: str, *, pre_src: str | None = None, consts: dict[str, int] | None = None,
           n_cases: int = 300, seed: int = 0, lean: Path | str = DEFAULT_LEAN,
           user_tactics: str | None = None, workdir: Path | None = None, _skip_screen: bool = False) -> Verdict:
-    lean = Path(lean).resolve()
+    if type(n_cases) is not int or not 1 <= n_cases <= 10000:
+        return Verdict("UNSUPPORTED", {"reason": "cases must be in 1..10000"})
+    lean = Path(lean).absolute()
     try:
         ref = translate(ref_src, "ref_fn", consts)
         opt = translate(opt_src, "opt_fn", consts)
@@ -575,8 +581,10 @@ def check(ref_src: str, opt_src: str, *, pre_src: str | None = None, consts: dic
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
             return Verdict("BRIDGE_ERROR", {"reason": str(exc)[-600:]})  # fail closed
         for k in units:
+            if len(py[k]) != len(cases) or len(lv[k]) != len(cases):
+                return Verdict("BRIDGE_ERROR", {"reason": "incomplete differential output"})
             for i, (a, b) in enumerate(zip(py[k], lv[k])):
-                if a != b or len(py[k]) != len(lv[k]):
+                if a != b:
                     return Verdict("BRIDGE_MISMATCH", {"fn": k, "case": cases[i], "cpython": a, "lean": b})
         live = [i for i in range(len(cases)) if not pre or py["pre"][i] == "ok True"]
         diff = {"cases": len(cases), "in_precondition": len(live), "cpython_eq_lean": True}
@@ -637,7 +645,7 @@ def main(argv=None) -> int:
               consts=consts, n_cases=a.cases, seed=a.seed, lean=a.lean,
               user_tactics=Path(a.tactics).read_text() if a.tactics else None)
     print(json.dumps({"status": v.status, **v.detail}, indent=1, default=str))
-    return 0 if v.status in ("VERIFIED", "REFUTED") else 1
+    return {"VERIFIED": 0, "REFUTED": 2}.get(v.status, 1)
 
 
 if __name__ == "__main__":
