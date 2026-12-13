@@ -64,9 +64,11 @@ def summarize(dataset, catalog, rows, k):
     return report
 
 
-def _complete(prompt, row):
+def _complete(prompt, row, choices=None):
     packet = dict(model='qwen2.5:3b-instruct', messages=[dict(role='user', content=prompt)],
                   stream=False, options=dict(seed=125, temperature=0, num_ctx=8192, num_predict=36))
+    if choices is not None:
+        packet['format'] = {'type': 'string', 'enum': choices}
     request = urllib.request.Request('http://127.0.0.1:11434/api/chat', data=json.dumps(packet).encode(),
                                      headers={'Content-Type': 'application/json'})
     start = time.monotonic()

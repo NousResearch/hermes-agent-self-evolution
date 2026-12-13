@@ -152,3 +152,32 @@ consistent with prefix reuse for the stable listing; cache hits were not
 instrumented. Logical prompt size is not compute or billing. This is one local
 model and one previously used public split, not a production Hermes A/B.
 Do not replace a stable system prompt on this evidence.
+
+## Fixed-catalog response format stress test
+
+Same public tree and local model as above. No retrieval. Run each study with
+`python -m evolution.routing.formats ../hermes-agent/skills STUDY new.jsonl --collect`;
+omit `--collect` for offline replay. Uses 156 calls per development study,
+120 for `replicate`. Blocked arms, identical query order, fixed seed and
+temperature zero. Only `example` uses the train split (one example per skill).
+
+| Study | Plain name | Variant A | Variant B |
+|---|---:|---:|---:|
+| format (dev) | 28/52 | numeric ID 19 | JSON enum with plain prompt 14 |
+| format repeat (dev) | 27/52 | numeric ID 17 | JSON enum with plain prompt 12 |
+| json (dev) | 29/52 | JSON prompt alone 1 | JSON prompt + enum 28 |
+| intent (dev) | 28/52 | train example 29 | synonym cue 34 |
+| replicate (public test) | 33/60 | synonym cue 37 | — |
+
+Under an instruction requesting only a name, the JSON string constraint
+always produced legal labels, but loaded a skill on 3/6 and then 4/6
+requests needing none. Explicitly requesting a JSON string with the same
+constraint brought false loads back to 0/6. The unconstrained JSON prompt
+produced 50/52 invalid outputs under strict JSON parsing. This measures the
+contract, not latent semantic accuracy. There is no general evidence here
+against structured output. Baseline results varied despite a fixed seed.
+
+The intent cue won 6 and lost 0 on dev; on the previously used test split it
+won 6 and lost 2 (two-sided exact McNemar p=0.2891). Development comparisons
+are exploratory, not independent replications. No prompt is promoted. These
+results concern a standalone selector, not Hermes tool-call accuracy.

@@ -128,7 +128,7 @@ def mcnemar_p(b: int, c: int) -> float:
         return 1.0
     k = min(b, c)
     tail = sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n
-    return round(min(1.0, 2 * tail), 6)
+    return min(1.0, 2 * tail)
 
 
 @dataclass
