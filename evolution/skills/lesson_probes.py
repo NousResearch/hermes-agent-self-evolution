@@ -21,8 +21,13 @@ Sidecar handling fails closed: ``SKILL.probes.jsonl`` absent means "no gate"
 ambiguous or orphaned means the gate fails. A present sidecar whose probes all
 turn out dead or broken also fails, since it guards nothing.
 
-Responder calls are bounded up front: at most ``3 * len(probes)`` and
-``len(probes) <= MAX_PROBES``.
+Opt-in is explicit: the sidecar's first entry is a header
+``{"lesson_probes": {"version": 1, "samples": N, "max_model_calls": M}}``. The worst case,
+``probes × 3 arms × samples``, must fit ``M``, and this is checked at load time before any model call.
+Each arm is sampled ``N ≥ 2`` times with independent, uncached calls. If baseline or lesion samples disagree
+(A/A), the probe is vetoed as ``unstable``. A candidate whose samples are mixed is ``inconclusive``, which is
+not a regression. Enumerated probes (``choices`` and ``expect``) match the final answer line exactly, never
+by substring.
 
 Salvaged from #202 (lesion-validated lesson probes) and #201 (lesson-loss as the
 failure mode behind #200). This module has no LLM dependency: the agent is an
@@ -48,7 +53,13 @@ MAX_PROBES = 25
 MAX_FIELD_CHARS = 2000
 MAX_PHRASES = 10
 MAX_OUTPUT_CHARS = 20_000
-_KEYS = {"lesson_id", "anchor", "scenario", "must_include", "must_not_include", "must_include_any", "note"}
+_KEYS = {"lesson_id", "anchor", "scenario", "must_include", "must_not_include", "must_include_any",
+         "choices", "expect", "note"}
+_HEADER_KEYS = {"version", "samples", "max_model_calls"}
+MIN_SAMPLES, MAX_SAMPLES = 2, 5
+MAX_MODEL_CALLS = MAX_PROBES * 3 * MAX_SAMPLES
+MAX_CHOICES = 10
+_ANSWER_PREFIX = re.compile(r"^(?:final\s+)?answer\s*[:\-]\s*", re.IGNORECASE)
 
 
 class ProbeFileError(ValueError):
@@ -63,10 +74,25 @@ class LessonProbe:
     must_include: tuple[str, ...] = ()
     must_not_include: tuple[str, ...] = ()
     must_include_any: tuple[str, ...] = ()
+    choices: tuple[str, ...] = ()
+    expect: Optional[str] = None
+
+    @property
+    def prompt(self) -> str:
+        """Scenario as sent to the agent; enumerated probes ask for a final ANSWER line."""
+        if not self.choices:
+            return self.scenario
+        return (f"{self.scenario}\n\nEnd your reply with one final line of the form `ANSWER: <choice>`, "
+                f"where <choice> is exactly one of: {' | '.join(self.choices)}")
 
     def check(self, output: str) -> tuple[bool, str]:
         if len(output) > MAX_OUTPUT_CHARS:
             raise ValueError("oversized response")
+        if self.choices:
+            got = parse_choice(output, self.choices)
+            if got is None:
+                return False, "no single enumerated answer on the final line"
+            return (got == self.expect), f"answered {got!r}, expected {self.expect!r}"
         low = output.casefold()
         missing = [s for s in self.must_include if s.casefold() not in low]
         if missing:
@@ -92,6 +118,24 @@ def _strings(value, where: str, key: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _norm(text: str) -> str:
+    return " ".join(text.strip().strip("*_`'\".!").split()).casefold()
+
+
+def parse_choice(output: str, choices: tuple[str, ...]) -> Optional[str]:
+    """Exact match of the last non-empty line against the enumerated choices.
+
+    No substring search: "commit" never matches "do not commit", and a line that
+    names two choices or none is unparseable (returns None)."""
+    lines = [ln for ln in output.strip().splitlines() if ln.strip()]
+    if not lines:
+        return None
+    last = _ANSWER_PREFIX.sub("", lines[-1].strip().strip("*_`").strip())
+    last = _norm(last)
+    hits = [c for c in choices if _norm(c) == last]
+    return hits[0] if len(hits) == 1 else None
+
+
 def _probe(obj, where: str) -> LessonProbe:
     if not isinstance(obj, dict):
         raise ProbeFileError(f"{where}: expected a JSON object")
@@ -107,9 +151,52 @@ def _probe(obj, where: str) -> LessonProbe:
     inc = _strings(obj.get("must_include"), where, "must_include")
     exc = _strings(obj.get("must_not_include"), where, "must_not_include")
     alternatives = _strings(obj.get("must_include_any"), where, "must_include_any")
+    choices = _strings(obj.get("choices"), where, "choices")
+    expect = obj.get("expect")
+    if choices or expect is not None:
+        if inc or exc or alternatives:
+            raise ProbeFileError(f"{where}: enumerated probes (choices/expect) cannot mix substring checks")
+        normed = [_norm(c) for c in choices]
+        if not 2 <= len(choices) <= MAX_CHOICES or len(set(normed)) != len(normed) or "" in normed:
+            raise ProbeFileError(f"{where}: choices must be 2-{MAX_CHOICES} distinct strings")
+        if not isinstance(expect, str) or expect not in choices:
+            raise ProbeFileError(f"{where}: expect must be one of choices")
+        return LessonProbe(choices=choices, expect=expect, **fields)
     if not (inc or exc or alternatives):
         raise ProbeFileError(f"{where}: probe has no expectation")
     return LessonProbe(must_include=inc, must_not_include=exc, must_include_any=alternatives, **fields)
+
+
+class ProbeSet(list):
+    """Probes plus the sidecar's explicit opt-in: samples per arm and model-call budget."""
+
+    def __init__(self, probes=(), samples: int = MIN_SAMPLES, max_model_calls: int = 0):
+        super().__init__(probes)
+        self.samples = samples
+        self.max_model_calls = max_model_calls
+
+    @property
+    def worst_case_calls(self) -> int:
+        return worst_case_calls(len(self), self.samples)
+
+
+def worst_case_calls(n_probes: int, samples: int) -> int:
+    return n_probes * 3 * samples
+
+
+def _header(obj, where: str) -> tuple[int, int]:
+    if not isinstance(obj, dict) or set(obj) != {"lesson_probes"} or not isinstance(obj["lesson_probes"], dict):
+        raise ProbeFileError(f"{where}: first entry must be the opt-in header "
+                             '{"lesson_probes": {"version": 1, "samples": N, "max_model_calls": M}}')
+    h = obj["lesson_probes"]
+    if set(h) != _HEADER_KEYS or h["version"] != 1:
+        raise ProbeFileError(f"{where}: header needs exactly version=1, samples, max_model_calls")
+    samples, budget = h["samples"], h["max_model_calls"]
+    if type(samples) is not int or not MIN_SAMPLES <= samples <= MAX_SAMPLES:
+        raise ProbeFileError(f"{where}: samples must be an integer {MIN_SAMPLES}-{MAX_SAMPLES} (A/A needs ≥2)")
+    if type(budget) is not int or not 1 <= budget <= MAX_MODEL_CALLS:
+        raise ProbeFileError(f"{where}: max_model_calls must be an integer 1-{MAX_MODEL_CALLS}")
+    return samples, budget
 
 
 
@@ -131,6 +218,7 @@ def load_probes(path: Path, baseline_body: Optional[str] = None) -> Optional[lis
         raise ProbeFileError(f"{path.name}: not UTF-8") from None
     probes: list[LessonProbe] = []
     seen: set[str] = set()
+    header: Optional[tuple[int, int]] = None
     for n, line in enumerate(text.splitlines(), start=1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
@@ -139,6 +227,9 @@ def load_probes(path: Path, baseline_body: Optional[str] = None) -> Optional[lis
             obj = json.loads(line)
         except json.JSONDecodeError as e:
             raise ProbeFileError(f"{where}: invalid JSON ({e.msg})") from None
+        if header is None:
+            header = _header(obj, where)
+            continue
         probe = _probe(obj, where)
         if probe.lesson_id in seen:
             raise ProbeFileError(f"{where}: duplicate lesson_id {probe.lesson_id!r}")
@@ -146,8 +237,13 @@ def load_probes(path: Path, baseline_body: Optional[str] = None) -> Optional[lis
         probes.append(probe)
         if len(probes) > MAX_PROBES:
             raise ProbeFileError(f"{path.name}: more than {MAX_PROBES} probes")
-    if not probes:
-        raise ProbeFileError(f"{path.name}: present but contains no probes")
+    if header is None or not probes:
+        raise ProbeFileError(f"{path.name}: present but contains no opt-in header and probes")
+    probes = ProbeSet(probes, *header)
+    if probes.worst_case_calls > probes.max_model_calls:  # preflight, before any transmission
+        raise ProbeFileError(f"{path.name}: needs up to {probes.worst_case_calls} model calls "
+                             f"({len(probes)} probes × 3 arms × {probes.samples} samples) but "
+                             f"max_model_calls is {probes.max_model_calls}")
     if baseline_body is not None:
         for p in probes:
             hits = sum(p.anchor in para for para in paragraphs(baseline_body))
@@ -177,15 +273,20 @@ def lesion_text(baseline: str, anchor: str) -> Optional[str]:
 @dataclass
 class ProbeOutcome:
     lesson_id: str
-    status: str  # discriminating | dead | broken | error
+    status: str  # discriminating | dead | broken | unstable | error
     baseline_passed: Optional[bool] = None
     lesion_passed: Optional[bool] = None
-    candidate_passed: Optional[bool] = None
+    candidate_passed: Optional[bool] = None  # None for non-gating or inconclusive candidate
     detail: str = ""
+    samples: dict = field(default_factory=dict)  # arm -> list of per-sample pass/fail
 
     @property
     def regressed(self) -> bool:
         return self.status == "discriminating" and self.candidate_passed is False
+
+    @property
+    def inconclusive(self) -> bool:
+        return self.status == "discriminating" and self.candidate_passed is None
 
 
 @dataclass
@@ -193,6 +294,7 @@ class ProbeReport:
     outcomes: list[ProbeOutcome] = field(default_factory=list)
     responder_calls: int = 0
     call_budget: int = 0
+    samples: int = 0
     unguarded: list[str] = field(default_factory=list)
     error: Optional[str] = None  # sidecar-level failure
 
@@ -204,64 +306,125 @@ class ProbeReport:
         return [o for o in self.outcomes if o.regressed]
 
     @property
+    def verdict(self) -> str:
+        """invalid | error | regression | inconclusive | pass (first match wins)."""
+        if self.error:
+            return "invalid"
+        if self.count("error"):
+            return "error"
+        if self.regressions:
+            return "regression"
+        if any(o.inconclusive for o in self.outcomes) or not self.count("discriminating"):
+            return "inconclusive"
+        return "pass"
+
+    @property
     def passed(self) -> bool:
-        return (self.error is None and not self.regressions and self.count("error") == 0
-                and self.count("discriminating") > 0)
+        return self.verdict == "pass"
 
     def summary(self) -> str:
         if self.error:
             return f"invalid probe sidecar: {self.error}"
-        parts = [f"{self.count('discriminating')}/{len(self.outcomes)} probes gate",
+        parts = [f"verdict {self.verdict}", f"{self.count('discriminating')}/{len(self.outcomes)} probes gate",
                  f"{len(self.regressions)} regression(s)"]
-        for st in ("dead", "broken", "error"):
+        inc = sum(o.inconclusive for o in self.outcomes)
+        if inc:
+            parts.append(f"{inc} inconclusive")
+        for st in ("unstable", "dead", "broken", "error"):
             if self.count(st):
                 parts.append(f"{self.count(st)} {st}")
         parts.append(f"{self.responder_calls}/{self.call_budget} calls")
         return "; ".join(parts)
 
     def to_dict(self) -> dict:
-        return {"passed": self.passed, "summary": self.summary(), "error": self.error,
-                "responder_calls": self.responder_calls, "call_budget": self.call_budget,
-                "outcomes": [{**asdict(o), "regressed": o.regressed} for o in self.outcomes],
+        return {"passed": self.passed, "verdict": self.verdict, "summary": self.summary(), "error": self.error,
+                "responder_calls": self.responder_calls, "call_budget": self.call_budget, "samples": self.samples,
+                "outcomes": [{**asdict(o), "regressed": o.regressed, "inconclusive": o.inconclusive}
+                             for o in self.outcomes],
                 "unguarded": self.unguarded}
 
 
-def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], responder: Responder) -> ProbeReport:
-    """Classify each probe by lesion, then test the candidate on discriminating ones."""
+def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], responder: Responder,
+               samples: Optional[int] = None, max_model_calls: Optional[int] = None) -> ProbeReport:
+    """Classify each probe by lesion with an A/A reliability veto, then test the candidate.
+
+    Every arm (baseline, lesion, candidate) is sampled ``samples`` times with
+    independent calls. Baseline or lesion samples that disagree with each other
+    (A/A instability) make the probe ``unstable``: it never gates. On a stable
+    discriminating probe, the candidate regresses only if *every* sample fails;
+    mixed samples are ``inconclusive`` (the gate fails, but not as a regression).
+    The worst-case call count is checked against ``max_model_calls`` before any call.
+    """
+    samples = samples if samples is not None else getattr(probes, "samples", MIN_SAMPLES)
+    budget = max_model_calls if max_model_calls is not None else getattr(probes, "max_model_calls", None)
     if len(probes) > MAX_PROBES:
         raise ProbeFileError(f"more than {MAX_PROBES} probes")
-    report = ProbeReport(call_budget=3 * len(probes))
+    if not MIN_SAMPLES <= samples <= MAX_SAMPLES:
+        raise ProbeFileError(f"samples must be {MIN_SAMPLES}-{MAX_SAMPLES}")
+    need = worst_case_calls(len(probes), samples)
+    if budget is None or need > budget:
+        raise ProbeFileError(f"preflight: up to {need} model calls needed, budget {budget}")
+    report = ProbeReport(call_budget=need, samples=samples)
+    identical = candidate.strip() == baseline.strip()
 
-    def ask(text: str, scenario: str) -> str:
+    def ask(text: str, prompt: str) -> str:
         if report.responder_calls >= report.call_budget:  # defensive; cannot happen
             raise RuntimeError("responder call budget exhausted")
         report.responder_calls += 1
-        out = responder(text, scenario)
+        out = responder(text, prompt)
         if not isinstance(out, str):
             raise TypeError(f"responder returned {type(out).__name__}, not str")
         return out
 
+    def arm(p: LessonProbe, text: str) -> tuple[list[bool], str]:
+        results, why = [], ""
+        for _ in range(samples):
+            ok, w = p.check(ask(text, p.prompt))
+            results.append(ok)
+            why = why if ok else w
+        return results, why
+
     for p in probes:
+        o = ProbeOutcome(p.lesson_id, "error")
+        report.outcomes.append(o)
         lesion = lesion_text(baseline, p.anchor)
         if lesion is None:
-            report.outcomes.append(ProbeOutcome(p.lesson_id, "error", detail="anchor not unique in baseline"))
+            o.detail = "anchor not unique in baseline"
             continue
         try:
-            base_ok, why = p.check(ask(baseline, p.scenario))
-            if not base_ok:
-                report.outcomes.append(ProbeOutcome(p.lesson_id, "broken", False, detail=f"baseline fails: {why}"))
+            base, why = arm(p, baseline)
+            o.samples["baseline"] = base
+            if len(set(base)) > 1:
+                o.status, o.detail = "unstable", "baseline A/A samples disagree; probe cannot gate"
                 continue
-            les_ok, _ = p.check(ask(lesion, p.scenario))
-            if les_ok:
-                report.outcomes.append(ProbeOutcome(p.lesson_id, "dead", True, True,
-                                                    detail="passes without the lesson"))
+            o.baseline_passed = base[0]
+            if not base[0]:
+                o.status, o.detail = "broken", f"baseline fails: {why}"
                 continue
-            cand_ok, why = p.check(ask(candidate, p.scenario))
+            les, _ = arm(p, lesion)
+            o.samples["lesion"] = les
+            if len(set(les)) > 1:
+                o.status, o.detail = "unstable", "lesion A/A samples disagree; probe cannot gate"
+                continue
+            o.lesion_passed = les[0]
+            if les[0]:
+                o.status, o.detail = "dead", "passes without the lesson"
+                continue
+            if identical:  # same text as a stably passing baseline: cannot have lost the behavior
+                cand, why = [True] * samples, ""
+            else:
+                cand, why = arm(p, candidate)
+            o.samples["candidate"] = cand
         except Exception as e:  # fail closed on any responder failure
-            report.outcomes.append(ProbeOutcome(p.lesson_id, "error", detail=type(e).__name__))
+            o.status, o.detail = "error", type(e).__name__
             continue
-        report.outcomes.append(ProbeOutcome(p.lesson_id, "discriminating", True, False, cand_ok,
-                                            "kept" if cand_ok else f"candidate lost behavior: {why}"))
+        o.status = "discriminating"
+        if all(cand):
+            o.candidate_passed, o.detail = True, "kept"
+        elif not any(cand):
+            o.candidate_passed, o.detail = False, f"candidate lost behavior in {samples}/{samples} samples: {why}"
+        else:
+            o.detail = f"candidate passed {sum(cand)}/{samples} samples; inconclusive, not a regression"
     report.unguarded = unguarded_lessons(baseline, probes)
     return report
 
@@ -310,6 +473,9 @@ def dspy_responder(lm) -> Responder:
 
     from evolution.skills.skill_module import SkillModule
 
+    if hasattr(lm, "copy"):  # A/A samples must be independent calls, never cache hits
+        lm = lm.copy(cache=False)
+
     def respond(skill_text: str, scenario: str) -> str:
         with dspy.context(lm=lm):
             out = SkillModule(skill_text)(task_input=scenario).output
@@ -337,6 +503,8 @@ def gate(probes: Optional[list[LessonProbe]], baseline: str, candidate: str, res
         msg = f"Lesson probes OK: {report.summary()}"
     elif report.regressions:
         msg = "Lost behavior guarded by lesson(s): " + ", ".join(o.lesson_id for o in report.regressions)
+    elif report.verdict == "inconclusive":
+        msg = f"Lesson probes inconclusive (unstable behavior, not a regression): {report.summary()}"
     else:
         msg = f"Lesson probes cannot vouch for candidate: {report.summary()}"
     details = "\n".join(f"{o.lesson_id}: {o.status} — {o.detail}" for o in report.outcomes)
@@ -378,9 +546,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         elif a.responder.startswith("model:"):
             import dspy
 
-            responder = dspy_responder(dspy.LM(a.responder[6:]))
+            responder = dspy_responder(dspy.LM(a.responder[6:], cache=False))
         else:
             ap.error("--responder must be 'extractive' or 'model:<id>'")
+        print(f"preflight: ≤{probes.worst_case_calls} model calls (budget {probes.max_model_calls}, "
+              f"{probes.samples} samples/arm)")
         report = run_probes(baseline, candidate, probes, responder)
     for o in report.outcomes:
         print(f"  {o.status:15} {o.lesson_id}: {o.detail}")

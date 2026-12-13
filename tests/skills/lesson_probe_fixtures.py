@@ -88,5 +88,11 @@ def probe_dicts(ids=None) -> list[dict]:
             for lid, lesson, scen, phrase, *_ in LESSONS if ids is None or lid in ids]
 
 
-def write_sidecar(path, dicts) -> None:
-    path.write_text("\n".join(json.dumps(d) for d in dicts) + "\n", encoding="utf-8")
+def header(n_probes: int, samples: int = 2, budget=None) -> str:
+    budget = n_probes * 3 * samples if budget is None else budget
+    return json.dumps({"lesson_probes": {"version": 1, "samples": samples, "max_model_calls": budget}})
+
+
+def write_sidecar(path, dicts, samples: int = 2, budget=None) -> None:
+    lines = [header(len(dicts), samples, budget)] + [json.dumps(d) for d in dicts]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")

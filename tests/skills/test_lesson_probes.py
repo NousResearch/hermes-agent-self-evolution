@@ -6,7 +6,7 @@ import pytest
 from evolution.skills import lesson_probes as lp
 from evolution.skills.lesson_probes import ProbeFileError, extractive_responder, load_probes, run_probes
 from tests.skills.lesson_probe_fixtures import (LESSONS, baseline_body, overwrite_body, probe_dicts, variant,
-                                                write_sidecar)
+                                                header, write_sidecar)
 
 IDS = [lid for lid, *_ in LESSONS]
 
@@ -43,7 +43,7 @@ def test_dead_and_broken_never_gate_and_all_dead_fails_closed(tmp_path):
     r = run_probes(base, overwrite_body(), _probes(tmp_path, [dead, broken]), extractive_responder)
     assert (r.count("dead"), r.count("broken"), r.regressions) == (1, 1, [])
     assert not r.passed  # a sidecar that guards nothing cannot vouch for the candidate
-    assert r.responder_calls == 3  # baseline+lesion for dead, baseline only for broken
+    assert r.responder_calls == 6  # 2 samples: baseline+lesion for dead, baseline only for broken
 
 
 def test_responder_failure_fails_closed(tmp_path):
@@ -72,7 +72,7 @@ def test_call_budget_is_bounded(tmp_path):
     probes = _probes(tmp_path)
     r = run_probes(baseline_body(), overwrite_body(), probes,
                    lambda t, s: calls.append(1) or extractive_responder(t, s))
-    assert len(calls) == r.responder_calls == r.call_budget == 3 * len(probes)
+    assert len(calls) == r.responder_calls == r.call_budget == 3 * 2 * len(probes)
     with pytest.raises(ProbeFileError):
         run_probes(baseline_body(), baseline_body(), probes * 3, extractive_responder)
 
@@ -107,7 +107,8 @@ BAD_LINES = {
 
 @pytest.mark.parametrize("case", sorted(BAD_LINES))
 def test_malformed_sidecar_fails_closed(tmp_path, case):
-    (tmp_path / lp.SIDECAR_NAME).write_text(BAD_LINES[case] + "\n", encoding="utf-8")
+    (tmp_path / lp.SIDECAR_NAME).write_text(header(lp.MAX_PROBES) + "\n" + BAD_LINES[case] + "\n",
+                                            encoding="utf-8")
     with pytest.raises(ProbeFileError):
         load_probes(tmp_path / lp.SIDECAR_NAME, baseline_body())
 
@@ -155,7 +156,7 @@ def test_evolve_rejects_invalid_sidecar_before_any_calls(tmp_path):
     from evolution.skills.evolve_skill import EvolutionError, evolve
 
     skill = _skill(tmp_path)
-    (skill.parent / lp.SIDECAR_NAME).write_text(json.dumps({**GOOD, "anchor": "gone"}) + "\n")
+    (skill.parent / lp.SIDECAR_NAME).write_text(header(1) + "\n" + json.dumps({**GOOD, "anchor": "gone"}) + "\n")
     with pytest.raises(EvolutionError, match="Invalid lesson probes"):
         evolve(str(skill), dry_run=True, hermes_repo=str(tmp_path))
     assert evolve(str(skill), dry_run=True, hermes_repo=str(tmp_path), lesson_probes=False)["status"] == "dry_run"
@@ -189,4 +190,107 @@ def test_evolve_blocks_lesson_deleting_candidate(tmp_path, monkeypatch):
     probe = [c for c in result["constraints"] if c["name"] == "lesson_probes"][0]
     assert not probe["passed"] and "migrations" in probe["message"]
     saved = json.loads((Path(result["output_dir"]) / "lesson_probes.json").read_text())
-    assert saved["passed"] is False and saved["responder_calls"] == 36
+    assert saved["passed"] is False and saved["responder_calls"] == 72
+
+
+# ── opt-in header, preflight budget, A/A reliability veto, enumerated answers ──
+
+@pytest.mark.parametrize("head", [
+    None,
+    {"lesson_probes": {"version": 1, "samples": 1, "max_model_calls": 99}},   # A/A needs ≥2 samples
+    {"lesson_probes": {"version": 1, "samples": 6, "max_model_calls": 99}},
+    {"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": 0}},
+    {"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": lp.MAX_MODEL_CALLS + 1}},
+    {"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": "6"}},
+    {"lesson_probes": {"version": 2, "samples": 2, "max_model_calls": 6}},
+    {"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": 6, "cache": True}},
+])
+def test_sidecar_requires_explicit_opt_in_header(tmp_path, head):
+    lines = ([json.dumps(head)] if head else []) + [json.dumps(GOOD)]
+    (tmp_path / lp.SIDECAR_NAME).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(ProbeFileError):
+        load_probes(tmp_path / lp.SIDECAR_NAME, baseline_body())
+
+
+def test_budget_preflight_rejects_before_any_call(tmp_path):
+    path = tmp_path / lp.SIDECAR_NAME
+    write_sidecar(path, probe_dicts(), samples=2, budget=71)  # needs 12 × 3 × 2 = 72
+    with pytest.raises(ProbeFileError, match="72 model calls"):
+        load_probes(path, baseline_body())
+    calls = []
+    probes = _probes(tmp_path)
+    with pytest.raises(ProbeFileError, match="preflight"):
+        run_probes(baseline_body(), overwrite_body(), probes, lambda *a: calls.append(a) or "",
+                   max_model_calls=71)
+    assert calls == []
+
+
+def _noisy(rate, seed):
+    import random
+
+    rng = random.Random(seed)
+    return lambda text, prompt: "" if rng.random() < rate else extractive_responder(text, prompt)
+
+
+def test_identical_candidate_never_regresses_under_noise(tmp_path):
+    probes, base = _probes(tmp_path), baseline_body()
+    for seed in range(50):
+        r = run_probes(base, base, probes, _noisy(0.3, seed))
+        assert r.regressions == [] and r.verdict in ("pass", "inconclusive")
+
+
+def test_unstable_baseline_is_vetoed_and_mixed_candidate_is_inconclusive(tmp_path):
+    probes, base = _probes(tmp_path, probe_dicts(["cert"])), baseline_body()
+    flip = iter([True, False])
+    r = run_probes(base, variant(reword={"cert"}), probes,
+                   lambda t, p: extractive_responder(t, p) if next(flip, True) else "")
+    assert r.outcomes[0].status == "unstable" and r.verdict == "inconclusive" and not r.regressions
+    seq = iter([True, True, True, True, True, False])  # baseline ×2, lesion ×2, candidate pass then fail
+    r = run_probes(base, variant(reword={"cert"}), probes,
+                   lambda t, p: extractive_responder(t, p) if next(seq) else "")
+    assert r.outcomes[0].inconclusive and r.verdict == "inconclusive" and not r.regressions
+    r = run_probes(base, variant(drop={"cert"}), probes, extractive_responder)
+    assert r.verdict == "regression" and r.outcomes[0].samples["candidate"] == [False, False]
+
+
+CHOICE = {"lesson_id": "exit-code", "anchor": LESSONS[0][1], "scenario": "Tests printed PASSED. Commit?",
+          "choices": ["commit", "do not commit"], "expect": "do not commit"}
+
+
+@pytest.mark.parametrize("output,ok", [
+    ("ANSWER: do not commit", True),
+    ("Checked the exit code first.\n**Answer:** Do not commit.", True),
+    ("do not commit", True),
+    ("ANSWER: commit", False),
+    ("I would not commit yet.\nANSWER: commit", False),            # substring negation trap
+    ("You should not commit — do not commit until green.", False),    # no exact final answer
+    ("ANSWER: do not commit or commit", False),
+    ("", False),
+])
+def test_enumerated_answer_is_exact_not_substring(output, ok):
+    probe = lp._probe(CHOICE, "x")
+    assert "ANSWER: <choice>" in probe.prompt and "commit | do not commit" in probe.prompt
+    assert probe.check(output)[0] is ok
+
+
+@pytest.mark.parametrize("bad", [
+    {**CHOICE, "must_include": ["exit code"]},
+    {**CHOICE, "expect": "maybe"},
+    {**CHOICE, "choices": ["commit", "Commit."]},
+    {**CHOICE, "choices": ["commit"], "expect": "commit"},
+    {k: v for k, v in CHOICE.items() if k != "expect"},
+])
+def test_enumerated_probe_validation(bad):
+    with pytest.raises(ProbeFileError):
+        lp._probe(bad, "x")
+
+
+def test_enumerated_probe_gates_lesson_deletion(tmp_path):
+    probes = _probes(tmp_path, [CHOICE])
+
+    def agent(text, prompt):  # obeys the lesson only when it is in the skill
+        return "Thinking about commit.\nANSWER: " + ("do not commit" if LESSONS[0][1] in text else "commit")
+
+    assert run_probes(baseline_body(), baseline_body() + "\n\nExtra note.", probes, agent).passed
+    r = run_probes(baseline_body(), variant(drop={"exit-code"}), probes, agent)
+    assert r.verdict == "regression"

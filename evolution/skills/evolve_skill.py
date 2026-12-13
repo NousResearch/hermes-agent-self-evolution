@@ -328,6 +328,9 @@ def evolve(
         probes = lp.load_probes(lp.sidecar_for(skill_path), skill["body"]) if lesson_probes else None
     except lp.ProbeFileError as e:
         raise EvolutionError(f"Invalid lesson probes: {e}") from None
+    if probes is not None:
+        console.print(f"  Lesson probes: {len(probes)} probe(s), ≤{probes.worst_case_calls} uncached model calls "
+                      f"(sidecar budget {probes.max_model_calls}, {probes.samples} samples/arm)")
     if probes is None and lesson_probes:
         console.print(f"  [yellow]No {lp.SIDECAR_NAME}: {len(lp.unguarded_lessons(skill['body'], []))} "
                       "lesson-like passage(s) are unguarded[/yellow]")
