@@ -168,16 +168,34 @@ def _make_optimizer(name: str, metric, config: EvolutionConfig, task_lm, reflect
     raise EvolutionError(f"Unknown optimizer: {name}")
 
 
+def _holdout_units(dataset):
+    """Reject repeated tasks or overlapping conversations before optimization."""
+    groups, tasks, units = {}, set(), []
+    for split in ("train", "val", "holdout"):
+        for i, row in enumerate(getattr(dataset, split)):
+            if not all(isinstance(t, str) and t.strip() for t in (row.task_input, row.expected_behavior)):
+                raise EvolutionError("Every example needs a task and rubric")
+            task = " ".join(row.task_input.casefold().split())
+            if task in tasks:
+                raise EvolutionError("Repeated task; deduplicate the dataset before scoring")
+            tasks.add(task)
+            key = (row.source, row.group) if row.group else (None, split, i)
+            if groups.setdefault(key, split) != split:
+                raise EvolutionError("A conversation occurs in multiple splits")
+            if split == "holdout":
+                units.append(key)
+    return units
+
+
+def _means(units, scores):
+    buckets = {}
+    for key, score in zip(units, scores, strict=True):
+        buckets.setdefault(key, []).append(score)
+    return [sum(values) / len(values) for values in buckets.values()]
+
+
 def _score_holdout(module, examples, metric) -> list[float]:
-    scores = []
-    for ex in examples:
-        try:
-            pred = module(task_input=ex.task_input)
-            scores.append(float(metric(ex, pred)))
-        except Exception as e:  # a failed rollout scores 0, it doesn't kill the run
-            console.print(f"  [yellow]holdout example failed: {type(e).__name__}: {e}[/yellow]")
-            scores.append(0.0)
-    return scores
+    return [float(metric(ex, module(task_input=ex.task_input))) for ex in examples]
 
 
 def evolve(
@@ -229,6 +247,8 @@ def evolve(
     if run_tests and hermes_path is None:
         raise EvolutionError("--run-tests needs a hermes-agent repo (--hermes-repo or HERMES_AGENT_REPO)")
 
+    if metric not in ("judge", "heuristic") or (apply and metric != "judge"):
+        raise EvolutionError("Choose judge or heuristic; --apply requires judge")
     if dry_run:
         console.print("\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
         console.print(f"  Would build eval dataset (source: {eval_source})")
@@ -238,6 +258,7 @@ def evolve(
 
     # ── 2. Build or load evaluation dataset ─────────────────────────────
     dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config)
+    units = _holdout_units(dataset)
     if len(dataset.train) < MIN_TRAIN_EXAMPLES or len(dataset.holdout) < MIN_HOLDOUT_EXAMPLES:
         console.print(
             f"[yellow]⚠ Skipping: need ≥{MIN_TRAIN_EXAMPLES} train and ≥{MIN_HOLDOUT_EXAMPLES} holdout "
@@ -272,9 +293,9 @@ def evolve(
     valset = dataset.to_dspy_examples("val") or None
     holdout = dataset.to_dspy_examples("holdout")
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     run_dir = config.output_dir / skill_slug / timestamp
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=False)
 
     # ── 5. Optimize ─────────────────────────────────────────────────────
     console.print(f"\n[bold cyan]Running {optimizer.upper()} optimization...[/bold cyan]\n")
@@ -356,12 +377,18 @@ def evolve(
 
     # ── 8. Evaluate on holdout set ──────────────────────────────────────
     console.print(f"\n[bold]Evaluating on holdout set ({len(holdout)} examples)[/bold]")
-    baseline_scores = _score_holdout(baseline_module, holdout, metric_fn)
-    evolved_scores = _score_holdout(optimized_module, holdout, metric_fn)
-    avg_baseline = sum(baseline_scores) / len(baseline_scores)
-    avg_evolved = sum(evolved_scores) / len(evolved_scores)
+    try:
+        baseline_scores = _score_holdout(baseline_module, holdout, metric_fn)
+        evolved_scores = _score_holdout(optimized_module, holdout, metric_fn)
+    except Exception as exc:
+        finish("evaluation_failed", failure_type=type(exc).__name__)
+        raise EvolutionError(f"Incomplete holdout ({type(exc).__name__}); no verdict") from exc
+    base_units = _means(units, baseline_scores)
+    new_units = _means(units, evolved_scores)
+    avg_baseline = sum(base_units) / len(base_units)
+    avg_evolved = sum(new_units) / len(new_units)
     improvement = avg_evolved - avg_baseline
-    p_value = paired_permutation_pvalue(baseline_scores, evolved_scores, seed=config.seed)
+    p_value = paired_permutation_pvalue(base_units, new_units, seed=config.seed)
     significant = improvement > 0 and p_value < config.significance_alpha
 
     # ── 9. Report results ───────────────────────────────────────────────
@@ -388,6 +415,9 @@ def evolve(
     console.print()
     console.print(table)
 
+    if apply and significant and skill_path.read_text(encoding="utf-8") != baseline_full:
+        finish("source_changed")
+        raise EvolutionError("Skill changed during optimization; refusing to overwrite it")
     status = "improved" if significant else "not_improved"
     result = finish(
         status,
@@ -397,6 +427,9 @@ def evolve(
         evolved_score=avg_evolved,
         improvement=improvement,
         p_value=p_value,
+        holdout_units=len(base_units),
+        baseline_unit_scores=base_units,
+        evolved_unit_scores=new_units,
         baseline_scores=baseline_scores,
         evolved_scores=evolved_scores,
     )
