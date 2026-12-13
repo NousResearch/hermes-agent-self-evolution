@@ -96,3 +96,20 @@ class TestValidateAll:
         results = validator.validate_all("", "skill")
         failed = [r for r in results if not r.passed]
         assert len(failed) > 0
+
+
+class TestFullSkillValidation:
+    BASELINE = (
+        "---\nname: t\ndescription: d\n---\n\n# Steps\n"
+        "Run `gh pr view --json mergeStateStatus` first.\n\n```bash\ngit push -u origin HEAD\n```\n"
+    )
+
+    def test_reassembled_skill_passes(self, validator):
+        results = validator.validate_all(self.BASELINE, "skill", baseline_text=self.BASELINE)
+        assert all(r.passed for r in results), [r.message for r in results if not r.passed]
+
+    def test_deleting_commands_fails_retention(self, validator):
+        gutted = "---\nname: t\ndescription: d\n---\n\n# Steps\nOpen the PR and push.\n"
+        results = {r.constraint_name: r for r in validator.validate_all(gutted, "skill", baseline_text=self.BASELINE)}
+        assert not results["content_retention"].passed
+        assert "gh pr view --json mergeStateStatus" in results["content_retention"].details

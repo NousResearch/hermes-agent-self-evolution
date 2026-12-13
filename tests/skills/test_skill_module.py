@@ -90,3 +90,31 @@ class TestReassembleSkill:
 
         assert "EVOLVED" in result
         assert "New and improved" in result
+
+
+class TestSkillModuleIsOptimizable:
+    """The skill body must live where DSPy optimizers write: signature instructions."""
+
+    def test_body_is_predictor_instructions(self):
+        from evolution.skills.skill_module import SkillModule
+
+        module = SkillModule("# Body\nDo the thing.")
+        (name, predictor), = module.named_predictors()
+        assert predictor.signature.instructions == "# Body\nDo the thing."
+        assert set(predictor.signature.input_fields) == {"task_input"}
+
+    def test_optimizer_write_back_changes_skill_text(self):
+        # GEPA/MIPROv2 install a candidate by replacing predictor signatures.
+        from evolution.skills.skill_module import SkillModule
+
+        module = SkillModule("old body")
+        for _, predictor in module.named_predictors():
+            predictor.signature = predictor.signature.with_instructions("evolved body")
+        assert module.skill_text == "evolved body"
+
+    def test_horizontal_rule_in_body_does_not_split(self, tmp_path):
+        skill_file = tmp_path / "SKILL.md"
+        skill_file.write_text("---\nname: x\ndescription: >-\n  folded\n  text\n---\n\nIntro\n\n---\n\nAfter rule\n")
+        skill = load_skill(skill_file)
+        assert skill["description"] == "folded text"
+        assert skill["body"] == "Intro\n\n---\n\nAfter rule"

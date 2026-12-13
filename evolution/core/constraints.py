@@ -2,12 +2,19 @@
 
 Every candidate variant must pass ALL constraints before it can be
 considered valid. Failed constraints = immediate rejection.
+
+For skills, validate the *full* SKILL.md (frontmatter + body) — the
+artifact that would actually ship — not the bare body the optimizer edits.
 """
 
+import re
 import subprocess
+import sys
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional
+
+import yaml
 
 from evolution.core.config import EvolutionConfig
 
@@ -19,6 +26,45 @@ class ConstraintResult:
     constraint_name: str
     message: str
     details: Optional[str] = None
+
+
+_FENCED_CODE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE = re.compile(r"`([^`\n]{3,})`")
+
+
+def _code_spans(text: str) -> set[str]:
+    """Commands, paths and snippets written as code in a skill.
+
+    These are the concrete, hard-won parts of a skill (exact CLI flags, file
+    paths, API calls). Whitespace is normalized so re-indentation or
+    re-wrapping doesn't count as a deletion.
+    """
+    spans = set()
+    for block in _FENCED_CODE.findall(text):
+        for line in block.strip("`").splitlines()[1:]:  # drop the ```lang line
+            norm = " ".join(line.split())
+            if len(norm) >= 3:
+                spans.add(norm)
+    for span in _INLINE_CODE.findall(_FENCED_CODE.sub("", text)):
+        spans.add(" ".join(span.split()))
+    return spans
+
+
+def code_span_retention(text: str, baseline: str) -> tuple[float, list[str]]:
+    """Share of the baseline's code spans still present in ``text``.
+
+    A span counts as kept if it is still a code span or still appears
+    verbatim anywhere in ``text`` (e.g. it moved between a fence and inline
+    code). Returns (retention in [0, 1], sorted lost spans). A baseline with
+    no code spans has retention 1.0.
+    """
+    baseline_spans = _code_spans(baseline)
+    if not baseline_spans:
+        return 1.0, []
+    kept_spans = _code_spans(text)
+    flat = " ".join(text.split())
+    lost = sorted(s for s in baseline_spans if s not in kept_spans and s not in flat)
+    return 1.0 - len(lost) / len(baseline_spans), lost
 
 
 class ConstraintValidator:
@@ -33,15 +79,21 @@ class ConstraintValidator:
         artifact_type: str,
         baseline_text: Optional[str] = None,
     ) -> list[ConstraintResult]:
-        """Run all applicable constraints. Returns list of results."""
+        """Run all applicable constraints. Returns list of results.
+
+        For ``artifact_type == "skill"`` pass the full SKILL.md text
+        (frontmatter + body) for both the artifact and the baseline.
+        """
         results = []
 
         # 1. Size limits
         results.append(self._check_size(artifact_text, artifact_type))
 
-        # 2. Growth limit (if baseline provided)
+        # 2. Growth limit + content retention (if baseline provided)
         if baseline_text:
             results.append(self._check_growth(artifact_text, baseline_text, artifact_type))
+            if artifact_type == "skill":
+                results.append(self._check_content_retention(artifact_text, baseline_text))
 
         # 3. Non-empty
         results.append(self._check_non_empty(artifact_text))
@@ -54,12 +106,19 @@ class ConstraintValidator:
 
     def run_test_suite(self, hermes_repo: Path) -> ConstraintResult:
         """Run the full hermes-agent test suite. Must pass 100%."""
+        hermes_repo = Path(hermes_repo)
+        python = sys.executable
+        for venv in ("venv", ".venv"):
+            candidate = hermes_repo / venv / "bin" / "python"
+            if candidate.exists():
+                python = str(candidate)
+                break
         try:
             result = subprocess.run(
-                ["python", "-m", "pytest", "tests/", "-q", "--tb=no"],
+                [python, "-m", "pytest", "tests/", "-q", "--tb=no"],
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=self.config.test_timeout_seconds,
                 cwd=str(hermes_repo),
             )
 
@@ -83,7 +142,7 @@ class ConstraintValidator:
             return ConstraintResult(
                 passed=False,
                 constraint_name="test_suite",
-                message="Test suite timed out (300s)",
+                message=f"Test suite timed out ({self.config.test_timeout_seconds}s)",
             )
         except Exception as e:
             return ConstraintResult(
@@ -133,6 +192,31 @@ class ConstraintValidator:
                 message=f"Growth exceeded: {growth:+.1%} (max {max_growth:+.1%})",
             )
 
+    def _check_content_retention(self, text: str, baseline: str) -> ConstraintResult:
+        """Guard against the optimizer deleting concrete content.
+
+        The growth limit only bounds additions, and an LLM judge can't see why
+        a paragraph exists, so an optimizer can score *higher* by dropping
+        hard-won specifics. Require that most of the baseline's code spans
+        (commands, flags, paths) survive.
+        """
+        if not _code_spans(baseline):
+            return ConstraintResult(
+                passed=True,
+                constraint_name="content_retention",
+                message="No code spans in baseline to retain",
+            )
+        retained, lost = code_span_retention(text, baseline)
+        baseline_spans = _code_spans(baseline)
+        minimum = self.config.min_content_retention
+        message = f"Retained {retained:.0%} of {len(baseline_spans)} code spans (min {minimum:.0%})"
+        return ConstraintResult(
+            passed=retained >= minimum,
+            constraint_name="content_retention",
+            message=message,
+            details="\n".join(f"- {s}" for s in lost[:20]) if lost else None,
+        )
+
     def _check_non_empty(self, text: str) -> ConstraintResult:
         if text.strip():
             return ConstraintResult(
@@ -148,27 +232,45 @@ class ConstraintValidator:
             )
 
     def _check_skill_structure(self, text: str) -> ConstraintResult:
-        """Check that a skill file has valid YAML frontmatter and markdown body."""
-        has_frontmatter = text.strip().startswith("---")
-        has_name = "name:" in text[:500] if has_frontmatter else False
-        has_description = "description:" in text[:500] if has_frontmatter else False
+        """Check that a skill file has valid YAML frontmatter and a markdown body."""
+        # Imported lazily: skill_module imports dspy, which this module avoids.
+        from evolution.skills.skill_module import split_frontmatter
 
-        if has_frontmatter and has_name and has_description:
+        frontmatter, body = split_frontmatter(text)
+        has_frontmatter = bool(frontmatter)
+        meta = {}
+        yaml_error = None
+        if has_frontmatter:
+            try:
+                loaded = yaml.safe_load(frontmatter)
+                meta = loaded if isinstance(loaded, dict) else {}
+                if not isinstance(loaded, dict):
+                    yaml_error = "frontmatter is not a YAML mapping"
+            except yaml.YAMLError as e:
+                yaml_error = f"invalid YAML: {e}"
+        has_name = bool(str(meta.get("name") or "").strip())
+        has_description = bool(str(meta.get("description") or "").strip())
+        has_body = bool(body.strip())
+
+        if has_frontmatter and has_name and has_description and has_body and not yaml_error:
             return ConstraintResult(
                 passed=True,
                 constraint_name="skill_structure",
-                message="Skill has valid frontmatter (name + description)",
+                message="Skill has valid frontmatter (name + description) and a body",
             )
-        else:
-            missing = []
-            if not has_frontmatter:
-                missing.append("YAML frontmatter (---)")
-            if not has_name:
-                missing.append("name field")
-            if not has_description:
-                missing.append("description field")
-            return ConstraintResult(
-                passed=False,
-                constraint_name="skill_structure",
-                message=f"Skill missing: {', '.join(missing)}",
-            )
+        missing = []
+        if not has_frontmatter:
+            missing.append("YAML frontmatter (---)")
+        if yaml_error:
+            missing.append(yaml_error)
+        if not has_name:
+            missing.append("name field")
+        if not has_description:
+            missing.append("description field")
+        if not has_body:
+            missing.append("markdown body")
+        return ConstraintResult(
+            passed=False,
+            constraint_name="skill_structure",
+            message=f"Skill missing: {', '.join(missing)}",
+        )
