@@ -248,3 +248,17 @@ def test_search_budget_counts_actual_decisions_before_dispatch(limit):
         result = search()
         assert len(seen) == result["metric_calls"] <= limit
         assert not set(seen).intersection(e.request for e in sp.test)
+
+@pytest.mark.parametrize('first', ['', 'session-zero'])
+def test_relabeling_one_request_as_independent_sessions_cannot_win(first):
+    from evolution.targets.contract import DecisionExample
+
+    suite = parse_suite(raw())
+    splits = Splits(
+        [DecisionExample('t', 'open page', 'read_file')],
+        [DecisionExample('v', 'needle validation', 'search_files')],
+        [DecisionExample(str(i), 'needle test' + '!' * i, 'search_files',
+                         str(i) if i else first) for i in range(10)],
+    )
+    with pytest.raises(ContractError, match='conflicting groups'):
+        gate(suite, splits, LexicalPolicy(), suite.target.text + ' needle')
