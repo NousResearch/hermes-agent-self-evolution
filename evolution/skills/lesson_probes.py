@@ -482,7 +482,8 @@ def dspy_responder(lm) -> Responder:
         lm = lm.copy(cache=False)
 
     def respond(skill_text: str, scenario: str) -> str:
-        with dspy.context(lm=lm):
+        # A JSON fallback would dispatch a second LM call for one charged sample.
+        with dspy.context(lm=lm, adapter=dspy.ChatAdapter(use_json_adapter_fallback=False)):
             out = SkillModule(skill_text)(task_input=scenario).output
             if not isinstance(out, str) or not out.strip():
                 raise ValueError("empty model output")
