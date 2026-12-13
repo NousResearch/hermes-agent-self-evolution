@@ -17,7 +17,7 @@ keywords = ["llm", "optimization", "evolution", "dspy", "gepa", "hermes", "agent
 dependencies = [
     # 3.5 is the oldest release this pipeline is verified against (GEPA
     # instruction_proposer + 5-argument feedback metrics).
-    "dspy>=3.5.0,<4",
+    "dspy[optuna]>=3.5.0,<4",
     "pyyaml>=6.0",
     "click>=8.0",
     "rich>=13.0",
