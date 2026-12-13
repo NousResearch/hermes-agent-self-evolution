@@ -81,3 +81,24 @@ Each `<output>/<slug>/<timestamp>/` directory is read as follows:
   state. Leave `--live` off for untrusted runs.
 * There is no cross-device sync or merge workflow (issue #29's lifecycle
   layer). This tool only produces the evidence for one.
+
+### Choose a review queue without reading transcripts
+
+```sh
+python -m evolution.monitor.library pick --root ~/.hermes/skills --output-dir ./output -n 5
+```
+
+Pass a trusted local skill root and an existing run directory (empty for a cold
+start). Uses the adjacent `.usage.json` and local run directory timestamps.
+`use_count` already includes successful skill views; adding `view_count` would
+double count them. No `skill_usage.db`, message search, inference, or writes.
+
+Only active, used, unpinned and unlocked skills with an unambiguous name in
+this root are considered. Hidden directories, linked files and invalid skills
+are excluded. Missing or malformed usage is an error. All attempts, including
+unfinished ones, cool down for 24 local clock hours. Unrecognized run folder
+timestamps exclude the corresponding skill. Never-attempted skills rank
+first; then higher use count, older attempt and name break ties. Usage is
+cumulative, not a current traffic estimate. Output contains local names and
+counts; keep it private. This is a human review queue, not permission to
+change a skill or a check of locks in other profiles, aliases or plugins.

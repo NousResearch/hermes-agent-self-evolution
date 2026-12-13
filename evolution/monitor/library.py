@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 from collections import defaultdict
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -73,7 +74,7 @@ def _read_capped(path: Path, cap: int) -> str:
 
 # ── Skill library inventory ──────────────────────────────────────────────
 
-def iter_skill_files(root: Path) -> tuple[list[tuple[Path, bool]], list[dict]]:
+def iter_skill_files(root: Path, *, visible_only=False) -> tuple[list[tuple[Path, bool]], list[dict]]:
     """List ``SKILL.md`` files under ``root`` without leaving it.
 
     Returns ``([(path, is_symlink)], skipped)`` sorted by path.
@@ -84,6 +85,9 @@ def iter_skill_files(root: Path) -> tuple[list[tuple[Path, bool]], list[dict]]:
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         for d in list(dirnames):
+            if visible_only and d.startswith("."):
+                dirnames.remove(d)
+                continue
             if (here / d).is_symlink():
                 dirnames.remove(d)
                 skipped.append({"path": str(here / d), "reason": "symlinked_directory_not_followed"})
@@ -141,7 +145,7 @@ def _dataset_status(datasets_root: Optional[Path], key: str) -> dict:
     return out
 
 
-def inventory(roots: Iterable[Path], datasets_root: Optional[Path] = None) -> dict:
+def inventory(roots: Iterable[Path], datasets_root: Optional[Path] = None, *, visible_only=False) -> dict:
     """Inventory every skill under ``roots`` (searched in the given order)."""
     skills: list[dict] = []
     skipped: list[dict] = []
@@ -151,7 +155,7 @@ def inventory(roots: Iterable[Path], datasets_root: Optional[Path] = None) -> di
         # leaves its resolved tree.
         if not root.is_dir():
             continue
-        files, skip = iter_skill_files(root)
+        files, skip = iter_skill_files(root, visible_only=visible_only)
         skipped.extend(skip)
         for path, is_link in files:
             entry = {
@@ -530,10 +534,82 @@ def _cmd_show(args) -> int:
     return 0
 
 
+def _unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key in usage file")
+    return result
+
+
+def _cmd_pick(args) -> int:
+    """Recommend reviews, never changes. No session DB fallback or implicit profile."""
+    usage_path = args.root / '.usage.json'
+    if args.count < 1 or not args.output_dir.is_dir():
+        raise ValueError('positive count and existing run directory required')
+    if usage_path.is_symlink() or not usage_path.is_file():
+        raise ValueError('expected a regular .usage.json under the selected root')
+    usage = json.loads(_read_capped(usage_path, MAX_METRICS_BYTES).removeprefix('\ufeff'),
+                       object_pairs_hook=_unique_object)
+    if not isinstance(usage, dict):
+        raise ValueError('invalid usage map')
+    for rec in usage.values():
+        if (not isinstance(rec, dict) or type(rec.get('use_count', 0)) is not int
+                or rec.get('use_count', 0) < 0
+                or any(type(rec.get(k, False)) is not bool for k in ('locked', 'pinned'))):
+            raise ValueError('invalid usage record')
+    inv = inventory([args.root], visible_only=True)
+    skills = inv['skills']
+    disputed = {row['key'] for row in resolution_report(skills)}
+    latest = {}
+    # The directory is created before metrics exist. Include ongoing/crashed
+    # runs without reading artifact bodies or paths from untrusted metrics.
+    for folder in args.output_dir.iterdir():
+        key = folder.name
+        if folder.is_symlink():
+            disputed.add(key)
+            continue
+        if not folder.is_dir() or key not in usage:
+            continue
+        for run in folder.iterdir():
+            if run.is_symlink():
+                disputed.add(key)
+                continue
+            if not run.is_dir():
+                continue
+            try:
+                stamp = datetime.strptime(run.name, '%Y%m%d_%H%M%S_%f')
+            except ValueError:
+                disputed.add(key)
+                continue
+            if key not in latest or stamp > latest[key]:
+                latest[key] = stamp
+    now = datetime.now()
+    picks: list[dict] = []
+    for skill in skills:
+        name = skill['name']
+        rec = usage.get(name, {})
+        if (skill['issues'] or skill['symlink'] or name in disputed or name != slug(name) or name.startswith('.')
+                or rec.get('state') != 'active' or not rec.get('use_count')
+                or rec.get('locked') or rec.get('pinned')):
+            continue
+        last = latest.get(name)
+        if last and now - last < timedelta(days=1):
+            continue
+        picks.append(dict(name=name, uses=rec['use_count'], last_run=last.isoformat() if last else None))
+    picks.sort(key=lambda x: (x['last_run'] is not None, -x['uses'], x['last_run'] or '', x['name']))
+    print(json.dumps(dict(picks=picks[:args.count], eligible=len(picks), skipped_paths=len(inv['skipped']))))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m evolution.monitor.library",
                                 description="Read-only skill library and evolution run monitor.")
     sub = p.add_subparsers(dest="cmd", required=True)
+    pick = sub.add_parser('pick', help='Rank skills for manual review from local usage')
+    pick.add_argument('--root', type=Path, required=True)
+    pick.add_argument('--output-dir', type=Path, required=True)
+    pick.add_argument('-n', '--count', type=int, default=1)
+    pick.set_defaults(func=_cmd_pick)
     s = sub.add_parser("skills", help="Inventory, dedup and snapshot-diff the skill library")
     s.add_argument("--root", action="append", help="Skill root (repeatable, searched in order); "
                    "default: the roots find_skill searches")
