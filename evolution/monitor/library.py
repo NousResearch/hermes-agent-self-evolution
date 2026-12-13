@@ -118,25 +118,23 @@ def _dataset_status(datasets_root: Optional[Path], key: str) -> dict:
     ddir = datasets_root / slug(key)
     if ddir.is_symlink() or not ddir.is_dir():
         return {"checked": True, "ready": False, "reason": "no dataset directory"}
-    counts: dict[str, int] = {}
-    files = ("train", "val", "holdout") if (ddir / "train.jsonl").exists() else ("golden",)
-    for split in files:
-        f = ddir / f"{split}.jsonl"
-        if f.is_symlink() or not f.is_file():
-            counts[split] = 0
-            continue
-        try:
-            counts[split] = sum(1 for line in _read_capped(f, 50_000_000).splitlines() if line.strip())
-        except (OSError, ValueError, UnicodeDecodeError):
-            return {"checked": True, "ready": False, "reason": f"unreadable {split}.jsonl"}
-    if "golden" in counts:
-        ready = counts["golden"] >= MIN_TRAIN_EXAMPLES + MIN_HOLDOUT_EXAMPLES
-        reason = None if ready else "golden.jsonl too small to split"
-    else:
-        ready = counts["train"] >= MIN_TRAIN_EXAMPLES and counts["holdout"] >= MIN_HOLDOUT_EXAMPLES
-        reason = None if ready else (
-            f"need >= {MIN_TRAIN_EXAMPLES} train and >= {MIN_HOLDOUT_EXAMPLES} holdout examples"
-        )
+    from evolution.core.dataset_builder import GoldenDatasetLoader
+    from evolution.skills.evolve_skill import EvolutionError, _holdout_units
+
+    try:
+        for split in ("train", "val", "holdout", "golden"):
+            path = ddir / f"{split}.jsonl"
+            if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_size > 50_000_000)):
+                raise ValueError("unsafe dataset file")
+        data = GoldenDatasetLoader.load(ddir)
+        _holdout_units(data)
+        if any(getattr(row, "skill", None) not in (None, "", key) for row in data.all_examples):
+            raise ValueError("wrong skill")
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, EvolutionError):
+        return {"checked": True, "ready": False, "reason": "invalid or unavailable dataset"}
+    counts = {name: len(getattr(data, name)) for name in ("train", "val", "holdout")}
+    ready = counts["train"] >= MIN_TRAIN_EXAMPLES and counts["holdout"] >= MIN_HOLDOUT_EXAMPLES
+    reason = None if ready else "too few train or holdout examples after splitting"
     out = {"checked": True, "ready": ready, "counts": counts, "path": str(ddir)}
     if reason:
         out["reason"] = reason
@@ -349,7 +347,7 @@ def _artifact_body_sha(path: Path) -> Optional[str]:
         return None
 
 
-def inspect_run(run_dir: Path, check_live: bool = True) -> dict:
+def inspect_run(run_dir: Path, check_live: bool = False) -> dict:
     """Summarize one ``evolve_skill`` run directory without modifying it."""
     run_dir = Path(run_dir)
     info: dict = {"run_dir": str(run_dir), "skill_slug": run_dir.parent.name, "timestamp": run_dir.name,
@@ -407,7 +405,7 @@ def _live_state(path: Path, metrics: dict) -> str:
 
 
 def list_runs(output_dir: Path, skill: Optional[str] = None, status: Optional[str] = None,
-              check_live: bool = True) -> list[dict]:
+              check_live: bool = False) -> list[dict]:
     output_dir = Path(output_dir)
     runs: list[dict] = []
     if not output_dir.is_dir():
@@ -497,7 +495,7 @@ def _cmd_skills(args) -> int:
 
 
 def _cmd_runs(args) -> int:
-    runs = list_runs(Path(args.output_dir).expanduser(), args.skill, args.status, check_live=not args.no_live)
+    runs = list_runs(Path(args.output_dir).expanduser(), args.skill, args.status, check_live=args.live)
     if args.json:
         print(json.dumps(runs, indent=2))
     else:
@@ -521,7 +519,7 @@ def _cmd_show(args) -> int:
     if not run_dir.is_dir():
         print(f"Not a run directory: {run_dir}", file=sys.stderr)
         return 2
-    info = inspect_run(run_dir, check_live=not args.no_live)
+    info = inspect_run(run_dir, check_live=args.live)
     print(json.dumps(info, indent=2))
     diff = run_dir / "skill.diff"
     if args.diff and diff.is_file() and not diff.is_symlink():
@@ -551,7 +549,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--output-dir", default="output")
     r.add_argument("--skill")
     r.add_argument("--status")
-    r.add_argument("--no-live", action="store_true", help="Do not read the live SKILL.md")
+    r.add_argument("--live", action="store_true", help="Trust and read skill paths from local run metadata")
     r.add_argument("--json", action="store_true")
     r.add_argument("--fail-on-findings", action="store_true")
     r.set_defaults(func=_cmd_runs)
@@ -559,7 +557,7 @@ def build_parser() -> argparse.ArgumentParser:
     sh.add_argument("run_dir")
     sh.add_argument("--diff", action="store_true", help="Also print skill.diff")
     sh.add_argument("--max-lines", type=int, default=200)
-    sh.add_argument("--no-live", action="store_true")
+    sh.add_argument("--live", action="store_true")
     sh.set_defaults(func=_cmd_show)
     return p
 
