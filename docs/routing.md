@@ -113,3 +113,42 @@ query, a victim of the IDF shift). An identity candidate is accepted.
   `examples_from_events` adapter) are not implemented.
 * Bundled data is found via `__file__`; packaging it as package-data needs a
   pyproject change outside this lane.
+
+## Shortlist pilot: a latency reversal under different request orders
+
+For the public skill tree at `NousResearch/hermes-agent@f085bcd201a`, run
+with a local Ollama instance and `qwen2.5:3b-instruct` already installed:
+
+```sh
+for order in paired full-first short-first; do
+  python -m evolution.routing.shortlist ../hermes-agent/skills "$order.jsonl" --collect --order "$order"
+done
+# Omit --collect to replay an individual file without inference.
+```
+
+120 local calls per order; only 60 distinct examples. Input is pinned to the
+public listing and test split. Fixed top 8 by BM25 name+description, preserving
+catalog order, versus all 43. No tuning or abstention threshold. Same prompt,
+temperature 0, seed 125, 36 output tokens maximum. Paired order alternates the
+first arm; blocks run each arm uninterrupted, reversing order on the last run.
+A separate training example warmed the model. Elapsed time sums HTTP calls and
+excludes retrieval, setup and replay. Prefill is Ollama prompt_eval_duration.
+
+| order | full / short seconds | full / short prefill seconds |
+|---|---:|---:|
+| paired | 11.063 / 8.485 | 4.453 / 1.916 |
+| full first | 7.787 / 8.361 | 1.128 / 1.858 |
+| short first | 7.959 / 8.355 | 1.229 / 1.857 |
+
+All orders: 52,016 vs 13,687 reported input tokens (73.7% fewer), 35 vs 38
+correct, 7 wins and 4 losses for short (two-sided exact McNemar p=0.548828;
+not evidence of equivalence or improvement). Wrong skills: 2 each. False loads:
+0 each on 11 no-label requests. Shortlisting excluded the correct answer on
+14/49 labelled queries, including two the full router answered correctly in
+the paired run. Same aggregate scores do not imply identical raw outputs.
+
+The apparent 23.3% speedup reverses to a 5.0–7.4% slowdown in blocks. This is
+consistent with prefix reuse for the stable listing; cache hits were not
+instrumented. Logical prompt size is not compute or billing. This is one local
+model and one previously used public split, not a production Hermes A/B.
+Do not replace a stable system prompt on this evidence.
