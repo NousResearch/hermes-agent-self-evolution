@@ -106,6 +106,27 @@ def skill_search_dirs(hermes_agent_path: Optional[Path]) -> list[Path]:
     return unique
 
 
+def _skill_files(root: Path):
+    """Follow installed links, not arbitrary links in a source checkout."""
+    installed = Path(os.getenv("HERMES_HOME") or Path.home() / ".hermes").expanduser() / "skills"
+    if root.absolute() != installed.absolute():
+        yield from sorted(root.rglob("SKILL.md"))
+        return
+    # A link may mount a skill, not a filesystem tree. Never follow a
+    # nested link to another directory or a linked SKILL.md file.
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        path = Path(directory)
+        dirs.sort()
+        if "SKILL.md" in files and not (path / "SKILL.md").is_symlink():
+            yield path / "SKILL.md"
+        for name in dirs:
+            child = path / name
+            if child.is_symlink():
+                entry = child / "SKILL.md"
+                if not entry.is_symlink() and entry.is_file():
+                    yield entry
+
+
 def find_skill(
     skill_name: str,
     hermes_agent_path: Optional[Path] = None,
@@ -126,22 +147,21 @@ def find_skill(
     dirs = [Path(d) for d in (search_dirs if search_dirs is not None else skill_search_dirs(hermes_agent_path))]
     dirs = [d for d in dirs if d.is_dir()]
 
-    # Directory-name match: <dir>/<category>/<skill_name>/SKILL.md
+    catalog = []
     for skills_dir in dirs:
-        for skill_md in sorted(skills_dir.rglob("SKILL.md")):
+        for skill_md in _skill_files(skills_dir):
             if skill_md.parent.name == skill_name:
                 return skill_md
+            catalog.append(skill_md)
 
     # Frontmatter-name match.
-    for skills_dir in dirs:
-        for skill_md in sorted(skills_dir.rglob("SKILL.md")):
-            try:
-                frontmatter, _ = split_frontmatter(skill_md.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError):
-                continue
-            if str(parse_frontmatter(frontmatter).get("name") or "") == skill_name:
-                return skill_md
-
+    for skill_md in catalog:
+        try:
+            frontmatter, _ = split_frontmatter(skill_md.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        if str(parse_frontmatter(frontmatter).get("name") or "") == skill_name:
+            return skill_md
     return None
 
 
