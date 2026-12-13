@@ -33,6 +33,12 @@ Exit codes: `0` improved (writes `candidate.txt`), `1` no deployable improvement
    - a paired permutation test against the baseline with p < alpha
    - a test split large enough that p < alpha is attainable
 
+## Live decision cost pilot
+
+`--mode live --direct` uses DSPy 3.5 normalized requests (one invocation, no retries, 24 output tokens) instead of the default predictor. Only an exact option label after trimming counts. This changes the prompt and output budget, not just the transport. Do not mix decision policies within a comparison.
+
+Local Ollama `qwen2.5:3b-instruct`, baseline cards on the example validation split, temperature zero, cache off, shuffled with seed 884 and alternating first arm. Predictor (128 output tokens) vs direct: 36 vs 18 LM calls, 9,914 vs 2,633 reported total tokens, 7.26 vs 2.46 seconds summed wall time. Both scored 9/18, with two wins and two losses for direct. This is a development pilot, not a noninferiority test, billing estimate or end-to-end agent result. No test examples were used. Reflection is unchanged.
+
 ## Offline example results
 Suite: 72 requests for `search_files` vs `read_file`, `terminal`, `web_search` and `write_file`. Alternatives: a handwritten rewrite and a keyword-stuffed control. `--max-metric-calls` bounds search decisions, not spend. Reserve two minibatches and one validation pass before each iteration, and check the entire batch at dispatch. A 200-decision cap used 198/180/190/188/182 decisions respectively. Reflection and final gate decisions are separate. A single policy decision may trigger multiple LM calls via DSPy adapter fallback. Test split: 18 requests.
 
