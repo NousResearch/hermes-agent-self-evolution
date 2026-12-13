@@ -259,7 +259,9 @@ def evolve(
     console.print(f"  Fitness: {'LLM judge' if metric == 'judge' else 'keyword heuristic'}")
 
     task_lm = dspy.LM(eval_model)
-    reflection_lm = dspy.LM(optimizer_model, temperature=1.0, max_tokens=16_000)
+    # Reasoning models spend output budget on thinking first; give them room
+    # (GEPA recommends 32k) or proposals come back empty.
+    reflection_lm = dspy.LM(optimizer_model, temperature=1.0, max_tokens=32_000)
     dspy.configure(lm=task_lm)
 
     judge = LLMJudge(config) if metric == "judge" else None
