@@ -12,11 +12,12 @@ elsewhere.
 python -m evolution.verification facts saved_atom.xml --out facts.json
 python -m evolution.verification seal facts.json --manifest public/manifest.json \
     --sealed vault/hidden.json --seed 2026 [--hidden-fraction 0.33]
-python -m evolution.verification questions --manifest public/manifest.json \
-    --sealed vault/hidden.json --out public/questions.json
 python -m evolution.verification freeze --manifest public/manifest.json \
     --control control.md --candidate candidate.md --out freeze.json
-# both arms answer public/questions.json elsewhere:
+python -m evolution.verification questions --manifest public/manifest.json \
+    --sealed vault/hidden.json --control control.md --candidate candidate.md --freeze freeze.json --out public/questions.json
+# Trusted evaluator only: send ONE question at a time to a fresh context.
+# Never let either arm read questions.json: sibling prompts contain answers.
 #   {"artifact_sha256": "<sha256 of the arm file>", "responses": {"<task id>": "text"}}
 python -m evolution.verification evaluate --manifest ... --sealed ... --freeze ... \
     --control ... --candidate ... --control-responses ... --candidate-responses ... --out verdict.json
@@ -65,7 +66,10 @@ as groundwork for issue #116.
 
 - It cannot prove that responses came from the frozen artifact. It binds
   them by declared hash only. Someone must run the arms in an isolated
-  environment and keep the sealed file out of reach.
+  environment and keep both the sealed file and question bank out of reach.
+  Treat the public fixture as a smoke test only; the paper universe is known.
+  Year is derivable from the identifier. Pin the manifest and freeze record externally.
+  Reuse of a holdout for adaptive search invalidates its p-value.
 - Only arXiv retrieval facts are covered (new-style IDs only). There is no
   code-patch target, patch/revert trace, rejection cache or curriculum yet
   (#118 items, needed for #116).
