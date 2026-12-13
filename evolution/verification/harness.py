@@ -35,7 +35,7 @@ from evolution.verification.arxiv import (
     split_by_paper, tasks_for, validate_papers,
 )
 
-SCHEMA = "hermes.verification.arxiv/1"
+SCHEMA = "hermes.verification.arxiv/2"
 MAX_RESPONSE_CHARS = 20_000
 _SOURCES = ("arxiv.py", "harness.py", "../core/stats.py")
 
@@ -123,9 +123,9 @@ def _task_key(t: dict) -> str:
 
 
 def _scan_leaks(text: str, hidden_papers: list[Paper], where: str) -> None:
-    norm = normalize(text)
+    compact = normalize(text).replace(" ", "")
     for p in hidden_papers:
-        if p.arxiv_id in text or f" {normalize(p.title)} " in f" {norm} ":
+        if p.arxiv_id in text or normalize(p.title).replace(" ", "") in compact:
             raise VerificationError(f"hidden paper {p.arxiv_id} leaked into {where}")
 
 

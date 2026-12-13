@@ -9,7 +9,7 @@ Salvaged from the arXiv verifier proposed in PR #150 and reworked:
 * Author grading requires the full name (or initials plus surname), so the
   surname "He" no longer matches the English word "he".
 * Naming other known papers' IDs, titles, authors or years counts as hedging
-  and earns half credit, so listing every candidate cannot score full marks.
+  and earns no credit. Title answers must match in full.
 * Grading uses only regex and normalization. It never calls a model or the
   network and never executes the graded text.
 """
@@ -176,12 +176,12 @@ def _hedge(correct: bool, others: list[str], what: str, expected: str):
         found = f" (response named {others[:3]})" if others else ""
         return 0.0, f"wrong or missing {what}; expected {expected!r}{found}"
     if others:
-        return 0.5, f"correct {what} hedged with others {others[:3]}"
+        return 0.0, f"correct {what} hedged with others {others[:3]}"
     return 1.0, f"correct {what}"
 
 
 def grade(task: dict, output: str, universe) -> tuple[float, str]:
-    """Return (correctness in {0, 0.5, 1} or token recall, feedback)."""
+    """Return (binary correctness, feedback)."""
     if not isinstance(output, str) or not output.strip():
         return 0.0, "empty response"
     kind, expected = task["kind"], task["answer"]
@@ -195,9 +195,9 @@ def grade(task: dict, output: str, universe) -> tuple[float, str]:
         return _hedge(expected in years, sorted(years - {expected}), "year", expected)
     if kind == "title":
         want = normalize(expected)
-        ok = want in norm or want.replace(" ", "") in norm.replace(" ", "")
-        extra = [p.title for p in others if normalize(p.title) in norm]
-        return _hedge(ok, extra, "title", expected)
+        # Permit hyphen/spacing variation, not a substring of an answer dump.
+        ok = bool(want) and want.replace(" ", "") == norm.replace(" ", "")
+        return _hedge(ok, [], "title", expected)
     if kind == "first-author":
         extra = [p.first_author for p in others
                  if _mentions_name(p.first_author, norm)

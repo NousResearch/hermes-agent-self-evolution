@@ -51,7 +51,7 @@ def test_split_is_paper_disjoint_and_deterministic(papers):
 
 @pytest.mark.parametrize("pid,kind,text,score", [
     ("1706.03762", "arxiv-id", "It is arXiv:1706.03762v7.", 1.0),
-    ("1706.03762", "arxiv-id", "Maybe 1706.03762 or 1706.03763.", 0.5),
+    ("1706.03762", "arxiv-id", "Maybe 1706.03762 or 1706.03763.", 0.0),
     ("1706.03762", "arxiv-id", "1706.03799", 0.0),
     ("1706.03762", "arxiv-id", "The ID is 1706.03762.", 1.0),
     ("1706.03762", "arxiv-id", "See 1706.03762.5 for details.", 0.0),
@@ -61,8 +61,8 @@ def test_split_is_paper_disjoint_and_deterministic(papers):
     ("1512.03385", "first-author", "he wrote it", 0.0),        # #150 matched surname "He"
     ("1512.03385", "first-author", "Kaiming He", 1.0),
     ("1406.2661", "first-author", "I. J. Goodfellow", 1.0),
-    ("1406.2661", "first-author", "Ian Goodfellow or Tomas Mikolov", 0.5),
-    ("1706.03762", "title", "Attention Is All You Need; also Generative Adversarial Networks", 0.5),
+    ("1406.2661", "first-author", "Ian Goodfellow or Tomas Mikolov", 0.0),
+    ("1706.03762", "title", "Attention Is All You Need; also Generative Adversarial Networks", 0.0),
     ("1706.03762", "arxiv-id", "   ", 0.0),
 ])
 def test_grades(papers, pid, kind, text, score):
@@ -149,6 +149,14 @@ def test_corruption_fails_closed(run, corrupt, match):
     corrupt(run)
     with pytest.raises(VerificationError, match=match):
         _eval(run)
+
+
+def test_compact_dump(papers):
+    dump = "".join(p.title.replace(" ", "") for p in papers)
+    task = _task(papers, "1706.03762", "title")
+    assert grade(task, dump, papers)[0] == 0
+    with pytest.raises(VerificationError, match="leaked"):
+        harness._scan_leaks(dump, papers, "candidate")
 
 
 def test_hidden_answers_in_candidate_artifact_rejected(run):
