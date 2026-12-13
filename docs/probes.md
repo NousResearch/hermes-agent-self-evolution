@@ -121,6 +121,8 @@ exact worst case. It made 62 calls in total.
 The identical-input false regression is gone. A behavior-preserving rewrite still produced 2 false regressions:
 both candidate samples failed lexical probes on a 3B model. This run did not use enumerated probes.
 
+A second local run made 66 calls: unchanged passed (2/6 usable), the deletion was blocked but only migrations was identified (1/6 usable), and the rewrite was inconclusive (3/6 usable). Identical means exact string equality, including indentation. No candidate samples are recorded for reuse. The identity shortcut is not evidence of model stability. Do not use these noisy probes alone as promotion evidence.
+
 ## Limitations
 
 * With a small model and substring probes, 2 samples are not enough. The live rewrite run gave 2 false

@@ -239,6 +239,15 @@ def test_identical_candidate_never_regresses_under_noise(tmp_path):
         assert r.regressions == [] and r.verdict in ("pass", "inconclusive")
 
 
+def test_reuse_is_exact_and_does_not_invent_candidate_observations(tmp_path):
+    probes, base = _probes(tmp_path, probe_dicts(["cert"])), baseline_body()
+    same = run_probes(base, base, probes, extractive_responder)
+    assert same.passed and "candidate" not in same.outcomes[0].samples
+    changed = run_probes(base, "    " + base, probes, extractive_responder)
+    assert changed.responder_calls == same.responder_calls + changed.samples
+    assert "candidate" in changed.outcomes[0].samples
+
+
 def test_unstable_baseline_is_vetoed_and_mixed_candidate_is_inconclusive(tmp_path):
     probes, base = _probes(tmp_path, probe_dicts(["cert"])), baseline_body()
     flip = iter([True, False])
