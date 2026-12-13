@@ -41,6 +41,7 @@ include = ["evolution*"]
 [tool.setuptools.package-data]
 "evolution.routing" = ["data/*.jsonl"]
 "evolution.code" = ["Cap.lean", "challenge.sha256"]
+"evolution.continuation" = ["manifest.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

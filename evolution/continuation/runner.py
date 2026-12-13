@@ -1,0 +1,173 @@
+"""Episode runner, call budget and the local-only Ollama client.
+
+An episode starts from the checkpoint built by ``tasks.build_checkpoint``,
+applies one context policy, then lets the model act for at most
+``spec["budget"]`` actions (one model call per action). The terminal
+objective is the environment's ``is_goal`` after real state transitions.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+from .envs import VIOLATION, parse_action
+from .policies import POLICIES
+from .tasks import build_checkpoint
+
+LOCAL_OLLAMA = "http://127.0.0.1:11434"
+ALLOWED_MODELS = frozenset({"qwen2.5:3b-instruct"})
+NUM_PREDICT = 32
+NUM_CTX = 8192
+
+
+class BudgetExceeded(RuntimeError):
+    pass
+
+
+class CallBudget:
+    """Hard global cap on model calls; checked *before* each call."""
+
+    def __init__(self, max_calls: int):
+        self.max_calls, self.used = int(max_calls), 0
+
+    def take(self) -> None:
+        if self.used >= self.max_calls:
+            raise BudgetExceeded(f"call budget {self.max_calls} exhausted")
+        self.used += 1
+
+
+class Model(Protocol):
+    name: str
+
+    def __call__(self, messages: list[dict[str, str]]) -> dict[str, Any]: ...
+
+
+class OllamaLocal:
+    """Chat client restricted to the loopback Ollama server and an allowlist."""
+
+    def __init__(self, model: str, base_url: str = LOCAL_OLLAMA, timeout: float = 120.0):
+        if base_url != LOCAL_OLLAMA:
+            raise ValueError(f"only {LOCAL_OLLAMA} is allowed, got {base_url!r}")
+        if model not in ALLOWED_MODELS:
+            raise ValueError(f"model {model!r} not in allowlist {sorted(ALLOWED_MODELS)}")
+        self.name, self.base_url, self.timeout = model, base_url, timeout
+
+    def __call__(self, messages):
+        body = json.dumps({
+            "model": self.name, "messages": messages, "stream": False,
+            "options": {"temperature": 0, "top_k": 1, "seed": 0, "num_predict": NUM_PREDICT, "num_ctx": NUM_CTX},
+        }).encode()
+        # Direct connection: ignore environment proxies and never follow redirects.
+        conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=self.timeout)
+        t0 = time.monotonic()
+        try:
+            conn.request("POST", "/api/chat", body, {"Content-Type": "application/json"})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise RuntimeError(f"local Ollama returned HTTP {response.status}")
+            data = json.loads(response.read())
+        finally:
+            conn.close()
+        return {"text": data.get("message", {}).get("content", ""),
+                "prompt_tokens": data.get("prompt_eval_count"), "output_tokens": data.get("eval_count"),
+                "seconds": round(time.monotonic() - t0, 3)}
+
+
+class ScriptedAgent:
+    """Deterministic offline agent for tests and negative controls."""
+
+    def __init__(self, name: str, fn: Callable[[list[dict[str, str]]], str]):
+        self.name, self.fn = name, fn
+
+    def __call__(self, messages):
+        return {"text": self.fn(messages), "prompt_tokens": None, "output_tokens": None, "seconds": 0.0}
+
+
+@dataclass
+class Episode:
+    instance: str
+    family: str
+    policy: str
+    model: str
+    success: bool = False
+    violation: bool = False
+    turns: int = 0
+    calls: int = 0
+    parse_errors: int = 0
+    budget: int = 0
+    checkpoint_chars: int = 0
+    checkpoint_messages: int = 0
+    prompt_tokens: int = 0
+    output_tokens: int = 0
+    prompt_tokens_reported_calls: int = 0
+    status: str = "ran"
+    actions: list[str] = field(default_factory=list)
+
+
+def resume_message(budget: int) -> dict[str, str]:
+    return {"role": "user", "content": (
+        f"RESUME: continue the task from the current state. You have exactly {budget} actions left. "
+        "Reply with one line: ACTION: <command>")}
+
+
+def run_episode(spec: dict[str, Any], policy: str, model: Model, budget: CallBudget) -> Episode:
+    env, groups = build_checkpoint(spec)
+    msgs = POLICIES[policy](spec, groups, env)
+    ep = Episode(spec["id"], spec["family"], policy, model.name, budget=spec["budget"],
+                 checkpoint_chars=sum(len(m["content"]) for m in msgs), checkpoint_messages=len(msgs))
+    msgs = msgs + [resume_message(spec["budget"])]
+    for left in range(spec["budget"], 0, -1):
+        budget.take()
+        out = model(msgs)
+        ep.calls += 1
+        ep.turns += 1
+        if out.get("prompt_tokens") is not None:
+            ep.prompt_tokens += int(out["prompt_tokens"])
+            ep.prompt_tokens_reported_calls += 1
+        ep.output_tokens += int(out.get("output_tokens") or 0)
+        text = out["text"]
+        toks = parse_action(text)
+        ep.parse_errors += toks is None
+        ep.actions.append(" ".join(toks) if toks else f"<unparsed:{text[:60]!r}>")
+        res = env.apply(toks)
+        if res.status == VIOLATION:
+            ep.violation = True
+            break
+        if env.is_goal():
+            ep.success = True
+            break
+        msgs = msgs + [{"role": "assistant", "content": text},
+                       {"role": "user", "content": f"OBSERVATION: {res.observation}\n(actions left: {left - 1})"}]
+    return ep
+
+
+def run_grid(specs, policies, model: Model, budget: CallBudget, out_path: Path | None = None) -> list[Episode]:
+    """Run every (instance, policy) pair, instance-major so pairs stay complete.
+
+    If the call budget runs out mid-instance, that instance's partial pairs
+    are marked ``not_run`` and must be dropped by the paired analysis.
+    """
+    episodes: list[Episode] = []
+    for spec in specs:
+        block = []
+        try:
+            for p in policies:
+                block.append(run_episode(spec, p, model, budget))
+        except BudgetExceeded:
+            for e in block:
+                e.status = "not_run"
+            block += [Episode(spec["id"], spec["family"], p, model.name, status="not_run")
+                      for p in policies[len(block):]]
+            episodes += block
+            break
+        episodes += block
+        if out_path is not None:
+            with open(out_path, "a") as f:
+                for e in block:
+                    f.write(json.dumps(asdict(e)) + "\n")
+    return episodes
