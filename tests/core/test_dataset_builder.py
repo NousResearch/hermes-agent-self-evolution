@@ -27,3 +27,269 @@ def test_ungrouped_split_hits_ratios():
 def test_extract_json_array_from_messy_output():
     text = 'Sure! Note {braces} here.\n```json\n{"test_cases": [{"task_input": "a", "expected_behavior": "b"}]}\n```'
     assert _extract_json_array(text) == [{"task_input": "a", "expected_behavior": "b"}]
+
+
+# --- #205: parser precedence and singleton cases -----------------------------
+
+import json
+import random
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from evolution.core.dataset_builder import (
+    EvalDataset,
+    GoldenCaseError,
+    GoldenDatasetLoader,
+    audit_leakage,
+    compare_sampling,
+    dedupe_near_duplicates,
+    diversity_report,
+    leakage_errors,
+    link_related,
+    normalize_case,
+    select_diverse,
+)
+
+REPO = Path(__file__).resolve().parents[2]
+SUITES = {"research-bot": 30, "ops-bot": 27, "knowledge-bot": 30, "intel-bot": 27}
+
+
+def test_named_case_key_beats_earlier_unrelated_list():
+    text = '{"tags": ["a", "b"], "test_cases": [{"task_input": "x", "expected_behavior": "y"}]}'
+    assert _extract_json_array(text) == [{"task_input": "x", "expected_behavior": "y"}]
+
+
+def test_singleton_case_object_and_trailing_bracket_prose():
+    assert _extract_json_array('{"task_input": "x", "expected_behavior": "y"}') == [
+        {"task_input": "x", "expected_behavior": "y"}
+    ]
+    text = '```json\n[{"task_input": "x", "expected_behavior": "y"}]\n```\nCovered [easy] and [hard].'
+    assert _extract_json_array(text) == [{"task_input": "x", "expected_behavior": "y"}]
+
+
+def test_wrapper_without_cases_is_not_mistaken_for_cases():
+    assert _extract_json_array('{"tags": ["a"]}') is None
+    assert _extract_json_array("[Error] model refused") is None
+
+
+# --- structured cases (#77-#80) ---------------------------------------------
+
+def test_structured_case_keeps_every_rubric_field():
+    ex = normalize_case({
+        "id": "c1", "skill": "s", "input": {"scenario": "disk full", "question": "severity?"},
+        "expected": {"severity": "high", "must_include": ["free space"], "must_avoid": ["rm -rf /"]},
+        "judge": {"criteria": ["names severity"]},
+    })
+    assert json.loads(ex.task_input) == {"scenario": "disk full", "question": "severity?"}
+    for needle in ("severity: high", "Must include:", "free space", "Must avoid:", "rm -rf /",
+                   "Judge:", "Criteria:", "names severity"):
+        assert needle in ex.expected_behavior
+    assert (ex.case_id, ex.skill, ex.source) == ("c1", "s", "golden")
+
+
+def test_category_falls_back_to_expected_category():
+    ex = normalize_case({"id": "i", "input": "x", "expected": {"category": "edge"}, "judge": "ok"})
+    assert ex.category == "edge"
+
+
+@pytest.mark.parametrize("row,msg", [
+    ({"expected": "x"}, "missing task_input"),
+    ({"input": "x"}, "missing expected"),
+    ({"input": "", "expected": "x"}, "missing task_input"),
+    ({"input": "x", "expected": 5}, "expected must be"),
+    ({"input": "x", "expected": "y", "difficulty": "extreme"}, "difficulty"),
+    ({"input": "x", "expected": "y", "category": 3}, "category must be a string"),
+    ({"input": "x", "expected": {"must_include": ["A"], "must_avoid": ["a"]}}, "contradict"),
+    ([1, 2], "JSON object"),
+])
+def test_malformed_rows_raise_value_error_not_type_error(row, msg):
+    with pytest.raises(GoldenCaseError, match=msg):
+        normalize_case(row)
+
+
+def test_loader_reports_line_numbers_duplicates_and_skill_mismatch(tmp_path):
+    f = tmp_path / "golden.jsonl"
+    f.write_text('{"id": "a1", "input": "x", "expected": "y"}\n\n{"id": "a1", "input": "z", "expected": "y"}\n')
+    with pytest.raises(GoldenCaseError, match=r"golden.jsonl:3: duplicate id 'a1'"):
+        GoldenDatasetLoader.load(tmp_path)
+    f.write_text('{"id": "a1", "skill": "other", "input": "x", "expected": "y"}\n')
+    with pytest.raises(GoldenCaseError, match="not 'mine'"):
+        GoldenDatasetLoader.load(tmp_path, skill="mine")
+    f.write_text("{not json\n")
+    with pytest.raises(GoldenCaseError, match=":1: invalid JSON"):
+        GoldenDatasetLoader.load(f)
+
+
+@pytest.mark.parametrize("skill,count", sorted(SUITES.items()))
+def test_packaged_suites_load_split_and_stay_disjoint(skill, count):
+    path = REPO / "golden" / skill
+    ds = GoldenDatasetLoader.load(path, skill=skill)
+    assert len(ds.all_examples) == count
+    assert ds.train and ds.val and ds.holdout
+    assert all(ex.skill == skill and ex.case_id for ex in ds.all_examples)
+    assert audit_leakage(ds) == []
+    ids = [ex.case_id for ex in ds.all_examples]
+    assert len(set(ids)) == len(ids)
+    dspy_rows = ds.to_dspy_examples("holdout")
+    assert all(r.task_input and r.expected_behavior for r in dspy_rows)
+
+
+def test_packaged_suites_exclude_abuse_rows():
+    blob = "".join((REPO / "golden" / s / "golden.jsonl").read_text() for s in SUITES).lower()
+    for banned in ("capsolver", "2captcha", "parasite seo", "blackhatworld"):
+        assert banned not in blob
+
+
+def test_cross_referencing_cases_share_a_split():
+    ds = GoldenDatasetLoader.load(REPO / "golden/knowledge-bot")
+    where = {ex.case_id: s for s in ("train", "val", "holdout") for ex in getattr(ds, s)}
+    reviews = [ex for ex in ds.all_examples if ex.case_id.startswith("KB-DR-")]
+    linked = 0
+    for ex in reviews:
+        for ref in json.loads(ex.task_input).get("criteria_used", []):
+            assert where[ref] == where[ex.case_id], (ex.case_id, ref)
+            linked += 1
+    assert linked == 9
+
+
+# --- leakage: positive and negative controls ---------------------------------
+
+def _g(text, **kw):
+    return EvalExample(task_input=text, expected_behavior="b", source="golden", **kw)
+
+
+def test_duplicates_and_id_mentions_are_linked_before_splitting():
+    rows = [_g(f"distinct topic number {i} about item{i}") for i in range(12)]
+    rows += [_g("Distinct topic NUMBER 3, about item3!"),  # same normalized text as row 3
+             _g("review outcome for rule R-0007", case_id="R-0099"),
+             _g("rule body", case_id="R-0007")]
+    linked = link_related(rows)
+    assert linked[3].group and linked[3].group == linked[12].group
+    assert linked[13].group == linked[14].group
+    assert not linked[0].group  # negative control: unrelated rows stay ungrouped
+    for seed in range(20):
+        from evolution.core.dataset_builder import split_examples
+        assert leakage_errors(audit_leakage(split_examples(linked, seed=seed))) == []
+
+
+def test_unlinked_split_would_leak_negative_control():
+    """Without linking, a duplicate pair lands in different splits for some seed."""
+    from evolution.core.dataset_builder import split_examples
+    rows = [_g(f"case {i} alpha{i}") for i in range(10)] + [_g("case 0 alpha0")]
+    assert any(leakage_errors(audit_leakage(split_examples(rows, seed=s))) for s in range(20))
+    assert not any(leakage_errors(audit_leakage(split_examples(link_related(rows), seed=s))) for s in range(20))
+
+
+def test_presplit_leak_is_rejected_and_clean_presplit_loads(tmp_path):
+    EvalDataset(train=[_g("same question")], val=[_g("other")], holdout=[_g("same  QUESTION")]).save(tmp_path)
+    with pytest.raises(GoldenCaseError, match="duplicate_input"):
+        GoldenDatasetLoader.load(tmp_path)
+    assert len(GoldenDatasetLoader.load(tmp_path, strict=False).all_examples) == 3
+    EvalDataset(train=[_g("one")], val=[_g("two")], holdout=[_g("three")]).save(tmp_path)
+    assert len(GoldenDatasetLoader.load(tmp_path).all_examples) == 3
+
+
+def test_near_duplicates_are_warnings_not_errors():
+    a = " ".join(f"w{i}" for i in range(20))
+    ds = EvalDataset(train=[_g(a)], holdout=[_g(a + " extra")])
+    findings = audit_leakage(ds)
+    assert [f["kind"] for f in findings] == ["near_duplicate"]
+    assert leakage_errors(findings) == []
+
+
+# --- #44: seeded diversity vs random baseline --------------------------------
+
+def _collapsed_pool():
+    """A pool dominated by one scenario family, like a collapsed generator."""
+    rng = random.Random(7)
+    pool = [EvalExample(task_input=f"summarize the quarterly report section {i} briefly",
+                        expected_behavior="b", category="summary") for i in range(40)]
+    for cat in ("debug", "plan", "refuse", "translate"):
+        pool += [EvalExample(task_input=f"{cat} task {rng.random():.6f} {cat}{j} unique words {j}",
+                             expected_behavior="b", category=cat) for j in range(3)]
+    return pool
+
+
+def test_select_diverse_beats_random_baseline_and_is_deterministic():
+    pool = _collapsed_pool()
+    result = compare_sampling(pool, k=10, trials=40)
+    assert result["diverse"]["categories"] == 5
+    assert result["diverse"]["categories"] > result["random"]["categories"]
+    assert result["diverse"]["category_entropy"] > result["random"]["category_entropy"]
+    assert result["diverse"]["mean_pairwise_distance"] > result["random"]["mean_pairwise_distance"]
+    assert select_diverse(pool, 10, seed=3) == select_diverse(pool, 10, seed=3)
+    state = random.getstate()
+    select_diverse(pool, 10, seed=1)
+    assert random.getstate() == state  # never touches the global RNG
+
+
+def test_select_diverse_edges():
+    pool = _collapsed_pool()
+    assert select_diverse(pool, 0) == [] and select_diverse([], 3) == []
+    assert len(select_diverse(pool, 1000)) == len(pool)
+
+
+def test_diversity_negative_control_single_category_gains_nothing():
+    pool = [EvalExample(task_input=f"same words here {i}", expected_behavior="b") for i in range(20)]
+    r = compare_sampling(pool, k=5, trials=10)
+    assert r["diverse"]["categories"] == r["random"]["categories"] == 1
+
+
+def test_dedupe_near_duplicates_keeps_first():
+    base = " ".join(f"w{i}" for i in range(20))
+    rows = [_g(base), _g(base + " w0"), _g("something else entirely")]
+    assert dedupe_near_duplicates(rows) == [rows[0], rows[2]]
+    assert diversity_report(rows)["near_duplicate_pairs"] == 1
+
+
+def test_synthetic_generate_dedupes_and_parses_singleton(monkeypatch):
+    import dspy
+    from evolution.core.config import EvolutionConfig
+    from evolution.core.dataset_builder import SyntheticDatasetBuilder
+
+    base = " ".join(f"w{i}" for i in range(20))
+    payload = json.dumps({"tags": ["x"], "test_cases": [
+        {"task_input": base, "expected_behavior": "r", "difficulty": "HARD", "category": "a"},
+        {"task_input": base + " w1", "expected_behavior": "r"},
+        {"task_input": "other one", "expected_behavior": "r", "difficulty": 3},
+        None,
+        {"task_input": "third", "expected_behavior": "r"},
+    ]})
+    builder = SyntheticDatasetBuilder(EvolutionConfig())
+    monkeypatch.setattr(dspy, "LM", lambda *a, **k: object())
+    monkeypatch.setattr(builder, "generator", lambda **k: type("R", (), {"test_cases": payload})())
+    ds = builder.generate("skill text", num_cases=5)
+    exs = sorted(ds.all_examples, key=lambda e: e.task_input)
+    assert [e.task_input for e in exs] == ["other one", "third", base]
+    assert {e.task_input: e.difficulty for e in exs}[base] == "hard"
+    assert {e.task_input: e.difficulty for e in exs}["other one"] == "medium"
+    monkeypatch.setattr(builder, "generator", lambda **k: type("R", (), {"test_cases": "[Error] no"})())
+    with pytest.raises(ValueError):
+        builder.generate("skill text", num_cases=1)
+
+
+# --- CLI -----------------------------------------------------------------------
+
+def _cli(*args):
+    return subprocess.run([sys.executable, "-m", "evolution.core.dataset_builder", *args],
+                          cwd=REPO, capture_output=True, text=True, timeout=60)
+
+
+def test_cli_audit_ok_and_failure(tmp_path):
+    ok = _cli("audit", "golden/research-bot", "--skill", "research-bot")
+    assert ok.returncode == 0, ok.stderr
+    assert json.loads(ok.stdout)["ok"] is True
+    bad = tmp_path / "golden.jsonl"
+    bad.write_text('{"id": "x", "input": "a"}\n')
+    out = _cli("audit", str(bad))
+    assert out.returncode == 1 and "missing expected" in json.loads(out.stdout)["error"]
+
+
+def test_cli_compare_sampling():
+    out = _cli("compare-sampling", "golden/intel-bot", "--k", "9", "--trials", "10")
+    assert out.returncode == 0, out.stderr
+    data = json.loads(out.stdout)
+    assert data["diverse"]["categories"] >= data["random"]["categories"]
