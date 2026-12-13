@@ -6,6 +6,8 @@ from itertools import product
 import json
 from pathlib import Path
 import subprocess
+import tempfile
+import shutil
 
 from evolution.code.search import digest, synthesize
 
@@ -65,8 +67,19 @@ def contract():
 def certify(program, lean, cases):
     source = Path(__file__).with_name("Cap.lean")
     data = "".join(" ".join(map(str, (s, u, *xs))) + "\n" for s, u, xs in cases)
-    result = subprocess.run([lean, "--run", str(source)], input=data, text=True,
-                            capture_output=True, check=True, timeout=90)
+    lean = str(Path(shutil.which(lean) or lean).absolute())
+    version = subprocess.check_output([lean, "--version"], text=True, timeout=10)
+    if not version.startswith("Lean (version 4.36.0,"):
+        raise ValueError("challenge requires Lean 4.36.0")
+    # Rebuild the reference from source without project-local build products.
+    # The Lean binary, its environment and the checked-in sources are trusted.
+    with tempfile.TemporaryDirectory() as directory:
+        snapshot = Path(directory) / source.name
+        snapshot.write_bytes(source.read_bytes())
+        if hashlib.sha256(snapshot.read_bytes()).hexdigest() != contract()[-1]:
+            raise ValueError("reference changed while staging")
+        result = subprocess.run([lean, "--run", str(snapshot)], input=data, text=True,
+                                capture_output=True, check=True, timeout=90, cwd=directory)
     lines = result.stdout.splitlines()
     if not lines or lines[0] != "'summaryBudget' depends on axioms: [propext, Quot.sound]":
         raise ValueError("unexpected proof diagnostics or axioms")
@@ -90,7 +103,13 @@ def main():
     if report["status"] != "candidate":
         print(json.dumps(report))
         raise SystemExit(3)
-    report["lean"] = certify(report["program"], args.lean, CASES)
+    # An unavailable proof is not a counterexample to the program.
+    try:
+        report["lean"] = certify(report["program"], args.lean, CASES)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        report.update(status="verification_failed", error=str(exc))
+        print(json.dumps(report))
+        raise SystemExit(1) from exc
     if contract() != frozen:
         raise ValueError("challenge changed during verification")
     report["cases"] = len(CASES)
