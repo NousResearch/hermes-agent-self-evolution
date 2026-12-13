@@ -177,9 +177,15 @@ def assert_disjoint(splits: Splits) -> None:
     parts = {"train": splits.train, "val": splits.val, "test": splits.test}
     seen_group: dict[str, str] = {}
     seen_req: dict[str, str] = {}
+    request_groups: dict[str, str] = {}
     for name, part in parts.items():
         for e in part:
-            for key, seen in ((e.group_key, seen_group), (normalize_request(e.request), seen_req)):
+            request = normalize_request(e.request)
+            # Even in a single partition, scoring the same request under
+            # multiple groups manufactures independent permutation pairs.
+            if request_groups.setdefault(request, e.group) != e.group:
+                raise ContractError('group leak: normalized request has conflicting groups')
+            for key, seen in ((e.group_key, seen_group), (request, seen_req)):
                 prev = seen.setdefault(key, name)
                 if prev != name:
                     raise ContractError(f"split leak: {key!r} in both {prev} and {name}")
