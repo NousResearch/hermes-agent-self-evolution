@@ -160,18 +160,23 @@ def evaluate(manifest: dict, sealed: dict, frozen: dict, control: bytes, candida
 
     per_paper: dict[str, dict[str, list[float]]] = {}
     trace = sha256(canonical(expected))
+    by_kind = {}
     feedback = []
     for task in sorted(hidden, key=lambda t: t["id"]):
         row = per_paper.setdefault(task["paper"], {"control": [], "candidate": []})
         for arm, answers in arms.items():
             score, note = grade(task, answers[task["id"]], universe)
-            row[arm].append(score)
+            scores = by_kind.setdefault(task['kind'], {'control': [], 'candidate': []})
+            scores[arm].append(score)
+            # YYMM is already present in the year question. Diagnostic only.
+            if task['kind'] != 'year':
+                row[arm].append(score)
             trace = sha256(f"{trace}:{task['id']}:{arm}:{score}".encode())
             if arm == "candidate" and score < 1:
                 feedback.append({"task": task["id"], "kind": task["kind"], "note": note})
     papers = sorted(per_paper)
-    base = [round(sum(per_paper[p]["control"]) / len(per_paper[p]["control"]), 6) for p in papers]
-    cand = [round(sum(per_paper[p]["candidate"]) / len(per_paper[p]["candidate"]), 6) for p in papers]
+    base = [sum(per_paper[p]["control"]) / len(per_paper[p]["control"]) for p in papers]
+    cand = [sum(per_paper[p]["candidate"]) / len(per_paper[p]["candidate"]) for p in papers]
     delta = sum(c - a for c, a in zip(cand, base)) / len(papers)
     regressions = sum(c < b for b, c in zip(base, cand))
     p_value = paired_permutation_pvalue(base, cand)
@@ -195,6 +200,10 @@ def evaluate(manifest: dict, sealed: dict, frozen: dict, control: bytes, candida
                        candidate_responses_sha256=sha256(canonical(candidate_responses))),
         "hidden_papers": len(papers),
         "hidden_tasks": len(hidden),
+        "primary_tasks": sum(len(row['control']) for row in per_paper.values()),
+        "diagnostic_only": ["year"],
+        "by_kind": {kind: {arm: round(sum(values) / len(values), 6)
+                           for arm, values in scores.items()} for kind, scores in by_kind.items()},
         "control_mean": round(sum(base) / len(papers), 6),
         "candidate_mean": round(sum(cand) / len(papers), 6),
         "delta": delta,

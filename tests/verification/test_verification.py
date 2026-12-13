@@ -205,3 +205,13 @@ def test_cli_end_to_end(tmp_path, capsys):
     swapped = [x.replace("kr.json", "TMP").replace("cr.json", "kr.json").replace("TMP", "cr.json") for x in common]
     (arms / "k.md").write_bytes(CANDIDATE)
     assert main(["evaluate", *swapped, "--out", str(tmp_path / "v2.json")]) == 2   # response/artifact mismatch
+
+def test_decoding_year_from_identifier_cannot_win(run):
+    for task in run['sealed']['tasks']:
+        run['candidate']['responses'][task['id']] = (
+            '20' + task['paper'][:2] if task['kind'] == 'year' else 'unknown')
+    verdict = _eval(run)
+    assert verdict['decision'] == 'reject'
+    assert verdict['candidate_mean'] == 0
+    assert verdict['by_kind']['year']['candidate'] == 1
+    assert verdict['primary_tasks'] == 3 * verdict['hidden_papers']
