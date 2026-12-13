@@ -11,6 +11,14 @@ def validator():
     return ConstraintValidator(config)
 
 
+def test_short_inline_span_does_not_swallow_the_next_command():
+    from evolution.core.constraints import code_span_retention
+
+    original = 'Use `rg` rather than `grep -r`.'
+    assert code_span_retention('Use `rg` rather than nothing.', original)[1] == ['grep -r']
+    assert code_span_retention('Use `rg` instead of `grep -r`.', original) == (1.0, [])
+
+
 class TestSizeConstraints:
     def test_skill_under_limit(self, validator):
         result = validator._check_size("x" * 1000, "skill")

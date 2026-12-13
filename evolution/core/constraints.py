@@ -31,7 +31,7 @@ class ConstraintResult:
 
 
 _FENCED_CODE = re.compile(r"```.*?```", re.DOTALL)
-_INLINE_CODE = re.compile(r"`([^`\n]{3,})`")
+_INLINE_CODE = re.compile(r"`([^`\n]+)`")
 
 
 def _code_spans(text: str) -> set[str]:
@@ -48,7 +48,11 @@ def _code_spans(text: str) -> set[str]:
             if len(norm) >= 3:
                 spans.add(norm)
     for span in _INLINE_CODE.findall(_FENCED_CODE.sub("", text)):
-        spans.add(" ".join(span.split()))
+        # Consume short spans before filtering: otherwise their closing
+        # backtick opens a spurious span containing the intervening prose.
+        norm = " ".join(span.split())
+        if len(norm) >= 3:
+            spans.add(norm)
     return spans
 
 
