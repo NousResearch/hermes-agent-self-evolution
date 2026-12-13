@@ -292,7 +292,7 @@ def test_cli_dead_endpoint_fails_closed_without_a_verdict(tmp_path):
     # baseline, or the holdout fails closed — never an "improved" verdict.
     assert result.exit_code != 0
     if metrics:
-        assert metrics["status"] in ("no_change", "evaluation_failed", "constraints_failed")
+        assert metrics["status"] == "evaluation_failed"
         assert metrics["lm_budget"]["failures"]
 
 

@@ -295,6 +295,8 @@ def evolve(
             max_calls=max_lm_calls,
             max_seconds=max_wall_seconds,
         )
+        if reflection_api_key_env and not reflection_api_base:
+            raise ModelConfigError("--reflection-api-key-env needs --reflection-api-base")
         if api_key_env and not api_base:
             raise ModelConfigError("--api-key-env needs --api-base")
         for role in ("task", "judge", "reflection"):
@@ -466,11 +468,16 @@ def evolve(
     if factory.budget.exhausted:
         return budget_stop("optimization")
 
+    if factory.budget.failures:
+        console.print("[red]Incomplete optimization: model failures. No holdout verdict.[/red]")
+        (run_dir / "evolved_candidate.md").write_text(evolved_full, encoding="utf-8")
+        (run_dir / "evolved_skill.md").write_text(baseline_full, encoding="utf-8")
+        return finish("evaluation_failed", failure_stage="optimization", baseline_score=None,
+                      evolved_score=None, improvement=None, p_value=None)
+
     if evolved_body == skill["body"].strip():
         console.print("\n[yellow]⚠ NO_CHANGE — the optimizer returned the baseline skill unchanged.[/yellow]")
         console.print("  Try: more iterations, a larger/harder eval dataset, or a stronger --optimizer-model")
-        if factory.budget.failures:
-            console.print(f"  [yellow]LM call failures during optimization: {factory.budget.failures}[/yellow]")
         return finish("no_change", constraints_passed=None)
 
     # ── 7. Validate evolved skill (the full file that would ship) ───────

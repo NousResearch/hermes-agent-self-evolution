@@ -7,8 +7,8 @@
 | `task` | `--eval-model` | runs the skill being optimized |
 | `judge` | `--judge-model` (default: eval model) | temperature 0 |
 | `reflection` | `--optimizer-model` | temperature 1, 32k output tokens, optional own endpoint |
-| `dataset` | judge model | synthetic generation (hook, see below) |
-| `relevance` | eval model | session relevance scoring (hook, see below) |
+| `dataset` | judge model | synthetic generation |
+| `relevance` | eval model | session relevance scoring |
 
 ## Local / custom endpoints
 
@@ -44,14 +44,6 @@ python -m evolution.skills.evolve_skill --skill my-skill --eval-source golden --
 - `metrics.json` gains `models` (roles, endpoints, limits; no keys) and `lm_budget` (calls per role, failures by
   error type, refused calls, elapsed time, exhaustion reason).
 
-## Hooks for dataset builders
+## Dataset generation and scoring
 
-`SyntheticDatasetBuilder` and `build_dataset_from_external` still construct their own LM. `evolve_skill`
-passes `lm=factory.lm("dataset" | "relevance")` as soon as either accepts an `lm` keyword (checked with
-`models.accepts_lm`). Until then, combining a custom endpoint with `--eval-source synthetic` or `sessiondb`
-fails before any call rather than silently using a default provider; use a saved golden dataset.
-
-## Not supported
-
-OAuth credential reuse (ChatGPT/Codex/Copilot tokens) and subscription proxy shims are deliberately out of
-scope: only OpenAI-compatible HTTP endpoints with an API key (or none) are built here.
+The evolution CLI injects dataset and relevance LMs into synthetic generation and session scoring. The standalone import command is separate. Session scoring still requires consent. If a task, reflection or judge LM raises during search, even if GEPA swallows the exception, the run fails without promotion. A failure during dataset construction can precede creation of the run directory.
