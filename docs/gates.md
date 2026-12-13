@@ -1,0 +1,74 @@
+# Verification gates (`evolution.verification`)
+
+Objective, fail-closed comparison of a frozen control against a frozen
+candidate on a sealed hidden set. The reference task is arXiv retrieval.
+Grading is regex and normalization only: no model calls, no network, and no
+arm code is ever executed. Arms are judged on text responses they produced
+elsewhere.
+
+## Commands
+
+```
+python -m evolution.verification facts saved_atom.xml --out facts.json
+python -m evolution.verification seal facts.json --manifest public/manifest.json \
+    --sealed vault/hidden.json --seed 2026 [--hidden-fraction 0.33]
+python -m evolution.verification questions --manifest public/manifest.json \
+    --sealed vault/hidden.json --out public/questions.json
+python -m evolution.verification freeze --manifest public/manifest.json \
+    --control control.md --candidate candidate.md --out freeze.json
+# both arms answer public/questions.json elsewhere:
+#   {"artifact_sha256": "<sha256 of the arm file>", "responses": {"<task id>": "text"}}
+python -m evolution.verification evaluate --manifest ... --sealed ... --freeze ... \
+    --control ... --candidate ... --control-responses ... --candidate-responses ... --out verdict.json
+python -m evolution.verification replay  <same inputs> --verdict verdict.json
+```
+
+Exit codes: `0` accept or done, `1` rejected by policy, `2` integrity failure.
+
+## Guarantees
+
+- **Paper-disjoint splits.** Whole papers go to train, val or hidden. Tasks
+  about one paper (ID, title, first author, year) never span splits.
+- **Hidden-set commitment.** The manifest carries only
+  `sha256(salt || canonical(hidden tasks))` and the task count. The sealed
+  file (mode 0600, refused if placed beside the manifest, never overwritten)
+  holds the answers and salt.
+- **Frozen arms.** `freeze` hashes both artifacts before questions go out.
+  Responses must name the frozen artifact hash and cover exactly the hidden
+  task IDs.
+- **Leak checks.** Evaluation fails if a hidden paper's ID or title appears
+  in the manifest or in either artifact.
+- **Grader pinning.** The manifest records a digest of the grading source,
+  so changing the grader invalidates sealed sets and old verdicts.
+- **Paired decision by paper.** Scores are averaged per paper and compared
+  with the sign-flip test in `evolution.core.stats`. Acceptance requires
+  `p <= alpha`, mean gain `>= min_delta` and no regressed papers by default.
+  Sets too small to ever reach `alpha` are rejected as underpowered.
+- **Independent replay.** `replay` checks the verdict's self-hash, recomputes
+  the verdict from raw inputs and requires byte-identical output. The
+  verdict also carries a hash-chained trace of every grade.
+- **Anti-gaming grading.** Hedging across other known IDs, titles, authors or
+  years gets half credit. Authors need a full name or initials plus surname.
+  Atom input with a DTD or entity declarations is refused.
+
+## Provenance
+
+Salvaged from PR #150 (objective arXiv verifier and paper-disjoint split),
+with fixes: first-author grading no longer matches the surname "He" against
+the word "he", IDs at the end of a sentence are detected, facts are loaded
+from saved API data and cross-checked against the ID's YYMM prefix, and
+#150's CLI and `evolve_skill` wiring were not ported. The design follows
+issue #118 (sealed hidden evaluation, frozen baseline, replay, fail closed)
+as groundwork for issue #116.
+
+## Limitations
+
+- It cannot prove that responses came from the frozen artifact. It binds
+  them by declared hash only. Someone must run the arms in an isolated
+  environment and keep the sealed file out of reach.
+- Only arXiv retrieval facts are covered (new-style IDs only). There is no
+  code-patch target, patch/revert trace, rejection cache or curriculum yet
+  (#118 items, needed for #116).
+- Not yet wired into `evolve_skill.py` fitness.
+- Seeds are deterministic, so whoever can choose the seed can choose the
+  split. Fix the seed before looking at candidates.
