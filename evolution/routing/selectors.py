@@ -96,10 +96,12 @@ class LexicalSelector:
         self.threshold = threshold
         self.margin = margin
         self.k1, self.b = k1, b
-        self._cache: dict[str, tuple] = {}
+        self._cache = {}
 
     def _index(self, catalog: SkillCatalog):
-        key = catalog.digest() + "|" + ",".join(self.fields)
+        key = (catalog, self.fields)
+        if len(self._cache) >= 16 and key not in self._cache:
+            self._cache.clear()
         if key not in self._cache:
             docs = []
             for e in catalog.entries:
@@ -139,6 +141,9 @@ class LexicalSelector:
 
     def __call__(self, query: str, catalog: SkillCatalog) -> Decision:
         ranked = self.scores(query, catalog)
+        return self.decide(ranked)
+
+    def decide(self, ranked):
         top = tuple((n, round(s, 4)) for n, s in ranked[:3])
         if not ranked or ranked[0][1] <= 0:
             return Decision(None, abstained=True, scores=top)
@@ -161,12 +166,16 @@ class PredictionsSelector:
         self.rows = rows
 
     @classmethod
-    def load(cls, path: Path) -> "PredictionsSelector":
+    def load(cls, path: Path, examples=()) -> "PredictionsSelector":
+        by_id = {e.id: e.query for e in examples}
         rows = {}
         for line in Path(path).read_text(encoding="utf-8").splitlines():
             if line.strip():
                 d = json.loads(line)
-                rows[d.get("query") or d["id"]] = d.get("output")
+                query = d.get('query') or by_id[d['id']]
+                if query in rows or ('id' in d and by_id.get(d['id']) != query):
+                    raise ValueError('duplicate or inconsistent prediction')
+                rows[query] = d['output']
         return cls(rows)
 
     def __call__(self, query: str, catalog: SkillCatalog) -> Decision:

@@ -165,6 +165,11 @@ def test_cli_end_to_end(tmp_path, capsys):
     data = tmp_path / "d.jsonl"
     DS.save(data)
     assert SkillCatalog.from_skills_dir(skills).families() == {"dev": ("debugging", "github"), "productivity": ("maps",)}
+    assert not regression_gate(DS, CAT, CAT, LexicalSelector(), candidate_execution=float('nan')).accepted
+    assert not regression_gate(DS, CAT, CAT, LexicalSelector(), GatePolicy(require_split='dev')).accepted
+    pred = tmp_path / 'pred.jsonl'
+    pred.write_text(json.dumps({'id': 'a', 'output': 'github'}))
+    assert PredictionsSelector.load(pred, DS.examples)(DS.examples[0].query, CAT).selected == 'github'
     assert main(["catalog", "--skills-dir", str(skills)]) == 0
     assert main(["check", "--skills-dir", str(skills), "--dataset", str(data)]) == 0
     assert main(["eval", "--skills-dir", str(skills), "--dataset", str(data), "--output", str(tmp_path / "m.json")]) == 0
@@ -172,7 +177,7 @@ def test_cli_end_to_end(tmp_path, capsys):
     cand = tmp_path / "c.json"
     cand.write_text(json.dumps({"maps": "Driving routes. pull requests crashes segfault root cause"}))
     assert main(["compare", "--skills-dir", str(skills), "--dataset", str(data), "--candidate", str(cand),
-                 "--max-token-increase", "100"]) == 1
+                 "--pin", DS.split("test").digest(), "--max-token-increase", "100"]) == 1
     cand.write_text(json.dumps({"ghost": "x"}))
     assert main(["compare", "--skills-dir", str(skills), "--dataset", str(data), "--candidate", str(cand)]) == 2
     bad = tmp_path / "bad.jsonl"

@@ -59,6 +59,8 @@ def run(dataset: RoutingDataset, catalog: SkillCatalog, selector: Selector) -> l
 def score(dataset: RoutingDataset, catalog: SkillCatalog, decisions: list[Decision]) -> RoutingMetrics:
     exs = dataset.examples
     n = len(exs)
+    if len(decisions) != n:
+        raise ValueError("incomplete predictions")
     ok = [is_correct(e, d) for e, d in zip(exs, decisions)]
     pos = [(e, d, c) for e, d, c in zip(exs, decisions, ok) if e.expected is not None]
     neg = [(e, d, c) for e, d, c in zip(exs, decisions, ok) if e.expected is None]
@@ -110,7 +112,7 @@ def calibrate_lexical(dev: RoutingDataset, catalog: SkillCatalog, fields=("name"
     for t in grid:
         for m in margins:
             sel = LexicalSelector(fields, threshold=t, margin=m)
-            met = evaluate(dev, catalog, sel)
+            met = score(dev, catalog, [sel.decide(row) for row in ranked])
             has_neg = any(e.expected is None for e in dev.examples)
             bal = (met.positive_accuracy + met.abstention_recall) / 2 if has_neg else met.accuracy
             key = (bal, met.accuracy, -t, -m)
@@ -204,8 +206,7 @@ class GateResult:
 def regression_gate(dataset: RoutingDataset, baseline: SkillCatalog, candidate: SkillCatalog,
                     selector: Selector, policy: Optional[GatePolicy] = None,
                     pinned_digest: Optional[str] = None,
-                    baseline_execution: float = 1.0, candidate_execution: float = 1.0,
-                    comparison: Optional[PairedComparison] = None) -> GateResult:
+                    baseline_execution: float = 1.0, candidate_execution: float = 1.0) -> GateResult:
     """Accept a description candidate only if nothing regresses on the held-out split.
 
     Refuses (never silently passes) when split integrity fails, the evaluated
@@ -214,6 +215,8 @@ def regression_gate(dataset: RoutingDataset, baseline: SkillCatalog, candidate: 
     """
     policy = policy or GatePolicy()
     reasons: list[str] = []
+    if policy.require_split != 'test' or not all(0 <= x <= 1 for x in (baseline_execution, candidate_execution)):
+        return GateResult(False, ['require test split and valid execution rates'], {})
     full_integrity = check_integrity(dataset, baseline)
     if not full_integrity.ok:
         return GateResult(False, ["split integrity failed: " + "; ".join(full_integrity.errors[:5])], {})
@@ -225,7 +228,7 @@ def regression_gate(dataset: RoutingDataset, baseline: SkillCatalog, candidate: 
     contract = validate_candidate(baseline, candidate, policy.max_description_chars)
     if contract:
         return GateResult(False, contract, {})
-    cmp_ = comparison or compare(held, baseline, candidate, selector)
+    cmp_ = compare(held, baseline, candidate, selector)
     b, c = cmp_.baseline, cmp_.candidate
     victim_losses = sum(len(v) for v in cmp_.victims.values())
     captured = sum(len(v) for v in cmp_.captured.values())

@@ -31,7 +31,7 @@ def _emit(obj, out: Path | None) -> None:
 
 def _selector(args, catalog, dataset):
     if getattr(args, "predictions", None):
-        return PredictionsSelector.load(args.predictions)
+        return PredictionsSelector.load(args.predictions, dataset.examples)
     fields = tuple(args.fields.split(","))
     if args.threshold is not None:
         return LexicalSelector(fields, threshold=args.threshold, margin=args.margin)
@@ -106,7 +106,14 @@ def main(argv=None) -> int:
         _emit(run_benchmark(catalog, dataset, args.broaden_skill), args.output)
         return 0
 
-    selector = _selector(args, catalog, dataset)
+    if args.cmd == 'compare' and (args.predictions or args.split != 'test' or not args.pin):
+        print('compare requires --pin and test; a single prediction file cannot represent both arms', file=sys.stderr)
+        return 2
+    try:
+        selector = _selector(args, catalog, dataset)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
     split = dataset.split(args.split)
     if not split.examples:
         print(f"error: split {args.split!r} is empty", file=sys.stderr)

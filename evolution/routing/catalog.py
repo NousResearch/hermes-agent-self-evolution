@@ -101,6 +101,8 @@ class SkillCatalog:
         skills_dir = Path(skills_dir)
         entries = []
         for path in sorted(skills_dir.rglob("SKILL.md")):
+            if path.is_symlink():
+                raise ValueError(f"refusing symlink: {path}")
             raw = path.read_text(encoding="utf-8")
             fm, body = _split_frontmatter(raw)
             try:

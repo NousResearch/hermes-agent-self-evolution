@@ -17,7 +17,7 @@ python -m evolution.routing catalog   --skills-dir ../hermes/skills
 python -m evolution.routing check     --skills-dir ../hermes/skills [--dataset F] [--no-blind]
 python -m evolution.routing eval      --skills-dir D [--split test] [--fields name,description]
                                       [--threshold T --margin M | (dev-calibrated)] [--predictions P.jsonl]
-python -m evolution.routing compare   --skills-dir D --candidate C.json [--pin DIGEST]
+python -m evolution.routing compare   --skills-dir D --candidate C.json --pin DIGEST
                                       [--max-token-increase N] [--baseline-execution x --candidate-execution y]
 python -m evolution.routing benchmark --skills-dir D [--broaden-skill github] [--output R.json]
 ```
