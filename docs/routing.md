@@ -1,0 +1,115 @@
+# Routing (skill discovery) evaluation
+
+Issue #186: a SKILL.md description competes with every other description in
+`skills_list()`. Per-skill guardrails can't see that, so a description edit can
+win its own eval while stealing neighbours' traffic. `evolution.routing`
+measures routing against the **whole catalog** and gates description
+candidates on paired, held-out, non-regression. Salvaged from #207 (credit:
+its author) with the abstention bug fixed.
+
+Fully offline: a deterministic BM25 router (`LexicalSelector`) and replay of
+recorded external selector outputs (`--predictions`). No model is called.
+
+## CLI
+
+```
+python -m evolution.routing catalog   --skills-dir ../hermes/skills
+python -m evolution.routing check     --skills-dir ../hermes/skills [--dataset F] [--no-blind]
+python -m evolution.routing eval      --skills-dir D [--split test] [--fields name,description]
+                                      [--threshold T --margin M | (dev-calibrated)] [--predictions P.jsonl]
+python -m evolution.routing compare   --skills-dir D --candidate C.json [--pin DIGEST]
+                                      [--max-token-increase N] [--baseline-execution x --candidate-execution y]
+python -m evolution.routing benchmark --skills-dir D [--broaden-skill github] [--output R.json]
+```
+
+Exit codes: `0` ok/accepted, `1` gate rejected, `2` integrity/usage error.
+`--dataset` defaults to the bundled `evolution/routing/data/hermes_public_v1.jsonl`.
+`C.json` is `{"skill-name": "new description", ...}`; names/order may not change.
+
+## Semantics
+
+* **Three-way decisions.** `Decision.selected` (skill in catalog), `abstained`
+  (explicit NONE), or `unknown` (hallucinated/unparseable/missing). Unknown is
+  always wrong — #207 mapped it to `None`, so a selector inventing names scored
+  100% "rejection" on no-skill queries (benchmark control below reproduces it).
+  `parse_selection` accepts exact name, quoted/backticked, `/name`, unambiguous
+  case-fold; empty, bare `/`, multi-name and unknown names are UNKNOWN.
+* **Metric vector:** accuracy (+Wilson 95% CI), positive_accuracy,
+  abstention_recall/precision, false_load_rate, missed_rate,
+  decoy_capture_rate (hard negatives), family_confusion_rate, unknown_rate,
+  catalog_tokens (chars/4 of the listing), per_skill, per_kind, top_confusions.
+* **Split integrity (`check_integrity`)** — errors on duplicate ids, unknown
+  split/kind, labels/decoys absent from the catalog, kind/label contradictions,
+  exact or near-duplicate (Jaccard ≥ 0.8) queries across splits, and
+  **blinding** failures on positives: the query names the skill verbatim or
+  >50% of its content words are copied from the expected description.
+* **Calibration** of abstention threshold/margin uses `dev` only; reports use `test`.
+* **Paired competitive routing (`compare`)** runs one selector over baseline
+  and candidate catalogs on the same queries: wins/losses, exact McNemar p,
+  `captured` (foreign queries newly pulled by an edited skill) and `victims`
+  (untouched skills that lost queries — including indirect IDF shifts).
+* **Regression gate (`regression_gate`, `GatePolicy`)** refuses outright on
+  integrity failure, empty/non-held-out split, pinned-digest mismatch, or a
+  candidate that changes names/empties/over-lengthens descriptions; otherwise
+  rejects on net losses, victim losses, captured traffic, abstention drop,
+  false-load increase, any unknowns, token budget overrun, or a drop in
+  `P(found) × P(success | loaded)` (execution rates are caller-supplied).
+
+## Oracle API for the targets lane
+
+```python
+from evolution.routing import (SkillCatalog, RoutingDataset, calibrate_lexical,
+                               regression_gate, GatePolicy, compare, evaluate)
+from evolution.routing.cli import DEFAULT_DATASET
+
+base = SkillCatalog.from_skills_dir(Path("../hermes/skills"))
+ds = RoutingDataset.load(DEFAULT_DATASET)
+router = calibrate_lexical(ds.split("dev"), base)            # deterministic, offline
+cand = base.with_descriptions({"github": proposed_text})      # ValueError on unknown skill
+res = regression_gate(ds, base, cand, router, GatePolicy(max_token_increase=0),
+                      pinned_digest=ds.split("test").digest())
+res.accepted, res.reasons, res.checks                         # bool, [str], dict
+```
+
+Use `text_selector(complete_fn)` to plug in an LLM call you make yourself, or
+`PredictionsSelector.load(path)` to score recorded outputs. Never tune
+descriptions against `test`; use `train`/`dev` and pin the test digest.
+
+## Benchmark: public Hermes catalog (43 skills, 785 listing tokens)
+
+Dataset `hermes_public_v1` (163 hand-written queries; regenerate with
+`data/build_hermes_public_v1.py`): 129 positives (3/skill → train/dev/test),
+22 hard negatives (12 routed to a sibling, 10 to no skill, each with a decoy),
+12 no-skill. Integrity passes; mean description-word overlap 0.11; test split
+digest `75279ce041ecc03a` (n=60, 43/43 skills covered).
+
+| test split (n=60) | acc [95% CI] | pos acc | abstain recall | decoy capture | family conf. |
+|---|---|---|---|---|---|
+| name+description (router view) | 0.600 [0.47,0.71] | 0.510 | 1.00 | 0.091 | 0.102 |
+| name only | 0.317 [0.21,0.44] | 0.163 | 1.00 | 0.273 | 0.102 |
+| description only | 0.567 [0.44,0.68] | 0.469 | 1.00 | 0.091 | 0.102 |
+| + category | 0.600 | 0.510 | 1.00 | 0.091 | 0.102 |
+| + body (privileged; Hermes router can't see it) | 0.667 [0.54,0.77] | 0.592 | 1.00 | 0.091 | 0.041 |
+| NEG descriptions shuffled | 0.183 | 0.000 | 1.00 | 0 | 0 |
+| NEG random selector | 0.050 | 0.000 | 0.27 | 0 | 0.061 |
+| NEG hallucinating selector | 0.000 (unknown_rate 1.0; #207 logic: rejection 1.0) | 0 | 0 | 0 | 0 |
+
+Competitive broadening control: appending a greedy keyword list to `github`
+is **rejected** (+23 tokens over budget; `test-driven-development` lost a
+query, a victim of the IDF shift). An identity candidate is accepted.
+
+## Limitations
+
+* The lexical router is a cheap *relative* oracle, not a model of the LLM that
+  routes in Hermes; absolute numbers are lexical-overlap bound. Its abstention
+  is trivially perfect here because no-skill queries share no vocabulary with
+  the catalog — LLM routers will over-load; score them via `--predictions`.
+* 60 test queries → wide CIs; one query per skill in test, so per-skill
+  numbers are 0/1. McNemar on this n only detects large shifts.
+* Queries were written by one author who had seen the descriptions; blinding
+  is enforced mechanically (no names, ≤50% copied words), not by process.
+* Families bootstrap from category dirs; confusion-based clustering, the
+  pairwise mutation operator and sessiondb mining (beyond the
+  `examples_from_events` adapter) are not implemented.
+* Bundled data is found via `__file__`; packaging it as package-data needs a
+  pyproject change outside this lane.
