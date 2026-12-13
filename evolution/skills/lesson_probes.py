@@ -365,7 +365,7 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
     if budget is None or need > budget:
         raise ProbeFileError(f"preflight: up to {need} model calls needed, budget {budget}")
     report = ProbeReport(call_budget=need, samples=samples)
-    identical = candidate.strip() == baseline.strip()
+    identical = candidate == baseline
 
     def ask(text: str, prompt: str) -> str:
         if report.responder_calls >= report.call_budget:  # defensive; cannot happen
@@ -411,9 +411,10 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
                 o.status, o.detail = "dead", "passes without the lesson"
                 continue
             if identical:  # same text as a stably passing baseline: cannot have lost the behavior
-                cand, why = [True] * samples, ""
-            else:
-                cand, why = arm(p, candidate)
+                o.status = "discriminating"
+                o.candidate_passed, o.detail = True, "identical text; baseline reused, candidate not sampled"
+                continue
+            cand, why = arm(p, candidate)
             o.samples["candidate"] = cand
         except Exception as e:  # fail closed on any responder failure
             o.status, o.detail = "error", type(e).__name__
