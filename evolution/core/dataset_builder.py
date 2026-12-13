@@ -117,7 +117,7 @@ def split_examples(
     """
     groups: dict[str, list[EvalExample]] = {}
     for i, ex in enumerate(examples):
-        key = f"{ex.source}:{ex.group}" if ex.group else f"__example_{i}"
+        key = f"group:{ex.group}" if ex.group else f"__example_{i}"
         groups.setdefault(key, []).append(ex)
 
     ordered = [groups[k] for k in sorted(groups)]
@@ -464,12 +464,10 @@ def link_related(examples: list[EvalExample], threshold: float = NEAR_DUPLICATE)
     out = []
     for i, ex in enumerate(examples):
         root = find(i)
-        if len(members[root]) > 1 and not ex.group:
-            anchor = examples[root]
-            label = anchor.group or f"linked:{anchor.case_id or root}"
-            out.append(replace(ex, group=label))
-        elif len(members[root]) > 1:
-            out.append(replace(ex, group=examples[root].group or ex.group))
+        if len(members[root]) > 1:
+            # A bridge row may join two different explicit groups. Give the
+            # whole connected component the same identity, even across sources.
+            out.append(replace(ex, group=f"linked:{root}"))
         else:
             out.append(ex)
     return out
@@ -489,7 +487,7 @@ def audit_leakage(dataset: EvalDataset, threshold: float = NEAR_DUPLICATE) -> li
         if ex.case_id:
             keys.append(("duplicate_id", ex.case_id))
         if ex.group:
-            keys.append(("shared_group", f"{ex.source}:{ex.group}"))
+            keys.append(("shared_group", ex.group))
         for key in keys:
             other = seen.setdefault(key, split)
             if other != split:
