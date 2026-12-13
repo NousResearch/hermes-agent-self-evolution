@@ -644,6 +644,8 @@ class RelevanceFilter:
             m for m in messages
             if isinstance(m, dict) and isinstance(m.get("task_input"), str)
             and m["task_input"].strip() and m.get("source")
+            and not _contains_secret(m["task_input"])
+            and not _contains_secret(str(m.get("assistant_response") or ""))
         ]
 
         # Stage 1: heuristic pre-filter, RANKED before the cap so the LLM
@@ -700,8 +702,8 @@ class RelevanceFilter:
                         result = self.scorer(
                             skill_name=skill_name,
                             skill_description=skill_desc,
-                            user_message=msg["task_input"][:1000],
-                            assistant_response=str(msg.get("assistant_response") or "")[:1000],
+                            user_message=scrub_for_dataset(msg["task_input"])[:1000],
+                            assistant_response=scrub_for_dataset(str(msg.get("assistant_response") or ""))[:1000],
                         )
 
                     scoring = _parse_scoring_json(result.scoring)
