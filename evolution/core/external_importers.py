@@ -9,7 +9,7 @@ already use.
 Supported sources:
   - Claude Code (~/.claude/history.jsonl) — user inputs only
   - GitHub Copilot (~/.copilot/session-state/*/events.jsonl) — full conversations
-  - Hermes Agent (~/.hermes/sessions/*.json) — user + assistant + tool context
+  - Hermes Agent ($HERMES_HOME/state.db, legacy sessions/*.json) — user + assistant
 
 Usage as standalone CLI:
     python -m evolution.core.external_importers \\
@@ -23,8 +23,10 @@ Usage from evolve_skill.py:
 """
 
 import json
-import re
+import os
 import random
+import re
+import sqlite3
 from pathlib import Path
 from typing import Optional
 
@@ -33,7 +35,7 @@ import dspy
 from rich.console import Console
 from rich.progress import Progress
 
-from evolution.core.dataset_builder import EvalExample, EvalDataset
+from evolution.core.dataset_builder import EvalExample, EvalDataset, split_examples
 
 console = Console()
 
@@ -91,19 +93,20 @@ def _validate_eval_example(
     Returns:
         Dict of validated fields, or None if the example should be skipped.
     """
-    # task_input and expected_behavior must be non-empty
-    if not task_input or not task_input.strip():
+    # task_input and expected_behavior must be non-empty strings (LLM JSON
+    # can hand back null, numbers, or lists here).
+    if not isinstance(task_input, str) or not task_input.strip():
         return None
-    if not expected_behavior or not expected_behavior.strip():
+    if not isinstance(expected_behavior, str) or not expected_behavior.strip():
         return None
 
     # Normalize difficulty to a known value
-    difficulty = difficulty.strip().lower() if difficulty else "medium"
+    difficulty = difficulty.strip().lower() if isinstance(difficulty, str) else "medium"
     if difficulty not in VALID_DIFFICULTIES:
         difficulty = "medium"
 
-    # Category must be non-empty
-    category = category.strip() if category else "general"
+    # Category must be a non-empty string
+    category = category.strip() if isinstance(category, str) else ""
     if not category:
         category = "general"
 
@@ -331,23 +334,88 @@ def _parse_copilot_events(
     return pairs
 
 
+def _hermes_home() -> Path:
+    return Path(os.getenv("HERMES_HOME", "") or Path.home() / ".hermes").expanduser()
+
+
+def _message_text(content) -> str:
+    """Flatten message content (plain text or OpenAI multimodal parts) to text."""
+    if isinstance(content, str):
+        stripped = content.lstrip()
+        if stripped.startswith("[{"):
+            try:
+                content = json.loads(stripped)
+            except json.JSONDecodeError:
+                return content
+        else:
+            return content
+    if isinstance(content, list):
+        parts = [
+            p.get("text", "") for p in content
+            if isinstance(p, dict) and p.get("type") in (None, "text", "input_text")
+        ]
+        return "\n".join(t for t in parts if isinstance(t, str) and t)
+    return ""
+
+
+def _pair_turns(rows: list[tuple[str, str]], session_id: str, limit_left: int) -> list[dict]:
+    """Pair each user message with the next assistant reply in one session."""
+    pairs = []
+    for i, (role, content) in enumerate(rows):
+        if role != "user":
+            continue
+        user_text = _message_text(content)
+        if len(user_text) < 10 or _contains_secret(user_text):
+            continue
+        assistant_text = ""
+        for next_role, next_content in rows[i + 1:]:
+            if next_role == "user":
+                break  # next user turn, no assistant response found
+            if next_role == "assistant":
+                text = _message_text(next_content)
+                if text.strip():
+                    assistant_text = text
+                    break
+        if assistant_text and _contains_secret(assistant_text):
+            continue
+        pairs.append({
+            "source": "hermes",
+            "task_input": user_text,
+            "assistant_response": assistant_text,
+            "session_id": session_id,
+        })
+        if limit_left and len(pairs) >= limit_left:
+            break
+    return pairs
+
+
 class HermesSessionImporter:
-    """Import conversations from Hermes Agent session files.
+    """Import conversations from Hermes Agent session history.
 
-    Hermes stores session transcripts as JSON files in ~/.hermes/sessions/.
-    Each file contains an OpenAI-format message list with user, assistant,
-    and tool messages — providing richer signal than Claude Code (user-only)
-    or Copilot (user+assistant without tool context).
+    Current Hermes keeps transcripts in the SQLite store ``$HERMES_HOME/state.db``
+    (``sessions`` + ``messages`` tables); ``~/.hermes/sessions/*.json`` now holds
+    request dumps and an index, not transcripts. This importer reads state.db
+    read-only (newest sessions first, never locking or writing the live DB),
+    and falls back to the legacy per-session JSON layout for old installs.
 
-    This mines user messages paired with the assistant's final response,
-    giving the LLM judge both the task and how it was actually handled.
+    Each user message is paired with the assistant's next reply, giving the
+    LLM judge both the task and how it was actually handled. Sessions started
+    by subagents and cron jobs are skipped: their "user" turns are generated
+    prompts, not things a person asked.
     """
 
-    SESSION_DIR = Path.home() / ".hermes" / "sessions"
+    SESSION_DIR = _hermes_home() / "sessions"  # legacy JSON layout
+    STATE_DB: Optional[Path] = None  # override; default $HERMES_HOME/state.db
+    EXCLUDED_SOURCES = ("subagent", "cron")
+    MAX_SESSIONS = 2000  # newest sessions scanned in state.db
 
-    @staticmethod
-    def extract_messages(limit: int = 0) -> list[dict]:
-        """Read user/assistant pairs from Hermes session files.
+    @classmethod
+    def state_db_path(cls) -> Path:
+        return cls.STATE_DB or (_hermes_home() / "state.db")
+
+    @classmethod
+    def extract_messages(cls, limit: int = 0) -> list[dict]:
+        """Read user/assistant pairs, newest sessions first.
 
         Args:
             limit: Maximum messages to return (0 = no limit).
@@ -356,63 +424,86 @@ class HermesSessionImporter:
             List of dicts with keys: source, task_input, assistant_response,
             session_id.
         """
-        if not HermesSessionImporter.SESSION_DIR.exists():
+        db_path = cls.state_db_path()
+        if db_path.exists():
+            messages = cls._extract_from_state_db(db_path, limit)
+            if messages:
+                return messages
+        return cls._extract_from_json(limit)
+
+    @classmethod
+    def _extract_from_state_db(cls, db_path: Path, limit: int = 0) -> list[dict]:
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+        except sqlite3.Error as e:
+            console.print(f"[dim]Could not open {db_path}: {e}[/dim]")
+            return []
+        messages: list[dict] = []
+        try:
+            session_cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+            message_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+            where, params = [], []
+            if "source" in session_cols and cls.EXCLUDED_SOURCES:
+                where.append(f"COALESCE(source, '') NOT IN ({','.join('?' * len(cls.EXCLUDED_SOURCES))})")
+                params.extend(cls.EXCLUDED_SOURCES)
+            order = "started_at DESC" if "started_at" in session_cols else "rowid DESC"
+            sql = "SELECT id FROM sessions"
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += f" ORDER BY {order} LIMIT ?"
+            session_ids = [r[0] for r in conn.execute(sql, (*params, cls.MAX_SESSIONS))]
+
+            msg_sql = (
+                "SELECT role, content FROM messages WHERE session_id = ? "
+                "AND role IN ('user', 'assistant')"
+            )
+            if "active" in message_cols:
+                msg_sql += " AND active = 1"
+            msg_sql += " ORDER BY id"
+
+            for session_id in session_ids:
+                rows = [(role, content or "") for role, content in conn.execute(msg_sql, (session_id,))]
+                remaining = limit - len(messages) if limit else 0
+                messages.extend(_pair_turns(rows, session_id, remaining))
+                if limit and len(messages) >= limit:
+                    break
+        except sqlite3.Error as e:
+            console.print(f"[yellow]Could not read Hermes state.db ({e}); trying legacy session files[/yellow]")
+            return []
+        finally:
+            conn.close()
+        return messages
+
+    @classmethod
+    def _extract_from_json(cls, limit: int = 0) -> list[dict]:
+        if not cls.SESSION_DIR.exists():
             return []
 
-        messages = []
+        messages: list[dict] = []
         session_files = sorted(
-            HermesSessionImporter.SESSION_DIR.glob("*.json"),
+            cls.SESSION_DIR.glob("*.json"),
             key=lambda p: p.stat().st_mtime,
             reverse=True,  # newest first
         )
-
         for session_file in session_files:
             try:
-                data = json.loads(session_file.read_text())
-            except (json.JSONDecodeError, OSError):
+                data = json.loads(session_file.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 continue
-
-            msg_list = data.get("messages", [])
-            if not msg_list:
+            if not isinstance(data, dict):
                 continue
-
-            session_id = data.get("session_id", session_file.stem)
-
-            # Walk messages: pair each user message with the next assistant
-            # response (skipping tool messages in between).
-            for i, msg in enumerate(msg_list):
-                if msg.get("role") != "user":
-                    continue
-                user_text = msg.get("content", "")
-                if not user_text or len(user_text) < 10:
-                    continue
-                if _contains_secret(user_text):
-                    continue
-
-                # Find the next assistant response
-                assistant_text = ""
-                for j in range(i + 1, len(msg_list)):
-                    if msg_list[j].get("role") == "assistant":
-                        content = msg_list[j].get("content", "")
-                        if content:
-                            assistant_text = content
-                            break
-                    elif msg_list[j].get("role") == "user":
-                        break  # next user turn, no assistant response found
-
-                if assistant_text and _contains_secret(assistant_text):
-                    continue
-
-                messages.append({
-                    "source": "hermes",
-                    "task_input": user_text,
-                    "assistant_response": assistant_text,
-                    "session_id": session_id,
-                })
-
-                if limit and len(messages) >= limit:
-                    return messages
-
+            msg_list = data.get("messages")
+            if not isinstance(msg_list, list) or not msg_list:
+                continue
+            session_id = str(data.get("session_id") or session_file.stem)
+            rows = [
+                (m.get("role", ""), m.get("content", ""))
+                for m in msg_list if isinstance(m, dict)
+            ]
+            remaining = limit - len(messages) if limit else 0
+            messages.extend(_pair_turns(rows, session_id, remaining))
+            if limit and len(messages) >= limit:
+                break
         return messages
 
 
@@ -479,7 +570,7 @@ class RelevanceFilter:
         if len(candidates) < max_examples:
             candidate_ids = {id(m) for m in candidates}
             remaining = [m for m in messages if id(m) not in candidate_ids]
-            random.shuffle(remaining)
+            random.Random(0).shuffle(remaining)
             candidates.extend(remaining[:max_examples * 2])
 
         # Cap candidates to control LLM costs
@@ -490,12 +581,15 @@ class RelevanceFilter:
         # Stage 2: LLM relevance scoring
         examples = []
         errors = 0
+        scored = 0
+        first_error = ""
         lm = dspy.LM(self.model)
 
         with Progress() as progress:
             task = progress.add_task("Scoring relevance...", total=len(candidates))
 
             for msg in candidates:
+                scored += 1
                 try:
                     with dspy.context(lm=lm):
                         result = self.scorer(
@@ -511,7 +605,7 @@ class RelevanceFilter:
                         progress.update(task, advance=1)
                         continue
 
-                    if scoring.get("relevant", False):
+                    if _is_relevant_flag(scoring.get("relevant", False)):
                         validated = _validate_eval_example(
                             task_input=msg["task_input"],
                             expected_behavior=scoring.get("expected_behavior", ""),
@@ -521,82 +615,65 @@ class RelevanceFilter:
                         if validated:
                             examples.append(EvalExample(
                                 source=msg["source"],
+                                group=str(msg.get("session_id") or ""),
                                 **validated,
                             ))
 
-                except Exception:
+                except Exception as e:
                     errors += 1
+                    if not first_error:
+                        first_error = f"{type(e).__name__}: {e}"
 
                 progress.update(task, advance=1)
 
                 if len(examples) >= max_examples:
                     break
 
-        # Report error rate so users know if the LLM is misbehaving
-        total_scored = len(candidates)
+        # Report error rate (against messages actually scored — the loop can
+        # stop early at max_examples) so users know if the LLM is misbehaving.
         if errors > 0:
             console.print(
-                f"  [yellow]LLM scoring: {errors}/{total_scored} failed "
-                f"({errors / max(1, total_scored) * 100:.0f}% error rate)[/yellow]"
+                f"  [yellow]LLM scoring: {errors}/{scored} failed "
+                f"({errors / max(1, scored) * 100:.0f}% error rate)[/yellow]"
             )
+            if first_error:
+                console.print(f"  [dim]first error: {first_error[:300]}[/dim]")
 
         return examples
 
 
-def _parse_scoring_json(text: str) -> Optional[dict]:
-    """Extract a JSON object from LLM scoring output.
+def _is_relevant_flag(value: object) -> bool:
+    """Coerce an LLM ``relevant`` field without treating ``"false"`` as True."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "yes", "1", "relevant"}
+    return False
 
-    Strategy:
-      1. Try direct json.loads (handles clean LLM output)
-      2. Fall back to regex extraction (handles text-wrapped or fenced JSON)
+
+def _parse_scoring_json(text: str) -> Optional[dict]:
+    """Extract the first JSON object from LLM scoring output.
+
+    Handles clean JSON, fenced JSON, and prose (even prose containing stray
+    braces) around the object by trying ``raw_decode`` at each ``{``.
 
     Returns:
-        Parsed dict or None if no valid JSON found.
+        Parsed dict or None if no valid JSON object found.
     """
-    if not text:
+    if not isinstance(text, str) or not text:
         return None
-
-    # Fast path: LLM returned clean JSON
-    try:
-        result = json.loads(text)
-        if isinstance(result, dict):
-            return result
-    except json.JSONDecodeError:
-        pass
-
-    # Slow path: find balanced {...} block using brace counting.
-    # Simple regex like r'\{[^}]+\}' breaks on nested braces
-    # (e.g. "handle {edge} cases" in a string value).
-    start = text.find('{')
-    if start == -1:
-        return None
-
-    depth = 0
-    in_string = False
-    escape_next = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if escape_next:
-            escape_next = False
+    decoder = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch != "{":
             continue
-        if ch == '\\' and in_string:
-            escape_next = True
+        try:
+            value, _ = decoder.raw_decode(text, i)
+        except json.JSONDecodeError:
             continue
-        if ch == '"':
-            in_string = not in_string
-            continue
-        if in_string:
-            continue
-        if ch == '{':
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-            if depth == 0:
-                try:
-                    return json.loads(text[start:i + 1])
-                except json.JSONDecodeError:
-                    return None
-
+        if isinstance(value, dict):
+            return value
     return None
 
 
@@ -668,17 +745,9 @@ def build_dataset_from_external(
             f"recommended for meaningful train/val/holdout split)[/yellow]"
         )
 
-    # Split into train/val/holdout (50/25/25)
-    random.shuffle(examples)
-    n = len(examples)
-    n_train = max(1, int(n * 0.5))
-    n_val = max(1, int(n * 0.25))
-
-    dataset = EvalDataset(
-        train=examples[:n_train],
-        val=examples[n_train:n_train + n_val],
-        holdout=examples[n_train + n_val:],
-    )
+    # Split 50/25/25, keeping turns from one conversation in one split so
+    # near-duplicate turns can't leak from train into holdout.
+    dataset = split_examples(examples)
 
     dataset.save(output_path)
     console.print(f"\n[bold]Saved to {output_path}/[/bold]")

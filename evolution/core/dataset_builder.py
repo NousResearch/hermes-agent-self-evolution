@@ -25,15 +25,22 @@ class EvalExample:
     difficulty: str = "medium"  # easy, medium, hard
     category: str = "general"  # Category for stratified eval
     source: str = "synthetic"  # synthetic, sessiondb, golden
+    # Examples sharing a group (e.g. turns mined from one conversation) are
+    # always placed in the same split, so near-duplicates can't leak from
+    # train into holdout. Empty = the example is its own group.
+    group: str = ""
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "task_input": self.task_input,
             "expected_behavior": self.expected_behavior,
             "difficulty": self.difficulty,
             "category": self.category,
             "source": self.source,
         }
+        if self.group:
+            d["group"] = self.group
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "EvalExample":
@@ -55,7 +62,7 @@ class EvalDataset:
         """Save dataset splits to JSONL files."""
         path.mkdir(parents=True, exist_ok=True)
         for split_name, split_data in [("train", self.train), ("val", self.val), ("holdout", self.holdout)]:
-            with open(path / f"{split_name}.jsonl", "w") as f:
+            with open(path / f"{split_name}.jsonl", "w", encoding="utf-8") as f:
                 for ex in split_data:
                     f.write(json.dumps(ex.to_dict()) + "\n")
 
@@ -67,7 +74,7 @@ class EvalDataset:
             split_file = path / f"{split_name}.jsonl"
             if split_file.exists():
                 examples = []
-                with open(split_file) as f:
+                with open(split_file, encoding="utf-8") as f:
                     for line in f:
                         if line.strip():
                             examples.append(EvalExample.from_dict(json.loads(line)))
@@ -84,6 +91,71 @@ class EvalDataset:
             ).with_inputs("task_input")
             for ex in data
         ]
+
+
+def split_examples(
+    examples: list[EvalExample],
+    train_ratio: float = 0.5,
+    val_ratio: float = 0.25,
+    seed: int = 0,
+) -> EvalDataset:
+    """Deterministic, group-aware train/val/holdout split.
+
+    Examples with the same ``group`` always land in the same split. Groups are
+    shuffled with ``seed`` (never the global RNG), the first three groups seed
+    train/val/holdout so each is non-empty whenever there are at least three
+    groups, and every remaining group goes to the split furthest below its
+    target size — so ungrouped data hits the requested ratios closely.
+    """
+    groups: dict[str, list[EvalExample]] = {}
+    for i, ex in enumerate(examples):
+        key = f"{ex.source}:{ex.group}" if ex.group else f"__example_{i}"
+        groups.setdefault(key, []).append(ex)
+
+    ordered = [groups[k] for k in sorted(groups)]
+    random.Random(seed).shuffle(ordered)
+    ordered.sort(key=len, reverse=True)  # place big groups while there is room
+
+    dataset = EvalDataset()
+    splits = (dataset.train, dataset.val, dataset.holdout)
+    n = len(examples)
+    holdout_ratio = max(0.0, 1.0 - train_ratio - val_ratio)
+    targets = (n * train_ratio, n * val_ratio, n * holdout_ratio)
+    for split, group in zip(splits, ordered[:3]):
+        split.extend(group)
+    for group in ordered[3:]:
+        idx = max(range(3), key=lambda i: (targets[i] - len(splits[i]), -i))
+        splits[idx].extend(group)
+    return dataset
+
+
+def _extract_json_array(text: str) -> Optional[list]:
+    """Pull a JSON array of test cases out of free-form LLM output.
+
+    Handles clean JSON, ```json fences, prose before/after the JSON, and an
+    object wrapper such as {"test_cases": [...]}.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    decoder = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch not in "[{":
+            continue
+        try:
+            value, _ = decoder.raw_decode(text, i)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            for v in value.values():
+                if isinstance(v, list):
+                    return v
+    return None
+
+
+def _as_text(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
 
 
 class SyntheticDatasetBuilder:
@@ -132,41 +204,30 @@ class SyntheticDatasetBuilder:
                 num_cases=n,
             )
 
-        # Parse the generated test cases
-        try:
-            cases_raw = json.loads(result.test_cases)
-        except json.JSONDecodeError:
-            # Try to extract JSON from the response
-            import re
-            match = re.search(r'\[.*\]', result.test_cases, re.DOTALL)
-            if match:
-                cases_raw = json.loads(match.group())
-            else:
-                raise ValueError(f"Could not parse test cases from LLM output: {result.test_cases[:200]}")
+        cases_raw = _extract_json_array(result.test_cases)
+        if cases_raw is None:
+            raise ValueError(f"Could not parse test cases from LLM output: {str(result.test_cases)[:200]}")
 
-        examples = [
-            EvalExample(
-                task_input=c.get("task_input", ""),
-                expected_behavior=c.get("expected_behavior", ""),
-                difficulty=c.get("difficulty", "medium"),
-                category=c.get("category", "general"),
+        examples = []
+        for c in cases_raw:
+            if not isinstance(c, dict):
+                continue
+            task_input = _as_text(c.get("task_input"))
+            expected = _as_text(c.get("expected_behavior"))
+            if not task_input or not expected:
+                continue
+            difficulty = _as_text(c.get("difficulty")).lower()
+            examples.append(EvalExample(
+                task_input=task_input,
+                expected_behavior=expected,
+                difficulty=difficulty if difficulty in ("easy", "medium", "hard") else "medium",
+                category=_as_text(c.get("category")) or "general",
                 source="synthetic",
-            )
-            for c in cases_raw
-            if c.get("task_input") and c.get("expected_behavior")
-        ]
+            ))
+        if not examples:
+            raise ValueError("LLM returned no usable test cases (each needs task_input and expected_behavior)")
 
-        # Shuffle and split
-        random.shuffle(examples)
-        n_total = len(examples)
-        n_train = max(1, int(n_total * self.config.train_ratio))
-        n_val = max(1, int(n_total * self.config.val_ratio))
-
-        return EvalDataset(
-            train=examples[:n_train],
-            val=examples[n_train:n_train + n_val],
-            holdout=examples[n_train + n_val:],
-        )
+        return split_examples(examples, self.config.train_ratio, self.config.val_ratio)
 
 
 class GoldenDatasetLoader:
@@ -184,18 +245,9 @@ class GoldenDatasetLoader:
             raise FileNotFoundError(f"No golden dataset found at {golden_file}")
 
         examples = []
-        with open(golden_file) as f:
+        with open(golden_file, encoding="utf-8") as f:
             for line in f:
                 if line.strip():
                     examples.append(EvalExample.from_dict(json.loads(line)))
 
-        random.shuffle(examples)
-        n = len(examples)
-        n_train = max(1, int(n * 0.5))
-        n_val = max(1, int(n * 0.25))
-
-        return EvalDataset(
-            train=examples[:n_train],
-            val=examples[n_train:n_train + n_val],
-            holdout=examples[n_train + n_val:],
-        )
+        return split_examples(examples)
