@@ -94,6 +94,13 @@ def test_paired_compare_detects_capture_and_victims():
     assert c.losses and set(c.victims) <= {"github", "debugging"} and c.captured.get("maps")
 
 
+def test_description_only_contract():
+    from dataclasses import replace
+    for field in ("body", "category", "path"):
+        candidate = SkillCatalog((replace(CAT.entries[0], **{field: "changed"}), *CAT.entries[1:]))
+        assert not regression_gate(DS, CAT, candidate, LexicalSelector(), pinned_digest=DS.split("test").digest()).accepted
+
+
 def test_gate_rejects_greedy_and_accepts_identity():
     sel = LexicalSelector()
     greedy = CAT.with_descriptions({"maps": CAT.get("maps").description + " pull requests crashes segfault root cause"})

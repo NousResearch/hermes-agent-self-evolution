@@ -128,6 +128,8 @@ def validate_candidate(baseline: SkillCatalog, candidate: SkillCatalog, max_desc
     problems = []
     if [e.name for e in baseline.entries] != [e.name for e in candidate.entries]:
         problems.append("candidate must keep the exact skill name set and order")
+    elif baseline.with_descriptions({e.name: e.description for e in candidate.entries}) != candidate:
+        problems.append("candidate may change descriptions only")
     for e in candidate.entries:
         if not e.description.strip():
             problems.append(f"{e.name}: empty description")
