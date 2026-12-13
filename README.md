@@ -42,11 +42,12 @@ python -m evolution.skills.evolve_skill \
     --iterations 10 \
     --eval-source synthetic
 
-# Or use real session history from Claude Code, Copilot, and Hermes
+# Only for approved data: sends session text to model providers and stores local artifacts.
+# Includes Claude Code, Copilot and Hermes. Secret filtering is NOT anonymization.
 python -m evolution.skills.evolve_skill \
     --skill github-code-review \
     --iterations 10 \
-    --eval-source sessiondb
+    --eval-source sessiondb --allow-session-data
 
 # Re-use a saved dataset, or a hand-written golden set
 python -m evolution.skills.evolve_skill \
