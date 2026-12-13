@@ -209,3 +209,16 @@ def test_shortlist_replay_requires_matched_arms_and_rescores_visible_names_only(
     for broken in (rows[:-1], rows + rows[:1], [*rows[:-1], dict(rows[-1], output='')]):
         with pytest.raises(ValueError):
             shortlist.summarize(sample, CAT, broken, 1)
+
+def test_format_pilot_does_not_credit_invalid_or_out_of_range_answers():
+    from evolution.routing.formats import decode
+
+    assert decode('index', '1', CAT).selected == 'github'
+    assert decode('index', '0', CAT).abstained
+    assert decode('enum', '"NONE"', CAT).abstained
+    for arm, raw in [('index', '-1'), ('index', '4'), ('index', 'NONE'),
+                     ('enum', 'null'), ('enum', '"none"'), ('enum', 'NONE')]:
+        assert decode(arm, raw, CAT).unknown is not None
+
+def test_exact_p_does_not_round_small_tail_to_zero():
+    assert mcnemar_p(0, 28) == 2 ** -27
