@@ -257,3 +257,36 @@ def test_real_bundled_library_matches_find_skill():
     assert len(inv["skills"]) > 100
     for s in inv["skills"][:: max(1, len(inv["skills"]) // 25)]:
         assert find_skill(s["dir_name"], search_dirs=roots) == Path(s["path"])
+
+def test_pick_real_usage_shape_without_double_counting(tmp_path, capsys):
+    root, runs = tmp_path / 'skills', tmp_path / 'runs'
+    runs.mkdir()
+    names = ['first', 'second', 'locked', 'pinned', 'stale', 'recent', 'past', 'collision']
+    for name in names:
+        _skill(root, name, name, BODY_A)
+    _skill(root, 'other/collision', 'collision', BODY_A)
+    usage = {n: dict(use_count=100, state='active') for n in names}
+    usage['first'].update(use_count=3)
+    usage['second'].update(use_count=2, view_count=2)
+    usage['locked']['locked'] = usage['pinned']['pinned'] = True
+    usage['stale']['state'] = 'stale'
+    (root / '.usage.json').write_text(json.dumps(usage))
+    for n, stamp in [('recent', lib.datetime.now()), ('past', lib.datetime(2020, 1, 1))]:
+        d = runs / n / stamp.strftime('%Y%m%d_%H%M%S_%f')
+        d.mkdir(parents=True)
+        (d / 'metrics.json').write_text(json.dumps(dict(skill_name=n, status='evaluation_failed')))
+    before = _tree_digest(tmp_path)
+    assert lib.main(['pick', '--root', str(root), '--output-dir', str(runs), '-n', '8']) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert [x['name'] for x in out['picks']] == ['first', 'second', 'past']
+    assert out['picks'][1]['uses'] == 2
+    assert _tree_digest(tmp_path) == before
+
+
+def test_pick_refuses_unknown_lock_state(tmp_path, capsys):
+    _skill(tmp_path, 'demo', 'demo', BODY_A)
+    for text in ('[]', '{', '{"demo":{"locked":"false"}}', '{"demo":{"use_count":true}}',
+                 '{"demo":{"locked":true},"demo":{"use_count":2}}'):
+        (tmp_path / '.usage.json').write_text(text)
+        assert lib.main(['pick', '--root', str(tmp_path), '--output-dir', str(tmp_path)]) == 2
+        assert not capsys.readouterr().out
