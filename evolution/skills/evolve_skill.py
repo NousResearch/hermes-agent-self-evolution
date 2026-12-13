@@ -250,6 +250,14 @@ def evolve(
 
     if metric not in ("judge", "heuristic") or (apply and metric != "judge"):
         raise EvolutionError("Choose judge or heuristic; --apply requires judge")
+    # Let large existing manuals shrink without allowing any further growth.
+    # Freeze this once, from the original, before proposing or contacting an LM.
+    config.max_skill_size = max(config.max_skill_size, min(len(skill["raw"]), 100_000))
+    validator = ConstraintValidator(config)
+    if not _print_constraints(validator.validate_all(skill["raw"], "skill")):
+        raise EvolutionError("Invalid baseline skill; repair it before optimization")
+    if iterations < 1:
+        raise EvolutionError("Iterations must be positive")
     if dry_run:
         console.print("\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
         console.print(f"  Would build eval dataset (source: {eval_source})")
@@ -269,12 +277,6 @@ def evolve(
             f"examples (got {len(dataset.train)} / {len(dataset.holdout)}).[/yellow]"
         )
         return {"status": "too_few_examples", "skill_path": str(skill_path)}
-
-    # ── 3. Validate constraints on baseline ─────────────────────────────
-    console.print("\n[bold]Validating baseline constraints[/bold]")
-    validator = ConstraintValidator(config)
-    if not _print_constraints(validator.validate_all(skill["raw"], "skill")):
-        console.print("[yellow]⚠ Baseline skill has constraint violations — proceeding anyway[/yellow]")
 
     # ── 4. Set up DSPy + optimizer ──────────────────────────────────────
     console.print("\n[bold]Configuring optimizer[/bold]")
