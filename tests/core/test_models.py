@@ -270,6 +270,17 @@ def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypat
     assert metrics["evolved_score"] > metrics["baseline_score"]
 
 
+def test_dataset_budget_refusal_is_not_an_optimizer_error(tmp_path):
+    with OpenAIFixture(_pipeline_responder) as fx:
+        result, metrics, _ = _run_cli(tmp_path, fx, "--eval-source", "synthetic",
+                                      "--max-wall-seconds", "1e-9")
+    assert result.exit_code == evolve_skill.EXIT_BUDGET, result.output
+    assert "dataset" in result.output and not fx.requests
+    assert metrics["budget_stage"] == "dataset" and metrics["improvement"] is None
+    assert metrics["lm_budget"]["total_calls"] == 0
+    assert (tmp_path / "out" / "arith" / metrics["timestamp"] / "baseline_skill.md").is_file()
+
+
 def test_cli_budget_exhaustion_preserves_artifacts_and_reports_na(tmp_path):
     with OpenAIFixture(_pipeline_responder) as fx:
         result, metrics, skill = _run_cli(tmp_path, fx, "--max-lm-calls", "6")
