@@ -6,7 +6,7 @@ from evolution.code import int_bridge as b
 
 EX = Path(b.__file__).with_name("bridge_examples")
 HERMES = Path(b.__file__).resolve().parents[3] / "hermes"
-pytestmark = pytest.mark.skipif(not b.DEFAULT_LEAN.exists(), reason="needs ../lean/bin/lean")
+needs_lean = pytest.mark.skipif(not b.DEFAULT_LEAN.is_file(), reason="needs Lean 4.36 on PATH")
 
 
 def ex(name):
@@ -35,6 +35,7 @@ def test_rejects_outside_subset(src, why):
         b.translate(src, "ref_fn")
 
 
+@needs_lean
 def test_verified_transformations_audited():
     v = b.check(ex("roundup_ref.py"), ex("roundup_opt.py"), n_cases=60)
     assert v.status == "VERIFIED" and set(v.detail["axioms"]) <= b.STANDARD_AXIOMS
@@ -45,6 +46,7 @@ def test_verified_transformations_audited():
 @pytest.mark.parametrize("ref, opt", [("roundup_ref.py", "roundup_bad.py"), ("clamp_ref.py", "clamp_bad.py"),
                                       ("neghalf_ref.py", "neghalf_opt.py"),
                                       ("shortcircuit_ref.py", "shortcircuit_opt.py")])
+@needs_lean
 def test_false_transformations_refuted_and_kernel_confirmed(ref, opt):
     v = b.check(ex(ref), ex(opt), n_cases=60)
     assert v.status == "REFUTED" and v.detail["kernel_confirmed"], v.detail
@@ -52,6 +54,7 @@ def test_false_transformations_refuted_and_kernel_confirmed(ref, opt):
 
 
 @pytest.mark.skipif(not (HERMES / "agent/image_replay.py").exists(), reason="needs ../hermes checkout")
+@needs_lean
 def test_real_hermes_replay_frontier():
     src, consts = b.extract_function(HERMES / "agent/image_replay.py", "replay_frontier")
     opt = ex("replay_frontier_opt.py")
@@ -72,6 +75,7 @@ def test_screen_rejects_tampering(tac):
 
 @pytest.mark.parametrize("tac", ["sorry", "exact sorry",
                                  "run_tac Lean.logInfo \"'opt_equiv' depends on axioms: [propext]\"\n  sorry"])
+@needs_lean
 def test_axiom_gate_without_screen(tac):
     # Defence in depth: even if the prefilter were bypassed the pinned axiom audit refuses.
     v = b.check(ex("neghalf_ref.py"), "def neg_half(x: int) -> int:\n    return -(x // 2) + 0\n",
@@ -80,6 +84,7 @@ def test_axiom_gate_without_screen(tac):
     assert not v.detail["attempts"][0]["ok"]
 
 
+@needs_lean
 def test_differential_catches_bridge_bug(monkeypatch):
     # Corrupt the abs model: CPython vs executable Lean must disagree before any proof attempt.
     bad = b.PRELUDE.replace("if a < 0 then -a else a", "if a < -1 then -a else a")
@@ -90,9 +95,21 @@ def test_differential_catches_bridge_bug(monkeypatch):
     assert v.status == "BRIDGE_MISMATCH" and v.detail["case"] == [-1], v.detail
 
 
+@needs_lean
 def test_corrupted_floordiv_model_fails_closed(monkeypatch):
     # Truncating division breaks the kernel-checked prelude lemma -> no verdict, no proof.
     monkeypatch.setattr(b, "PRELUDE", b.PRELUDE.replace("Int.fdiv a b", "Int.tdiv a b"))
     v = b.check("def f(a: int) -> int:\n    return a // 2\n", "def f(a: int) -> int:\n    return a // 2\n",
                 n_cases=10)
     assert v.status == "BRIDGE_ERROR"
+
+def test_no_silent_decorator_loss(tmp_path):
+    path = tmp_path / "example.py"
+    path.write_text("@wrap\ndef f(x: int) -> int:\n    return x\n")
+    with pytest.raises(b.Reject):
+        b.extract_function(path, "f")
+
+
+@needs_lean
+def test_refutation_is_not_shell_success():
+    assert b.main([str(EX / "roundup_ref.py"), str(EX / "roundup_bad.py")]) == 2

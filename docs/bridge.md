@@ -1,6 +1,6 @@
 # Restricted integer Python → Lean 4 bridge (`evolution/code/int_bridge.py`)
 
-Productionised from the prototype `py2lean_bridge.py` and the design in `proof-review.md` §5. It narrows
+Use Lean 4.36.0 on PATH or pass `--lean /absolute/path/to/lean`. Only VERIFIED exits 0; REFUTED exits 2. Use trusted local inputs only: the tactic screen and subprocess limits are not a sandbox. Claims cover the extracted function under the supplied constant bindings, not the runtime module. This bridge narrows
 scope to **loop-free int/bool functions** so every accepted claim is a closed kernel proof.
 
 ## Pipeline
