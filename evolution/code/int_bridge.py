@@ -304,6 +304,8 @@ class _Fn:
 
     def run(self):
         fn, a = self.fn, self.fn.args
+        if fn.name in {"abs", "min", "max", "__builtins__"} or fn.name in self.consts:
+            raise Reject("function name shadows a modeled builtin or constant")
         if a.vararg or a.kwarg or a.kwonlyargs or a.defaults or a.kw_defaults or a.posonlyargs \
                 or fn.decorator_list or getattr(fn, "type_params", None):
             raise Reject("only plain positional annotated params; no decorators/defaults")
