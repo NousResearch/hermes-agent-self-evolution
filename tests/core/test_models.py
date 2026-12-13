@@ -302,14 +302,11 @@ def test_cli_dead_endpoint_fails_closed_without_a_verdict(tmp_path):
     (["--api-key-env", "X"], "needs --api-base"),
     (["--request-timeout", "0"], "timeout"),
     (["--max-lm-calls", "0"], "positive"),
-    (["--eval-source", "synthetic", "--api-base", "http://127.0.0.1:1/v1",
-      "--eval-model", "openai/x", "--optimizer-model", "openai/y"], "endpoint"),
+    (["--reflection-api-key-env", "UNSET"], "needs --reflection-api-base"),
 ])
 def test_cli_rejects_bad_model_settings_before_any_call(tmp_path, extra, msg, monkeypatch):
     monkeypatch.delenv("NOPE_UNSET_VAR", raising=False)
     skill, _ = _skill_dir(tmp_path)
-    if accepts_lm(SyntheticDatasetBuilder) and "synthetic" in extra:
-        pytest.skip("dataset builder already accepts an injected LM")
     args = ["--skill", str(skill), "--output-dir", str(tmp_path / "out"), *extra]
     result = CliRunner().invoke(evolve_skill.main, args)
     assert result.exit_code == evolve_skill.EXIT_ERROR
