@@ -334,11 +334,37 @@ def evolve(
     if eval_source == "sessiondb" and not allow_session_data:
         raise EvolutionError("Session scoring sends history to model providers. Pass --allow-session-data to proceed.")
 
+    def open_run():
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        run_dir = config.output_dir / skill_slug / timestamp
+        run_dir.mkdir(parents=True, exist_ok=False)
+        (run_dir / "baseline_skill.md").write_text(baseline_full, encoding="utf-8")
+        return timestamp, run_dir
+
+    baseline_full = skill["raw"]
+
+    def early_stop(stage, exc):
+        # Nothing trustworthy came back; keep the baseline and the budget ledger.
+        console.print(f"[yellow]⚠ {exc} during {stage} — saved baseline only[/yellow]")
+        metrics = {
+            "skill_name": skill["name"], "skill_path": str(skill_path), "timestamp": timestamp,
+            "optimizer": optimizer, "fitness": metric, "iterations": iterations,
+            "models": factory.describe(), "lm_budget": factory.budget.snapshot(),
+            "elapsed_seconds": time.time() - start_time, "status": "budget_exhausted",
+            "budget_stage": stage, "candidate_preserved": False,
+            "baseline_score": None, "evolved_score": None, "improvement": None, "p_value": None,
+        }
+        (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+        console.print(f"\n  Output saved to {run_dir}/")
+        return {**metrics, "output_dir": str(run_dir)}
+
+    start_time = time.time()
     # ── 2. Build or load evaluation dataset ─────────────────────────────
     try:
         dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config, factory)
     except BudgetExhausted as exc:
-        raise EvolutionError(f"{exc}; no dataset was built") from exc
+        timestamp, run_dir = open_run()
+        return early_stop("dataset", exc)
     units = _holdout_units(dataset)
     if len(dataset.train) < MIN_TRAIN_EXAMPLES or len(dataset.holdout) < MIN_HOLDOUT_EXAMPLES:
         console.print(
@@ -373,9 +399,7 @@ def evolve(
     valset = dataset.to_dspy_examples("val") or None
     holdout = dataset.to_dspy_examples("holdout")
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    run_dir = config.output_dir / skill_slug / timestamp
-    run_dir.mkdir(parents=True, exist_ok=False)
+    timestamp, run_dir = open_run()
 
     # ── 5. Optimize ─────────────────────────────────────────────────────
     console.print(f"\n[bold cyan]Running {optimizer.upper()} optimization...[/bold cyan]\n")
@@ -390,26 +414,12 @@ def evolve(
     compile_kwargs = {"trainset": trainset, "valset": valset}
     if optimizer == "mipro":
         compile_kwargs["requires_permission_to_run"] = False
-    baseline_full = skill["raw"]
-    (run_dir / "baseline_skill.md").write_text(baseline_full, encoding="utf-8")
     # Scoped, not dspy.configure(): the task LM is the default only for this run.
     try:
         with dspy.context(lm=task_lm):
             optimized_module = opt.compile(baseline_module, **compile_kwargs)
     except BudgetExhausted as exc:
-        # Nothing trustworthy came back; keep the baseline and the budget ledger.
-        console.print(f"[yellow]⚠ {exc} during optimization — saved baseline only[/yellow]")
-        metrics = {
-            "skill_name": skill["name"], "skill_path": str(skill_path), "timestamp": timestamp,
-            "optimizer": optimizer, "fitness": metric, "iterations": iterations,
-            "models": factory.describe(), "lm_budget": factory.budget.snapshot(),
-            "elapsed_seconds": time.time() - start_time, "status": "budget_exhausted",
-            "budget_stage": "optimization", "candidate_preserved": False,
-            "baseline_score": None, "evolved_score": None, "improvement": None, "p_value": None,
-        }
-        (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-        console.print(f"\n  Output saved to {run_dir}/")
-        return {**metrics, "output_dir": str(run_dir)}
+        return early_stop("optimization", exc)
     elapsed = time.time() - start_time
     console.print(f"\n  Optimization completed in {elapsed:.1f}s")
     if optimizer == "gepa" and proposer.rejected:
