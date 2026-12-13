@@ -102,7 +102,7 @@ def _build_dataset(
     if eval_source == "golden":
         if not dataset_path:
             raise EvolutionError("--eval-source golden requires --dataset-path")
-        dataset = GoldenDatasetLoader.load(Path(dataset_path).expanduser())
+        dataset = GoldenDatasetLoader.load(Path(dataset_path).expanduser(), skill=skill["name"] or skill_slug)
         console.print(f"  Loaded golden dataset: {len(dataset.all_examples)} examples")
     elif eval_source == "sessiondb":
         save_path = Path(dataset_path).expanduser() if dataset_path else default_save
@@ -179,7 +179,7 @@ def _holdout_units(dataset):
             if task in tasks:
                 raise EvolutionError("Repeated task; deduplicate the dataset before scoring")
             tasks.add(task)
-            key = (row.source, row.group) if row.group else (None, split, i)
+            key = ("group", row.group) if row.group else (None, split, i)
             if groups.setdefault(key, split) != split:
                 raise EvolutionError("A conversation occurs in multiple splits")
             if split == "holdout":

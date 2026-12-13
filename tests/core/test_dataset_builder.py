@@ -39,6 +39,15 @@ from pathlib import Path
 
 import pytest
 
+
+def test_mixed_source_component_with_late_explicit_group():
+    examples = [EvalExample(task_input=text, expected_behavior="ok", source=source, group=g)
+                for text, source, g in [("same prompt", "a", ""), ("same prompt", "b", "B"),
+                                        ("other", "b", "B")]]
+    linked = link_related(examples)
+    assert len({ex.group for ex in linked}) == 1
+    assert len(split_examples(linked).train) == 3
+
 from evolution.core.dataset_builder import (
     EvalDataset,
     GoldenCaseError,
