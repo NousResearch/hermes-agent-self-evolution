@@ -468,6 +468,43 @@ class TestCopilotHelpers:
 
 
 class TestHermesSessionImporter:
+    @pytest.fixture(autouse=True)
+    def _no_real_state_db(self, tmp_path):
+        # Never let tests read the developer's real ~/.hermes/state.db.
+        with patch.object(HermesSessionImporter, "STATE_DB", tmp_path / "missing-state.db"):
+            yield
+
+    def test_reads_state_db_and_skips_generated_sessions(self, tmp_path):
+        import sqlite3
+
+        db = tmp_path / "state.db"
+        conn = sqlite3.connect(db)
+        conn.executescript("""
+            CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL);
+            CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT,
+                role TEXT, content TEXT, active INTEGER NOT NULL DEFAULT 1);
+            INSERT INTO sessions VALUES ('s-cli', 'cli', 2), ('s-sub', 'subagent', 3);
+            INSERT INTO messages (session_id, role, content, active) VALUES
+                ('s-cli', 'user', 'Please summarize the release notes', 1),
+                ('s-cli', 'tool', '{"ok": true}', 1),
+                ('s-cli', 'assistant', 'Here is the summary.', 1),
+                ('s-cli', 'user', 'A rewound message nobody sees now', 0),
+                ('s-sub', 'user', 'Generated delegation goal text', 1),
+                ('s-sub', 'assistant', 'done', 1);
+        """)
+        conn.commit()
+        conn.close()
+
+        with patch.object(HermesSessionImporter, "STATE_DB", db):
+            msgs = HermesSessionImporter.extract_messages()
+
+        assert msgs == [{
+            "source": "hermes",
+            "task_input": "Please summarize the release notes",
+            "assistant_response": "Here is the summary.",
+            "session_id": "s-cli",
+        }]
+
     def test_parses_session_json(self, tmp_path):
         session = {
             "session_id": "test-session",
@@ -1231,3 +1268,11 @@ class TestEvalExampleFormat:
             data = json.loads(f.readline())
 
         assert set(data.keys()) == {"task_input", "expected_behavior", "difficulty", "category", "source"}
+
+
+def test_relevant_flag_string_false_is_not_relevant():
+    from evolution.core.external_importers import _is_relevant_flag
+
+    assert _is_relevant_flag("false") is False
+    assert _is_relevant_flag("true") is True
+    assert _parse_scoring_json('note {x} first. {"relevant": "false"}') == {"relevant": "false"}
