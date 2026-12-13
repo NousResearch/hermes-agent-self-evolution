@@ -88,6 +88,11 @@ python -m evolution.skills.evolve_skill --skill arxiv \
    paired permutation test. The run only counts as **improved** when the gain is
    positive *and* significant (p < 0.05) — a 5-example holdout needs a clean
    sweep to get there, so grow the dataset to make smaller gains detectable.
+   For grouped data, each conversation gets one vote (its mean score), not
+   one per turn. Repeated normalized tasks and overlapping conversation
+   groups are rejected. Keep a fresh holdout for each independent claim;
+   reusing it to select among runs invalidates the nominal significance.
+   An incomplete holdout gives no verdict. A heuristic run cannot `--apply`.
 5. Writes `baseline_skill.md`, `evolved_skill.md`, `skill.diff`, `metrics.json`
    and the optimizer logs to `output/<skill>/<timestamp>/`. `--apply`
    overwrites the source `SKILL.md`, and only for an improved run.

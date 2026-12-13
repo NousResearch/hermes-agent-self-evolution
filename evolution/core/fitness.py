@@ -13,6 +13,7 @@ Two scorers share one metric interface:
 (``example, pred, trace``) call.
 """
 
+import math
 import re
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -96,6 +97,10 @@ class LLMJudge:
                 agent_output=agent_output,
             )
 
+        dimensions = (result.correctness, result.procedure_following, result.conciseness)
+        if not all(0 <= float(x) <= 1 for x in dimensions):
+            raise ValueError("Judge dimensions must be in [0, 1]")
+
         # Length penalty
         length_penalty = 0.0
         if artifact_size is not None and max_size:
@@ -173,21 +178,16 @@ def make_skill_metric(
         if not agent_output.strip():
             score, feedback = 0.0, "The response was empty."
         elif judge is not None:
-            try:
-                fs = judge.score(
-                    task_input=task,
-                    expected_behavior=expected,
-                    agent_output=agent_output,
-                    artifact_size=artifact_size,
-                    max_size=max_size,
-                )
-                score, feedback = fs.composite, fs.feedback
-            except Exception as e:  # judge/provider failure must not kill the run
-                score, feedback = heuristic_score(expected, agent_output)
-                feedback = f"(judge failed: {type(e).__name__}; heuristic used) {feedback}"
+            # Infrastructure failures are not measurements. In particular, do
+            # not mix a fallback proxy with rubric scores on the holdout.
+            fs = judge.score(task_input=task, expected_behavior=expected, agent_output=agent_output,
+                             artifact_size=artifact_size, max_size=max_size)
+            score, feedback = fs.composite, fs.feedback
         else:
             score, feedback = heuristic_score(expected, agent_output)
 
+        if not math.isfinite(score):
+            raise ValueError("Non-finite score")
         score = min(1.0, max(0.0, float(score)))
         if pred_name is not None:
             return dspy.Prediction(score=score, feedback=feedback)
