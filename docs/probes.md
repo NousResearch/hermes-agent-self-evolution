@@ -79,7 +79,8 @@ the first match among `invalid`, `error`, `regression`, `inconclusive` (also use
   prints the bound. `run_probes` checks it again before its first call. Dead, broken, and unstable probes skip
   later arms.
 * `dspy_responder` copies the LM with `cache=False`, and the CLI builds `dspy.LM(id, cache=False)`, so A/A
-  samples are real calls. Without nonzero temperature or a sampling seed, though, they may still be identical.
+  samples are real calls. The chat adapter disables automatic JSON retry: malformed responses fail closed.
+  The cap counts LM dispatches, not provider-internal network retries. Without nonzero temperature or a sampling seed, though, they may still be identical.
   Outputs longer than 20k characters invalidate the run. No user-supplied regexes run.
 
 ## Usage

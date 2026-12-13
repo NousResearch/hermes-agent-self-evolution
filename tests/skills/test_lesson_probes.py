@@ -16,6 +16,23 @@ def _probes(tmp_path, dicts=None):
     return load_probes(tmp_path / lp.SIDECAR_NAME, baseline_body())
 
 
+def test_malformed_probe_cannot_spend_a_second_lm_call():
+    import dspy
+
+    calls = []
+
+    class Malformed(dspy.LM):
+        def __call__(self, *args, **kwargs):
+            calls.append(1)
+            from dspy.lm15 import Message, Response, TextPart, Usage
+            return Response(None, "offline", Message("assistant", (TextPart("not structured"),)), "stop", Usage())
+
+    respond = lp.dspy_responder(Malformed("openai/offline"))
+    with pytest.raises(dspy.utils.exceptions.AdapterParseError):
+        respond("Instructions", "Question")
+    assert len(calls) == 1
+
+
 def test_planted_controls(tmp_path):
     probes, base = _probes(tmp_path), baseline_body()
     same = run_probes(base, base, probes, extractive_responder)
