@@ -65,6 +65,30 @@ class LexicalPolicy:
         return winners[0]
 
 
+class DirectPolicy:
+    """One LM invocation per decision, without adapter formatting or fallback."""
+
+    name = "direct"
+
+    def __init__(self, lm):
+        self.lm = lm
+
+    def decide(self, cards: dict[str, str], request: str) -> str:
+        options = "\n".join(f"- {k}: {v}" for k, v in sorted(cards.items()))
+        instruction = "Pick the single option that best handles the request. Answer with the option name only."
+        from dspy.lm15 import Message, Request
+        query = Request(model=self.lm.model, system=instruction + "\n" + options,
+                        messages=(Message.user(request),))
+        try:
+            result = self.lm(query).text
+        except Exception as exc:
+            raise PolicyError(type(exc).__name__) from exc
+        if not isinstance(result, str) or not result.strip():
+            raise PolicyError("missing or malformed decision")
+        choice = result.strip()
+        return choice if choice in cards else NO_DECISION
+
+
 class DSPyPolicy:
     """Live policy: a DSPy predictor picks a label from the rendered cards."""
 

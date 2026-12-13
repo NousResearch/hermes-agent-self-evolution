@@ -172,6 +172,21 @@ def test_ast_source_extraction(tmp_path):
         extract_text(src, "MISSING")
 
 
+def test_direct_policy_never_retries_or_credits_a_partial_label():
+    from evolution.targets.policy import DirectPolicy
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    outputs = [SimpleNamespace(text=t) for t in ("read_file", "read_file or terminal", "", None)]
+    policy = DirectPolicy(Mock(model="example", side_effect=outputs))
+    cards = {"read_file": "Read one path", "terminal": "Run a command"}
+    assert policy.decide(cards, "a") == "read_file"
+    assert policy.decide(cards, "b") == NO_DECISION
+    for request in ("c", "d"):
+        with pytest.raises(PolicyError):
+            policy.decide(cards, request)
+    assert cli.run([str(EXAMPLE), "--direct"]) == INVALID
+
+
 def test_cli_offline_exit_codes_and_outputs(tmp_path, capsys):
     out = tmp_path / "run"
     assert cli.run([str(EXAMPLE), "--seed", "0", "--out", str(out)]) == IMPROVED
