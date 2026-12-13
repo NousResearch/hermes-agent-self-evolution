@@ -19,6 +19,7 @@ Both are checked by ``target_problems`` — the same check the final gate uses.
 from __future__ import annotations
 
 import re
+from threading import Lock
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +28,7 @@ from typing import Any
 from gepa.core.adapter import EvaluationBatch
 
 from evolution.core.constraints import code_span_retention
-from evolution.targets.contract import DecisionExample, Suite
+from evolution.targets.contract import ContractError, DecisionExample, Suite
 from evolution.targets.policy import NO_DECISION, Policy, tokens
 
 COMPONENT = "target_text"
@@ -69,12 +70,20 @@ def score_text(policy: Policy, suite: Suite, text: str, examples: list[DecisionE
 
 
 class TargetAdapter:
-    def __init__(self, suite: Suite, policy: Policy, proposer):
+    def __init__(self, suite: Suite, policy: Policy, proposer, limit: int):
         self.suite = suite
         self.policy = policy
         self.proposer = proposer
+        self.limit = limit
+        self.calls = 0
+        self.lock = Lock()
 
     def evaluate(self, batch, candidate, capture_traces=False):
+        # Final backstop if GEPA changes its iteration shape. Never score a partial batch.
+        with self.lock:
+            if self.calls + len(batch) > self.limit:
+                raise ContractError("GEPA batch exceeds remaining search metric budget")
+            self.calls += len(batch)
         s = score_text(self.policy, self.suite, candidate[COMPONENT], batch)
         traj = [{"example": e, "pred": p} for e, p in zip(batch, s.predictions)] if capture_traces else None
         return EvaluationBatch(outputs=s.predictions, scores=s.scores, trajectories=traj)
@@ -213,14 +222,24 @@ def run_gepa(
 
     if run_dir:
         Path(run_dir).mkdir(parents=True, exist_ok=True)
-    adapter = TargetAdapter(suite, policy, proposer)
+    if type(max_metric_calls) is not int or max_metric_calls < len(val):
+        raise ContractError(f"search needs at least {len(val)} calls for baseline validation")
+    adapter = TargetAdapter(suite, policy, proposer, max_metric_calls)
+    batch_size = min(minibatch, len(train))
+    # With merge disabled, at most two minibatches plus one full validation.
+    # GEPA's built-in stopper only checks the total *after* the iteration.
+    def stop_before_overrun(state):
+        return adapter.calls + 2 * batch_size + len(val) > max_metric_calls
+
     result = gepa.optimize(
         seed_candidate={COMPONENT: suite.target.text},
         trainset=train,
         valset=val,
         adapter=adapter,
         max_metric_calls=max_metric_calls,
-        reflection_minibatch_size=min(minibatch, len(train)),
+        reflection_minibatch_size=batch_size,
+        stop_callbacks=[stop_before_overrun],
+        use_merge=False,
         candidate_selection_strategy="pareto",
         skip_perfect_score=True,
         seed=seed,
@@ -234,6 +253,7 @@ def run_gepa(
         "best_text": best,
         "num_candidates": len(result.candidates),
         "val_scores": list(result.val_aggregate_scores),
-        "metric_calls": getattr(result, "total_metric_calls", None),
+        "metric_calls": adapter.calls,
+        "metric_limit": max_metric_calls,
         "proposer_rejections": getattr(proposer, "rejected", 0),
     }

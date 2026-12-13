@@ -34,7 +34,7 @@ Exit codes: `0` improved (writes `candidate.txt`), `1` no deployable improvement
    - a test split large enough that p < alpha is attainable
 
 ## Offline example results
-Suite: 72 requests for `search_files` vs `read_file`, `terminal`, `web_search` and `write_file`. Alternatives: a handwritten rewrite and a keyword-stuffed control. GEPA stops between batches: a threshold of 200 produced 202/200/202/204/206 metric calls respectively, excluding reflection and final gate calls. It is not a spend cap. Test split: 18 requests.
+Suite: 72 requests for `search_files` vs `read_file`, `terminal`, `web_search` and `write_file`. Alternatives: a handwritten rewrite and a keyword-stuffed control. `--max-metric-calls` bounds search decisions, not spend. Reserve two minibatches and one validation pass before each iteration, and check the entire batch at dispatch. A 200-decision cap used 198/180/190/188/182 decisions respectively. Reflection and final gate decisions are separate. A single policy decision may trigger multiple LM calls via DSPy adapter fallback. Test split: 18 requests.
 
 | seed | val base/hand/stuffed/evolved | test base/hand/stuffed/evolved/majority | p | decision |
 |---|---|---|---|---|
