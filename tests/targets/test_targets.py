@@ -1,0 +1,197 @@
+import copy
+import json
+import random
+from pathlib import Path
+
+import pytest
+
+from evolution.targets import cli
+from evolution.targets.contract import ContractError, Splits, make_splits, parse_suite
+from evolution.targets.gate import IMPROVED, INVALID, NO_IMPROVEMENT, gate
+from evolution.targets.policy import NO_DECISION, LexicalPolicy, PolicyError
+from evolution.targets.search import TermFeedbackProposer, run_gepa, target_problems
+from evolution.targets.source import SourceError, extract_text
+
+EXAMPLE = Path(__file__).resolve().parents[2] / "evolution/targets/examples/search_files_tool.json"
+
+
+def raw():
+    return json.loads(EXAMPLE.read_text())
+
+
+def test_example_suite_splits_are_disjoint_and_deterministic():
+    s = parse_suite(raw())
+    a, b = make_splits(s), make_splits(s)
+    assert [e.id for e in a.test] == [e.id for e in b.test]
+    ids = [{e.id for e in p} for p in (a.train, a.val, a.test)]
+    assert not (ids[0] & ids[1] or ids[0] & ids[2] or ids[1] & ids[2])
+    assert sum(map(len, ids)) == len(s.examples)
+
+
+def test_duplicate_request_with_conflicting_groups_is_a_leak():
+    r = raw()
+    r["examples"].append({"id": "dup1", "request": "Grep the repo for TODO comments!", "gold": "search_files", "group": "g1"})
+    r["examples"].append({"id": "dup2", "request": "grep the repo for todo comments", "gold": "search_files", "group": "g2"})
+    s = parse_suite(r)
+    for seed in range(6):  # some seed places the two groups apart
+        s.seed = seed
+        try:
+            make_splits(s)
+        except ContractError as exc:
+            assert "leak" in str(exc)
+            return
+    pytest.fail("conflicting groups never detected")
+
+
+@pytest.mark.parametrize("mutate,msg", [
+    (lambda r: r.update(alternatives={}), "alternative"),
+    (lambda r: r["examples"][0].update(gold="nope"), "gold"),
+    (lambda r: r["target"].update(kind="code"), "kind"),
+    (lambda r: r["target"].update(protected=["NOT_IN_TEXT"]), "protected"),
+])
+def test_invalid_contracts_fail_closed(mutate, msg):
+    r = raw()
+    mutate(r)
+    with pytest.raises(ContractError, match=msg):
+        parse_suite(r)
+
+
+def test_lexical_policy_depends_on_target_text_and_abstains_on_ties():
+    s = parse_suite(raw())
+    p = LexicalPolicy()
+    req = "grep for occurrences of the token"
+    assert p.decide(s.cards_with(s.target.text), req) != "search_files"
+    assert p.decide(s.cards_with(s.target.text + " grep occurrences"), req) == "search_files"
+    assert p.decide({"a": "same words", "b": "same words"}, "same words") == NO_DECISION
+
+
+def test_constraints_reject_bloat_protected_loss_and_code_loss():
+    s = parse_suite(raw())
+    assert target_problems(s.target.text, s) == []
+    assert target_problems(s.target.text + " x" * 300, s)
+    assert any("protected" in p for p in target_problems(s.target.text.replace("Ripgrep", "rip"), s))
+    s.target.text = "Ripgrep-backed search. Prefer `rg -n PATTERN` over grep."
+    s.target.protected = ["Ripgrep"]
+    assert target_problems(s.target.text, s) == []
+    assert any("code spans" in p for p in target_problems(s.target.text.replace("`rg -n PATTERN`", "rg"), s))
+
+
+def test_offline_gepa_and_gate_reproduce_a_real_win():
+    s = parse_suite(raw())
+    s.seed = 0
+    sp = make_splits(s)
+    pol = LexicalPolicy()
+    found = run_gepa(s, pol, TermFeedbackProposer(), sp.train, sp.val, max_metric_calls=200, seed=0, run_dir=None)
+    rep = gate(s, sp, pol, found["best_text"])
+    assert rep.exit_code == IMPROVED, rep.reasons
+    assert rep.test["evolved"] > max(v for k, v in rep.test.items() if k != "evolved")
+    assert rep.p_vs_baseline < 0.05
+    assert found["best_text"].startswith(s.target.text)
+
+
+def test_negative_control_shuffled_labels_never_ships():
+    r = raw()
+    golds = [e["gold"] for e in r["examples"]]
+    random.Random(3).shuffle(golds)
+    for e, g in zip(r["examples"], golds):
+        e["gold"] = g
+    s = parse_suite(r)
+    sp = make_splits(s)
+    pol = LexicalPolicy()
+    found = run_gepa(s, pol, TermFeedbackProposer(), sp.train, sp.val, max_metric_calls=150, seed=0, run_dir=None)
+    assert gate(s, sp, pol, found["best_text"]).exit_code == NO_IMPROVEMENT
+
+
+def test_gate_rejects_unchanged_text_and_alternative_wins():
+    s = parse_suite(raw())
+    sp = make_splits(s)
+    rep = gate(s, sp, LexicalPolicy(), s.target.text)
+    assert rep.exit_code == NO_IMPROVEMENT and any("equals baseline" in x for x in rep.reasons)
+    # An evolved text identical in effect to the handwritten alternative loses the tie.
+    rep = gate(s, sp, LexicalPolicy(), s.alternatives["handwritten"] + " ")
+    assert rep.exit_code == NO_IMPROVEMENT and rep.selected_on_val != "evolved"
+
+
+def test_gate_underpowered_test_split_fails_closed():
+    s = parse_suite(raw())
+    sp = make_splits(s)
+    good = s.target.text + " Covers: grep, occurrence, regex, locate, mention, usage, reference."
+    small = Splits(sp.train, sp.val, [e for e in sp.test if e.gold == "search_files"][:4])
+    rep = gate(s, small, LexicalPolicy(), good)
+    assert rep.exit_code == NO_IMPROVEMENT
+    assert any("underpowered" in r or "beat" in r or "val" in r for r in rep.reasons)
+
+
+class FlakyPolicy(LexicalPolicy):
+    name = "flaky"
+
+    def __init__(self):
+        self.n = 0
+
+    def decide(self, cards, request):
+        self.n += 1
+        if self.n == 5:
+            raise PolicyError("timeout")
+        return super().decide(cards, request)
+
+
+def test_policy_failure_is_incomplete_not_zero():
+    s = parse_suite(raw())
+    with pytest.raises(PolicyError):
+        gate(s, make_splits(s), FlakyPolicy(), s.target.text + " grep")
+
+
+def test_prompt_section_kind_runs_through_same_contract():
+    r = {
+        "target": {"kind": "prompt_section", "name": "MEMORY_GUIDANCE", "label": "memory",
+                   "text": "Save durable facts about the user to memory."},
+        "labels": {"memory": "", "none": "Ordinary task chatter; nothing to keep."},
+        "alternatives": {"hand": "Save durable user preferences and facts to memory."},
+        "examples": [{"id": str(i), "request": q, "gold": g} for i, (q, g) in enumerate(
+            [("remember I prefer tabs", "memory"), ("my name is Ada, keep that", "memory"),
+             ("I always use vim", "memory"), ("note that I live in Paris", "memory"),
+             ("what is 2+2", "none"), ("fix this typo", "none"), ("thanks!", "none"),
+             ("summarize this paragraph", "none")])],
+    }
+    s = parse_suite(r)
+    rep = gate(s, make_splits(s), LexicalPolicy(), s.target.text + " Covers: prefer, always.")
+    assert rep.exit_code in (IMPROVED, NO_IMPROVEMENT) and rep.n_test >= 1
+
+
+def test_ast_source_extraction(tmp_path):
+    src = tmp_path / "tool.py"
+    src.write_text(
+        'X_SCHEMA = {"name": "x", "function": {"description": "Find " "things.", "parameters": {}}}\n'
+        'GUIDE: str = """Be brief."""\nBAD = {"description": f"{1}"}\n'
+    )
+    assert extract_text(src, "X_SCHEMA") == "Find things."
+    assert extract_text(src, "GUIDE") == "Be brief."
+    with pytest.raises(SourceError):
+        extract_text(src, "BAD")
+    with pytest.raises(SourceError):
+        extract_text(src, "MISSING")
+
+
+def test_cli_offline_exit_codes_and_outputs(tmp_path, capsys):
+    out = tmp_path / "run"
+    assert cli.run([str(EXAMPLE), "--seed", "0", "--out", str(out)]) == IMPROVED
+    doc = json.loads((out / "report.json").read_text())
+    assert doc["decision"] == "improved" and (out / "candidate.txt").exists()
+    assert (out / "gepa" / "gepa.log").exists()
+    assert cli.run([str(EXAMPLE), "--seed", "1", "--out", str(tmp_path / "r1")]) == NO_IMPROVEMENT
+    assert not (tmp_path / "r1" / "candidate.txt").exists()
+    bad = tmp_path / "bad.json"
+    r = raw()
+    r["alternatives"] = {}
+    bad.write_text(json.dumps(r))
+    assert cli.run([str(bad)]) == INVALID
+    assert cli.run([str(EXAMPLE), "--mode", "live"]) == INVALID  # models required
+    capsys.readouterr()
+
+
+def test_cli_from_source_overrides_baseline(tmp_path, capsys):
+    src = tmp_path / "t.py"
+    src.write_text('S_SCHEMA = {"description": "Ripgrep search, use instead of `rg` in terminal."}\n')
+    code = cli.run([str(EXAMPLE), "--from-source", f"{src}:S_SCHEMA", "--max-metric-calls", "60"])
+    assert code in (IMPROVED, NO_IMPROVEMENT)
+    assert '"evolved_text"' in capsys.readouterr().out

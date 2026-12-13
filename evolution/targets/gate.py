@@ -1,0 +1,112 @@
+"""Fail-closed selection gate for an evolved target text.
+
+The evolved text ships only if every check passes:
+
+1. Evaluations are complete: any ``PolicyError`` aborts (exit 2), because a
+   missing answer is not a zero and must not manufacture a win.
+2. The evolved text differs from the baseline and passes the same
+   constraints the proposer used.
+3. Selection happens on **val** among {baseline, each fixed alternative,
+   evolved}. Ties go to the baseline, then to alternatives — search must
+   strictly win to be selected.
+4. The frozen choice is then scored on the disjoint **test** split. It must
+   beat the baseline with a paired permutation p < alpha, have a strictly
+   higher mean than every fixed alternative and than the majority-label
+   control, and the test split must be large enough that p < alpha is
+   attainable at all (otherwise: underpowered, fail closed).
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+
+from evolution.core.stats import paired_permutation_pvalue
+from evolution.targets.contract import Splits, Suite
+from evolution.targets.policy import Policy
+from evolution.targets.search import score_text, target_problems
+
+IMPROVED, NO_IMPROVEMENT, INVALID = 0, 1, 2
+
+
+@dataclass
+class GateReport:
+    decision: str
+    exit_code: int
+    reasons: list[str] = field(default_factory=list)
+    selected_on_val: str = ""
+    val: dict[str, float] = field(default_factory=dict)
+    test: dict[str, float] = field(default_factory=dict)
+    p_vs_baseline: float = 1.0
+    p_vs_alternatives: dict[str, float] = field(default_factory=dict)
+    n_train: int = 0
+    n_val: int = 0
+    n_test: int = 0
+    evolved_text: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def majority_score(splits: Splits, test_golds: list[str]) -> float:
+    """Accuracy of always answering the most common *train* label."""
+    counts: dict[str, int] = {}
+    for e in splits.train:
+        counts[e.gold] = counts.get(e.gold, 0) + 1
+    top = max(sorted(counts), key=counts.get)
+    return sum(g == top for g in test_golds) / len(test_golds)
+
+
+def gate(
+    suite: Suite,
+    splits: Splits,
+    policy: Policy,
+    evolved_text: str,
+    *,
+    alpha: float = 0.05,
+) -> GateReport:
+    rep = GateReport("no_improvement", NO_IMPROVEMENT, n_train=len(splits.train),
+                     n_val=len(splits.val), n_test=len(splits.test), evolved_text=evolved_text)
+    baseline = suite.target.text
+    problems = target_problems(evolved_text, suite)
+    if " ".join(evolved_text.split()) == " ".join(baseline.split()):
+        problems.append("evolved text equals baseline")
+    contenders = {"baseline": baseline, **{f"alt:{k}": v for k, v in suite.alternatives.items()}}
+    if not problems:
+        contenders["evolved"] = evolved_text
+    else:
+        rep.reasons += [f"evolved rejected: {p}" for p in problems]
+
+    val = {name: score_text(policy, suite, text, splits.val) for name, text in contenders.items()}
+    rep.val = {k: round(v.mean, 4) for k, v in val.items()}
+    # Insertion order = tie-break order: baseline, alternatives, evolved last.
+    best = max(val, key=lambda k: val[k].mean)
+    rep.selected_on_val = best
+    if best != "evolved":
+        if "evolved" in val:
+            rep.reasons.append(f"{best} wins or ties on val ({val[best].mean:.3f} >= {val['evolved'].mean:.3f})")
+        test = {name: score_text(policy, suite, contenders[name], splits.test) for name in contenders}
+        rep.test = {k: round(v.mean, 4) for k, v in test.items()}
+        return rep
+
+    test = {name: score_text(policy, suite, text, splits.test) for name, text in contenders.items()}
+    rep.test = {k: round(v.mean, 4) for k, v in test.items()}
+    golds = [e.gold for e in splits.test]
+    rep.test["control:majority"] = round(majority_score(splits, golds), 4)
+    ev = test["evolved"]
+    rep.p_vs_baseline = paired_permutation_pvalue(test["baseline"].scores, ev.scores)
+    for name in contenders:
+        if name.startswith("alt:"):
+            rep.p_vs_alternatives[name] = paired_permutation_pvalue(test[name].scores, ev.scores)
+            if ev.mean <= test[name].mean:
+                rep.reasons.append(f"test: evolved {ev.mean:.3f} does not beat {name} {test[name].mean:.3f}")
+    if ev.mean <= rep.test["control:majority"]:
+        rep.reasons.append("test: evolved does not beat the majority-label control")
+    if ev.mean <= test["baseline"].mean:
+        rep.reasons.append("test: evolved does not beat baseline")
+    if 2.0 ** -len(splits.test) >= alpha:
+        rep.reasons.append(f"underpowered: {len(splits.test)} test cases cannot reach p < {alpha}")
+    elif rep.p_vs_baseline >= alpha:
+        rep.reasons.append(f"test gain not significant (p={rep.p_vs_baseline:.4f} >= {alpha})")
+    if not rep.reasons:
+        rep.decision, rep.exit_code = "improved", IMPROVED
+    return rep
