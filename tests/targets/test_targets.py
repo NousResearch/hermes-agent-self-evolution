@@ -209,3 +209,27 @@ def test_test_set_is_not_spent_on_val_loser_and_pairs_are_clustered():
     assert group_scores(examples, [1] * 3 + [0] * 3) == [0.5]
     s = parse_suite(raw())
     assert not gate(s, make_splits(s), LexicalPolicy(), s.target.text).test
+
+@pytest.mark.parametrize("limit", [1, 18, 19, 43, 44, 50, 71, 200])
+def test_search_budget_counts_actual_decisions_before_dispatch(limit):
+    suite = parse_suite(raw())
+    sp = make_splits(suite)
+    seen = []
+
+    class Counting(LexicalPolicy):
+        def decide(self, cards, request):
+            seen.append(request)
+            return super().decide(cards, request)
+
+    def search():
+        return run_gepa(suite, Counting(), TermFeedbackProposer(), sp.train, sp.val,
+                        max_metric_calls=limit, seed=0, run_dir=None)
+
+    if limit < len(sp.val):
+        with pytest.raises(ContractError):
+            search()
+        assert not seen
+    else:
+        result = search()
+        assert len(seen) == result["metric_calls"] <= limit
+        assert not set(seen).intersection(e.request for e in sp.test)
