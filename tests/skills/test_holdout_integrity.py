@@ -9,6 +9,25 @@ from evolution.core.stats import paired_permutation_pvalue
 from evolution.skills.evolve_skill import EvolutionError, _holdout_units, _means, _score_holdout
 
 
+def test_incomplete_evidence():
+    example = EvalExample("invoice", "summary")
+    with pytest.raises(EvolutionError, match="blank"):
+        _score_holdout(lambda **kw: SimpleNamespace(output="  "), [example], make_skill_metric(None))
+
+
+def test_duplicate_votes():
+    rows = [EvalExample("Summarize my invoice" + suffix, "summary", group=str(i))
+            for i, suffix in enumerate(("", "!", "?", ".", "..."))]
+    with pytest.raises(EvolutionError, match="Repeated"):
+        _holdout_units(EvalDataset(holdout=rows))
+
+
+def test_invalid_scores():
+    for value in [float("nan"), float("inf"), -float("inf")]:
+        with pytest.raises(ValueError, match="finite"):
+            paired_permutation_pvalue([0], [value])
+
+
 def test_conversation_is_one_vote_not_six():
     ds = EvalDataset(holdout=[EvalExample(str(i), 'ok', group='session') for i in range(6)])
     units = _holdout_units(ds)

@@ -1,6 +1,7 @@
 """Small, dependency-free statistics for comparing baseline vs evolved scores."""
 
 import itertools
+import math
 import random
 from typing import Sequence
 
@@ -27,10 +28,14 @@ def paired_permutation_pvalue(
     """
     if len(baseline) != len(evolved):
         raise ValueError("baseline and evolved must be the same length")
+    if not all(math.isfinite(v) for v in itertools.chain(baseline, evolved)):
+        raise ValueError("paired scores must be finite")
     diffs = [e - b for b, e in zip(baseline, evolved) if e != b]
     if not diffs:
         return 1.0
     observed = sum(diffs)
+    if not math.isfinite(sum(map(abs, diffs))):
+        raise ValueError("paired score differences must have finite total magnitude")
     n = len(diffs)
     abs_diffs = [abs(d) for d in diffs]
     eps = 1e-12
