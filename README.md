@@ -33,7 +33,7 @@ git clone https://github.com/NousResearch/hermes-agent-self-evolution.git
 cd hermes-agent-self-evolution
 pip install -e ".[dev]"
 
-# Point at your hermes-agent repo
+# Point at your hermes-agent repo (auto-discovered at ~/.hermes/hermes-agent otherwise)
 export HERMES_AGENT_REPO=~/.hermes/hermes-agent
 
 # Evolve a skill (synthetic eval data)
@@ -47,7 +47,57 @@ python -m evolution.skills.evolve_skill \
     --skill github-code-review \
     --iterations 10 \
     --eval-source sessiondb
+
+# Re-use a saved dataset, or a hand-written golden set
+python -m evolution.skills.evolve_skill \
+    --skill github-code-review \
+    --eval-source golden --dataset-path datasets/skills/github-code-review
 ```
+
+`--skill` takes a skill name (searched in the hermes-agent `skills/` and
+`optional-skills/` trees, then `$HERMES_HOME/skills`) or a path to a
+`SKILL.md` / skill directory.
+
+### Models and providers
+
+Models are [LiteLLM model strings](https://docs.litellm.ai/docs/providers).
+`--eval-model` runs the skill, judges responses and builds datasets;
+`--optimizer-model` writes GEPA's reflective edits and should be the stronger
+model. Any OpenAI-compatible endpoint works through LiteLLM's standard
+environment variables:
+
+```bash
+export OPENAI_BASE_URL=https://inference-api.nousresearch.com/v1
+export OPENAI_API_KEY=...
+python -m evolution.skills.evolve_skill --skill arxiv \
+    --eval-model openai/qwen/qwen4-35b-a3b --optimizer-model openai/qwen/qwen4-max
+```
+
+### What a run does
+
+1. Builds a train/val/holdout dataset (`synthetic`, `sessiondb`, or `golden`).
+2. Installs the skill body as the instructions of a DSPy module and runs
+   **GEPA** (default) or **MIPROv2** (`--optimizer mipro`) on it. Fitness is
+   an LLM judge scoring each response against the example's rubric, and its
+   written feedback is what GEPA reflects on (`--metric heuristic` is a free,
+   much weaker keyword-overlap proxy). GEPA's proposals are checked against the
+   size, growth and content-retention limits below as they're made, and
+   repaired or discarded when they break them.
+3. Validates the reassembled `SKILL.md` (frontmatter + evolved body).
+4. Scores baseline and evolved skill on the held-out examples and runs a
+   paired permutation test. The run only counts as **improved** when the gain is
+   positive *and* significant (p < 0.05) — a 5-example holdout needs a clean
+   sweep to get there, so grow the dataset to make smaller gains detectable.
+5. Writes `baseline_skill.md`, `evolved_skill.md`, `skill.diff`, `metrics.json`
+   and the optimizer logs to `output/<skill>/<timestamp>/`. `--apply`
+   overwrites the source `SKILL.md`, and only for an improved run.
+
+| Exit code | Meaning |
+|-----------|---------|
+| 0 | Improved: passed every constraint and significantly beat the baseline |
+| 1 | Error (skill not found, bad arguments, provider failure) |
+| 3 | No deployable improvement: unchanged, failed constraints, or gain not significant |
+| 4 | Skipped: too few examples (needs ≥2 train and ≥1 holdout) |
 
 ## What It Optimizes
 
@@ -69,11 +119,13 @@ python -m evolution.skills.evolve_skill \
 ## Guardrails
 
 Every evolved variant must pass:
-1. **Full test suite** — `pytest tests/ -q` must pass 100%
-2. **Size limits** — Skills ≤15KB, tool descriptions ≤500 chars
-3. **Caching compatibility** — No mid-conversation changes
-4. **Semantic preservation** — Must not drift from original purpose
-5. **PR review** — All changes go through human review, never direct commit
+1. **Size limits** — Skills ≤15KB, tool descriptions ≤500 chars
+2. **Growth limit** — At most +20% over the baseline skill
+3. **Content retention** — Keeps ≥80% of the baseline's commands, flags, paths and code snippets (an LLM judge can't see why a hard-won detail exists, so deletions are otherwise free)
+4. **Valid structure** — YAML frontmatter with `name` + `description`, non-empty body
+5. **Full test suite** (`--run-tests`) — hermes-agent `pytest tests/ -q` must pass 100%
+6. **Significant holdout gain** — see above
+7. **Human review** — evolved skills are written to `output/` for review; nothing is committed upstream automatically
 
 ## Full Plan
 

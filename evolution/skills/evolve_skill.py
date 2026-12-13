@@ -2,35 +2,182 @@
 
 Usage:
     python -m evolution.skills.evolve_skill --skill github-code-review --iterations 10
-    python -m evolution.skills.evolve_skill --skill arxiv --eval-source golden --dataset datasets/skills/arxiv/
+    python -m evolution.skills.evolve_skill --skill arxiv --eval-source golden --dataset-path datasets/skills/arxiv/
+    python -m evolution.skills.evolve_skill --skill ~/.hermes/skills/my-skill --eval-source sessiondb
+
+Exit codes:
+    0  evolved skill passed every constraint and significantly beat the baseline
+    1  error (skill not found, bad arguments, provider failure, ...)
+    3  no deployable improvement (no change, constraints failed, or no
+       significant holdout gain) — artifacts are still saved for inspection
+    4  skipped: not enough evaluation examples to optimize and verify
 """
 
+import difflib
+import hashlib
 import json
+import re
 import sys
 import time
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 import click
 import dspy
 from rich.console import Console
-from rich.panel import Panel
 from rich.table import Table
 
-from evolution.core.config import EvolutionConfig, resolve_hermes_agent_path
-from evolution.core.dataset_builder import SyntheticDatasetBuilder, EvalDataset, GoldenDatasetLoader
+from evolution.core.config import EvolutionConfig, _discover_hermes_agent_path
+from evolution.core.constraints import ConstraintResult, ConstraintValidator
+from evolution.core.dataset_builder import EvalDataset, GoldenDatasetLoader, SyntheticDatasetBuilder
 from evolution.core.external_importers import build_dataset_from_external
-from evolution.core.fitness import skill_fitness_metric, LLMJudge, FitnessScore
-from evolution.core.constraints import ConstraintValidator
+from evolution.core.fitness import LLMJudge, make_skill_metric
+from evolution.core.stats import paired_permutation_pvalue
+from evolution.skills.proposer import SkillEditProposer
 from evolution.skills.skill_module import (
     SkillModule,
-    load_skill,
     find_skill,
+    load_skill,
     reassemble_skill,
+    skill_search_dirs,
 )
 
 console = Console()
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_NO_IMPROVEMENT = 3
+EXIT_SKIPPED = 4
+
+STATUS_EXIT_CODES = {
+    "improved": EXIT_OK,
+    "dry_run": EXIT_OK,
+    "no_change": EXIT_NO_IMPROVEMENT,
+    "constraints_failed": EXIT_NO_IMPROVEMENT,
+    "not_improved": EXIT_NO_IMPROVEMENT,
+    "too_few_examples": EXIT_SKIPPED,
+}
+
+# MIPROv2 refuses trainsets smaller than this; GEPA needs a couple of examples
+# to reflect on, and the holdout must be non-empty to verify anything.
+MIN_TRAIN_EXAMPLES = 2
+MIN_HOLDOUT_EXAMPLES = 1
+
+
+class EvolutionError(Exception):
+    """A fatal, user-facing error (exit code 1)."""
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-") or "skill"
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _print_constraints(results: list[ConstraintResult]) -> bool:
+    all_pass = True
+    for c in results:
+        icon, color = ("✓", "green") if c.passed else ("✗", "red")
+        console.print(f"  [{color}]{icon} {c.constraint_name}[/{color}]: {c.message}")
+        if c.details and not c.passed:
+            for line in c.details.splitlines():
+                console.print(f"      [dim]{line}[/dim]")
+        all_pass = all_pass and c.passed
+    return all_pass
+
+
+def _build_dataset(
+    eval_source: str,
+    dataset_path: Optional[str],
+    skill: dict,
+    skill_slug: str,
+    config: EvolutionConfig,
+) -> EvalDataset:
+    console.print(f"\n[bold]Building evaluation dataset[/bold] (source: {eval_source})")
+    default_save = Path("datasets") / "skills" / skill_slug
+
+    if eval_source == "golden":
+        if not dataset_path:
+            raise EvolutionError("--eval-source golden requires --dataset-path")
+        dataset = GoldenDatasetLoader.load(Path(dataset_path).expanduser())
+        console.print(f"  Loaded golden dataset: {len(dataset.all_examples)} examples")
+    elif eval_source == "sessiondb":
+        save_path = Path(dataset_path).expanduser() if dataset_path else default_save
+        dataset = build_dataset_from_external(
+            skill_name=skill["name"] or skill_slug,
+            skill_text=skill["raw"],
+            sources=["claude-code", "copilot", "hermes"],
+            output_path=save_path,
+            model=config.eval_model,
+        )
+        console.print(f"  Mined {len(dataset.all_examples)} examples from session history")
+    elif eval_source == "synthetic":
+        save_path = Path(dataset_path).expanduser() if dataset_path else default_save
+        dataset = SyntheticDatasetBuilder(config).generate(
+            artifact_text=skill["raw"],
+            artifact_type="skill",
+        )
+        dataset.save(save_path)
+        console.print(f"  Generated {len(dataset.all_examples)} synthetic examples")
+        console.print(f"  Saved to {save_path}/ (reuse with --eval-source golden --dataset-path {save_path})")
+    else:
+        raise EvolutionError(f"Unknown eval source: {eval_source}")
+
+    console.print(f"  Split: {len(dataset.train)} train / {len(dataset.val)} val / {len(dataset.holdout)} holdout")
+    return dataset
+
+
+def _body_char_budget(skill: dict, config: EvolutionConfig) -> int:
+    """Largest skill body that still passes the size and growth limits."""
+    overhead = len(reassemble_skill(skill["frontmatter"], ""))
+    max_full = min(int(len(skill["raw"]) * (1 + config.max_prompt_growth)), config.max_skill_size)
+    return max(0, max_full - overhead)
+
+
+def _make_optimizer(name: str, metric, config: EvolutionConfig, task_lm, reflection_lm, log_dir: Path,
+                    proposer=None):
+    if name == "gepa":
+        # max_full_evals bounds the budget in units of full train+val passes,
+        # which is the closest analogue of "iterations" in GEPA's API.
+        return dspy.GEPA(
+            metric=metric,
+            max_full_evals=config.iterations,
+            reflection_lm=reflection_lm,
+            instruction_proposer=proposer,
+            num_threads=config.num_threads,
+            log_dir=str(log_dir),
+            seed=config.seed,
+        )
+    if name == "mipro":
+        # Zero demos: few-shot demos can't be written back into SKILL.md, so
+        # only instruction (= skill body) proposals are useful here.
+        return dspy.MIPROv2(
+            metric=metric,
+            prompt_model=reflection_lm,
+            task_model=task_lm,
+            auto="light",
+            max_bootstrapped_demos=0,
+            max_labeled_demos=0,
+            num_threads=config.num_threads,
+            seed=config.seed,
+            log_dir=str(log_dir),
+        )
+    raise EvolutionError(f"Unknown optimizer: {name}")
+
+
+def _score_holdout(module, examples, metric) -> list[float]:
+    scores = []
+    for ex in examples:
+        try:
+            pred = module(task_input=ex.task_input)
+            scores.append(float(metric(ex, pred)))
+        except Exception as e:  # a failed rollout scores 0, it doesn't kill the run
+            console.print(f"  [yellow]holdout example failed: {type(e).__name__}: {e}[/yellow]")
+            scores.append(0.0)
+    return scores
 
 
 def evolve(
@@ -43,187 +190,177 @@ def evolve(
     hermes_repo: Optional[str] = None,
     run_tests: bool = False,
     dry_run: bool = False,
-):
-    """Main evolution function — orchestrates the full optimization loop."""
+    optimizer: str = "gepa",
+    metric: str = "judge",
+    apply: bool = False,
+    output_dir: Optional[str] = None,
+) -> dict:
+    """Run the full optimization loop. Returns a result dict with a ``status``.
 
+    Raises EvolutionError for fatal, user-facing problems.
+    """
+    hermes_path = Path(hermes_repo).expanduser() if hermes_repo else _discover_hermes_agent_path()
     config = EvolutionConfig(
-        hermes_agent_path=resolve_hermes_agent_path(hermes_repo),
+        hermes_agent_path=hermes_path,
         iterations=iterations,
         optimizer_model=optimizer_model,
         eval_model=eval_model,
-        judge_model=eval_model,  # Use same model for dataset generation
+        judge_model=eval_model,  # dataset generation uses the eval model
         run_pytest=run_tests,
     )
+    if output_dir:
+        config.output_dir = Path(output_dir).expanduser()
 
     # ── 1. Find and load the skill ──────────────────────────────────────
     console.print(f"\n[bold cyan]🧬 Hermes Agent Self-Evolution[/bold cyan] — Evolving skill: [bold]{skill_name}[/bold]\n")
 
-    skill_path = find_skill(skill_name, config.hermes_agent_path)
+    skill_path = find_skill(skill_name, hermes_path)
     if not skill_path:
-        console.print(f"[red]✗ Skill '{skill_name}' not found in {config.hermes_agent_path / 'skills'}[/red]")
-        sys.exit(1)
+        searched = ", ".join(str(d) for d in skill_search_dirs(hermes_path))
+        raise EvolutionError(f"Skill '{skill_name}' not found (searched: {searched})")
 
     skill = load_skill(skill_path)
-    console.print(f"  Loaded: {skill_path.relative_to(config.hermes_agent_path)}")
+    skill_slug = _slug(skill["name"] or skill_path.parent.name)
+    console.print(f"  Loaded: {skill_path}")
     console.print(f"  Name: {skill['name']}")
     console.print(f"  Size: {len(skill['raw']):,} chars")
-    console.print(f"  Description: {skill['description'][:80]}...")
+    console.print(f"  Description: {skill['description'][:80]}")
+
+    if run_tests and hermes_path is None:
+        raise EvolutionError("--run-tests needs a hermes-agent repo (--hermes-repo or HERMES_AGENT_REPO)")
 
     if dry_run:
-        console.print(f"\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
-        console.print(f"  Would generate eval dataset (source: {eval_source})")
-        console.print(f"  Would run GEPA optimization ({iterations} iterations)")
-        console.print(f"  Would validate constraints and create PR")
-        return
+        console.print("\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
+        console.print(f"  Would build eval dataset (source: {eval_source})")
+        console.print(f"  Would run {optimizer.upper()} optimization (budget: {iterations} full evals)")
+        console.print("  Would validate constraints and score baseline vs evolved on the holdout set")
+        return {"status": "dry_run", "skill_path": str(skill_path)}
 
     # ── 2. Build or load evaluation dataset ─────────────────────────────
-    console.print(f"\n[bold]Building evaluation dataset[/bold] (source: {eval_source})")
-
-    if eval_source == "golden" and dataset_path:
-        dataset = GoldenDatasetLoader.load(Path(dataset_path))
-        console.print(f"  Loaded golden dataset: {len(dataset.all_examples)} examples")
-    elif eval_source == "sessiondb":
-        save_path = Path(dataset_path) if dataset_path else Path("datasets") / "skills" / skill_name
-        dataset = build_dataset_from_external(
-            skill_name=skill_name,
-            skill_text=skill["raw"],
-            sources=["claude-code", "copilot", "hermes"],
-            output_path=save_path,
-            model=eval_model,
+    dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config)
+    if len(dataset.train) < MIN_TRAIN_EXAMPLES or len(dataset.holdout) < MIN_HOLDOUT_EXAMPLES:
+        console.print(
+            f"[yellow]⚠ Skipping: need ≥{MIN_TRAIN_EXAMPLES} train and ≥{MIN_HOLDOUT_EXAMPLES} holdout "
+            f"examples (got {len(dataset.train)} / {len(dataset.holdout)}).[/yellow]"
         )
-        if not dataset.all_examples:
-            console.print("[red]✗ No relevant examples found from session history[/red]")
-            sys.exit(1)
-        console.print(f"  Mined {len(dataset.all_examples)} examples from session history")
-    elif eval_source == "synthetic":
-        builder = SyntheticDatasetBuilder(config)
-        dataset = builder.generate(
-            artifact_text=skill["raw"],
-            artifact_type="skill",
-        )
-        # Save for reuse
-        save_path = Path("datasets") / "skills" / skill_name
-        dataset.save(save_path)
-        console.print(f"  Generated {len(dataset.all_examples)} synthetic examples")
-        console.print(f"  Saved to {save_path}/")
-    elif dataset_path:
-        dataset = EvalDataset.load(Path(dataset_path))
-        console.print(f"  Loaded dataset: {len(dataset.all_examples)} examples")
-    else:
-        console.print("[red]✗ Specify --dataset-path or use --eval-source synthetic[/red]")
-        sys.exit(1)
-
-    console.print(f"  Split: {len(dataset.train)} train / {len(dataset.val)} val / {len(dataset.holdout)} holdout")
+        return {"status": "too_few_examples", "skill_path": str(skill_path)}
 
     # ── 3. Validate constraints on baseline ─────────────────────────────
-    console.print(f"\n[bold]Validating baseline constraints[/bold]")
+    console.print("\n[bold]Validating baseline constraints[/bold]")
     validator = ConstraintValidator(config)
-    baseline_constraints = validator.validate_all(skill["body"], "skill")
-    all_pass = True
-    for c in baseline_constraints:
-        icon = "✓" if c.passed else "✗"
-        color = "green" if c.passed else "red"
-        console.print(f"  [{color}]{icon} {c.constraint_name}[/{color}]: {c.message}")
-        if not c.passed:
-            all_pass = False
-
-    if not all_pass:
+    if not _print_constraints(validator.validate_all(skill["raw"], "skill")):
         console.print("[yellow]⚠ Baseline skill has constraint violations — proceeding anyway[/yellow]")
 
-    # ── 4. Set up DSPy + GEPA optimizer ─────────────────────────────────
-    console.print(f"\n[bold]Configuring optimizer[/bold]")
-    console.print(f"  Optimizer: GEPA ({iterations} iterations)")
-    console.print(f"  Optimizer model: {optimizer_model}")
-    console.print(f"  Eval model: {eval_model}")
+    # ── 4. Set up DSPy + optimizer ──────────────────────────────────────
+    console.print("\n[bold]Configuring optimizer[/bold]")
+    console.print(f"  Optimizer: {optimizer.upper()} (budget: {iterations} full evals)")
+    console.print(f"  Optimizer/reflection model: {optimizer_model}")
+    console.print(f"  Task + judge model: {eval_model}")
+    console.print(f"  Fitness: {'LLM judge' if metric == 'judge' else 'keyword heuristic'}")
 
-    # Configure DSPy
-    lm = dspy.LM(eval_model)
-    dspy.configure(lm=lm)
+    task_lm = dspy.LM(eval_model)
+    reflection_lm = dspy.LM(optimizer_model, temperature=1.0, max_tokens=16_000)
+    dspy.configure(lm=task_lm)
 
-    # Create the baseline skill module
+    judge = LLMJudge(config) if metric == "judge" else None
+    metric_fn = make_skill_metric(judge)
+
     baseline_module = SkillModule(skill["body"])
-
-    # Prepare DSPy examples
     trainset = dataset.to_dspy_examples("train")
-    valset = dataset.to_dspy_examples("val")
+    valset = dataset.to_dspy_examples("val") or None
+    holdout = dataset.to_dspy_examples("holdout")
 
-    # ── 5. Run GEPA optimization ────────────────────────────────────────
-    console.print(f"\n[bold cyan]Running GEPA optimization ({iterations} iterations)...[/bold cyan]\n")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = config.output_dir / skill_slug / timestamp
+    run_dir.mkdir(parents=True, exist_ok=True)
 
+    # ── 5. Optimize ─────────────────────────────────────────────────────
+    console.print(f"\n[bold cyan]Running {optimizer.upper()} optimization...[/bold cyan]\n")
     start_time = time.time()
-
-    try:
-        optimizer = dspy.GEPA(
-            metric=skill_fitness_metric,
-            max_steps=iterations,
-        )
-
-        optimized_module = optimizer.compile(
-            baseline_module,
-            trainset=trainset,
-            valset=valset,
-        )
-    except Exception as e:
-        # Fall back to MIPROv2 if GEPA isn't available in this DSPy version
-        console.print(f"[yellow]GEPA not available ({e}), falling back to MIPROv2[/yellow]")
-        optimizer = dspy.MIPROv2(
-            metric=skill_fitness_metric,
-            auto="light",
-        )
-        optimized_module = optimizer.compile(
-            baseline_module,
-            trainset=trainset,
-        )
-
+    proposer = SkillEditProposer(
+        baseline_body=skill["body"],
+        max_chars=_body_char_budget(skill, config),
+        min_retention=config.min_content_retention,
+    )
+    opt = _make_optimizer(optimizer, metric_fn, config, task_lm, reflection_lm, run_dir / f"{optimizer}_logs",
+                          proposer=proposer)
+    compile_kwargs = {"trainset": trainset, "valset": valset}
+    if optimizer == "mipro":
+        compile_kwargs["requires_permission_to_run"] = False
+    optimized_module = opt.compile(baseline_module, **compile_kwargs)
     elapsed = time.time() - start_time
     console.print(f"\n  Optimization completed in {elapsed:.1f}s")
+    if optimizer == "gepa" and proposer.rejected:
+        console.print(f"  [dim]{proposer.rejected} proposal(s) discarded for breaking size/retention limits[/dim]")
 
     # ── 6. Extract evolved skill text ───────────────────────────────────
-    # The optimized module's instructions contain the evolved skill text
-    evolved_body = optimized_module.skill_text
+    evolved_body = optimized_module.skill_text.strip()
     evolved_full = reassemble_skill(skill["frontmatter"], evolved_body)
+    baseline_full = skill["raw"]
 
-    # ── 7. Validate evolved skill ───────────────────────────────────────
-    console.print(f"\n[bold]Validating evolved skill[/bold]")
-    evolved_constraints = validator.validate_all(evolved_body, "skill", baseline_text=skill["body"])
-    all_pass = True
-    for c in evolved_constraints:
-        icon = "✓" if c.passed else "✗"
-        color = "green" if c.passed else "red"
-        console.print(f"  [{color}]{icon} {c.constraint_name}[/{color}]: {c.message}")
-        if not c.passed:
-            all_pass = False
+    (run_dir / "baseline_skill.md").write_text(baseline_full, encoding="utf-8")
+    (run_dir / "evolved_skill.md").write_text(evolved_full, encoding="utf-8")
+    diff = "".join(difflib.unified_diff(
+        baseline_full.splitlines(keepends=True),
+        evolved_full.splitlines(keepends=True),
+        fromfile="baseline/SKILL.md",
+        tofile="evolved/SKILL.md",
+    ))
+    (run_dir / "skill.diff").write_text(diff, encoding="utf-8")
 
+    metrics = {
+        "skill_name": skill["name"],
+        "skill_path": str(skill_path),
+        "timestamp": timestamp,
+        "optimizer": optimizer,
+        "fitness": metric,
+        "iterations": iterations,
+        "optimizer_model": optimizer_model,
+        "eval_model": eval_model,
+        "train_examples": len(dataset.train),
+        "val_examples": len(dataset.val),
+        "holdout_examples": len(dataset.holdout),
+        "elapsed_seconds": elapsed,
+        "baseline_sha256": _sha256(skill["body"].strip()),
+        "evolved_sha256": _sha256(evolved_body),
+        "baseline_size": len(baseline_full),
+        "evolved_size": len(evolved_full),
+    }
+
+    def finish(status: str, **extra) -> dict:
+        metrics.update(extra)
+        metrics["status"] = status
+        (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+        console.print(f"\n  Output saved to {run_dir}/")
+        return {**metrics, "output_dir": str(run_dir)}
+
+    if evolved_body == skill["body"].strip():
+        console.print("\n[yellow]⚠ NO_CHANGE — the optimizer returned the baseline skill unchanged.[/yellow]")
+        console.print("  Try: more iterations, a larger/harder eval dataset, or a stronger --optimizer-model")
+        return finish("no_change", constraints_passed=None)
+
+    # ── 7. Validate evolved skill (the full file that would ship) ───────
+    console.print("\n[bold]Validating evolved skill[/bold]")
+    evolved_constraints = validator.validate_all(evolved_full, "skill", baseline_text=baseline_full)
+    if run_tests:
+        evolved_constraints.append(validator.run_test_suite(hermes_path))
+    all_pass = _print_constraints(evolved_constraints)
+    constraint_report = [
+        {"name": c.constraint_name, "passed": c.passed, "message": c.message} for c in evolved_constraints
+    ]
     if not all_pass:
         console.print("[red]✗ Evolved skill FAILED constraints — not deploying[/red]")
-        # Still save for inspection
-        output_path = Path("output") / skill_name / "evolved_FAILED.md"
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(evolved_full)
-        console.print(f"  Saved failed variant to {output_path}")
-        return
+        return finish("constraints_failed", constraints_passed=False, constraints=constraint_report)
 
     # ── 8. Evaluate on holdout set ──────────────────────────────────────
-    console.print(f"\n[bold]Evaluating on holdout set ({len(dataset.holdout)} examples)[/bold]")
-
-    holdout_examples = dataset.to_dspy_examples("holdout")
-
-    baseline_scores = []
-    evolved_scores = []
-    for ex in holdout_examples:
-        # Score baseline
-        with dspy.context(lm=lm):
-            baseline_pred = baseline_module(task_input=ex.task_input)
-            baseline_score = skill_fitness_metric(ex, baseline_pred)
-            baseline_scores.append(baseline_score)
-
-            evolved_pred = optimized_module(task_input=ex.task_input)
-            evolved_score = skill_fitness_metric(ex, evolved_pred)
-            evolved_scores.append(evolved_score)
-
-    avg_baseline = sum(baseline_scores) / max(1, len(baseline_scores))
-    avg_evolved = sum(evolved_scores) / max(1, len(evolved_scores))
+    console.print(f"\n[bold]Evaluating on holdout set ({len(holdout)} examples)[/bold]")
+    baseline_scores = _score_holdout(baseline_module, holdout, metric_fn)
+    evolved_scores = _score_holdout(optimized_module, holdout, metric_fn)
+    avg_baseline = sum(baseline_scores) / len(baseline_scores)
+    avg_evolved = sum(evolved_scores) / len(evolved_scores)
     improvement = avg_evolved - avg_baseline
+    p_value = paired_permutation_pvalue(baseline_scores, evolved_scores, seed=config.seed)
+    significant = improvement > 0 and p_value < config.significance_alpha
 
     # ── 9. Report results ───────────────────────────────────────────────
     table = Table(title="Evolution Results")
@@ -231,91 +368,97 @@ def evolve(
     table.add_column("Baseline", justify="right")
     table.add_column("Evolved", justify="right")
     table.add_column("Change", justify="right")
-
-    change_color = "green" if improvement > 0 else "red"
+    change_color = "green" if significant else ("yellow" if improvement > 0 else "red")
     table.add_row(
         "Holdout Score",
         f"{avg_baseline:.3f}",
         f"{avg_evolved:.3f}",
         f"[{change_color}]{improvement:+.3f}[/{change_color}]",
     )
+    table.add_row("p-value (paired, one-sided)", "", f"{p_value:.3f}", f"α={config.significance_alpha}")
     table.add_row(
         "Skill Size",
-        f"{len(skill['body']):,} chars",
-        f"{len(evolved_body):,} chars",
-        f"{len(evolved_body) - len(skill['body']):+,} chars",
+        f"{len(baseline_full):,} chars",
+        f"{len(evolved_full):,} chars",
+        f"{len(evolved_full) - len(baseline_full):+,} chars",
     )
     table.add_row("Time", "", f"{elapsed:.1f}s", "")
-    table.add_row("Iterations", "", str(iterations), "")
-
     console.print()
     console.print(table)
 
-    # ── 10. Save output ─────────────────────────────────────────────────
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_dir = Path("output") / skill_name / timestamp
-    output_dir.mkdir(parents=True, exist_ok=True)
+    status = "improved" if significant else "not_improved"
+    result = finish(
+        status,
+        constraints_passed=True,
+        constraints=constraint_report,
+        baseline_score=avg_baseline,
+        evolved_score=avg_evolved,
+        improvement=improvement,
+        p_value=p_value,
+        baseline_scores=baseline_scores,
+        evolved_scores=evolved_scores,
+    )
 
-    # Save evolved skill
-    (output_dir / "evolved_skill.md").write_text(evolved_full)
-
-    # Save baseline for comparison
-    (output_dir / "baseline_skill.md").write_text(skill["raw"])
-
-    # Save metrics
-    metrics = {
-        "skill_name": skill_name,
-        "timestamp": timestamp,
-        "iterations": iterations,
-        "optimizer_model": optimizer_model,
-        "eval_model": eval_model,
-        "baseline_score": avg_baseline,
-        "evolved_score": avg_evolved,
-        "improvement": improvement,
-        "baseline_size": len(skill["body"]),
-        "evolved_size": len(evolved_body),
-        "train_examples": len(dataset.train),
-        "val_examples": len(dataset.val),
-        "holdout_examples": len(dataset.holdout),
-        "elapsed_seconds": elapsed,
-        "constraints_passed": all_pass,
-    }
-    (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
-
-    console.print(f"\n  Output saved to {output_dir}/")
-
-    if improvement > 0:
-        console.print(f"\n[bold green]✓ Evolution improved skill by {improvement:+.3f} ({improvement/max(0.001, avg_baseline)*100:+.1f}%)[/bold green]")
-        console.print(f"  Review the diff: diff {output_dir}/baseline_skill.md {output_dir}/evolved_skill.md")
+    if significant:
+        pct = improvement / max(0.001, avg_baseline) * 100
+        console.print(f"\n[bold green]✓ Evolution improved skill by {improvement:+.3f} ({pct:+.1f}%, p={p_value:.3f})[/bold green]")
+        console.print(f"  Review the diff: {run_dir}/skill.diff")
+        if apply:
+            skill_path.write_text(evolved_full, encoding="utf-8")
+            console.print(f"  [bold]Applied[/bold] evolved skill to {skill_path} (baseline kept at {run_dir}/baseline_skill.md)")
+    elif improvement > 0:
+        console.print(
+            f"\n[yellow]⚠ Holdout gain {improvement:+.3f} is not significant (p={p_value:.3f} ≥ {config.significance_alpha}).[/yellow]"
+        )
+        console.print("  Not treating this as an improvement. A larger holdout set makes real gains detectable.")
     else:
         console.print(f"\n[yellow]⚠ Evolution did not improve skill (change: {improvement:+.3f})[/yellow]")
         console.print("  Try: more iterations, better eval dataset, or different optimizer model")
+    return result
 
 
 @click.command()
-@click.option("--skill", required=True, help="Name of the skill to evolve")
-@click.option("--iterations", default=10, help="Number of GEPA iterations")
-@click.option("--eval-source", default="synthetic", type=click.Choice(["synthetic", "golden", "sessiondb"]),
+@click.option("--skill", required=True, help="Skill name, or path to a SKILL.md / skill directory")
+@click.option("--iterations", default=10, show_default=True, help="Optimization budget, in full train+val evaluations")
+@click.option("--eval-source", default="synthetic", show_default=True,
+              type=click.Choice(["synthetic", "golden", "sessiondb"]),
               help="Source for evaluation dataset")
-@click.option("--dataset-path", default=None, help="Path to existing eval dataset (JSONL)")
-@click.option("--optimizer-model", default="openai/gpt-4.1", help="Model for GEPA reflections")
-@click.option("--eval-model", default="openai/gpt-4.1-mini", help="Model for evaluations")
-@click.option("--hermes-repo", default=None, help="Path to hermes-agent repo")
-@click.option("--run-tests", is_flag=True, help="Run full pytest suite as constraint gate")
+@click.option("--dataset-path", default=None,
+              help="golden: dataset dir or .jsonl to load. synthetic/sessiondb: where to save the built dataset")
+@click.option("--optimizer", default="gepa", show_default=True, type=click.Choice(["gepa", "mipro"]),
+              help="DSPy optimizer. GEPA edits the skill body reflectively; MIPROv2 proposes whole new instructions")
+@click.option("--metric", "metric", default="judge", show_default=True, type=click.Choice(["judge", "heuristic"]),
+              help="Fitness: LLM-as-judge rubric scoring, or the free keyword-overlap heuristic")
+@click.option("--optimizer-model", default="openai/gpt-4.1", show_default=True, help="Model for GEPA reflection / MIPROv2 proposals")
+@click.option("--eval-model", default="openai/gpt-4.1-mini", show_default=True, help="Model that runs the skill, judges, and builds datasets")
+@click.option("--hermes-repo", default=None, help="Path to hermes-agent repo (default: auto-discover)")
+@click.option("--output-dir", default=None, help="Where run artifacts are written (default: ./output)")
+@click.option("--run-tests", is_flag=True, help="Run the hermes-agent pytest suite as a constraint gate")
+@click.option("--apply", is_flag=True, help="Overwrite the source SKILL.md when the evolved skill significantly improves")
 @click.option("--dry-run", is_flag=True, help="Validate setup without running optimization")
-def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_model, hermes_repo, run_tests, dry_run):
+def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimizer_model, eval_model,
+         hermes_repo, output_dir, run_tests, apply, dry_run):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
-    evolve(
-        skill_name=skill,
-        iterations=iterations,
-        eval_source=eval_source,
-        dataset_path=dataset_path,
-        optimizer_model=optimizer_model,
-        eval_model=eval_model,
-        hermes_repo=hermes_repo,
-        run_tests=run_tests,
-        dry_run=dry_run,
-    )
+    try:
+        result = evolve(
+            skill_name=skill,
+            iterations=iterations,
+            eval_source=eval_source,
+            dataset_path=dataset_path,
+            optimizer_model=optimizer_model,
+            eval_model=eval_model,
+            hermes_repo=hermes_repo,
+            run_tests=run_tests,
+            dry_run=dry_run,
+            optimizer=optimizer,
+            metric=metric,
+            apply=apply,
+            output_dir=output_dir,
+        )
+    except EvolutionError as e:
+        console.print(f"[red]✗ {e}[/red]")
+        sys.exit(EXIT_ERROR)
+    sys.exit(STATUS_EXIT_CODES.get(result["status"], EXIT_ERROR))
 
 
 if __name__ == "__main__":

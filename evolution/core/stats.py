@@ -1,0 +1,52 @@
+"""Small, dependency-free statistics for comparing baseline vs evolved scores."""
+
+import itertools
+import random
+from typing import Sequence
+
+
+def paired_permutation_pvalue(
+    baseline: Sequence[float],
+    evolved: Sequence[float],
+    *,
+    exact_max_n: int = 16,
+    samples: int = 20_000,
+    seed: int = 0,
+) -> float:
+    """One-sided p-value that ``evolved`` scores higher than ``baseline``.
+
+    Paired sign-flip randomization test on per-example differences: under
+    the null hypothesis each difference is equally likely to have either
+    sign. Exact enumeration for up to ``exact_max_n`` non-zero differences,
+    seeded Monte Carlo above that. Returns 1.0 when there is no evidence
+    (no pairs, or every difference is zero).
+
+    With tiny holdout sets the smallest attainable p-value is 2**-n, so a
+    3-example holdout can never reach p < 0.05 — that is the honest answer,
+    not a bug: grow the holdout set to make claims.
+    """
+    if len(baseline) != len(evolved):
+        raise ValueError("baseline and evolved must be the same length")
+    diffs = [e - b for b, e in zip(baseline, evolved) if e != b]
+    if not diffs:
+        return 1.0
+    observed = sum(diffs)
+    n = len(diffs)
+    abs_diffs = [abs(d) for d in diffs]
+    eps = 1e-12
+
+    if n <= exact_max_n:
+        hits = 0
+        for signs in itertools.product((1, -1), repeat=n):
+            if sum(s * d for s, d in zip(signs, abs_diffs)) >= observed - eps:
+                hits += 1
+        return hits / 2 ** n
+
+    rng = random.Random(seed)
+    hits = 0
+    for _ in range(samples):
+        total = sum(d if rng.random() < 0.5 else -d for d in abs_diffs)
+        if total >= observed - eps:
+            hits += 1
+    # +1 smoothing keeps a Monte Carlo estimate from ever reporting exactly 0.
+    return (hits + 1) / (samples + 1)

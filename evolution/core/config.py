@@ -19,6 +19,8 @@ class EvolutionConfig:
     # Optimization parameters
     iterations: int = 10
     population_size: int = 5
+    num_threads: int = 4  # Parallel rollouts/judgments during optimization
+    seed: int = 0  # Optimizer + statistics seed, for reproducible runs
 
     # LLM configuration
     optimizer_model: str = "openai/gpt-4.1"  # Model for GEPA reflections
@@ -30,6 +32,7 @@ class EvolutionConfig:
     max_tool_desc_size: int = 500  # chars
     max_param_desc_size: int = 200  # chars
     max_prompt_growth: float = 0.2  # 20% max growth over baseline
+    min_content_retention: float = 0.8  # Share of baseline code spans that must survive
 
     # Eval dataset
     eval_dataset_size: int = 20  # Total examples to generate
@@ -37,8 +40,13 @@ class EvolutionConfig:
     val_ratio: float = 0.25
     holdout_ratio: float = 0.25
 
+    # Acceptance: an evolved variant only counts as "improved" when the paired
+    # holdout gain is positive AND statistically significant at this level.
+    significance_alpha: float = 0.05
+
     # Benchmark gating
     run_pytest: bool = True
+    test_timeout_seconds: int = 300
     run_tblite: bool = False  # Expensive — opt-in
     tblite_regression_threshold: float = 0.02  # Max 2% regression allowed
 

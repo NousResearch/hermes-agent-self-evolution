@@ -1,19 +1,59 @@
 """Wraps a SKILL.md file as a DSPy module for optimization.
 
-The key abstraction: a skill file becomes a parameterized DSPy module
-where the skill text is the optimizable parameter. GEPA can then
-mutate the skill text and evaluate the results.
+The key abstraction: a skill's markdown body becomes the *instructions* of
+the module's predictor signature. DSPy optimizers (GEPA, MIPROv2) only ever
+mutate signature instructions, so this is the one place the skill text can
+live if the optimizer is going to evolve it. ``SkillModule.skill_text`` reads
+the instructions back out, so after ``optimizer.compile(...)`` it returns the
+evolved body.
 """
 
-import re
+import os
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 import dspy
+import yaml
+
+
+def split_frontmatter(raw: str) -> tuple[str, str]:
+    """Split a SKILL.md into (frontmatter, body).
+
+    Only a ``---`` line at the very top opens frontmatter, and only a line that
+    is exactly ``---`` closes it, so ``---`` horizontal rules or YAML values
+    containing dashes inside the body/frontmatter don't split the file.
+    """
+    lines = raw.splitlines()
+    # Skip leading blank lines before the opening fence.
+    start = 0
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    if start >= len(lines) or lines[start].strip() != "---":
+        return "", raw.strip()
+    for end in range(start + 1, len(lines)):
+        if lines[end].strip() == "---":
+            frontmatter = "\n".join(lines[start + 1:end]).strip()
+            body = "\n".join(lines[end + 1:]).strip()
+            return frontmatter, body
+    # Unterminated frontmatter: treat the whole file as body.
+    return "", raw.strip()
+
+
+def parse_frontmatter(frontmatter: str) -> dict:
+    """Parse YAML frontmatter, returning {} when it is missing or invalid."""
+    if not frontmatter:
+        return {}
+    try:
+        data = yaml.safe_load(frontmatter)
+    except yaml.YAMLError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def load_skill(skill_path: Path) -> dict:
     """Load a skill file and parse its frontmatter + body.
+
+    Accepts either the SKILL.md path or the skill directory containing it.
 
     Returns:
         {
@@ -25,92 +65,113 @@ def load_skill(skill_path: Path) -> dict:
             "description": str,
         }
     """
-    raw = skill_path.read_text()
-
-    # Parse YAML frontmatter
-    frontmatter = ""
-    body = raw
-    if raw.strip().startswith("---"):
-        parts = raw.split("---", 2)
-        if len(parts) >= 3:
-            frontmatter = parts[1].strip()
-            body = parts[2].strip()
-
-    # Extract name and description from frontmatter
-    name = ""
-    description = ""
-    for line in frontmatter.split("\n"):
-        if line.strip().startswith("name:"):
-            name = line.split(":", 1)[1].strip().strip("'\"")
-        elif line.strip().startswith("description:"):
-            description = line.split(":", 1)[1].strip().strip("'\"")
+    skill_path = Path(skill_path)
+    if skill_path.is_dir():
+        skill_path = skill_path / "SKILL.md"
+    raw = skill_path.read_text(encoding="utf-8")
+    frontmatter, body = split_frontmatter(raw)
+    meta = parse_frontmatter(frontmatter)
 
     return {
         "path": skill_path,
         "raw": raw,
         "frontmatter": frontmatter,
         "body": body,
-        "name": name,
-        "description": description,
+        "name": str(meta.get("name") or ""),
+        "description": " ".join(str(meta.get("description") or "").split()),
     }
 
 
-def find_skill(skill_name: str, hermes_agent_path: Path) -> Optional[Path]:
-    """Find a skill by name in the hermes-agent skills directory.
+def skill_search_dirs(hermes_agent_path: Optional[Path]) -> list[Path]:
+    """Directories searched for skills, in priority order.
 
-    Searches recursively for a SKILL.md in a directory matching the skill name.
+    1. ``<hermes-agent>/skills`` — bundled skills (what a PR would target)
+    2. ``<hermes-agent>/optional-skills`` — optional bundled skills
+    3. ``$HERMES_HOME/skills`` (default ``~/.hermes/skills``) — installed/user skills
     """
-    skills_dir = hermes_agent_path / "skills"
-    if not skills_dir.exists():
-        return None
+    dirs: list[Path] = []
+    if hermes_agent_path is not None:
+        dirs.append(Path(hermes_agent_path) / "skills")
+        dirs.append(Path(hermes_agent_path) / "optional-skills")
+    hermes_home = Path(os.getenv("HERMES_HOME", "") or Path.home() / ".hermes").expanduser()
+    dirs.append(hermes_home / "skills")
+    # De-duplicate while preserving order (hermes_agent_path may live in HERMES_HOME).
+    seen: set[Path] = set()
+    unique = []
+    for d in dirs:
+        key = d.resolve() if d.exists() else d
+        if key not in seen:
+            seen.add(key)
+            unique.append(d)
+    return unique
 
-    # Direct match: skills/<category>/<skill_name>/SKILL.md
-    for skill_md in skills_dir.rglob("SKILL.md"):
-        if skill_md.parent.name == skill_name:
-            return skill_md
 
-    # Fuzzy match: check the name field in frontmatter
-    for skill_md in skills_dir.rglob("SKILL.md"):
-        try:
-            content = skill_md.read_text()[:500]
-            if f"name: {skill_name}" in content or f'name: "{skill_name}"' in content:
+def find_skill(
+    skill_name: str,
+    hermes_agent_path: Optional[Path] = None,
+    search_dirs: Optional[Iterable[Path]] = None,
+) -> Optional[Path]:
+    """Find a skill's SKILL.md by name, directory name, or explicit path.
+
+    ``skill_name`` may be a path to a SKILL.md or skill directory, which is
+    returned as-is. Otherwise each search dir is scanned for a skill whose
+    directory name matches, then for one whose frontmatter ``name`` matches.
+    """
+    candidate = Path(skill_name).expanduser()
+    if candidate.is_file() and candidate.name == "SKILL.md":
+        return candidate
+    if candidate.is_dir() and (candidate / "SKILL.md").is_file():
+        return candidate / "SKILL.md"
+
+    dirs = [Path(d) for d in (search_dirs if search_dirs is not None else skill_search_dirs(hermes_agent_path))]
+    dirs = [d for d in dirs if d.is_dir()]
+
+    # Directory-name match: <dir>/<category>/<skill_name>/SKILL.md
+    for skills_dir in dirs:
+        for skill_md in sorted(skills_dir.rglob("SKILL.md")):
+            if skill_md.parent.name == skill_name:
                 return skill_md
-        except Exception:
-            continue
+
+    # Frontmatter-name match.
+    for skills_dir in dirs:
+        for skill_md in sorted(skills_dir.rglob("SKILL.md")):
+            try:
+                frontmatter, _ = split_frontmatter(skill_md.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError):
+                continue
+            if str(parse_frontmatter(frontmatter).get("name") or "") == skill_name:
+                return skill_md
 
     return None
 
 
+class TaskWithSkill(dspy.Signature):
+    """Placeholder instructions — replaced with the skill body at construction."""
+
+    task_input: str = dspy.InputField(
+        desc="The task to complete. Follow the instructions above to complete it."
+    )
+    output: str = dspy.OutputField(desc="Your response following the instructions")
+
+
 class SkillModule(dspy.Module):
-    """A DSPy module that wraps a skill file for optimization.
+    """A DSPy module whose optimizable parameter is the skill body.
 
-    The skill text (body) is the parameter that GEPA optimizes.
-    On each forward pass, the module:
-    1. Uses the skill text as instructions
-    2. Processes the task input
-    3. Returns the agent's response
+    The skill body is installed as the predictor signature's instructions.
+    GEPA/MIPROv2 rewrite those instructions, and ``skill_text`` reads them back.
     """
-
-    class TaskWithSkill(dspy.Signature):
-        """Complete a task following the provided skill instructions.
-
-        You are an AI agent following specific skill instructions to complete a task.
-        Read the skill instructions carefully and follow the procedure described.
-        """
-        skill_instructions: str = dspy.InputField(desc="The skill instructions to follow")
-        task_input: str = dspy.InputField(desc="The task to complete")
-        output: str = dspy.OutputField(desc="Your response following the skill instructions")
 
     def __init__(self, skill_text: str):
         super().__init__()
-        self.skill_text = skill_text
-        self.predictor = dspy.ChainOfThought(self.TaskWithSkill)
+        self.predictor = dspy.ChainOfThought(TaskWithSkill.with_instructions(skill_text))
+
+    @property
+    def skill_text(self) -> str:
+        """The current (possibly evolved) skill body."""
+        return self.predictor.predict.signature.instructions
 
     def forward(self, task_input: str) -> dspy.Prediction:
-        result = self.predictor(
-            skill_instructions=self.skill_text,
-            task_input=task_input,
-        )
+        result = self.predictor(task_input=task_input)
         return dspy.Prediction(output=result.output)
 
 
@@ -120,4 +181,7 @@ def reassemble_skill(frontmatter: str, evolved_body: str) -> str:
     Preserves the original YAML frontmatter (name, description, metadata)
     and replaces only the body with the evolved version.
     """
-    return f"---\n{frontmatter}\n---\n\n{evolved_body}\n"
+    body = evolved_body.strip()
+    if not frontmatter:
+        return f"{body}\n"
+    return f"---\n{frontmatter.strip()}\n---\n\n{body}\n"

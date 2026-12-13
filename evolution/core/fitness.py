@@ -1,12 +1,23 @@
 """Fitness functions for evaluating evolved artifacts.
 
-Uses LLM-as-judge with rubrics to score agent outputs.
-Supports length penalties and multi-dimensional scoring.
+Two scorers share one metric interface:
+
+- ``LLMJudge`` — rubric-based LLM-as-judge (correctness / procedure /
+  conciseness) that also returns actionable textual feedback. GEPA reads that
+  feedback when it reflects on failures, so this is the default.
+- ``heuristic_score`` — free, offline keyword-overlap proxy against the
+  expected-behavior rubric. Useful for smoke runs and tests; a weak signal.
+
+``make_skill_metric`` adapts either scorer to the metric signature GEPA
+(``gold, pred, trace, pred_name, pred_trace``) and MIPROv2 / plain evaluation
+(``example, pred, trace``) call.
 """
 
-import dspy
+import re
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
+
+import dspy
 
 from evolution.core.config import EvolutionConfig
 
@@ -31,6 +42,27 @@ class FitnessScore:
         return max(0.0, raw - self.length_penalty)
 
 
+class JudgeSignature(dspy.Signature):
+    """Evaluate an agent's response against an expected-behavior rubric.
+
+    Score the response on three dimensions (0.0 to 1.0 each):
+    1. correctness: Did the response correctly address the task?
+    2. procedure_following: Did it take the approach the rubric expects?
+    3. conciseness: Was it appropriately concise without omitting important info?
+
+    Then give specific, actionable feedback: what the response got wrong or
+    missed relative to the rubric, phrased so the agent's instructions could be
+    revised to fix it. Judge the response only against the task and rubric.
+    """
+    task_input: str = dspy.InputField(desc="The task the agent was given")
+    expected_behavior: str = dspy.InputField(desc="Rubric describing what a good response looks like")
+    agent_output: str = dspy.InputField(desc="The agent's actual response")
+    correctness: float = dspy.OutputField(desc="Score 0.0-1.0: Did the response correctly address the task?")
+    procedure_following: float = dspy.OutputField(desc="Score 0.0-1.0: Did it follow the expected procedure?")
+    conciseness: float = dspy.OutputField(desc="Score 0.0-1.0: Appropriately concise?")
+    feedback: str = dspy.OutputField(desc="Specific, actionable feedback on what could be improved")
+
+
 class LLMJudge:
     """LLM-as-judge scorer with rubric-based evaluation.
 
@@ -38,109 +70,159 @@ class LLMJudge:
     textual feedback that GEPA can use for reflective mutation.
     """
 
-    class JudgeSignature(dspy.Signature):
-        """Evaluate an agent's response against an expected behavior rubric.
+    # Kept as a class attribute for backwards compatibility.
+    JudgeSignature = JudgeSignature
 
-        Score the response on three dimensions (0.0 to 1.0 each):
-        1. correctness: Did the response correctly address the task?
-        2. procedure_following: Did it follow the expected approach/procedure?
-        3. conciseness: Was it appropriately concise without omitting important info?
-
-        Also provide specific, actionable feedback on what could be improved.
-        """
-        task_input: str = dspy.InputField(desc="The task the agent was given")
-        expected_behavior: str = dspy.InputField(desc="Rubric describing what a good response looks like")
-        agent_output: str = dspy.InputField(desc="The agent's actual response")
-        skill_text: str = dspy.InputField(desc="The skill/instructions the agent was following")
-        correctness: float = dspy.OutputField(desc="Score 0.0-1.0: Did the response correctly address the task?")
-        procedure_following: float = dspy.OutputField(desc="Score 0.0-1.0: Did it follow the expected procedure?")
-        conciseness: float = dspy.OutputField(desc="Score 0.0-1.0: Appropriately concise?")
-        feedback: str = dspy.OutputField(desc="Specific, actionable feedback on what could be improved")
-
-    def __init__(self, config: EvolutionConfig):
+    def __init__(self, config: EvolutionConfig, lm: Optional[dspy.LM] = None):
         self.config = config
-        self.judge = dspy.ChainOfThought(self.JudgeSignature)
+        self.judge = dspy.ChainOfThought(JudgeSignature)
+        # Build the LM once; temperature 0 keeps repeat judgments of the same
+        # output stable (DSPy's cache then makes them identical).
+        self.lm = lm or dspy.LM(config.eval_model, temperature=0.0)
 
     def score(
         self,
         task_input: str,
         expected_behavior: str,
         agent_output: str,
-        skill_text: str,
         artifact_size: Optional[int] = None,
         max_size: Optional[int] = None,
     ) -> FitnessScore:
         """Score an agent output using LLM-as-judge."""
-
-        lm = dspy.LM(self.config.eval_model)
-
-        with dspy.context(lm=lm):
+        with dspy.context(lm=self.lm):
             result = self.judge(
                 task_input=task_input,
                 expected_behavior=expected_behavior,
                 agent_output=agent_output,
-                skill_text=skill_text,
             )
-
-        # Parse scores (clamp to 0-1)
-        correctness = _parse_score(result.correctness)
-        procedure_following = _parse_score(result.procedure_following)
-        conciseness = _parse_score(result.conciseness)
 
         # Length penalty
         length_penalty = 0.0
-        if artifact_size is not None and max_size is not None:
+        if artifact_size is not None and max_size:
             ratio = artifact_size / max_size
             if ratio > 0.9:
                 # Penalty ramps from 0 at 90% to 0.3 at 100%+
                 length_penalty = min(0.3, (ratio - 0.9) * 3.0)
 
         return FitnessScore(
-            correctness=correctness,
-            procedure_following=procedure_following,
-            conciseness=conciseness,
+            correctness=_parse_score(result.correctness),
+            procedure_following=_parse_score(result.procedure_following),
+            conciseness=_parse_score(result.conciseness),
             length_penalty=length_penalty,
-            feedback=str(result.feedback),
+            feedback=str(result.feedback or ""),
         )
 
 
-def skill_fitness_metric(example: dspy.Example, prediction: dspy.Prediction, trace=None) -> float:
-    """DSPy-compatible metric function for skill optimization.
+# ── Heuristic scorer ─────────────────────────────────────────────────────
 
-    This is what gets passed to dspy.GEPA(metric=...).
-    Returns a float 0-1 score.
+_STOPWORDS = frozenset(
+    """a an and are as at be by for from has have in is it its of on or that the
+    this to was were will with should would could must may can do does not no
+    if then than so such into about over under what when where which who how
+    response good agent user""".split()
+)
+
+
+def _keywords(text: str) -> set[str]:
+    return {
+        w for w in re.findall(r"[a-z0-9][a-z0-9_\-]*", text.lower())
+        if len(w) > 2 and w not in _STOPWORDS
+    }
+
+
+def heuristic_score(expected_behavior: str, agent_output: str) -> tuple[float, str]:
+    """Keyword-overlap proxy between the rubric and the output.
+
+    Returns (score in [0, 1], feedback). Empty output scores 0.
     """
-    # The prediction should have an 'output' field with the agent's response
-    agent_output = getattr(prediction, "output", "") or ""
-    expected = getattr(example, "expected_behavior", "") or ""
-    task = getattr(example, "task_input", "") or ""
-
     if not agent_output.strip():
-        return 0.0
+        return 0.0, "The response was empty."
+    expected = _keywords(expected_behavior)
+    if not expected:
+        return 0.5, "No rubric keywords to compare against."
+    got = _keywords(agent_output)
+    overlap = len(expected & got) / len(expected)
+    missing = sorted(expected - got)
+    feedback = (
+        "Response covers the rubric's key terms."
+        if not missing
+        else "Response did not address these rubric terms: " + ", ".join(missing[:15])
+    )
+    return min(1.0, 0.3 + 0.7 * overlap), feedback
 
-    # Quick heuristic scoring (for speed during optimization)
-    # Full LLM-as-judge scoring is expensive — use it selectively
-    score = 0.5  # Base score for non-empty output
 
-    # Check if key phrases from expected behavior appear
-    expected_lower = expected.lower()
-    output_lower = agent_output.lower()
+def make_skill_metric(
+    judge: Optional[LLMJudge] = None,
+    artifact_size: Optional[int] = None,
+    max_size: Optional[int] = None,
+) -> Callable:
+    """Build a DSPy/GEPA-compatible metric.
 
-    # Simple keyword overlap as a fast proxy
-    expected_words = set(expected_lower.split())
-    output_words = set(output_lower.split())
-    if expected_words:
-        overlap = len(expected_words & output_words) / len(expected_words)
-        score = 0.3 + (0.7 * overlap)
+    With ``judge`` the metric uses LLM-as-judge scoring, otherwise the
+    heuristic scorer. When GEPA asks for predictor-level feedback
+    (``pred_name`` is set) the metric returns ``dspy.Prediction(score,
+    feedback)``; otherwise it returns a bare float, which is what MIPROv2 and
+    holdout evaluation expect.
+    """
 
-    return min(1.0, max(0.0, score))
+    def metric(gold, pred, trace=None, pred_name=None, pred_trace=None, *args, **kwargs):
+        agent_output = str(getattr(pred, "output", "") or "")
+        expected = str(getattr(gold, "expected_behavior", "") or "")
+        task = str(getattr(gold, "task_input", "") or "")
+
+        if not agent_output.strip():
+            score, feedback = 0.0, "The response was empty."
+        elif judge is not None:
+            try:
+                fs = judge.score(
+                    task_input=task,
+                    expected_behavior=expected,
+                    agent_output=agent_output,
+                    artifact_size=artifact_size,
+                    max_size=max_size,
+                )
+                score, feedback = fs.composite, fs.feedback
+            except Exception as e:  # judge/provider failure must not kill the run
+                score, feedback = heuristic_score(expected, agent_output)
+                feedback = f"(judge failed: {type(e).__name__}; heuristic used) {feedback}"
+        else:
+            score, feedback = heuristic_score(expected, agent_output)
+
+        score = min(1.0, max(0.0, float(score)))
+        if pred_name is not None:
+            return dspy.Prediction(score=score, feedback=feedback)
+        return score
+
+    return metric
+
+
+# Backwards-compatible heuristic metric (no LLM calls).
+skill_fitness_metric = make_skill_metric()
 
 
 def _parse_score(value) -> float:
-    """Parse a score value, handling various LLM output formats."""
+    """Parse a score value, handling various LLM output formats.
+
+    Accepts floats, numeric strings, percentages ("85%") and fractions
+    ("8/10"). Scores on a 0-10 or 0-100 scale are normalized to 0-1.
+    """
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
     if isinstance(value, (int, float)):
-        return min(1.0, max(0.0, float(value)))
-    try:
-        return min(1.0, max(0.0, float(str(value).strip())))
-    except (ValueError, TypeError):
-        return 0.5  # Default to neutral on parse failure
+        num = float(value)
+    else:
+        text = str(value).strip()
+        frac = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)", text)
+        pct = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*%", text)
+        num_match = re.search(r"-?\d+(?:\.\d+)?", text)
+        if frac and float(frac.group(2)) > 0:
+            num = float(frac.group(1)) / float(frac.group(2))
+        elif pct:
+            num = float(pct.group(1)) / 100.0
+        elif num_match:
+            num = float(num_match.group())
+        else:
+            return 0.5  # Neutral on parse failure
+    if num > 1.0:
+        num = num / 10.0 if num <= 10.0 else num / 100.0
+    return min(1.0, max(0.0, num))
