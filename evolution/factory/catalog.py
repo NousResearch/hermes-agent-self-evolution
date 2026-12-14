@@ -185,16 +185,21 @@ def _sign_p(wins, losses):
     return round(min(1.0, 2 * sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n), 6)
 
 
-def _paired(a, b):
+def _paired(a, b, n):
     diff = [x - y for x, y in zip(a, b)]
     w, l = sum(d > 0 for d in diff), sum(d < 0 for d in diff)
-    return dict(mean_diff=round(fmean(diff), 4), wins=w, losses=l, ties=len(diff) - w - l,
-                sign_p=_sign_p(w, l))
+    return dict(mean_diff=round(sum(diff) / (n * len(diff)), 4), wins=w, losses=l,
+                ties=len(diff) - w - l, sign_p=_sign_p(w, l))
 
 
-def _acc(dataset, catalog, selector):
+def _hits(dataset, catalog, selector):
     routing, *_ = _r()
-    return routing.evaluate(dataset, catalog, selector).accuracy
+    return sum(routing.is_correct(e, selector(e.query, catalog)) for e in dataset.examples)
+
+
+def _select_method(dev_by):
+    # Identical denominators: integer totals preserve ties across seeds.
+    return max(('random', 'walk', 'hill', 'archive'), key=lambda m: sum(dev_by[m]))
 
 
 def _descs(base, cand):
@@ -205,6 +210,9 @@ def _descs(base, cand):
 def develop(catalog, train, dev, *, seeds, policies, handwritten=None):
     """Everything up to the frozen winner. Never receives the test split."""
     routing, *_ = _r()
+    nt, nd = len(train.examples), len(dev.examples)
+    if not nt or not nd:
+        raise ValueError('train and dev must both be nonempty')
     selector = routing.calibrate_lexical(dev, catalog)
     slots = discover(catalog, train, selector)
     if not slots:
@@ -224,26 +232,27 @@ def develop(catalog, train, dev, *, seeds, policies, handwritten=None):
                 replay(res, make_grader(catalog, slots, train, selector), **cfg)
             win = tuple(res['winner'])
             cand = build(catalog, slots, win)
+            t, d = _hits(train, cand, selector), _hits(dev, cand, selector)
             rows.append(dict(seed=seed, winner=list(win), calls=res['calls'], stop=res['stop'],
                              scored=sum(h['status'] == 'scored' for h in res['history']),
                              attempts=len(res['history']), niches=res['niches'], edits=sum(g != 0 for g in win),
-                             train=_acc(train, cand, selector), dev=_acc(dev, cand, selector),
+                             train_hits=t, dev_hits=d, train=round(t / nt, 4), dev=round(d / nd, 4),
                              commitment=res['commitment']))
         runs[method] = rows
-    dev_by = {m: [r['dev'] for r in runs[m]] for m in METHODS}
-    summary = {m: dict(train_mean=round(fmean(r['train'] for r in runs[m]), 4),
-                       dev_mean=round(fmean(dev_by[m]), 4),
-                       dev_min=min(dev_by[m]), dev_max=max(dev_by[m]),
+    dev_by = {m: [r['dev_hits'] for r in runs[m]] for m in METHODS}
+    summary = {m: dict(train_mean=round(sum(r['train_hits'] for r in runs[m]) / (nt * len(runs[m])), 4),
+                       dev_mean=round(sum(dev_by[m]) / (nd * len(dev_by[m])), 4),
+                       dev_min=round(min(dev_by[m]) / nd, 4), dev_max=round(max(dev_by[m]) / nd, 4),
                        scored=sum(r['scored'] for r in runs[m]),
                        refuted=sum(r['attempts']-r['scored'] for r in runs[m]),
                        calls_mean=fmean(r['calls'] for r in runs[m]),
                        edits_mean=fmean(r['edits'] for r in runs[m])) for m in METHODS}
-    paired = {'archive_vs_random': _paired(dev_by['archive'], dev_by['random']),
-              'archive_vs_walk': _paired(dev_by['archive'], dev_by['walk']),
-              'archive_vs_hill': _paired(dev_by['archive'], dev_by['hill']),
-              'hill_vs_random': _paired(dev_by['hill'], dev_by['random'])}
+    paired = {'archive_vs_random': _paired(dev_by['archive'], dev_by['random'], nd),
+              'archive_vs_walk': _paired(dev_by['archive'], dev_by['walk'], nd),
+              'archive_vs_hill': _paired(dev_by['archive'], dev_by['hill'], nd),
+              'hill_vs_random': _paired(dev_by['hill'], dev_by['random'], nd)}
     # Method by dev mean; ties go to the simplest search (order: random, walk, hill, archive).
-    method = max(('random', 'walk', 'hill', 'archive'), key=lambda m: fmean(dev_by[m]))
+    method = _select_method(dev_by)
     # Seed-free candidate: gene-wise majority over the method's seed winners.
     winners = [tuple(r['winner']) for r in runs[method]]
     consensus = tuple(Counter(g).most_common(1)[0][0] if Counter(g).most_common(1)[0][1] * 2 > len(g) else 0
@@ -255,10 +264,14 @@ def develop(catalog, train, dev, *, seeds, policies, handwritten=None):
     if routing.validate_candidate(catalog, hand) or hand.token_cost > catalog.token_cost:
         raise ValueError('handwritten baseline violates the token-neutral contract')
     arms = {'original': catalog, 'handwritten': hand, f'search:{method}': search_cat}
-    arm_scores = {k: dict(train=_acc(train, c, selector), dev=_acc(dev, c, selector),
-                          tokens=c.token_cost, changed=len(_descs(catalog, c))) for k, c in arms.items()}
-    frozen = max(arms, key=lambda k: arm_scores[k]['dev'])  # first max wins: original on ties
+    arm_scores = {}
+    for k, c in arms.items():
+        t, d = _hits(train, c, selector), _hits(dev, c, selector)
+        arm_scores[k] = dict(train_hits=t, dev_hits=d, train=round(t / nt, 4), dev=round(d / nd, 4),
+                             tokens=c.token_cost, changed=len(_descs(catalog, c)))
+    frozen = max(arms, key=lambda k: arm_scores[k]['dev_hits'])  # original on ties
     return dict(
+        train_n=nt, dev_n=nd,
         selector=dict(threshold=selector.threshold, margin=selector.margin),
         slots=[dict(s, options=[list(o) for o in s['options']]) for s in slots],
         radices=list(radices), budget_per_run=budget, seeds=list(seeds), runs=runs,

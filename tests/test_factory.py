@@ -44,3 +44,13 @@ def test_sparse_search_exhausts_only_legal_neighbors():
     for bad in (True, 0, -1, 1.5):
         with pytest.raises(ValueError):
             search(lambda x, t: 1, **cfg, radius=bad)
+
+def test_catalog_tie_uses_counts_not_display_accuracy():
+    from evolution.factory.catalog import _select_method, _paired
+
+    # Public catalog, seeds 0–3: rounded rates spuriously favor archive.
+    hits = dict(random=[30, 31, 31, 32], archive=[31] * 4, walk=[30] * 4, hill=[30] * 4)
+    assert _select_method(hits) == 'random'
+    assert _paired(hits['random'], hits['archive'], 52)['mean_diff'] == 0
+    hits['archive'][0] += 1
+    assert _select_method(hits) == 'archive'
