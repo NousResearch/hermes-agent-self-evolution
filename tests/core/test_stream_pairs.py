@@ -46,3 +46,28 @@ def test_lineage_crosses_import_cap_and_handles_cycles(tmp_path, monkeypatch):
     assert groups["cycle-a"] == groups["cycle-b"] == groups["leaf"] != groups["left"]
     assert groups["left"] == group_key({"source": "hermes", "session_id": "private-root"})
     assert all("private-root" not in str(provenance_record(r, "test", 1)) for r in rows)
+
+
+def test_sqlite_content_is_decoded_once_and_only_at_storage_boundary(tmp_path):
+    import json
+    import sqlite3
+    from evolution.core.external_importers import HermesSessionImporter
+
+    db = tmp_path / "state.db"
+    tag = "\x00json:"
+    literal = '[{"type":"text","text":"Keep the full JSON"}]'
+    parts = [{"type": "text", "text": "Check the attached plot"},
+             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+    rows = [("user", tag + json.dumps(parts)), ("assistant", tag + json.dumps([{"type": "output_text", "text": "OK"}])),
+            ("user", literal), ("assistant", tag + json.dumps(tag + literal)),
+            ("user", tag + "{malformed content"), ("assistant", "not paired"),
+            ("user", tag + json.dumps(parts[1:]))]
+    with sqlite3.connect(db) as conn:
+        conn.execute("create table sessions(id text primary key)")
+        conn.execute("insert into sessions values ('s')")
+        conn.execute("create table messages(id integer primary key, session_id text, role text, content text)")
+        conn.executemany("insert into messages(session_id,role,content) values('s',?,?)", rows)
+    pairs = HermesSessionImporter._extract_from_state_db(db)
+    assert [(p["task_input"], p["assistant_response"]) for p in pairs] == [
+        ("Check the attached plot", "OK"), (literal, tag + literal)]
+    assert _pair_turns([("user", tag + literal)], "s", 0)[0]["task_input"] == tag + literal
