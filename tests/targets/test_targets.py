@@ -176,8 +176,8 @@ def test_direct_policy_never_retries_or_credits_a_partial_label():
     from evolution.targets.policy import DirectPolicy
     from types import SimpleNamespace
     from unittest.mock import Mock
-    outputs = [SimpleNamespace(text=t, finish_reason="stop") for t in ("read_file", "read_file or terminal", "", None)]
-    outputs.append(SimpleNamespace(text="read_file", finish_reason="length"))
+    outputs = [SimpleNamespace(text=t, finish_reason="stop", provider_data={"model": "example"}) for t in ("read_file", "read_file or terminal", "", None)]
+    outputs.append(SimpleNamespace(text="read_file", finish_reason="length", provider_data={"model": "example"}))
     policy = DirectPolicy(Mock(model="example", side_effect=outputs))
     cards = {"read_file": "Read one path", "terminal": "Run a command"}
     assert policy.decide(cards, "a") == "read_file"
@@ -190,6 +190,27 @@ def test_direct_policy_never_retries_or_credits_a_partial_label():
     assert cli.run([str(EXAMPLE), "--direct"]) == INVALID
     assert cli.run([str(EXAMPLE), "--direct-max-tokens", "1024"]) == INVALID
     assert cli.run([str(EXAMPLE), "--mode", "live", "--direct", "--direct-max-tokens", "0"]) == INVALID
+
+
+def test_direct_model_identity_uses_wire_not_dspy_fallback(monkeypatch):
+    import dspy
+    from evolution.targets.policy import DirectPolicy
+    from tests.core import openai_fixture as http
+
+    completion = http.completion
+    replies = iter(["served-v1", "served-v2", None, "served-v1"])
+    monkeypatch.setattr(http, "completion", lambda text, model: {**completion(text), "model": next(replies)})
+    with http.OpenAIFixture(lambda body: "read_file") as server:
+        lm = dspy.LM("openai/served-v1", api_base=server.base_url, api_key="local", model_type="chat", cache=False, num_retries=0)
+        policy = DirectPolicy(lm)
+        cards = {"read_file": "Read one path"}
+        assert policy.decide(cards, "first") == "read_file"
+        for request in ("changed", "missing"):
+            with pytest.raises(PolicyError, match="model"):
+                policy.decide(cards, request)
+        with pytest.raises(PolicyError, match="model"):
+            DirectPolicy(lm, served_model="different").decide(cards, "wrong from start")
+        assert len(server.requests) == 4
 
 
 def test_cli_offline_exit_codes_and_outputs(tmp_path, capsys):
