@@ -209,6 +209,12 @@ def verify_episodes(rows, *, split, per_family, policies, model, family=None, al
 
         replay = run_episode(spec, policy, ScriptedAgent(model, respond), CallBudget(spec["budget"]))
         replay.num_predict = num_predict
+        # Actions cannot prove token totals, but impossible counters invalidate the report.
+        usage = ("prompt_tokens", "output_tokens", "prompt_tokens_reported_calls")
+        if (any(type(row.get(k)) is not int or row[k] < 0 for k in usage)
+                or row["prompt_tokens_reported_calls"] > replay.calls
+                or (row["prompt_tokens"] and not row["prompt_tokens_reported_calls"])):
+            raise ValueError("invalid replay token usage")
         for key, value in asdict(replay).items():
             if key in {"prompt_tokens", "output_tokens", "prompt_tokens_reported_calls"}:
                 continue  # not recoverable from actions
