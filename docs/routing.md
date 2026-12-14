@@ -84,7 +84,7 @@ ds = RoutingDataset.load(DEFAULT_DATASET)
 router = calibrate_lexical(ds.split("dev"), base)            # deterministic, offline
 cand = base.with_descriptions({"github": proposed_text})      # ValueError on unknown skill
 res = regression_gate(ds, base, cand, router, GatePolicy(max_token_increase=0),
-                      pinned_digest=ds.split("test").digest())
+                      pinned_digest=trusted_test_pin)  # saved before candidate search
 res.accepted, res.reasons, res.checks                         # bool, [str], dict
 ```
 
@@ -92,13 +92,35 @@ Use `text_selector(complete_fn)` to plug in an LLM call you make yourself, or
 `PredictionsSelector.load(path)` to score recorded outputs. Never tune
 descriptions against `test`; use `train`/`dev` and pin the test digest.
 
+## Replay pins
+
+Save the reviewed `test_digest` from validation independently, before search.
+Recomputing the expected pin from the file being checked defeats the check.
+Pins now use full SHA-256 over the ordered parsed examples (all fields), not
+ASCII-normalized words sorted by ID. Old short dataset pins are intentionally
+invalid; review the original data before regenerating. JSON key order and
+serialization whitespace outside field values do not matter. This is an input
+identity check, not a signature or proof that the test set was kept private.
+
+Run `PYTHONPATH=$PWD python /path/to/tests/routing/check_pin.py ../h-skills-base/skills`
+from `64eeb88` and this checkout. Appending a Chinese cancellation instruction
+to each public test request individually left 60/60 pins unchanged before,
+0/60 now. With all 60 changed, the old identity gate accepted the modified
+split against the original pin; the new gate refuses it before selection.
+
+Append `60` on the new checkout for 120 local Qwen 2.5 3B calls, alternating
+original/modified order by pair. In one run, 23 selections switched to abstain,
+4 kept the same skill and 33 abstained both times. This intentionally changes
+meaning; it tests the importance of preserving literal inputs, **not** model
+accuracy. The public split has already been used for exploration.
+
 ## Benchmark: public Hermes catalog (43 skills, 785 listing tokens)
 
 Dataset `hermes_public_v1` (163 hand-written queries; regenerate with
 `data/build_hermes_public_v1.py`): 129 positives (3/skill → train/dev/test),
 22 hard negatives (12 routed to a sibling, 10 to no skill, each with a decoy),
 12 no-skill. Integrity passes; mean description-word overlap 0.11; test split
-digest `75279ce041ecc03a` (n=60, 43/43 skills covered).
+digest `cfa1b3841ac4bf9a42e8fe3c3ebc9653c8e49ebc0584bd571d7884192281bd02` (n=60, 43/43 skills covered).
 
 Historical results below use the rounded threshold grid at `945b826`,
 not the exact calibration sweep described below. Do not treat this already

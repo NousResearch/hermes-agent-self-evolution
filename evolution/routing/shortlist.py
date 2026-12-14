@@ -91,7 +91,7 @@ def main():
     args = parser.parse_args()
     catalog = SkillCatalog.from_skills_dir(args.skills)
     dataset = RoutingDataset.load(DEFAULT_DATASET).split('test')
-    if (catalog.digest(), dataset.digest()) != ('96adc9a5f48fd92d', '75279ce041ecc03a'):
+    if (catalog.digest(), dataset.digest()) != ('96adc9a5f48fd92d', 'cfa1b3841ac4bf9a42e8fe3c3ebc9653c8e49ebc0584bd571d7884192281bd02'):
         parser.error('pilot requires the frozen public listing and test split')
     if args.collect:
         lex = LexicalSelector()
