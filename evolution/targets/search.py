@@ -192,7 +192,12 @@ class _FileLogger:
 
 
 class LMProposer:
-    def __init__(self, lm, max_attempts: int = 2):
+    DEFAULT_MAX_TOKENS = 4000
+
+    def __init__(self, lm, max_attempts: int = 2, *, max_tokens: int = DEFAULT_MAX_TOKENS):
+        if type(max_tokens) is not int or max_tokens < 1:
+            raise ContractError("reflection max_tokens must be a positive integer")
+        self.max_tokens = max_tokens
         self.lm = lm
         self.max_attempts = max(1, max_attempts)
         self.rejected = 0
@@ -210,7 +215,7 @@ class LMProposer:
             # String calls discard provider metadata before the identity check.
             from dspy.lm15 import Config, Message, Request
             response = self.lm(Request(model=self.lm.model, messages=(Message.user(prompt),),
-                                       config=Config(temperature=1.0, max_tokens=4000)))
+                                       config=Config(temperature=1.0, max_tokens=self.max_tokens)))
             out = response.text or ""
             m = re.search(r"<text>\s*(.*?)\s*</text>", out, re.DOTALL)
             proposal = m.group(1).strip() if m else ""
