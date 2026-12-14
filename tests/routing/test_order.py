@@ -12,6 +12,13 @@ def test_order_replay_keeps_repeated_trials_paired_and_refuses_missing_cells():
     rows = [dict(id=e.id, arm=arm, output=('NONE' if e.id == 'b' else c.entries[0].name),
                  catalog=c.digest(), dataset=ds.digest()) for e, arm, c in order.plan(ds, cat)]
     result = order.replay(ds, cat, rows)
+    tagged = [dict(r, model='model-a') for r in rows]
+    for bad_row in (rows[0], dict(tagged[0], model='model-b'), dict(tagged[0], requested='model-b'),
+                    dict(tagged[0], model=' '), dict(tagged[0], model=None), dict(tagged[0], output='')):
+        with pytest.raises(ValueError):
+            order.replay(ds, cat, iter([bad_row, *tagged[1:]]))
+    assert order.replay(ds, cat, iter(tagged))['model'] == 'model-a'
+    assert result['model'] is None
     assert result['requests'] == 2
     assert result['stable_order_flips'] == 1
     assert result['repeat_disagreements'] == 0

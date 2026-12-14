@@ -175,6 +175,15 @@ also do not guarantee identical decoded names. Here we test actual decisions.
 
 `python -m evolution.routing.order ../hermes-agent/skills trace.jsonl --collect`
 uses the pinned inputs and local model below. Omit `--collect` for replay.
+
+For `order`, `shortlist`, and `formats`, replay reports the recorded `model`
+(per arm for `formats`). Every row must name the same nonblank model if any
+row records one; `requested`, when present, must match it exactly. Traces
+without either field throughout are still replayable with `model: null` for
+historical inspection only. A consistent tag does not verify a provider,
+weights, or generation settings. Do not treat anonymous rows as evidence of
+current model performance.
+
 Two passes over the same shuffled requests, each alternating which listing
 comes first, with that order swapped on pass two. No description changes.
 The repeated-order control flags any within-list disagreement. Count a stable
