@@ -265,6 +265,22 @@ def test_exact_p_does_not_round_small_tail_to_zero():
     assert mcnemar_p(0, 28) == 2 ** -27
 
 
+def test_body_fill_only_replaces_zero_scores_and_reports_losses():
+    from evolution.routing.shortlist import body_fill, fill_audit
+    catalog = SkillCatalog((SkillEntry("a", "alpha"), SkillEntry("b", "beta"),
+                            SkillEntry("c", "gamma", body="private keyword")))
+    lex, body = LexicalSelector(), LexicalSelector(("body",))
+    pool = body_fill(lex, body, "beta keyword", catalog, 2)
+    assert pool.names == {"b", "c"} and "private" not in pool.listing()
+    assert body_fill(lex, body, "beta keyword", catalog, 1).names == {"b"}
+    ds = RoutingDataset([ex(1, "keyword", "c"), ex(2, "private", "a"), ex(3, "zzz", None)])
+    result = fill_audit(ds, catalog, 1)
+    assert result["rescued"] == result["lost"] == 1
+    assert result["labelled"] == 2 and result["changed"] == 2
+    with pytest.raises(ValueError):
+        fill_audit(ds, catalog, 0)
+
+
 def test_frontier_distinguishes_tied_targets_from_strict_misses():
     from evolution.routing import shortlist
     sample = RoutingDataset([ex(1, "zzzz", "maps"), ex(2, "zzzz", "debugging"),

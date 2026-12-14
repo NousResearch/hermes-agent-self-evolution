@@ -1,6 +1,7 @@
 """Paired public routing pilot, not an agent prompt modification or a promotion gate."""
 from evolution.core.local_probe import local_probe_model
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -19,6 +20,47 @@ def _pool(lex, query, catalog, k):
     if k == len(catalog.entries):
         return catalog
     return catalog.restrict(name for name, _ in lex.scores(query, catalog)[:k])
+
+
+def body_fill(lex, body, query, catalog, k):
+    """Keep positive listing hits, rank vacant slots locally by skill body."""
+    if not 1 <= k <= len(catalog.entries):
+        raise ValueError('invalid shortlist width')
+    hits = [name for name, score in lex.scores(query, catalog)[:k] if score > 0]
+    if len(hits) < k:
+        seen = set(hits)
+        extra = [name for name, _ in body.scores(query, catalog) if name not in seen]
+        hits.extend(extra[:k - len(hits)])
+    return catalog.restrict(hits)
+
+
+def fill_audit(dataset, catalog, k):
+    """Measure paired reachability, not predictions or downstream completion."""
+    if not dataset.examples:
+        raise ValueError('empty dataset')
+    lex, body = LexicalSelector(), LexicalSelector(('body',))
+    names = catalog.names
+    stats = dict(labelled=0, changed=0, baseline_visible=0, filled_visible=0,
+                 rescued=0, lost=0, baseline_chars=0, filled_chars=0)
+    for ex in dataset.examples:
+        filled = body_fill(lex, body, ex.query, catalog, k)
+        base = _pool(lex, ex.query, catalog, k)
+        stats['changed'] += base != filled
+        stats['baseline_chars'] += len(base.listing())
+        stats['filled_chars'] += len(filled.listing())
+        if ex.expected is None:
+            continue
+        if ex.expected not in names:
+            raise ValueError('expected skill missing from full catalog')
+        before, after = ex.expected in base.names, ex.expected in filled.names
+        stats['labelled'] += 1
+        stats['baseline_visible'] += before
+        stats['filled_visible'] += after
+        stats['rescued'] += after and not before
+        stats['lost'] += before and not after
+    bodies = json.dumps([(e.name, e.body) for e in catalog.entries]).encode()
+    return dict(stats, k=k, n=len(dataset.examples), catalog=catalog.digest(),
+                bodies=hashlib.sha256(bodies).hexdigest(), dataset=dataset.digest())
 
 
 def ceiling(dataset, catalog, k):
@@ -147,6 +189,7 @@ def main():
     offline = parser.add_mutually_exclusive_group()
     offline.add_argument('--ceiling', type=int, metavar='K', help='offline best possible correct count at width K')
     offline.add_argument('--frontier', action='store_true', help='offline reachability and tie audit at every width')
+    offline.add_argument('--body-fill', type=int, metavar='K', help='offline comparison on dev and test')
     parser.add_argument('--collect', action='store_true', help='120 local Ollama decisions; default replay')
     parser.add_argument('--order', choices=('paired', 'full-first', 'short-first'), default='paired')
     args = parser.parse_args()
@@ -154,6 +197,17 @@ def main():
     dataset = RoutingDataset.load(DEFAULT_DATASET).split('test')
     if (catalog.digest(), dataset.digest()) != ('96adc9a5f48fd92d', 'cfa1b3841ac4bf9a42e8fe3c3ebc9653c8e49ebc0584bd571d7884192281bd02'):
         parser.error('pilot requires the frozen public listing and test split')
+    if args.body_fill is not None:
+        if args.trace or args.collect:
+            parser.error('--body-fill is offline; omit trace and --collect')
+        dev = RoutingDataset.load(DEFAULT_DATASET).split('dev')
+        try:
+            results = {key: fill_audit(ds, catalog, args.body_fill)
+                       for key, ds in [('dev', dev), ('test', dataset)]}
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps(results))
+        return
     if args.frontier:
         if args.trace or args.collect:
             parser.error('--frontier is offline; omit trace and --collect')
