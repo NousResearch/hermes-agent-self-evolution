@@ -82,9 +82,11 @@ def main(argv=None) -> int:
     budget.add_argument("panel")
     cache = sub.add_parser("cache-sensitivity", help="stress-test a cost comparison for cache carryover")
     cache.add_argument("panel")
+    paired = sub.add_parser("paired-requests", help="check matched tool-result prompt measurements")
+    paired.add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests"):
             from .order_selection import payback, select
 
             def unique(pairs):
@@ -94,6 +96,11 @@ def main(argv=None) -> int:
                 return obj
 
             panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
+            if a.cmd == "paired-requests":
+                from .paired_requests import compare
+                result = compare(**panel)
+                print(json.dumps(result, sort_keys=True, allow_nan=False))
+                return 0 if result["decision"] == "prompt_only" else 1
             if a.cmd == "cache-sensitivity":
                 from .economics import cache_sensitivity
                 result = cache_sensitivity(**panel)
