@@ -47,3 +47,32 @@ load time, output length and scheduling also vary. No reliable latency win.
 Prefer a static control in subsequent warm-session tests. Before deployment,
 require independent tool families, a matched-length control, verified downstream
 execution, a predeclared regression margin and actual provider cost accounting.
+
+## Separate experiment: change DSPy execution, not the examples
+
+`python -m tests.skills.check_adapter_cost PHASE [FLAG]` runs uncached on the same
+local model via DSPy 3.5.0, 384 token cap, temperature zero. Use `smoke` first.
+All arms use the same four demonstrations. Default baseline is the real SkillModule
+(ChainOfThought + ChatAdapter). Crossover order ABBA repeated across tasks;
+times are sums of rounded milliseconds around prediction, including adapter
+fallbacks, excluding setup. Tokens below are completions across all LM history
+entries. No dispatch, no tool execution, no model output saved.
+
+|Phase and flag|Baseline → alternative exact|Alternative wins/losses|Elapsed ms|Completion tokens|
+|---|---:|---:|---:|---:|
+|dev (JSONAdapter)|12 → 5 / 16|2/9|15242 → 12919|1160 → 970|
+|dev --direct|12 → 10 / 16|0/2|16058 → 7048|1213 → 448|
+|transfer --direct|7 → 7 / 12|1/1|12378 → 5183|905 → 315|
+|replay --hybrid|11 → 12 / 24|4/3|23277 → 15534|1762 → 1130|
+|replay --control|12 → 12 / 24|1/1|24536 → 27860|1819 → 2126|
+
+Direct uses Predict without the extra reasoning field. After seeing development
+and transfer results, freeze a selector (8294f83): direct for estimated page and
+filename requests, otherwise unchanged. Replay uses the existing 24 requests
+above, **not fresh confirmation**. Hybrid saved 33.3% elapsed and 35.9% completion
+tokens on that pass, but changed seven verdicts and lost three. The baseline
+also took 25 LM calls vs 24; this is not isolated decode timing. Identical-arm
+control changed two verdicts and took 13.5% longer in the second arm. No claim
+of stable latency savings, equivalence or accuracy lift. No production change.
+The next test needs new schemas and independent repetitions, not more tuning
+on these cases.

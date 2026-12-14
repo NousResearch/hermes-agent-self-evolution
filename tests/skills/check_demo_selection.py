@@ -10,14 +10,19 @@ import re
 from tests.skills.check_file_contract import BASE, DEMOS, ask, make_skill_metric
 
 
-def select(request):
+def shape(request):
     tool, text = request.split(':', 1)
-    lines = DEMOS[len(BASE):].strip().splitlines()
-    pairs = [a+'\n'+b+'\n' for a, b in zip(lines[::2], lines[1::2]) if a.startswith(tool+':')]
     if tool == 'read_file':
         second = not re.search(r'\d+\s*(?:-|to|through|until|\.\.)\s*\d+|inclusive', text)
     else:
         second = bool(re.search(r'\b(?:context|containing|content|occurrences|inside|mentions|text|surrounding)\b', text))
+    return tool, second
+
+
+def select(request):
+    tool, second = shape(request)
+    lines = DEMOS[len(BASE):].strip().splitlines()
+    pairs = [a+'\n'+b+'\n' for a, b in zip(lines[::2], lines[1::2]) if a.startswith(tool+':')]
     return (DEMOS, BASE+'\n'+''.join(pairs), BASE+'\n'+pairs[int(second)])
 
 
