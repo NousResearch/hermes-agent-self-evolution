@@ -104,3 +104,25 @@ The other family deltas were +6 skills_list, +4 vision_analyze, +2 web_search,
 paired differences, absolute sum at least observed): p=0.06543 by request,
 p=0.125 by tool family. Neither assumes 48 independent cases. Small synthetic
 sample, no proof of downstream performance; do not change the default.
+
+## Process handles: report resolution separately
+
+For new read-only process fixtures with generated IDs, store the complete set of
+visible running and retained handles at decision time, not just the target.
+Given a schema-checked gold `poll`, `wait` or `log` call:
+
+```python
+from evolution.core.process_outcome import assess
+
+target = 'proc_abcd01234567'
+gold = {'action': 'poll', 'session_id': target}
+output = '{"action":"poll","session_id":"abcd"}'
+assert assess(gold, output, [target]).resolves_target
+assert not assess(gold, output, [target, 'proc_abcd12345678']).resolves_target
+```
+
+`literal` compares typed JSON without accepting aliases. `resolves_target`
+allows a unique handle prefix while keeping all other arguments exact.
+Neither field proves execution: check the intended process output separately.
+Do not guess missing siblings or apply this diagnostic to the historical
+short-ID fixtures. No commands are dispatched and promotion criteria are unchanged.
