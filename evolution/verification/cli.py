@@ -80,9 +80,11 @@ def main(argv=None) -> int:
     pay.add_argument("--sweeps", type=int, required=True)
     budget = sub.add_parser("generation-budget", help="screen artifact generation before spending")
     budget.add_argument("panel")
+    cache = sub.add_parser("cache-sensitivity", help="stress-test a cost comparison for cache carryover")
+    cache.add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd in ("select-order", "order-payback", "generation-budget"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity"):
             from .order_selection import payback, select
 
             def unique(pairs):
@@ -92,6 +94,11 @@ def main(argv=None) -> int:
                 return obj
 
             panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
+            if a.cmd == "cache-sensitivity":
+                from .economics import cache_sensitivity
+                result = cache_sensitivity(**panel)
+                print(json.dumps(result, sort_keys=True, allow_nan=False))
+                return 0 if result["decision"] == "variant" else 1
             if a.cmd == "generation-budget":
                 from .economics import generation_budget
                 result = generation_budget(**panel)
