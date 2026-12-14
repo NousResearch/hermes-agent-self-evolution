@@ -6,6 +6,29 @@ Grading is regex and normalization only: no model calls, no network, and no
 arm code is ever executed. Arms are judged on text responses they produced
 elsewhere.
 
+## Historical repair: reproduce the first failure sooner
+
+When the grader has a previous test file and an updated regression test, it can
+prioritize new or modified tests without dropping the rest. In an isolated
+single-process worker, stage the previous file outside test discovery and run:
+
+```sh
+python -m pytest -x -p evolution.verification.changed_first \
+  --changed-first-from /work/before.txt tests/test_module.py
+```
+
+This optional plugin stably moves changed functions and methods ahead of other
+items from the same file, including their parameterizations. It compares Python
+syntax trees, not line numbers. Multiple collected files or an unreadable or
+unparseable previous file leave collection order unchanged. Only pytest's `-x`
+stops execution. If the changed tests pass, the remaining tests still run.
+
+Use only for early feedback, not grading. Helpers, fixtures, class decorators,
+inherited methods and dynamic generation can change behavior without changing a
+test definition. Reordering can also change fixture lifetimes and expose or hide
+order dependencies. Confirm the failure and verify the final repair in ordinary
+order **without** this plugin or `-x`. Keep historical tests out of generation.
+
 ## Historical repair: record failures at the pytest boundary
 
 In a separate, isolated grading worker with CPython 3.12+ and pytest, load the opt-in plugin
