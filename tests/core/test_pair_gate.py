@@ -42,6 +42,21 @@ def test_exact_spending_and_bound():
         decide(old, rows[:20])
 
 
+@pytest.mark.parametrize("spending", ["bonferroni", "exact"])
+def test_decimal_median_ties_never_pass(spending):
+    cases = [(str(i), str(i // 2)) for i in range(12)]
+    spec = plan(cases, baseline="A", candidate="B", environment="host", metric="ms",
+                minimum=1.2, family=1, looks=[6], spending=spending)
+    rows = [dict(case=c, cluster=g, baseline=53 if i % 2 else 187, candidate=100,
+                 equivalent=True, commitment=spec["commitment"]) for i, (c, g) in enumerate(cases)]
+    result = decide(spec, rows)
+    assert result["wins"] == result["below_minimum"] == 0
+    assert result["status"] == "inconclusive" and result["median_ratio"] == 1.2
+    for row in rows:
+        row["baseline"] += 0.000001
+    assert decide(spec, rows)["status"] == "pass"
+
+
 def test_refuse_bad_or_partial_evidence():
     spec, rows = fixture()
     for change in [dict(candidate=float('nan')), dict(baseline=0), dict(cluster='other'),
