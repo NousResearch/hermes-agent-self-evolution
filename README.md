@@ -113,7 +113,24 @@ python -m evolution.skills.evolve_skill --skill arxiv \
 ### Literal answers without a model judge
 
 For tasks with one canonical answer, use `--eval-source golden --metric exact`.
-Every split must label `expected_behavior` as `exact:<answer>` (e.g. `exact:43`).
+Every split must label `expected_behavior` as `exact:<answer>` (e.g. `exact:43`)
+or `json:<object>` (e.g. `json:{"path":"demo.txt","offset":1}`). JSON compares
+keys and typed values, not formatting or key order. Arrays remain ordered. Reject
+duplicate keys, non-integer numbers and surrounding prose. Invalid labels abort;
+nonblank malformed responses score zero. No tools are executed. This measures
+an explicit argument contract, not runtime equivalence under tool defaults.
+
+`python -m tests.skills.check_file_contract --demos --transfer` compares base
+vs four demonstrations on 12 synthetic read/search argument requests with local
+Qwen 2.5 3B. Frozen at `9a861b2`: 2/12 → 6/12 (4 fixes, 0 breaks; 2/4 each on
+sparse cases). The corresponding compact-string grader gave 0/12 → 2/12.
+Reported output tokens 453 → 265 but prompt tokens 1040 → 2684. No cost win
+claimed. Exploratory dev runs (16 cases) got 2 → 15 with demonstrations,
+2 → 0 with more prose, 2 → 0 with constrained decoding. The latter two used
+alternating order by row before switching to alternating by two-row block for
+the demo comparisons. These are prompt probes, not native tool dispatch.
+
+For `exact:` labels:
 The scorer strips surrounding whitespace only: `43.0` does not match `43`.
 This is not a numerical equivalence test. No judge requests; generation and
 reflection still use models. GEPA receives mismatch feedback without the literal
