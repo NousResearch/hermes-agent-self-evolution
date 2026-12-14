@@ -312,6 +312,31 @@ accuracy rises from 0.4312 to 0.5 but raw hits fall from 13 to 6 (46 labeled,
 using a calibrated selector; calibration is not a promotion gate. See also
 [decision threshold tuning](https://scikit-learn.org/stable/modules/classification_threshold.html).
 
+## End-to-end catalog search throughput
+
+Run `python -m tests.routing.bench_search ../r-search-base ../r-catalog-base ../h-skills-base/skills`
+with trusted routing base `bd3d80a`, standalone factory `3ca1019` and Hermes
+`cb1298072fc9`. Pin to one core. Seven randomized-order pairs of fresh processes,
+24 seeds, four search methods, 60 policy budgets. Median wall time including
+startup and report writing: 5.796 → 2.518 s, paired 2.29–2.31×. All 14 reports
+matched byte for byte, including candidate histories' commitments and winners.
+This measures repeated offline search, not agent inference or accuracy.
+
+A selector retains token lists for at most 512 strings of at most 512 characters,
+not serialized with it. Rebuild corpus statistics after edits. For default BM25
+all matched scores are positive, so rank only matches for decisions. To fill
+up to three places with zeroes, the alphabetically first three names suffice:
+if k < 3 names matched, at least 3-k of those three did not (for catalogs of
+at least three). Full rankings and nondefault scorers retain the dense path.
+
+On the same workload, switching these mechanisms off individually in-process
+(two runs each, exploratory) took 4.30–4.32 s with sparse ranking alone,
+3.96 s with term reuse alone, 2.48 s together and 5.78 s with neither.
+The cold single-query default listing is slightly slower (0.247 → 0.255 ms)
+and traced peak allocations grew from 56 to 81 KB in `bench_lexical`. Full
+rankings and decision details agreed on 2,000 random cases plus the public
+train/dev requests. Repeats estimate timing noise, not generalization.
+
 ## Repeated offline grading
 
 The lexical selector stores term → (document, count) postings. Unlike

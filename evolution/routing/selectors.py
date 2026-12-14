@@ -98,6 +98,26 @@ class LexicalSelector:
         self.k1, self.b = k1, b
         self._cache = {}
         self._last = None
+        # Local to this selector: never retain queries in a process-wide cache.
+        self._terms = {}
+
+    def _tokens(self, text):
+        if len(text) > 512:
+            return tokenize(text)
+        terms = self._terms.get(text)
+        if terms is None:
+            terms = tokenize(text)
+            if len(self._terms) >= 512:
+                self._terms.clear()
+            self._terms[text] = terms
+        return terms
+
+    def __getstate__(self):
+        return {**vars(self), '_terms': {}}
+
+    def __setstate__(self, state):
+        # Older pickles contain five-field indexes and no term cache.
+        self.__dict__.update(state, _terms={}, _cache={}, _last=None)
 
     def _index(self, catalog: SkillCatalog):
         # A grading batch reuses one frozen catalog. Avoid hashing every entry.
@@ -119,7 +139,7 @@ class LexicalSelector:
                     parts.append(e.category.replace("-", " "))
                 if "body" in self.fields:
                     parts.append(e.body)
-                tokens = tokenize(" ".join(parts))
+                tokens = self._tokens(" ".join(parts))
                 names.append(e.name)
                 lengths.append(len(tokens))
                 for term, count in Counter(tokens).items():
@@ -128,28 +148,42 @@ class LexicalSelector:
             avg = sum(lengths) / max(1, n)
             idf = {t: math.log(1 + (n - len(rows) + 0.5) / (len(rows) + 0.5))
                    for t, rows in postings.items()}
-            index = names, lengths, postings, idf, avg
+            index = names, lengths, postings, idf, avg, sorted(names)[:3]
             if len(self._cache) >= 16:
                 self._cache.clear()
             self._cache[key] = index
         self._last = catalog, self.fields, index
         return index
 
-    def scores(self, query: str, catalog: SkillCatalog) -> list[tuple[str, float]]:
-        names, lengths, postings, idf, avg = self._index(catalog)
-        scores = [0.0] * len(names)
+    def _rank(self, query, catalog, *, partial):
+        names, lengths, postings, idf, avg, first = self._index(catalog)
+        scores = {} if partial else [0.0] * len(names)
         # Preserve per-document addition order, including duplicate terms.
-        for t in tokenize(query):
+        for t in self._tokens(query):
             for i, f in postings.get(t, ()):
                 dl = lengths[i]
+                if partial and i not in scores:
+                    scores[i] = 0.0
                 scores[i] += idf[t] * f * (self.k1 + 1) / (f + self.k1 * (1 - self.b + self.b * dl / avg))
-        out = list(zip(names, scores))
+        if partial:
+            # Positive contributions only: the first three alphabetical names
+            # suffice to fill any vacant places with zero-score ties.
+            out = [(names[i], value) for i, value in scores.items()]
+            if len(out) < 3:
+                seen = {name for name, _ in out}
+                out.extend((name, 0.0) for name in first if name not in seen)
+        else:
+            out = list(zip(names, scores))
         out.sort(key=lambda x: (-x[1], x[0]))
         return out
 
+    def scores(self, query: str, catalog: SkillCatalog) -> list[tuple[str, float]]:
+        return self._rank(query, catalog, partial=False)
+
     def __call__(self, query: str, catalog: SkillCatalog) -> Decision:
-        ranked = self.scores(query, catalog)
-        return self.decide(ranked)
+        if type(self) is LexicalSelector and self.k1 == 1.2 and self.b == 0.75:
+            return self.decide(self._rank(query, catalog, partial=True))
+        return self.decide(self.scores(query, catalog))
 
     def decide(self, ranked):
         top = tuple((n, round(s, 4)) for n, s in ranked[:3])

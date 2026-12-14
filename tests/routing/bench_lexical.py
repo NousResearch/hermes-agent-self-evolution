@@ -16,7 +16,7 @@ from evolution.routing.selectors import LexicalSelector
 
 def compare(routers, query, catalog):
     left, right = (r.scores(query, catalog) for r in routers)
-    if left != right or vars(routers[0].decide(left)) != vars(routers[1].decide(right)):
+    if left != right or vars(routers[0].decide(left)) != vars(routers[1](query, catalog)):
         raise AssertionError((query, left, right))
 
 
@@ -37,9 +37,9 @@ def main(base, skills):
     for _ in range(250):
         cat = SkillCatalog(tuple(SkillEntry(f'id-{i}', text(), text(), body=text())
                                  for i in range(rng.randrange(40))))
-        for _ in range(8):
+        for case in range(8):
             fields = rng.choice([(), ('description',), ('category', 'name'), ('body',)])
-            k1, b = rng.random() * 3, rng.random()
+            k1, b = (1.2, 0.75) if case % 2 else (rng.random() * 3, rng.random())
             for router in routers:
                 router.fields, router.k1, router.b = fields, k1, b
             compare(routers, text(), cat)
