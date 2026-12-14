@@ -11,8 +11,11 @@ from evolution.skills.skill_module import SkillModule, TaskWithSkill
 from tests.skills.check_file_contract import DEMOS, cases, transfer
 
 
-def run(phase, direct):
+def run(phase, direct, hybrid):
+    from tests.skills.check_demo_selection import frozen, select
     tasks = list(transfer() if phase == 'transfer' else cases())
+    if phase == 'replay':
+        tasks = [('replay', task, label) for task, label in frozen()]
     if phase == 'smoke':
         tasks = tasks[:1]
     stats = [Counter(), Counter()]
@@ -26,9 +29,10 @@ def run(phase, direct):
                             api_base='http://127.0.0.1:11434/v1', api_key='local', model_type='chat',
                             cache=False, max_tokens=384, temperature=0, num_retries=0, timeout=60)
             module = SkillModule(DEMOS)
-            if direct and arm:
+            simple = select(task)[2].rstrip().endswith(('"limit":20}', '"limit":2}'))
+            if arm and (direct or (hybrid and simple)):
                 module = dspy.Predict(TaskWithSkill.with_instructions(DEMOS))
-            adapter = dspy.JSONAdapter() if arm and not direct else dspy.ChatAdapter()
+            adapter = dspy.JSONAdapter() if arm and not (direct or hybrid) else dspy.ChatAdapter()
             start = time.monotonic()
             with dspy.context(lm=lm, adapter=adapter):
                 prediction = module(task_input=task)
@@ -45,7 +49,9 @@ def run(phase, direct):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('phase', choices=['smoke', 'dev', 'transfer'])
-    parser.add_argument('--direct', action='store_true')
+    parser.add_argument('phase', choices=['smoke', 'dev', 'transfer', 'replay'])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--direct', action='store_true')
+    group.add_argument('--hybrid', action='store_true')
     args = parser.parse_args()
-    run(args.phase, args.direct)
+    run(args.phase, args.direct, args.hybrid)
