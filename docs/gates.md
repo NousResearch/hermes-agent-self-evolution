@@ -6,6 +6,29 @@ Grading is regex and normalization only: no model calls, no network, and no
 arm code is ever executed. Arms are judged on text responses they produced
 elsewhere.
 
+## Historical repair: check the installed source before generation
+
+An offline worker can still read the answer from its own installed agent. Before starting
+it, run the standalone checker in a **separate disposable instance of the same pinned image**:
+
+```sh
+python3 -I -S -B evolution/verification/repair_sources.py /opt/hermes < targets.json
+```
+
+Supply a nonempty JSON array of objects with `path` (unique POSIX `.py` path relative
+to the scanned directory), `parent` and `fix` (distinct lowercase SHA-256 hashes of raw
+source bytes from the pre-fix and corrected revisions). Keep this manifest and the report
+outside the generation workspace. Exit 0 requires the pre-fix bytes at each declared path,
+no exact fix copy among regular Python files under the root and no adjacent target bytecode
+(legacy or standard `__pycache__`). Exit 2 means reject or investigate, including missing
+or divergent sources and unreadable directories. `other` is not evidence that a fix is absent.
+
+Use a trusted, immutable tree. The scan does not traverse directory symlinks, inspect
+archives or prove semantic equivalence, interpreter provenance or isolation. Audit other
+visible roots, exclude hidden tests and history, smoke-test runtime startup and grade
+in a clean environment. Prefer one target per image: combining unrelated historical
+modules can break imports. This opt-in check makes no model requests or changes to files.
+
 ## Commands
 
 ```
