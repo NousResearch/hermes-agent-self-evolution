@@ -436,14 +436,24 @@ def _near_pairs(tokens: list[frozenset], threshold: float):
             index[word].append(i)
 
 
-def link_related(examples: list[EvalExample], threshold: float = NEAR_DUPLICATE) -> list[EvalExample]:
+def _case_references(examples):
+    ids = {ex.case_id: i for i, ex in enumerate(examples) if len(ex.case_id) >= 4}
+    if ids:
+        pattern = re.compile(r"(?<![\w-])(" + "|".join(map(re.escape, sorted(ids, key=len, reverse=True))) + r")(?![\w-])")
+        for j, ex in enumerate(examples):
+            for m in pattern.finditer(ex.task_input):
+                if ids[m.group(1)] != j:
+                    yield ids[m.group(1)], j
+
+
+def link_related(examples: list[EvalExample], threshold: Optional[float] = NEAR_DUPLICATE) -> list[EvalExample]:
     """Return copies whose ``group`` ties together cases that would leak.
 
     Cases are linked (union-find) when they share an explicit group, have the
     same normalized input, are near-duplicates (token Jaccard >= threshold), or
     one case's input mentions another case's id (e.g. a review case that cites
     the rule case it depends on). Linked cases get one shared group so
-    ``split_examples`` keeps them in a single split.
+    ``split_examples`` keeps them in a single split. Pass None to skip fuzzy links.
     """
     n = len(examples)
     parent = list(range(n))
@@ -466,27 +476,31 @@ def link_related(examples: list[EvalExample], threshold: float = NEAR_DUPLICATE)
                 union(first[key], i)
             else:
                 first[key] = i
-    toks = [_tokens(ex.task_input) for ex in examples]
-    for i, j, _ in _near_pairs(toks, threshold):
+    if threshold is not None:
+        toks = [_tokens(ex.task_input) for ex in examples]
+        for i, j, _ in _near_pairs(toks, threshold):
+            union(i, j)
+    for i, j in _case_references(examples):
         union(i, j)
-    ids = {ex.case_id: i for i, ex in enumerate(examples) if len(ex.case_id) >= 4}
-    if ids:
-        pattern = re.compile(r"(?<![\w-])(" + "|".join(map(re.escape, sorted(ids, key=len, reverse=True))) + r")(?![\w-])")
-        for j, ex in enumerate(examples):
-            for m in pattern.finditer(ex.task_input):
-                if ids[m.group(1)] != j:
-                    union(ids[m.group(1)], j)
 
     members: dict[int, list[int]] = {}
     for i in range(n):
         members.setdefault(find(i), []).append(i)
+    reserved = {ex.group for ex in examples if ex.group}
+    names = {}
     out = []
     for i, ex in enumerate(examples):
         root = find(i)
         if len(members[root]) > 1:
             # A bridge row may join two different explicit groups. Give the
             # whole connected component the same identity, even across sources.
-            out.append(replace(ex, group=f"linked:{root}"))
+            if root not in names:
+                explicit = {examples[j].group for j in members[root] if examples[j].group}
+                name = f"linked:{root}"
+                while name in reserved:
+                    name += ":"
+                names[root] = next(iter(explicit)) if len(explicit) == 1 else name
+            out.append(replace(ex, group=names[root]))
         else:
             out.append(ex)
     return out
@@ -495,7 +509,7 @@ def link_related(examples: list[EvalExample], threshold: float = NEAR_DUPLICATE)
 def audit_leakage(dataset: EvalDataset, threshold: float = NEAR_DUPLICATE) -> list[dict]:
     """List cross-split leaks: shared ids/groups, identical or near-identical inputs.
 
-    ``kind`` is one of duplicate_id, shared_group, duplicate_input (all errors)
+    ``kind`` is one of duplicate_id, shared_group, duplicate_input, case_reference (errors)
     or near_duplicate (a warning: lexical overlap is not proof of leakage).
     """
     named = [(s, ex) for s in ("train", "val", "holdout") for ex in getattr(dataset, s)]
@@ -511,6 +525,10 @@ def audit_leakage(dataset: EvalDataset, threshold: float = NEAR_DUPLICATE) -> li
             other = seen.setdefault(key, split)
             if other != split:
                 findings.append({"kind": key[0], "key": key[1][:80], "splits": sorted({other, split})})
+    for i, j in _case_references([ex for _, ex in named]):
+        if named[i][0] != named[j][0]:
+            findings.append({"kind": "case_reference", "key": named[i][1].case_id,
+                             "splits": sorted((named[i][0], named[j][0]))})
     toks = [_tokens(ex.task_input) for _, ex in named]
     for i, j, sim in _near_pairs(toks, threshold):
         si, ei = named[i]
@@ -634,7 +652,7 @@ class GoldenDatasetLoader:
         Single files are split group-aware after linking related cases, so
         duplicates and cross-referencing cases never straddle train/holdout.
         Pre-split directories are audited; with ``strict`` any hard leak
-        (shared id/group or identical input across splits) raises.
+        (shared id/group, case reference or identical input across splits) raises.
         """
         path = Path(path)
         if path.is_dir() and (path / "train.jsonl").exists():
@@ -646,6 +664,12 @@ class GoldenDatasetLoader:
             errors = leakage_errors(audit_leakage(dataset))
             if strict and errors:
                 raise GoldenCaseError(f"{path}: train/val/holdout leak: {errors[:3]}")
+            # Preserve assignments. Reconstruct hard dependencies for paired
+            # inference; lexical overlap across fixed splits remains advisory.
+            if not errors:
+                linked = iter(link_related(dataset.all_examples, threshold=None))
+                for split in (dataset.train, dataset.val, dataset.holdout):
+                    split[:] = [next(linked) for _ in split]
             return dataset
 
         golden_file = path if path.suffix == ".jsonl" else path / "golden.jsonl"
