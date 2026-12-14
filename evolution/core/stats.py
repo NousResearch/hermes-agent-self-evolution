@@ -18,7 +18,7 @@ def paired_permutation_pvalue(
 
     Paired sign-flip randomization test on per-example differences: under
     the null hypothesis each difference is equally likely to have either
-    sign. For up to 8192 nonzero differences all of magnitude one, count
+    sign. For up to 8192 nonzero differences of equal magnitude, count
     the exact binomial tail (floored at the smallest positive float).
     Otherwise enumerate up to ``exact_max_n`` non-zero differences and use
     seeded Monte Carlo above that. Returns 1.0 when there is no evidence
@@ -39,8 +39,9 @@ def paired_permutation_pvalue(
     if not math.isfinite(sum(map(abs, diffs))):
         raise ValueError("paired score differences must have finite total magnitude")
     n = len(diffs)
-    if n <= 8192 and all(abs(d) == 1 for d in diffs):
-        # k wins score 2*k - n. Count the shorter binomial tail by
+    magnitude = abs(diffs[0])
+    if n <= 8192 and all(abs(d) == magnitude for d in diffs):
+        # k wins score (2*k - n) * magnitude. Count the shorter tail by
         # recurrence, bounding bigint work and avoiding float underflow.
         wins = sum(d > 0 for d in diffs)
         total = 1 << n

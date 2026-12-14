@@ -29,6 +29,21 @@ def test_pvalue_is_exact_and_honest():
     assert paired_permutation_pvalue([0.4, 0.6], [0.4, 0.6]) == 1.0  # identical => no evidence
 
 
+def test_equal_family_effects_keep_the_same_exact_tail_at_half_scale():
+    # One discordant task in each two-task family gives changes of +/-0.5.
+    expected = sum(math.comb(37, k) for k in range(24, 38)) / 2**37
+    assert expected < .05
+    for seed in (0, 1):
+        assert paired_permutation_pvalue(
+            [0] * 24 + [.5] * 13 + [1], [.5] * 24 + [0] * 13 + [1], seed=seed
+        ) == expected
+
+
+def test_unequal_effects_still_use_their_magnitudes():
+    # Two small wins cannot outweigh the one large loss in most flips.
+    assert paired_permutation_pvalue([0, 0, 1], [.25, .25, 0]) == 5 / 8
+
+
 def test_binary_gate_is_exact_at_the_decision_boundary():
     # 56 wins, 39 losses, two ties: the one-sided tail is just above .05.
     expected = sum(math.comb(95, k) for k in range(56, 96)) / 2**95
