@@ -108,7 +108,7 @@ to each public test request individually left 60/60 pins unchanged before,
 0/60 now. With all 60 changed, the old identity gate accepted the modified
 split against the original pin; the new gate refuses it before selection.
 
-Append `60` on the new checkout for 120 local Qwen 2.5 3B calls, alternating
+The historical run used `60` for 120 local Qwen 2.5 3B calls, alternating
 original/modified order by pair. In one run, 23 selections switched to abstain,
 4 kept the same skill and 33 abstained both times. This intentionally changes
 meaning; it tests the importance of preserving literal inputs, **not** model

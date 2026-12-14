@@ -1,8 +1,6 @@
 """Local-only format calibration. Run python -m tests.skills.calibrate_choices [--smoke]."""
-from evolution.core.local_probe import local_probe_model
+from evolution.core.local_probe import local_chat, local_probe_model
 import argparse
-import http.client
-import json
 import random
 from collections import Counter
 
@@ -35,15 +33,7 @@ def ask(skill, prompt, seed):
     payload = dict(model=local_probe_model(), stream=False,
                    messages=[dict(role='system', content=skill), dict(role='user', content=prompt)],
                    options=dict(temperature=0.7, seed=seed, num_predict=48))
-    conn = http.client.HTTPConnection('127.0.0.1', 11434, timeout=90)
-    try:
-        conn.request('POST', '/api/chat', json.dumps(payload), {'Content-Type': 'application/json'})
-        response = conn.getresponse()
-        if response.status != 200:
-            raise RuntimeError(response.status)
-        return json.loads(response.read())['message']['content']
-    finally:
-        conn.close()
+    return local_chat(payload, timeout=90)["message"]["content"]
 
 
 def main():

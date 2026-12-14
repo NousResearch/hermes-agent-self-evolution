@@ -1,7 +1,6 @@
 """Local read-only argument benchmark. No model output is ever dispatched."""
-from evolution.core.local_probe import local_probe_model
+from evolution.core.local_probe import local_chat, local_probe_model
 import argparse
-import http.client
 import json
 from collections import Counter
 from types import SimpleNamespace
@@ -75,22 +74,14 @@ def schema(tool):
 
 
 def ask(prompt, task, constrained, *, timing=None):
-    conn = http.client.HTTPConnection('127.0.0.1', 11434, timeout=120)
-    try:
-        body = dict(model=local_probe_model(), stream=False, options=dict(seed=0, temperature=0, num_predict=128),
-                    messages=[dict(role='system', content=prompt), dict(role='user', content=task)])
-        if constrained:
-            body['format'] = schema(task.split(':')[0])
-        conn.request('POST', '/api/chat', json.dumps(body), {'Content-Type': 'application/json'})
-        response = conn.getresponse()
-        if response.status != 200:
-            raise RuntimeError(response.status)
-        data = json.loads(response.read())
-        if timing is not None:
-            timing.update(prefill_ns=data['prompt_eval_duration'], total_ns=data['total_duration'], load_ns=data['load_duration'])
-        return data['message']['content'], data['eval_count'], data['prompt_eval_count']
-    finally:
-        conn.close()
+    body = dict(model=local_probe_model(), stream=False, options=dict(seed=0, temperature=0, num_predict=128),
+                messages=[dict(role='system', content=prompt), dict(role='user', content=task)])
+    if constrained:
+        body['format'] = schema(task.split(':')[0])
+    data = local_chat(body)
+    if timing is not None:
+        timing.update(prefill_ns=data['prompt_eval_duration'], total_ns=data['total_duration'], load_ns=data['load_duration'])
+    return data['message']['content'], data['eval_count'], data['prompt_eval_count']
 
 
 def main():
