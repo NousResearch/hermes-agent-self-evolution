@@ -77,8 +77,11 @@ class RoutingDataset:
 
     def digest(self) -> str:
         """Content hash; gates pin this so a test split can't be silently edited."""
-        rows = sorted((e.id, normalize(e.query), e.expected or "", e.split, e.kind) for e in self.examples)
-        return hashlib.sha256(json.dumps(rows).encode()).hexdigest()[:16]
+        # Leakage detection normalizes text; a replay pin must not. Selectors see
+        # literal queries, and seeded shuffles depend on the original row order.
+        rows = [e.to_dict() for e in self.examples]
+        payload = json.dumps(rows, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def _tokens(text: str) -> set[str]:

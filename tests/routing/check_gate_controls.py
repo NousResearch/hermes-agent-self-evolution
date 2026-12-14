@@ -9,7 +9,7 @@ from evolution.routing import LexicalSelector, RoutingDataset, SkillCatalog, reg
 def main(skills):
     base = SkillCatalog.from_skills_dir(skills)
     data = RoutingDataset.load(Path('evolution/routing/data/hermes_public_v1.jsonl'))
-    pin = '75279ce041ecc03a'
+    pin = 'cfa1b3841ac4bf9a42e8fe3c3ebc9653c8e49ebc0584bd571d7884192281bd02'
     if data.split('test').digest() != pin:
         raise ValueError('unexpected public dataset')
     for label, router in [('silent', LexicalSelector(threshold=1e9)), ('default', LexicalSelector())]:

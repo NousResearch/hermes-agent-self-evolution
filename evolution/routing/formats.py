@@ -75,7 +75,7 @@ def main():
     args = parser.parse_args()
     catalog = SkillCatalog.from_skills_dir(args.skills)
     ds = RoutingDataset.load(DEFAULT_DATASET)
-    if (catalog.digest(), ds.digest()) != ('96adc9a5f48fd92d', '0a1c78c259c7e832'):
+    if (catalog.digest(), ds.digest()) != ('96adc9a5f48fd92d', '330e8a110e4cec1141da037bacee4a68822d5a81ccc771bc520233bc8de16ad5'):
         parser.error('expected pinned public catalog and requests')
     data = ds.split('test' if args.study == 'replicate' else 'dev')
     arms = ARMS[args.study]
