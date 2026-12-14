@@ -176,15 +176,20 @@ def test_direct_policy_never_retries_or_credits_a_partial_label():
     from evolution.targets.policy import DirectPolicy
     from types import SimpleNamespace
     from unittest.mock import Mock
-    outputs = [SimpleNamespace(text=t) for t in ("read_file", "read_file or terminal", "", None)]
+    outputs = [SimpleNamespace(text=t, finish_reason="stop") for t in ("read_file", "read_file or terminal", "", None)]
+    outputs.append(SimpleNamespace(text="read_file", finish_reason="length"))
     policy = DirectPolicy(Mock(model="example", side_effect=outputs))
     cards = {"read_file": "Read one path", "terminal": "Run a command"}
     assert policy.decide(cards, "a") == "read_file"
     assert policy.decide(cards, "b") == NO_DECISION
-    for request in ("c", "d"):
+    for request in ("c", "d", "truncated"):
         with pytest.raises(PolicyError):
             policy.decide(cards, request)
+    config = policy.lm.call_args.args[0].config
+    assert (config.max_tokens, config.temperature) == (24, 0.0)
     assert cli.run([str(EXAMPLE), "--direct"]) == INVALID
+    assert cli.run([str(EXAMPLE), "--direct-max-tokens", "1024"]) == INVALID
+    assert cli.run([str(EXAMPLE), "--mode", "live", "--direct", "--direct-max-tokens", "0"]) == INVALID
 
 
 def test_cli_offline_exit_codes_and_outputs(tmp_path, capsys):

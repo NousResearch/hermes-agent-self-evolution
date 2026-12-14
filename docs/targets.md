@@ -35,7 +35,7 @@ Exit codes: `0` improved (writes `candidate.txt`), `1` no deployable improvement
 
 ## Live decision cost pilot
 
-`--mode live --direct` uses DSPy 3.5 normalized requests (one invocation, no retries, 24 output tokens) instead of the default predictor. Only an exact option label after trimming counts. This changes the prompt and output budget, not just the transport. Do not mix decision policies within a comparison.
+`--mode live --direct` uses DSPy 3.5 normalized requests (one invocation, no retries, 24 output tokens by default; set `--direct-max-tokens` explicitly to allow reasoning overhead) instead of the default predictor. Only an exact option label after trimming counts. Non-stop finishes invalidate the run even if a partial label matches. Earlier versions set temperature and length on the LM rather than the normalized request; do not assume those runs used the advertised settings. This changes the prompt and output budget, not just the transport. Do not mix decision policies within a comparison.
 
 Local Ollama `qwen2.5:3b-instruct`, baseline cards on the example validation split, temperature zero, cache off, shuffled with seed 884 and alternating first arm. Predictor (128 output tokens) vs direct: 36 vs 18 LM calls, 9,914 vs 2,633 reported total tokens, 7.26 vs 2.46 seconds summed wall time. Both scored 9/18, with two wins and two losses for direct. This is a development pilot, not a noninferiority test, billing estimate or end-to-end agent result. No test examples were used. Reflection is unchanged.
 
