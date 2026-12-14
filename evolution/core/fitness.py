@@ -13,6 +13,7 @@ Two scorers share one metric interface:
 (``example, pred, trace``) call.
 """
 
+import json
 import math
 import re
 from dataclasses import dataclass
@@ -156,6 +157,31 @@ def heuristic_score(expected_behavior: str, agent_output: str) -> tuple[float, s
     return min(1.0, 0.3 + 0.7 * overlap), feedback
 
 
+def _canonical_object(text):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Duplicate JSON key")
+        return obj
+
+    def reject(_):
+        raise ValueError("Only integer JSON numbers supported")
+
+    obj = json.loads(text, object_pairs_hook=unique, parse_float=reject, parse_constant=reject)
+    if not isinstance(obj, dict):
+        raise ValueError("Expected a JSON object")
+    # Canonical text keeps true distinct from 1, including inside arrays.
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def exact_target(expected):
+    if expected.startswith("json:"):
+        return _canonical_object(expected[5:])
+    if not expected.startswith("exact:") or not expected[6:].strip():
+        raise ValueError("Missing exact answer")
+    return expected[6:].strip()
+
+
 def make_skill_metric(
     judge: Optional[LLMJudge] = None,
     artifact_size: Optional[int] = None,
@@ -177,14 +203,23 @@ def make_skill_metric(
         task = str(getattr(gold, "task_input", "") or "")
 
         if exact:
-            if not expected.startswith("exact:") or not expected[6:].strip():
-                raise ValueError("Missing exact answer")
+            target = exact_target(expected)
             if not isinstance(getattr(pred, "output", None), str) or not agent_output.strip():
                 raise ValueError("Missing exact response")
-            score = float(agent_output.strip() == expected[6:].strip())
+            actual = agent_output.strip()
+            structured = expected.startswith("json:")
+            if structured:
+                try:
+                    actual = _canonical_object(actual)
+                except (ValueError, RecursionError):
+                    actual = None
+            score = float(actual == target)
             if score:
                 feedback = "Exact match."
-            elif expected[6:].strip() in agent_output:
+            elif structured:
+                feedback = ("Return only a JSON object, no prose, duplicate keys or decimal numbers."
+                            if actual is None else "Check the requested keys, types and values; omit extra fields.")
+            elif target in agent_output:
                 feedback = "The target string occurs inside extra text. Return only the answer, no explanation."
             else:
                 feedback = "Returned a different value. Check the task and return the literal answer only."

@@ -69,3 +69,16 @@ def test_exact_feedback_distinguishes_wrapped_answers_without_disclosing_labels(
         pred = metric(gold, SimpleNamespace(output=text), pred_name="predictor")
         assert pred.score == 0 and expected in pred.feedback and "12345" not in pred.feedback
     assert metric(gold, SimpleNamespace(output=" 12345\n")) == 1
+
+def test_json_contract_compares_structure_not_serialization():
+    metric = cli.make_skill_metric(exact=True)
+    gold = SimpleNamespace(expected_behavior='json:{"offset":1,"path":"demo.txt"}')
+    def grade(text):
+        return metric(gold, SimpleNamespace(output=text))
+    assert grade('{ "path": "demo.txt", "offset": 1 }') == 1
+    for value in ('true', '1.0', '"1"', 'NaN', '1e999', '0,"offset":1'):
+        assert grade('{"path":"demo.txt","offset":' + value + '}') == 0
+    assert grade('```json\n{"path":"demo.txt","offset":1}\n```') == 0
+    for bad in ('json:[]', 'json:{"x":1,"x":2}', 'json:{"x":NaN}'):
+        with pytest.raises(ValueError):
+            metric(SimpleNamespace(expected_behavior=bad), SimpleNamespace(output='{}'))
