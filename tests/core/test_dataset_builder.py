@@ -215,6 +215,19 @@ def test_single_file_audit_distinguishes_punctuation_only_inputs(tmp_path, capsy
     assert len(json.loads(capsys.readouterr().out)["repeated_tasks"]) == 1
 
 
+@pytest.mark.parametrize("suffix", ["", " extra"])
+def test_audit_locates_leaks_without_echoing_task_text(tmp_path, capsys, suffix):
+    from evolution.core.dataset_builder import _main
+
+    text = "privatecanary " + " ".join(f"w{i}" for i in range(20))
+    EvalDataset(train=[_g("unrelated"), _g(text)], holdout=[_g(text + suffix)]).save(tmp_path)
+    assert _main(["audit", str(tmp_path)]) == (0 if suffix else 1)
+    output = capsys.readouterr().out
+    assert "privatecanary" not in output
+    assert "train:2" in output and "holdout:1" in output
+    assert ("near_duplicate" if suffix else "duplicate_input") in output
+
+
 def test_presplit_leak_is_rejected_and_clean_presplit_loads(tmp_path):
     EvalDataset(train=[_g("same question")], val=[_g("other")], holdout=[_g("same  QUESTION")]).save(tmp_path)
     with pytest.raises(GoldenCaseError, match="duplicate_input"):

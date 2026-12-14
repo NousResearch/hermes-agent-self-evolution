@@ -48,7 +48,9 @@ when they:
 
 `audit_leakage(dataset)` reports cross-split `duplicate_id`, `shared_group`,
 `case_reference` and `duplicate_input` as errors, and `near_duplicate` as a warning.
-Case references are literal, case-sensitive IDs of at least four characters in
+Each finding’s `key` locates the two cases by split and one-based example number
+(e.g. `train:2 / holdout:1`), not by task text, ID or group value. Blank lines
+do not count as examples. Case references are literal, case-sensitive IDs of at least four characters in
 input text, bounded by characters other than word characters and hyphens or by
 string edges. This cannot detect paraphrases or references to missing records.
 Pre-split directories with errors are rejected unless `strict=False` (inspection

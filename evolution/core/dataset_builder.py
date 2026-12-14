@@ -530,28 +530,37 @@ def audit_leakage(dataset: EvalDataset, threshold: float = NEAR_DUPLICATE) -> li
     or near_duplicate (a warning: lexical overlap is not proof of leakage).
     """
     named = [(s, ex) for s in ("train", "val", "holdout") for ex in getattr(dataset, s)]
+    # Keep match values local: the CLI prints findings even on validation failure.
+    starts = {"train": 0, "val": len(dataset.train), "holdout": len(dataset.train) + len(dataset.val)}
+
+    def location(i: int) -> str:
+        split = named[i][0]
+        return f"{split}:{i - starts[split] + 1}"
+
     findings = []
-    seen: dict[tuple, str] = {}
-    for split, ex in named:
+    seen: dict[tuple, int] = {}
+    for i, (split, ex) in enumerate(named):
         keys = [("duplicate_input", _norm(ex.task_input))]
         if ex.case_id:
             keys.append(("duplicate_id", ex.case_id))
         if ex.group:
             keys.append(("shared_group", ex.group))
         for key in keys:
-            other = seen.setdefault(key, split)
+            first = seen.setdefault(key, i)
+            other = named[first][0]
             if other != split:
-                findings.append({"kind": key[0], "key": key[1][:80], "splits": sorted({other, split})})
+                findings.append({"kind": key[0], "key": f"{location(first)} / {location(i)}",
+                                 "splits": sorted({other, split})})
     for i, j in _case_references([ex for _, ex in named]):
         if named[i][0] != named[j][0]:
-            findings.append({"kind": "case_reference", "key": named[i][1].case_id,
+            findings.append({"kind": "case_reference", "key": f"{location(i)} / {location(j)}",
                              "splits": sorted((named[i][0], named[j][0]))})
     toks = [_tokens(ex.task_input) for _, ex in named]
     for i, j, sim in _near_pairs(toks, threshold):
         si, ei = named[i]
         sj, ej = named[j]
         if si != sj and _norm(ei.task_input) != _norm(ej.task_input):
-            findings.append({"kind": "near_duplicate", "key": ei.task_input[:80],
+            findings.append({"kind": "near_duplicate", "key": f"{location(i)} / {location(j)}",
                              "splits": sorted({si, sj}), "similarity": round(sim, 3)})
     return findings
 
