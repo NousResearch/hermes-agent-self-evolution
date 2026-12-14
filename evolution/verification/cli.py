@@ -86,9 +86,11 @@ def main(argv=None) -> int:
     paired.add_argument("panel")
     timing = sub.add_parser("instruction-timing", help="check prerequisites before tool batches")
     timing.add_argument("panel")
+    divergence = sub.add_parser("action-divergence", help="locate the first changed tool batch")
+    divergence.add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence"):
             from .order_selection import payback, select
 
             def unique(pairs):
@@ -98,6 +100,11 @@ def main(argv=None) -> int:
                 return obj
 
             panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
+            if a.cmd == "action-divergence":
+                from .action_divergence import compare
+                result = compare(**panel)
+                print(json.dumps(result, sort_keys=True))
+                return 0 if result["decision"] == "diagnostic_only" else 1
             if a.cmd == "instruction-timing":
                 from .instruction_timing import screen
                 result = screen(**panel)
