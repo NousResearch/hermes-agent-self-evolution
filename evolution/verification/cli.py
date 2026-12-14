@@ -84,9 +84,11 @@ def main(argv=None) -> int:
     cache.add_argument("panel")
     paired = sub.add_parser("paired-requests", help="check matched tool-result prompt measurements")
     paired.add_argument("panel")
+    timing = sub.add_parser("instruction-timing", help="check prerequisites before tool batches")
+    timing.add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing"):
             from .order_selection import payback, select
 
             def unique(pairs):
@@ -96,6 +98,11 @@ def main(argv=None) -> int:
                 return obj
 
             panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
+            if a.cmd == "instruction-timing":
+                from .instruction_timing import screen
+                result = screen(**panel)
+                print(json.dumps(result, sort_keys=True))
+                return 0 if result["decision"] == "screen_only" else 1
             if a.cmd == "paired-requests":
                 from .paired_requests import compare
                 result = compare(**panel)
