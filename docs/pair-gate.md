@@ -17,6 +17,18 @@ python -m evolution.core.pair_gate plan.json rows.json --commitment "$PIN"
 
 Rows are a JSON array in frozen order. Each has `commitment` (the pinned digest), `case`, `cluster`, positive numeric `baseline` and `candidate`, and `equivalent: true` from an independent correctness check. Missing or failed pairs invalidate the experiment, not just that pair. Never drop timeouts; do not reuse this sample for a retry. Status `continue` permits only the next scheduled look, `inconclusive` ends the experiment. Both exit 3. A pass exits 0 but never authorizes deployment. Inspect the worst slowdown, memory and correctness separately. The runner is trusted: hashes detect mismatches, not fabricated observations or unreported looks.
 
+## Pin independent correctness checks before timing
+
+Optionally add `"checks": ["reported", "compatibility", "nested"]` to the request. The ordered, nonempty list of unique names becomes part of the commitment. The runner must supply this additional field on **every** row:
+
+```json
+{"checks":{"baseline":{"reported":true,"compatibility":true,"nested":true},"candidate":{"reported":true,"compatibility":true,"nested":true}}}
+```
+
+Both arms must pass exactly the named checks with literal JSON `true`, in addition to `equivalent: true`. A skip, missing result, unexpected check or failure invalidates the comparison. Omit the plan field to retain the original protocol and digest; legacy plans do not inspect extra row fields. Keep an external copy of the original commitment and include the checker revision in the environment digest. This validates the runner's assertions, not their provenance.
+
+For example, retrying a reported SDK error and retrying a proxy-wrapped error are different behaviors. If both are required, pin both. If wrapping is exploratory, record it separately outside the required set. Never move a failed check to exploratory status after seeing results. For unequal quality report successes, failures and total spend separately; do not drop pairs or infer an efficiency win.
+
 ## Guarantee and limits
 
 Within each cluster take the median paired ratio A/B. Count strict wins over the minimum, with ties as non-wins. Compare ratios and medians exactly using each parsed number’s shortest round-trip decimal representation. Only the displayed ratios are rounded to floats. For example, 0.53 and 1.87 have median 1.2 and do not beat a 1.2 minimum. JSON parsing cannot recover digits already lost to floating-point conversion. Under independent identically sampled clusters with probability of a win at most 1/2, the upper tail of Binomial(n,1/2) bounds the false-pass probability. Spend 0.05/(comparisons × looks) per test. The union bound across all planned tests requires no independence between looks or candidates. Invert the same tail for a simultaneous lower confidence bound on the population median: the kth smallest ratio is a lower bound when P(Binomial(n,1/2) ≥ n−k+1) ≤ the spent alpha. This does **not** estimate the mean, control tail regressions, or cure correlated sampling, measurement drift, holdout leakage, or post-hoc threshold changes. With fixed curated workloads, report descriptive results only.

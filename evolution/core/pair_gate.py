@@ -16,7 +16,8 @@ def _positive(x):
     return type(x) in (int, float) and math.isfinite(x) and x > 0
 
 
-def plan(cases, *, baseline, candidate, environment, metric, minimum, family, looks, spending="bonferroni"):
+def plan(cases, *, baseline, candidate, environment, metric, minimum, family, looks,
+         spending="bonferroni", checks=None):
     """List (case ID, independent cluster ID) in scheduled acquisition order."""
     cases = [[case, group] for case, group in cases]
     labels = [baseline, candidate, environment, metric, *(x for pair in cases for x in pair)]
@@ -38,6 +39,12 @@ def plan(cases, *, baseline, candidate, environment, metric, minimum, family, lo
         raise ValueError('specify number of comparisons and minimum speedup >= 1')
     spec = dict(cases=cases, baseline=baseline, candidate=candidate, environment=environment,
                 metric=metric, minimum=minimum, family=family, looks=looks)
+    if checks is not None:
+        if (not isinstance(checks, list) or not checks
+                or not all(isinstance(x, str) and x and x == x.strip() for x in checks)
+                or len(set(checks)) != len(checks)):
+            raise ValueError('checks must be a nonempty list of unique names')
+        spec['checks'] = list(checks)
     if spending == "exact":
         if looks[-1] > 1024:
             raise ValueError("exact spending supports at most 1024 clusters")
@@ -77,6 +84,17 @@ def tail(n, k):
     return total / (1 << n)
 
 
+def _require_checks(case, names, evidence):
+    if not isinstance(evidence, dict) or evidence.keys() != {'baseline', 'candidate'}:
+        raise ValueError(f'{case}: expected check results for both arms')
+    for arm, results in evidence.items():
+        if not isinstance(results, dict) or results.keys() != set(names):
+            raise ValueError(f'{case}: {arm} checks differ from plan')
+        failed = [name for name in names if results[name] is not True]
+        if failed:
+            raise ValueError(f"{case}: {arm} failed checks: {', '.join(failed)}")
+
+
 def decide(spec, rows):
     """Fail closed on missing, unmatched or inequivalent evidence."""
     validated = plan(**{k: v for k, v in spec.items() if k != 'commitment'})
@@ -92,6 +110,8 @@ def decide(spec, rows):
                 or row.get('equivalent') is not True or row.get('error')
                 or not all(_positive(row.get(key)) for key in ('baseline', 'candidate'))):
             raise ValueError(f'invalid pair: {case}')
+        if 'checks' in spec:
+            _require_checks(case, spec['checks'], row.get('checks'))
         ratio = row['baseline'] / row['candidate']
         if not _positive(ratio):
             raise ValueError('invalid ratio')
