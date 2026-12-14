@@ -19,8 +19,10 @@ from .envs import VIOLATION, parse_action
 from .policies import POLICIES
 from .tasks import build_checkpoint
 
+from evolution.core.local_probe import LOCAL_MODELS
+
 LOCAL_OLLAMA = "http://127.0.0.1:11434"
-ALLOWED_MODELS = frozenset({"qwen2.5:3b-instruct", "nemotron-3-super:latest"})
+ALLOWED_MODELS = frozenset(LOCAL_MODELS)
 NUM_PREDICT = 32
 NUM_CTX = 8192
 

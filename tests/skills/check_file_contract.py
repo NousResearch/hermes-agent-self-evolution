@@ -1,4 +1,5 @@
 """Local read-only argument benchmark. No model output is ever dispatched."""
+from evolution.core.local_probe import local_probe_model
 import argparse
 import http.client
 import json
@@ -76,7 +77,7 @@ def schema(tool):
 def ask(prompt, task, constrained, *, timing=None):
     conn = http.client.HTTPConnection('127.0.0.1', 11434, timeout=120)
     try:
-        body = dict(model='qwen2.5:3b-instruct', stream=False, options=dict(seed=0, temperature=0, num_predict=128),
+        body = dict(model=local_probe_model(), stream=False, options=dict(seed=0, temperature=0, num_predict=128),
                     messages=[dict(role='system', content=prompt), dict(role='user', content=task)])
         if constrained:
             body['format'] = schema(task.split(':')[0])

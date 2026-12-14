@@ -1,4 +1,5 @@
 """Paired public routing pilot, not an agent prompt modification or a promotion gate."""
+from evolution.core.local_probe import local_probe_model
 import argparse
 import json
 import math
@@ -65,7 +66,7 @@ def summarize(dataset, catalog, rows, k):
 
 
 def _complete(prompt, row, choices=None):
-    packet = dict(model='qwen2.5:3b-instruct', messages=[dict(role='user', content=prompt)],
+    packet = dict(model=local_probe_model(), messages=[dict(role='user', content=prompt)],
                   stream=False, options=dict(seed=125, temperature=0, num_ctx=8192, num_predict=36))
     if choices is not None:
         packet['format'] = {'type': 'string', 'enum': choices}
@@ -74,6 +75,9 @@ def _complete(prompt, row, choices=None):
     start = time.monotonic()
     with urllib.request.urlopen(request, timeout=90) as response:
         data = json.load(response)
+    if data.get('model') != packet['model']:
+        raise ValueError('local probe returned a different model')
+    row['model'] = packet['model']
     if not data['done'] or data['done_reason'] != 'stop' or not data['message']['content'].strip():
         raise ValueError('incomplete model decision')
     row.update(output=data['message']['content'], seconds=time.monotonic()-start,
@@ -94,6 +98,7 @@ def main():
     if (catalog.digest(), dataset.digest()) != ('96adc9a5f48fd92d', 'cfa1b3841ac4bf9a42e8fe3c3ebc9653c8e49ebc0584bd571d7884192281bd02'):
         parser.error('pilot requires the frozen public listing and test split')
     if args.collect:
+        local_probe_model()  # refuse before creating the trace
         lex = LexicalSelector()
         examples = list(dataset.examples)
         random.Random(297).shuffle(examples)

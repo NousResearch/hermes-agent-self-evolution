@@ -1,4 +1,5 @@
 """Opt-in contrastive control: python -m tests.skills.check_proxy (32 local calls)."""
+from evolution.core.local_probe import local_probe_model
 import http.client
 import json
 from decimal import Decimal, InvalidOperation
@@ -13,7 +14,7 @@ RUBRIC = "Return only the decimal sum without explanation."
 def ask(instruction, task):
     conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=120)
     try:
-        body = dict(model="qwen2.5:3b-instruct", stream=False,
+        body = dict(model=local_probe_model(), stream=False,
                     messages=[dict(role="system", content=instruction), dict(role="user", content=task)],
                     options=dict(temperature=0, seed=0, num_predict=32))
         conn.request("POST", "/api/chat", json.dumps(body), {"Content-Type": "application/json"})

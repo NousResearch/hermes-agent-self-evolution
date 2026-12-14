@@ -176,16 +176,16 @@ def test_local_client_rejects_redirect(monkeypatch):
     monkeypatch.setattr(http.client.HTTPConnection, "request", lambda *a, **kw: None)
     monkeypatch.setattr(http.client.HTTPConnection, "getresponse", lambda self: Redirect())
     with pytest.raises(RuntimeError, match="302"):
-        OllamaLocal("qwen2.5:3b-instruct")([])
+        OllamaLocal("qwen4:35b")([])
 
 
 def test_local_client_guards_refuse_remote_and_unlisted_models():
     with pytest.raises(ValueError):
-        OllamaLocal("qwen2.5:3b-instruct", base_url="http://10.0.0.5:11434")
+        OllamaLocal("qwen4:35b", base_url="http://10.0.0.5:11434")
     with pytest.raises(ValueError):
         OllamaLocal("gpt-6")
     OllamaLocal("nemotron-3-super:latest")
-    OllamaLocal("qwen2.5:3b-instruct")  # constructing does not touch the network
+    OllamaLocal("qwen4:35b")  # constructing does not touch the network
 
 
 def test_call_budget_is_exact_and_grid_drops_partial_pairs(tmp_path):
@@ -217,7 +217,7 @@ def test_cli_refuses_incomplete_grid_and_existing_results(tmp_path):
     from evolution.continuation.__main__ import main
 
     dest = tmp_path / "runs" / "demo.jsonl"
-    args = ["run", "--out", str(dest), "--max-calls"]
+    args = ["run", "--model", "qwen4:35b", "--out", str(dest), "--max-calls"]
     assert main(args + ["0"]) == 2
     assert main(args + ["1"]) == 5
     assert not dest.exists()

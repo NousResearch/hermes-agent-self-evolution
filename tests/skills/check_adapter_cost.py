@@ -1,4 +1,5 @@
 """Local uncached DSPy adapter A/B. Strict final output, never execute it."""
+from evolution.core.local_probe import local_probe_model
 import argparse
 from collections import Counter
 import json
@@ -25,7 +26,7 @@ def run(phase, direct, hybrid, control):
         scores = [0, 0]
         first = (i // 2 + i) % 2
         for arm in (first, 1-first):
-            lm = dspy.LM('openai/qwen2.5:3b-instruct',
+            lm = dspy.LM('openai/' + local_probe_model(),
                             api_base='http://127.0.0.1:11434/v1', api_key='local', model_type='chat',
                             cache=False, max_tokens=384, temperature=0, num_retries=0, timeout=60)
             module = SkillModule(DEMOS)

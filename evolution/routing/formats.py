@@ -1,5 +1,6 @@
 """Fixed public routing ablations. No candidate promotion or source edits."""
 import argparse
+from evolution.core.local_probe import local_probe_model
 import json
 import random
 from pathlib import Path
@@ -80,6 +81,7 @@ def main():
     data = ds.split('test' if args.study == 'replicate' else 'dev')
     arms = ARMS[args.study]
     if args.collect:
+        local_probe_model()  # refuse before creating the trace
         collect(args.trace, arms, catalog, data, ds.split('train'))
     rows = [json.loads(line) for line in args.trace.read_text(encoding='utf-8').splitlines()]
     index = {(r['arm'], r['id']): r for r in rows}
