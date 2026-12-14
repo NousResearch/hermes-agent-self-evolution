@@ -46,9 +46,18 @@ when they:
 
 `split_examples` never splits a group, so linked cases always end up in the same split.
 
-`audit_leakage(dataset)` reports cross-split `duplicate_id`, `shared_group` and
-`duplicate_input` as errors, and `near_duplicate` as a warning. A pre-split
-directory with any error is rejected unless `strict=False`.
+`audit_leakage(dataset)` reports cross-split `duplicate_id`, `shared_group`,
+`case_reference` and `duplicate_input` as errors, and `near_duplicate` as a warning.
+Case references are literal, case-sensitive IDs of at least four characters in
+input text, bounded by characters other than word characters and hyphens or by
+string edges. This cannot detect paraphrases or references to missing records.
+Pre-split directories with errors are rejected unless `strict=False` (inspection
+only). Clean pre-split suites keep their assignments and reconstruct hard links
+within splits so dependent holdout rows count as one unit, not separate votes.
+
+`python -m tests.core.bench_references` tests this on knowledge-bot by comparing
+100 seeded row splits to 100 linked splits using a suite-specific rule-ID oracle.
+These are stress tests of the loader, not evidence that a past run leaked.
 
 ### Exact near-duplicate checks beyond 3,000 rows
 

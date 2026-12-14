@@ -201,6 +201,19 @@ def test_presplit_leak_is_rejected_and_clean_presplit_loads(tmp_path):
     assert len(GoldenDatasetLoader.load(tmp_path).all_examples) == 3
 
 
+def test_presplit_references_are_not_independent_votes(tmp_path):
+    rule = _g("original rule", case_id="R-0007")
+    review = _g("review outcome for R-0007", case_id="R-0008")
+    control = _g("ignore R-0007-extra and XR-0008")
+    EvalDataset(train=[rule], val=[control], holdout=[review]).save(tmp_path)
+    with pytest.raises(GoldenCaseError, match="case_reference"):
+        GoldenDatasetLoader.load(tmp_path)
+    EvalDataset(train=[control], val=[_g("other")], holdout=[rule, review]).save(tmp_path)
+    loaded = GoldenDatasetLoader.load(tmp_path)
+    assert loaded.holdout[0].group and loaded.holdout[0].group == loaded.holdout[1].group
+    assert not loaded.train[0].group
+
+
 def test_prefix_join_matches_exhaustive_sets():
     from evolution.core.dataset_builder import _near_pairs, _similarity
 
