@@ -59,7 +59,7 @@ def main():
         prompts = select(request)
         scores = [0]*3
         for arm in order:
-            text, output, reported = ask(prompts[arm], request, False)
+            text, output, reported = ask(prompts[arm], request, False, timing=stats[arm])
             gold = SimpleNamespace(expected_behavior='json:'+json.dumps(label))
             scores[arm] = int(metric(gold, SimpleNamespace(output=text)))
             stats[arm].update(correct=scores[arm], system_chars=len(prompts[arm]), output=output, reported_prompt=reported)
@@ -72,5 +72,30 @@ def main():
         print(arm, w, l, 'two-sided', min(1, 2*sum(comb(n,i) for i in range(min(w,l)+1))/2**n))
 
 
+def blocked():
+    # Equal exposure to early/late blocks. Discard a same-policy warmup per block.
+    from statistics import median
+    from tests.skills.check_file_contract import cases
+    metric = make_skill_metric(exact=True)
+    warm = next(cases())[1]
+    for rep, arms in enumerate(((0, 2), (2, 0))):
+        rows = frozen()
+        random.Random(700+rep).shuffle(rows)
+        for arm in arms:
+            ask(select(warm)[arm], warm, False)
+            stats, durations, passed = Counter(), [], []
+            for request, label in rows:
+                before = stats['total_ns']
+                text, output, reported = ask(select(request)[arm], request, False, timing=stats)
+                gold = SimpleNamespace(expected_behavior='json:'+json.dumps(label))
+                passed.append(int(metric(gold, SimpleNamespace(output=text))))
+                stats.update(output=output, reported_prompt=reported)
+                durations.append(stats['total_ns'] - before)
+            print(rep, arm, sum(passed), median(durations)/1e6, stats, flush=True)
+
+
 if __name__ == '__main__':
-    main()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--blocked', action='store_true')
+    blocked() if parser.parse_args().blocked else main()
