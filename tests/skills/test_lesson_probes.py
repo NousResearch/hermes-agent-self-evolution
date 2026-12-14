@@ -181,6 +181,32 @@ def test_evolve_rejects_invalid_sidecar_before_any_calls(tmp_path):
     assert evolve(str(skill), dry_run=True, hermes_repo=str(tmp_path))["status"] == "dry_run"
 
 
+def test_lesson_budget_refusal_preserves_candidate_without_a_verdict(tmp_path, monkeypatch):
+    from evolution.core.models import evolution_factory
+    from evolution.skills import evolve_skill as es
+
+    skill = _skill(tmp_path)
+    write_sidecar(skill.parent / lp.SIDECAR_NAME, probe_dicts())
+    data = tmp_path / "golden.jsonl"
+    data.write_text("".join(json.dumps({"task_input": f"case {i}", "expected_behavior": "ok"}) + "\n"
+                            for i in range(8)))
+    factory = evolution_factory(optimizer_model="openai/refl", eval_model="openai/task", max_calls=1)
+
+    class Opt:
+        def compile(self, module, **kw):
+            factory.budget.charge("reflection")
+            return es.SkillModule(variant(drop={"migrations"}))
+
+    monkeypatch.setattr(es, "_make_optimizer", lambda *a, **k: Opt())
+    result = es.evolve(str(skill), eval_source="golden", dataset_path=str(data), metric="heuristic",
+                       model_factory=factory, hermes_repo=str(tmp_path), output_dir=str(tmp_path / "out"))
+    assert result["status"] == "budget_exhausted" and result["budget_stage"] == "lesson_probes"
+    assert result["lm_budget"]["refused_calls"] == 1 and result["improvement"] is None
+    run = Path(result["output_dir"])
+    assert (run / "evolved_skill.md").read_text() == skill.read_text()
+    assert (run / "evolved_candidate.md").read_text() != skill.read_text()
+
+
 def test_evolve_blocks_lesson_deleting_candidate(tmp_path, monkeypatch):
     """End to end through evolve(): the optimizer deletes a probed lesson; status is constraints_failed."""
     import dspy

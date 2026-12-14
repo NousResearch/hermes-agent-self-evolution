@@ -563,7 +563,11 @@ def evolve(
     if run_tests and all(c.passed for c in evolved_constraints):
         evolved_constraints.append(validator.test_candidate(hermes_path, skill_path, baseline_full, evolved_full))
     if probes is not None and all(c.passed for c in evolved_constraints):
-        probe_result, probe_report = lp.gate(probes, skill["body"].strip(), evolved_body, lp.dspy_responder(task_lm))
+        try:
+            probe_result, probe_report = lp.gate(
+                probes, skill["body"].strip(), evolved_body, lp.dspy_responder(task_lm))
+        except BudgetExhausted:
+            return budget_stop("lesson_probes")
         evolved_constraints.append(probe_result)
         (run_dir / "lesson_probes.json").write_text(json.dumps(probe_report.to_dict(), indent=2), encoding="utf-8")
     all_pass = _print_constraints(evolved_constraints)
