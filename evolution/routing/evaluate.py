@@ -246,7 +246,8 @@ class GateResult:
 def regression_gate(dataset: RoutingDataset, baseline: SkillCatalog, candidate: SkillCatalog,
                     selector: Selector, policy: Optional[GatePolicy] = None,
                     pinned_digest: Optional[str] = None,
-                    baseline_execution: float = 1.0, candidate_execution: float = 1.0) -> GateResult:
+                    baseline_execution: float = 1.0, candidate_execution: float = 1.0,
+                    *, check_reverse: bool = False) -> GateResult:
     """Accept a description candidate only if nothing regresses on the held-out split.
 
     Refuses (never silently passes) when split integrity fails, the evaluated
@@ -318,4 +319,11 @@ def regression_gate(dataset: RoutingDataset, baseline: SkillCatalog, candidate: 
         reasons.append(f"catalog tokens +{c.catalog_tokens - b.catalog_tokens} > budget {policy.max_token_increase}")
     if cprod - bprod < policy.min_execution_product_delta - 1e-12:
         reasons.append("discovery x execution product regressed")
+    if check_reverse:
+        # Both catalogs move together; never pool the same requests as extra votes.
+        reverse = regression_gate(held, SkillCatalog(baseline.entries[::-1]),
+                                  SkillCatalog(candidate.entries[::-1]), selector, policy,
+                                  pinned_digest, baseline_execution, candidate_execution)
+        checks['reverse'] = reverse.checks
+        reasons.extend(f'reverse: {reason}' for reason in reverse.reasons)
     return GateResult(not reasons, reasons, checks)
