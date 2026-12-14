@@ -6,6 +6,23 @@ Grading is regex and normalization only: no model calls, no network, and no
 arm code is ever executed. Arms are judged on text responses they produced
 elsewhere.
 
+## Recombining rejected Python repairs (experimental)
+
+`evolution.verification.recombine.proposals(base, current, donor, limit=8)`
+yields `(names, source)` variants. Supply LF-normalized Python source strings:
+the version the agent edited, the current implementation, and the agent's
+modified file. Try individual restores in source order, then a joint restore
+if the attempt budget allows. Only stale simple module assignment values and
+first string arguments of calls within top-level functions are considered.
+The matcher uses syntactic names and identical bytes, not binding resolution;
+renames, shadowing, repeated calls and changed dependencies can defeat it.
+It starts from the donor, so **other current changes may be absent**. Do not
+install outputs or assume a successful compile implies a valid merge.
+Run this heuristic inside a resource-limited worker, grade variants in fresh
+isolated environments, then use the screen below and the current full suite.
+Count every attempted variant and grading cost. No model or tests are called
+by the generator and nothing is promoted automatically.
+
 ## Repair screening: keep each previously passing behavior
 
 `python -m evolution.verification.ratchet plan.json evidence.json --commitment "$PIN"`
