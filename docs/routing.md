@@ -157,6 +157,42 @@ query, a victim of the IDF shift). An identity candidate is accepted.
 * Bundled data is found via `__file__`; packaging it as package-data needs a
   pyproject change outside this lane.
 
+## Does an edit survive a different catalog order?
+
+`compare --check-reverse` or `regression_gate(..., check_reverse=True)` requires
+both original and reversed baseline/candidate pairs to pass independently.
+Budget four selector calls per held-out request instead of two. Inspect
+`checks.reverse`; never pool repetitions as extra votes. This is an optional
+stress test, not a recommendation to randomize production prefixes. The CLI
+uses a lexical selector; use the Python API for model-backed comparisons.
+
+[BiasBusters](https://arxiv.org/html/2510.00307v2) rotates competing APIs;
+[registry experiments](https://arxiv.org/html/2605.23916v2) force a choice
+between two similar tools. Neither directly measures an abstaining selector
+with 43 distinct skills. Stable internal representations across permutations
+([list-order control](https://arxiv.org/html/2605.07990v1), appendix A.28)
+also do not guarantee identical decoded names. Here we test actual decisions.
+
+`python -m evolution.routing.order ../hermes-agent/skills trace.jsonl --collect`
+uses the pinned inputs and local model below. Omit `--collect` for replay.
+Two passes over the same shuffled requests, each alternating which listing
+comes first, with that order swapped on pass two. No description changes.
+The repeated-order control flags any within-list disagreement. Count a stable
+flip only if both repeats agree in each order, all four outputs are valid
+and the two orders differ.
+
+* 60 public requests, 240 calls per run. Original 32 then 31 correct; reverse
+  33 then 34. Nine stable flips: four gains, three losses and two wrong in
+  both orders. Two requests had repeat disagreement; six of 240 outputs
+  were invalid. A second complete run reproduced all raw answers. Same
+  requests and schedule, not independent replication.
+* Post-hoc control: on `pos-apple-reminders-test` alone, removing the final
+  period of the target description passed in original order. Both versions
+  chose `requesting-code-review` in reverse. The second gate blocked for lack
+  of positive evidence, **not** an edit-induced regression.
+* This exposed split measures sensitivity, not a directional preference or a
+  generalization rate. Reversal changes neighbors and prefix reuse too.
+
 ## Shortlist pilot: a latency reversal under different request orders
 
 For the public skill tree at `NousResearch/hermes-agent@f085bcd201a`, run

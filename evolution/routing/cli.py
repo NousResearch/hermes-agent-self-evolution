@@ -68,6 +68,8 @@ def main(argv=None) -> int:
     sel(p)
     p.add_argument("--candidate", type=Path, required=True, help="JSON {skill: new description}")
     p.add_argument("--pin", help="required held-out digest")
+    p.add_argument("--check-reverse", action="store_true",
+                   help="require a second pass with both listings reversed (twice the selections)")
     p.add_argument("--max-token-increase", type=int, default=0)
     p.add_argument("--baseline-execution", type=float, default=1.0)
     p.add_argument("--candidate-execution", type=float, default=1.0)
@@ -136,7 +138,7 @@ def main(argv=None) -> int:
     policy = GatePolicy(require_split=args.split, max_token_increase=args.max_token_increase)
     res = regression_gate(dataset, catalog, candidate, selector, policy, pinned_digest=args.pin,
                           baseline_execution=args.baseline_execution,
-                          candidate_execution=args.candidate_execution)
+                          candidate_execution=args.candidate_execution, check_reverse=args.check_reverse)
     _emit(res.as_dict(), args.output)
     return 0 if res.accepted else 1
 
