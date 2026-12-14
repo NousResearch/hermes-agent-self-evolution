@@ -59,6 +59,8 @@ def paired_report(episodes: Iterable[dict[str, Any]], reference: str = "full") -
                 "wilson95": [round(x, 3) for x in wilson(k, len(ids))],
                 "violations": sum(arm[i]["violation"] for i in ids),
                 "parse_errors": sum(arm[i]["parse_errors"] for i in ids),
+                "length_stops": sum(arm[i].get("actions", []).count("<incomplete:length>") for i in ids),
+                "empty_stops": sum(arm[i].get("actions", []).count("<incomplete:empty>") for i in ids),
                 "calls": sum(arm[i]["calls"] for i in ids),
                 "turns": sum(arm[i]["turns"] for i in ids),
                 "checkpoint_chars_mean": round(sum(arm[i]["checkpoint_chars"] for i in ids) / len(ids), 1) if ids else None,

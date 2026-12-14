@@ -179,6 +179,44 @@ def test_local_client_rejects_redirect(monkeypatch):
         OllamaLocal("qwen4:35b")([])
 
 
+def test_local_response_identity_and_completion(monkeypatch):
+    import http.client
+
+    model = OllamaLocal("qwen4:35b")
+    reply = dict(model=model.name, done=True, done_reason="stop", message={"content": "ACTION: inspect"},
+                 prompt_eval_count=100, eval_count=32)
+
+    class Response:
+        status = 200
+
+        def read(self):
+            return json.dumps(reply).encode()
+
+    monkeypatch.setattr(http.client.HTTPConnection, "request", lambda *a, **kw: None)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", lambda self: Response())
+    assert model([])["text"] == "ACTION: inspect"
+    for change in (dict(model="other"), dict(done=False), dict(done_reason="unknown")):
+        with monkeypatch.context() as mp:
+            for key, value in change.items():
+                mp.setitem(reply, key, value)
+            with pytest.raises(ValueError):
+                model([])
+
+    # A length-limited prefix may already be a valid command. Do not execute it.
+    reply["done_reason"] = "length"
+    spec = tasks.load_split("dev", 1)[0]
+    ep = run_episode(spec, "full", model, CallBudget(spec["budget"]))
+    assert ep.parse_errors == ep.calls == spec["budget"]
+    from evolution.continuation.runner import verify_episodes
+    verify_episodes([asdict(ep)], split="dev", per_family=1, policies=["full"], model=model.name,
+                    family=spec["family"])
+    assert ep.output_tokens == ep.calls * 32
+    assert ep.actions == ["<incomplete:length>"] * ep.calls
+    assert paired_report([asdict(ep)])["families"][spec["family"]]["full"]["length_stops"] == ep.calls
+    reply.update(done_reason="stop", message={"content": ""})
+    assert run_episode(spec, "full", model, CallBudget(spec["budget"])).actions == ["<incomplete:empty>"] * ep.calls
+
+
 def test_local_client_guards_refuse_remote_and_unlisted_models():
     with pytest.raises(ValueError):
         OllamaLocal("qwen4:35b", base_url="http://10.0.0.5:11434")
