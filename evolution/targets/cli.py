@@ -38,6 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--task-model")
     p.add_argument("--direct", action="store_true", help="live: one exact-label LM invocation per decision")
     p.add_argument("--direct-max-tokens", type=int, help="live --direct: generation cap including reasoning (default 24)")
+    p.add_argument("--served-task-model", help="live --direct: exact model ID expected in every response")
     p.add_argument("--reflection-model")
     return p
 
@@ -60,6 +61,9 @@ def run(argv: list[str] | None = None) -> int:
         print(json.dumps({"decision": "invalid", "error": str(exc)}))
         return INVALID
 
+    if args.served_task_model is not None and (not args.direct or not args.served_task_model.strip()):
+        print(json.dumps({"decision": "invalid", "error": "--served-task-model requires --direct and a model ID"}))
+        return INVALID
     if args.direct and args.mode != "live":
         print(json.dumps({"decision": "invalid", "error": "--direct requires --mode live"}))
         return INVALID
@@ -76,7 +80,7 @@ def run(argv: list[str] | None = None) -> int:
 
         if args.direct:
             lm = dspy.LM(args.task_model, timeout=60, num_retries=0, cache=False)
-            policy = DirectPolicy(lm, max_tokens=args.direct_max_tokens or 24)
+            policy = DirectPolicy(lm, max_tokens=args.direct_max_tokens or 24, served_model=args.served_task_model)
         else:
             policy = DSPyPolicy(dspy.LM(args.task_model, temperature=0.0, timeout=60))
         proposer = LMProposer(dspy.LM(args.reflection_model, temperature=1.0, max_tokens=4000, timeout=120))
@@ -98,7 +102,10 @@ def run(argv: list[str] | None = None) -> int:
     doc = {"target": suite.target.name, "kind": suite.target.kind, "mode": args.mode,
            "policy": policy.name, "search": {k: v for k, v in search.items() if k != "best_text"},
            **report.to_dict()}
+    if args.mode == "live":
+        doc["requested_models"] = {"task": args.task_model, "reflection": args.reflection_model}
     if args.direct:
+        doc["verified_task_model"] = policy.served_model
         doc["direct_max_tokens"] = args.direct_max_tokens or 24
     if out:
         (out / "report.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")

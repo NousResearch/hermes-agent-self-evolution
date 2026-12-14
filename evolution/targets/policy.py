@@ -70,7 +70,8 @@ class DirectPolicy:
 
     name = "direct"
 
-    def __init__(self, lm, *, max_tokens: int = 24):
+    def __init__(self, lm, *, max_tokens: int = 24, served_model: str | None = None):
+        self.served_model = served_model if served_model is not None else lm.model.split("/", 1)[-1]
         self.lm = lm
         self.max_tokens = max_tokens
 
@@ -86,6 +87,11 @@ class DirectPolicy:
             result = response.text
         except Exception as exc:
             raise PolicyError(type(exc).__name__) from exc
+        # DSPy may fill response.model from the request when the server omits it.
+        raw = getattr(response, "provider_data", None)
+        observed = raw.get("model") if isinstance(raw, dict) else None
+        if not self.served_model.strip() or observed != self.served_model:
+            raise PolicyError("missing or unexpected direct model ID; check --served-task-model")
         if response.finish_reason != "stop":
             raise PolicyError("incomplete direct decision; check the generation budget")
         if not isinstance(result, str) or not result.strip():
