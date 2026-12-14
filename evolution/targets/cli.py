@@ -38,7 +38,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--task-model")
     p.add_argument("--direct", action="store_true", help="live: one exact-label LM invocation per decision")
     p.add_argument("--direct-max-tokens", type=int, help="live --direct: generation cap including reasoning (default 24)")
-    p.add_argument("--served-task-model", help="live --direct: exact model ID expected in every response")
+    p.add_argument("--served-task-model", help="live: exact task ID expected in every response")
+    p.add_argument("--served-reflection-model", help="live: exact reflection ID expected in every response")
     p.add_argument("--reflection-model")
     return p
 
@@ -61,9 +62,10 @@ def run(argv: list[str] | None = None) -> int:
         print(json.dumps({"decision": "invalid", "error": str(exc)}))
         return INVALID
 
-    if args.served_task_model is not None and (not args.direct or not args.served_task_model.strip()):
-        print(json.dumps({"decision": "invalid", "error": "--served-task-model requires --direct and a model ID"}))
-        return INVALID
+    for pin in (args.served_task_model, args.served_reflection_model):
+        if pin is not None and (args.mode != "live" or not pin.strip()):
+            print(json.dumps({"decision": "invalid", "error": "model pins require live mode and a model ID"}))
+            return INVALID
     if args.direct and args.mode != "live":
         print(json.dumps({"decision": "invalid", "error": "--direct requires --mode live"}))
         return INVALID
@@ -76,14 +78,32 @@ def run(argv: list[str] | None = None) -> int:
             return INVALID
         import dspy
 
-        from evolution.targets.policy import DSPyPolicy, DirectPolicy
+        from evolution.targets.policy import DSPyPolicy, DirectPolicy, verify_model
+
+        class CheckedLM(dspy.LM):
+            # Check each normalized response before the adapter can parse or retry it.
+            def __init__(self, model, role, pin, **kwargs):
+                super().__init__(model, **kwargs)
+                self.role = role
+                self.expected = pin or model.split("/", 1)[-1]
+                self.checked = 0
+
+            def __call__(self, *args, **kwargs):
+                response = super().__call__(*args, **kwargs)
+                verify_model(response, self.expected, self.role)
+                if response.finish_reason != "stop":
+                    raise PolicyError(f"incomplete {self.role} response")
+                self.checked += 1
+                return response
 
         if args.direct:
             lm = dspy.LM(args.task_model, timeout=60, num_retries=0, cache=False)
             policy = DirectPolicy(lm, max_tokens=args.direct_max_tokens or 24, served_model=args.served_task_model)
         else:
-            policy = DSPyPolicy(dspy.LM(args.task_model, temperature=0.0, timeout=60))
-        proposer = LMProposer(dspy.LM(args.reflection_model, temperature=1.0, max_tokens=4000, timeout=120))
+            lm = CheckedLM(args.task_model, "task", args.served_task_model, temperature=0.0, timeout=60)
+            policy = DSPyPolicy(lm)
+        reflection = CheckedLM(args.reflection_model, "reflection", args.served_reflection_model, timeout=120)
+        proposer = LMProposer(reflection)
     else:
         policy, proposer = LexicalPolicy(), TermFeedbackProposer()
 
@@ -104,8 +124,9 @@ def run(argv: list[str] | None = None) -> int:
            **report.to_dict()}
     if args.mode == "live":
         doc["requested_models"] = {"task": args.task_model, "reflection": args.reflection_model}
+        doc["verified_task_model"] = policy.served_model if args.direct else lm.expected
+        doc["verified_reflection_model"] = reflection.expected if reflection.checked else None
     if args.direct:
-        doc["verified_task_model"] = policy.served_model
         doc["direct_max_tokens"] = args.direct_max_tokens or 24
     if out:
         (out / "report.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")

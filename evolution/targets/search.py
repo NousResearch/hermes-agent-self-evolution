@@ -29,7 +29,7 @@ from gepa.core.adapter import EvaluationBatch
 
 from evolution.core.constraints import code_span_retention
 from evolution.targets.contract import ContractError, DecisionExample, Suite
-from evolution.targets.policy import NO_DECISION, Policy, tokens
+from evolution.targets.policy import NO_DECISION, Policy, PolicyError, tokens
 
 COMPONENT = "target_text"
 
@@ -77,6 +77,8 @@ class TargetAdapter:
         self.limit = limit
         self.calls = 0
         self.lock = Lock()
+        # GEPA may swallow a failed proposal and retry even with raise_on_exception.
+        self.failure: PolicyError | None = None
 
     def evaluate(self, batch, candidate, capture_traces=False):
         # Final backstop if GEPA changes its iteration shape. Never score a partial batch.
@@ -84,7 +86,13 @@ class TargetAdapter:
             if self.calls + len(batch) > self.limit:
                 raise ContractError("GEPA batch exceeds remaining search metric budget")
             self.calls += len(batch)
-        s = score_text(self.policy, self.suite, candidate[COMPONENT], batch)
+        if self.failure:
+            raise self.failure
+        try:
+            s = score_text(self.policy, self.suite, candidate[COMPONENT], batch)
+        except PolicyError as exc:
+            self.failure = exc
+            raise
         traj = [{"example": e, "pred": p} for e, p in zip(batch, s.predictions)] if capture_traces else None
         return EvaluationBatch(outputs=s.predictions, scores=s.scores, trajectories=traj)
 
@@ -105,10 +113,16 @@ class TargetAdapter:
         return {c: rows for c in components_to_update}
 
     def propose_new_texts(self, candidate, reflective_dataset, components_to_update):
-        return {
-            c: self.proposer(candidate[c], list(reflective_dataset.get(c, [])), self.suite)
-            for c in components_to_update
-        }
+        if self.failure:
+            raise self.failure
+        try:
+            return {
+                c: self.proposer(candidate[c], list(reflective_dataset.get(c, [])), self.suite)
+                for c in components_to_update
+            }
+        except Exception as exc:
+            self.failure = exc if isinstance(exc, PolicyError) else PolicyError(type(exc).__name__)
+            raise self.failure
 
 
 class TermFeedbackProposer:
@@ -193,9 +207,11 @@ class LMProposer:
                 kind=t.kind.replace("_", " "), label=t.label, labels=", ".join(suite.labels),
                 current=current, feedback=fb, limit=limit, issues=issues,
             )
-            out = self.lm(prompt)
-            out = out[0] if isinstance(out, list) and out else out
-            out = out.get("text", "") if isinstance(out, dict) else str(out or "")
+            # String calls discard provider metadata before the identity check.
+            from dspy.lm15 import Config, Message, Request
+            response = self.lm(Request(model=self.lm.model, messages=(Message.user(prompt),),
+                                       config=Config(temperature=1.0, max_tokens=4000)))
+            out = response.text or ""
             m = re.search(r"<text>\s*(.*?)\s*</text>", out, re.DOTALL)
             proposal = m.group(1).strip() if m else ""
             problems = target_problems(proposal, suite)
@@ -229,7 +245,7 @@ def run_gepa(
     # With merge disabled, at most two minibatches plus one full validation.
     # GEPA's built-in stopper only checks the total *after* the iteration.
     def stop_before_overrun(state):
-        return adapter.calls + 2 * batch_size + len(val) > max_metric_calls
+        return adapter.failure is not None or adapter.calls + 2 * batch_size + len(val) > max_metric_calls
 
     result = gepa.optimize(
         seed_candidate={COMPONENT: suite.target.text},
@@ -248,6 +264,8 @@ def run_gepa(
         raise_on_exception=True,
         display_progress_bar=False,
     )
+    if adapter.failure:
+        raise adapter.failure
     best = result.candidates[result.best_idx][COMPONENT]
     return {
         "best_text": best,
