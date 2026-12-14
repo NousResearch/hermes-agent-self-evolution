@@ -117,6 +117,13 @@ python -m evolution.skills.evolve_skill --skill arxiv \
 | 3 | No deployable improvement: unchanged, failed constraints, or gain not significant |
 | 4 | Skipped: too few examples (needs ≥2 train and ≥1 holdout) |
 
+`python -m evolution.core.dataset_builder audit PATH` exits nonzero for repeated
+skill tasks even within one split. `repeated_tasks` gives one-based positions
+in the loaded splits, not source line numbers. The optimizer ignores case and
+punctuation around words when identifying repeats. If different answers share
+one visible task, include the missing evidence or remove the ambiguity; changing
+case IDs alone cannot distinguish the inputs.
+
 ### Literal answers without a model judge
 
 For tasks with one canonical answer, use `--eval-source golden --metric exact`.
