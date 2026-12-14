@@ -39,6 +39,42 @@ def ceiling(dataset, catalog, k):
     return dict(n=n, k=k, labelled=labelled, excluded=excluded, max_correct=n - excluded)
 
 
+def frontier(dataset, catalog):
+    """Audit every width with one ranking per labelled query, including ties."""
+    n, size = len(dataset.examples), len(catalog.entries)
+    if not n or not size:
+        raise ValueError('need a nonempty dataset and catalog')
+    lex = LexicalSelector()
+    names = catalog.names
+    first, actual, last, zero = ([0] * (size + 1) for _ in range(4))
+    labelled = 0
+    for ex in dataset.examples:
+        if ex.expected is None:
+            continue
+        if ex.expected not in names:
+            raise ValueError('expected skill missing from full catalog')
+        ranked = lex.scores(ex.query, catalog)
+        rank, score = next((i, s) for i, (name, s) in enumerate(ranked, 1) if name == ex.expected)
+        # First/last possible rank under arbitrary per-query tie breaking.
+        first[1 + sum(s > score for _, s in ranked)] += 1
+        actual[rank] += 1
+        last[sum(s >= score for _, s in ranked)] += 1
+        zero[rank] += int(score == 0)
+        labelled += 1
+    rows = []
+    possible = included = guaranteed = no_signal = 0
+    for k in range(1, size + 1):
+        possible += first[k]
+        included += actual[k]
+        guaranteed += last[k]
+        no_signal += zero[k]
+        rows.append(dict(k=k, n=n, labelled=labelled, excluded=labelled - included,
+                         max_correct=n - labelled + included, strict_misses=labelled - possible,
+                         tie_excluded=possible - included, tie_included=included - guaranteed,
+                         zero_target_included=no_signal))
+    return rows
+
+
 def summarize(dataset, catalog, rows, k):
     full = len(catalog.entries)
     if not 0 < k < full or not dataset.examples:
@@ -108,7 +144,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('skills', type=Path)
     parser.add_argument('trace', type=Path, nargs='?')
-    parser.add_argument('--ceiling', type=int, metavar='K', help='offline best possible correct count at width K')
+    offline = parser.add_mutually_exclusive_group()
+    offline.add_argument('--ceiling', type=int, metavar='K', help='offline best possible correct count at width K')
+    offline.add_argument('--frontier', action='store_true', help='offline reachability and tie audit at every width')
     parser.add_argument('--collect', action='store_true', help='120 local Ollama decisions; default replay')
     parser.add_argument('--order', choices=('paired', 'full-first', 'short-first'), default='paired')
     args = parser.parse_args()
@@ -116,6 +154,11 @@ def main():
     dataset = RoutingDataset.load(DEFAULT_DATASET).split('test')
     if (catalog.digest(), dataset.digest()) != ('96adc9a5f48fd92d', 'cfa1b3841ac4bf9a42e8fe3c3ebc9653c8e49ebc0584bd571d7884192281bd02'):
         parser.error('pilot requires the frozen public listing and test split')
+    if args.frontier:
+        if args.trace or args.collect:
+            parser.error('--frontier is offline; omit trace and --collect')
+        print(json.dumps(dict(catalog=catalog.digest(), dataset=dataset.digest(), rows=frontier(dataset, catalog))))
+        return
     if args.ceiling is not None:
         if args.trace or args.collect:
             parser.error('--ceiling is offline; omit trace and --collect')

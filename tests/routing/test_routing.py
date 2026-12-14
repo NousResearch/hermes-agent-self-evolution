@@ -265,6 +265,19 @@ def test_exact_p_does_not_round_small_tail_to_zero():
     assert mcnemar_p(0, 28) == 2 ** -27
 
 
+def test_frontier_distinguishes_tied_targets_from_strict_misses():
+    from evolution.routing import shortlist
+    sample = RoutingDataset([ex(1, "zzzz", "maps"), ex(2, "zzzz", "debugging"),
+                             ex(3, "driving routes", "github"), ex(4, "zzzz", None)])
+    rows = shortlist.frontier(sample, CAT)
+    for k, row in enumerate(rows, 1):
+        expected = shortlist.ceiling(sample, CAT, k)
+        assert {key: row[key] for key in expected} == expected
+    assert [(r["strict_misses"], r["tie_excluded"], r["tie_included"]) for r in rows] == [
+        (1, 1, 1), (0, 2, 1), (0, 0, 0)]
+    assert [r["zero_target_included"] for r in rows] == [1, 1, 3]
+
+
 def test_shortlist_ceiling_counts_unreachable_targets_not_abstentions():
     from evolution.routing import shortlist
     sample = RoutingDataset([ex(1, 'driving routes', 'github'), ex(2, 'failing tests', 'debugging'),
