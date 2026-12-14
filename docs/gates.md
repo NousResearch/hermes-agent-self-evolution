@@ -40,6 +40,36 @@ cache detail on any request suppresses both cache totals, not cost. The remainde
 is not a price class: cache writes may be included. Avoid attributing savings to
 cache behavior from counts alone. Compare quality and elapsed time separately.
 
+## Locate a changed tool decision
+
+`python -m evolution.verification action-divergence pair.json` compares one
+completed `control` and `candidate`. Each arm has the following shape:
+
+```json
+{"model":"m","provider":"p","success":true,
+ "initial":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "turns":[{"actions":["A","B"],"prompt":300,"output":40,"cache_read":50,"cache_write":0,"cost_nusd":2500},
+          {"actions":[],"prompt":600,"output":25,"cache_read":100,"cache_write":0,"cost_nusd":4200}]}
+```
+
+Use the same initial request SHA-256 and route; one receipt per request,
+including the final answer (the only empty action list). Map tool name and
+canonical arguments to consistent opaque IDs locally. Only group simultaneous
+calls whose order is immaterial. Keep duplicate calls. Prompt includes cache
+reads and writes; use nonnegative integer tokens and nanodollars from actual
+receipts. Do not substitute estimates or missing counters. `success` comes
+from the independent task grader, not an inferred stop reason.
+
+`first_batch` is one-based or null. `later_matched` counts missing calls at
+that batch found later in the candidate, not proof of semantic recovery.
+`added` and `omitted` compare multisets across the whole task. Deltas are
+candidate minus control; prompt counts include repeated history, not just
+new tool results. Exit 1 (`hold`) if either task failed or cost rose, 2 for
+invalid panels, otherwise 0 (`diagnostic_only`). No promotion: the caller
+must verify provenance, completeness, cache comparability and task coverage.
+Do not exclude aborted runs from campaign spend; account separately for
+attempts with no terminal answer. Never publish raw arguments or trajectories.
+
 ## Check instruction timing before deferring a workflow
 
 Run `python -m evolution.verification instruction-timing panel.json` with a
