@@ -40,6 +40,31 @@ cache detail on any request suppresses both cache totals, not cost. The remainde
 is not a price class: cache writes may be included. Avoid attributing savings to
 cache behavior from counts alone. Compare quality and elapsed time separately.
 
+## Isolate a tool-result representation change
+
+`python -m evolution.verification paired-requests panel.json` checks fixed
+single-response measurements, **not** autonomous repairs. Supply `model`,
+`provider` and a nonempty `pairs` list of `{control, variant}` receipt objects.
+Each receipt contains `models: [model]`, `provider`, inclusive `prompt`, `output`,
+reported `cost`, `cache: {cached_tokens, cache_write_tokens}` (disjoint counts),
+`indices` (distinct streamed choice indices, must be `[0]`), `finish` (nonempty
+array of finish reasons), boolean `tools_requested` and lowercase SHA-256 digests:
+
+- `wire`: full outbound request JSON; no repeats within the panel.
+- `masked`: same request with only the selected tool content replaced by `""`.
+- `body`: original canonical tool result before either representation.
+- `gold_hash`, `answer_hash`: expected and observed typed answers.
+
+Commit consistently (e.g. SHA-256 of `json.dumps(value, sort_keys=True).encode()`)
+at capture time. Check the codec round trip separately. This trusts capture and
+external grading, not a proof of provenance. Do not submit raw prompts. Keep
+repeats in separate panels and account for retries outside this one-shot test.
+Exit 0 (`prompt_only`) requires every pair to shrink with both exact answers,
+normal stops and no further tools. Exit 1 (`hold`) retains metered failures and
+ties. Exit 2 rejects malformed or incomparable panels. Observed cost delta is
+variant minus control, never a promotion verdict. Check cache sensitivity and
+verified end-to-end performance separately.
+
 ## Check whether a cost ranking depends on warm starts
 
 `python -m evolution.verification cache-sensitivity pair.json` takes `model`,
