@@ -1,5 +1,7 @@
 """Tests for the GEPA-compatible metric and the holdout significance test."""
 
+import math
+
 import dspy
 import pytest
 
@@ -25,3 +27,13 @@ def test_pvalue_is_exact_and_honest():
     assert paired_permutation_pvalue([0.5] * 5, [0.6] * 5) == pytest.approx(1 / 32)
     assert paired_permutation_pvalue([0.5] * 3, [0.9] * 3) == pytest.approx(1 / 8)  # can't reach 0.05
     assert paired_permutation_pvalue([0.4, 0.6], [0.4, 0.6]) == 1.0  # identical => no evidence
+
+
+def test_binary_gate_is_exact_at_the_decision_boundary():
+    # 56 wins, 39 losses, two ties: the one-sided tail is just above .05.
+    expected = sum(math.comb(95, k) for k in range(56, 96)) / 2**95
+    assert expected > .05
+    for seed in (0, 1, 2, 3):
+        assert paired_permutation_pvalue(
+            [0] * 56 + [1] * 39 + [0, 1], [1] * 56 + [0] * 39 + [0, 1], seed=seed
+        ) == expected
