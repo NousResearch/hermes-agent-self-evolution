@@ -65,6 +65,13 @@ class LexicalPolicy:
         return winners[0]
 
 
+def verify_model(response, expected: str, role: str) -> None:
+    # DSPy may fill response.model from the request when the server omits it.
+    raw = getattr(response, "provider_data", None)
+    if not expected.strip() or not isinstance(raw, dict) or raw.get("model") != expected:
+        raise PolicyError(f"missing or unexpected {role} model ID; check --served-{role}-model")
+
+
 class DirectPolicy:
     """One LM invocation per decision, without adapter formatting or fallback."""
 
@@ -87,11 +94,7 @@ class DirectPolicy:
             result = response.text
         except Exception as exc:
             raise PolicyError(type(exc).__name__) from exc
-        # DSPy may fill response.model from the request when the server omits it.
-        raw = getattr(response, "provider_data", None)
-        observed = raw.get("model") if isinstance(raw, dict) else None
-        if not self.served_model.strip() or observed != self.served_model:
-            raise PolicyError("missing or unexpected direct model ID; check --served-task-model")
+        verify_model(response, self.served_model, "task")
         if response.finish_reason != "stop":
             raise PolicyError("incomplete direct decision; check the generation budget")
         if not isinstance(result, str) or not result.strip():
@@ -122,6 +125,8 @@ class DSPyPolicy:
         try:
             with self._dspy.context(lm=self.lm):
                 out = self.predict(options=options, request=request)
+        except PolicyError:
+            raise
         except Exception as exc:  # transport/parse failures are missing evidence
             raise PolicyError(f"{type(exc).__name__}: {exc}") from exc
         choice = str(getattr(out, "choice", "") or "").strip().strip("`'\"")

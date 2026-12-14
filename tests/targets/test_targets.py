@@ -213,6 +213,29 @@ def test_direct_model_identity_uses_wire_not_dspy_fallback(monkeypatch):
         assert len(server.requests) == 4
 
 
+@pytest.mark.parametrize("bad_role", ["task", "reflection"])
+def test_live_cli_rejects_wrong_model_before_scoring(tmp_path, monkeypatch, bad_role):
+    import dspy
+    from tests.core import openai_fixture as http
+
+    original = http.completion
+    init = dspy.LM.__init__
+    monkeypatch.setattr(http, "completion", lambda text, model: original(
+        text, "unexpected" if model == bad_role else model))
+    with http.OpenAIFixture(lambda body: http.fields_answer(choice="search_files")) as server:
+        def local(self, model, **kwargs):
+            init(self, model, api_base=server.base_url, api_key="local", model_type="chat",
+                      cache=False, **kwargs)
+
+        monkeypatch.setattr(dspy.LM, "__init__", local)
+        out = tmp_path / "out"
+        assert cli.run([str(EXAMPLE), "--mode", "live", "--task-model", "openai/task",
+                        "--reflection-model", "openai/reflection", "--out", str(out),
+                        "--max-metric-calls", "60"]) == INVALID
+        assert [req["body"]["model"] for req in server.requests].count(bad_role) == 1
+        assert not (out / "report.json").exists()
+
+
 def test_cli_offline_exit_codes_and_outputs(tmp_path, capsys):
     out = tmp_path / "run"
     assert cli.run([str(EXAMPLE), "--seed", "0", "--out", str(out)]) == IMPROVED
