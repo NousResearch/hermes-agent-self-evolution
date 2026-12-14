@@ -28,6 +28,8 @@ def test_parallel_and_nested_work_are_not_model_rounds():
 def test_missing_ambiguous_or_invalid_receipts_are_not_zeros():
     from evolution.verification.composition import summarize
 
+    interrupted = summarize([turn("execute_code"), result(0, 2, "interrupted")])
+    assert interrupted["non_success_dispatches"] == 2
     for bad in [[], [result(0, True)], [result(0, -1)], [result(0, 2)] * 2,
                 [dict(result(0, 3), tool_name="terminal")],
                 [dict(result(0, 3), content='{"status":"success","tool_calls_made":2,"tool_calls_made":3}')],

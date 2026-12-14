@@ -19,7 +19,7 @@ def _receipt(row):
         obj = json.loads(row.get("content"), object_pairs_hook=_unique)
     except (TypeError, ValueError, RecursionError):
         return None
-    if not isinstance(obj, dict) or obj.get("status") not in ("success", "error", "timeout"):
+    if not isinstance(obj, dict) or obj.get("status") not in ("success", "error", "timeout", "interrupted"):
         return None
     count = obj.get("tool_calls_made")
     if type(count) is not int or count < 0:
