@@ -182,7 +182,12 @@ def make_skill_metric(
             if not isinstance(getattr(pred, "output", None), str) or not agent_output.strip():
                 raise ValueError("Missing exact response")
             score = float(agent_output.strip() == expected[6:].strip())
-            feedback = "Exact match." if score else "Expected a literal match without extra text."
+            if score:
+                feedback = "Exact match."
+            elif expected[6:].strip() in agent_output:
+                feedback = "The target string occurs inside extra text. Return only the answer, no explanation."
+            else:
+                feedback = "Returned a different value. Check the task and return the literal answer only."
         elif not agent_output.strip():
             score, feedback = 0.0, "The response was empty."
         elif judge is not None:
