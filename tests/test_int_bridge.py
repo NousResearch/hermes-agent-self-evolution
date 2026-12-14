@@ -38,6 +38,13 @@ def test_rejects_outside_subset(src, why):
         b.translate(src, "ref_fn")
 
 
+def test_cpython_runner_accepts_annotations_without_lean():
+    unit = b.translate("def f(x: int, flag: bool) -> bool: return x > 0 and flag", "ref_fn")
+    assert b.run_cpython({"ref": (unit, {})}, [[1, True], [0, True], [1, False]]) == {
+        "ref": ["ok True", "ok False", "ok False"]
+    }
+
+
 @needs_lean
 def test_verified_transformations_audited():
     v = b.check(ex("roundup_ref.py"), ex("roundup_opt.py"), n_cases=60)
