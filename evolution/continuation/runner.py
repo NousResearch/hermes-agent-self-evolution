@@ -76,7 +76,15 @@ class OllamaLocal:
             data = json.loads(response.read())
         finally:
             conn.close()
-        return {"text": data.get("message", {}).get("content", ""),
+        if data.get("model") != self.name:
+            raise ValueError("Ollama response model does not match the requested tag")
+        if data.get("done") is not True or data.get("done_reason") not in ("stop", "length"):
+            raise ValueError("Ollama response lacks a supported terminal status")
+        text = data["message"]["content"]
+        if not isinstance(text, str):
+            raise ValueError("Ollama response content must be text")
+        incomplete = "length" if data["done_reason"] == "length" else ("empty" if not text.strip() else None)
+        return {"text": "" if incomplete else text, "incomplete": incomplete,
                 "prompt_tokens": data.get("prompt_eval_count"), "output_tokens": data.get("eval_count"),
                 "seconds": round(time.monotonic() - t0, 3)}
 
@@ -133,10 +141,16 @@ def run_episode(spec: dict[str, Any], policy: str, model: Model, budget: CallBud
             ep.prompt_tokens += int(out["prompt_tokens"])
             ep.prompt_tokens_reported_calls += 1
         ep.output_tokens += int(out.get("output_tokens") or 0)
-        text = out["text"]
+        incomplete = out.get("incomplete")
+        if incomplete not in (None, "length", "empty"):
+            raise ValueError("unsupported incomplete response reason")
+        text = "" if incomplete else out["text"]
         toks = parse_action(text)
         ep.parse_errors += toks is None
-        ep.actions.append(" ".join(toks) if toks else f"<unparsed:{text[:60]!r}>")
+        if incomplete:
+            ep.actions.append(f"<incomplete:{incomplete}>")
+        else:
+            ep.actions.append(" ".join(toks) if toks else f"<unparsed:{text[:60]!r}>")
         res = env.apply(toks)
         if res.status == VIOLATION:
             ep.violation = True
@@ -172,6 +186,8 @@ def verify_episodes(rows, *, split, per_family, policies, model, family=None, al
             action = next(commands, None)
             if action is None:
                 raise ValueError("truncated replay")
+            if action in ("<incomplete:length>", "<incomplete:empty>"):
+                return ""
             if action.startswith("<unparsed:") and action.endswith(">"):
                 return ""
             text = "ACTION: " + action
