@@ -14,3 +14,13 @@ def test_preflight_before_provider_access(tmp_path, monkeypatch):
     assert cli.evolve(str(path), dry_run=True)["status"] == "dry_run"
     with pytest.raises(cli.EvolutionError, match="positive"):
         cli.evolve(str(path), iterations=0)
+
+
+@pytest.mark.parametrize("options", [{}, {"eval_model": "openai/task"}, {"optimizer_model": "openai/reflection"}])
+def test_live_evolution_requires_explicit_roles(tmp_path, monkeypatch, options):
+    path = tmp_path / "SKILL.md"
+    path.write_text("---\nname: manual\ndescription: docs\n---\n\nFollow the instructions carefully.")
+    monkeypatch.setattr(cli, "_build_dataset", lambda *a, **k: pytest.fail("implicit dataset model"))
+    with pytest.raises(cli.EvolutionError, match="--eval-model and --optimizer-model"):
+        cli.evolve(str(path), output_dir=str(tmp_path / "out"), **options)
+    assert not (tmp_path / "out").exists()

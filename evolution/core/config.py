@@ -23,9 +23,9 @@ class EvolutionConfig:
     seed: int = 0  # Optimizer + statistics seed, for reproducible runs
 
     # LLM configuration
-    optimizer_model: str = "openai/gpt-4.1"  # Model for GEPA reflections
-    eval_model: str = "openai/gpt-4.1-mini"  # Model for LLM-as-judge scoring
-    judge_model: str = "openai/gpt-4.1"  # Model for dataset generation
+    optimizer_model: str = ""  # Model for GEPA reflections
+    eval_model: str = ""  # Model for LLM-as-judge scoring
+    judge_model: str = ""  # Model for dataset generation
 
     # Constraints
     max_skill_size: int = 15_000  # 15KB default

@@ -202,7 +202,7 @@ def test_evolve_blocks_lesson_deleting_candidate(tmp_path, monkeypatch):
     monkeypatch.setattr(es, "_make_optimizer", lambda *a, **k: Opt())
     monkeypatch.setattr(lp, "dspy_responder", lambda lm: extractive_responder)
     result = es.evolve(str(skill), eval_source="golden", dataset_path=str(data), metric="heuristic",
-                       hermes_repo=str(tmp_path), output_dir=str(tmp_path / "out"))
+                       eval_model="openai/task", optimizer_model="openai/refl", hermes_repo=str(tmp_path), output_dir=str(tmp_path / "out"))
     assert result["status"] == "constraints_failed"
     probe = [c for c in result["constraints"] if c["name"] == "lesson_probes"][0]
     assert not probe["passed"] and "migrations" in probe["message"]

@@ -40,6 +40,7 @@ export HERMES_AGENT_REPO=~/.hermes/hermes-agent
 
 # Evolve a skill (synthetic eval data)
 python -m evolution.skills.evolve_skill \
+    --eval-model "${EVAL_MODEL:?choose the task model}" --optimizer-model "${OPTIMIZER_MODEL:?choose the reflection model}" \
     --skill github-code-review \
     --iterations 10 \
     --eval-source synthetic
@@ -47,12 +48,14 @@ python -m evolution.skills.evolve_skill \
 # Only for approved data: sends session text to model providers and stores local artifacts.
 # Includes Claude Code, Copilot and Hermes. Secret filtering is NOT anonymization.
 python -m evolution.skills.evolve_skill \
+    --eval-model "${EVAL_MODEL:?choose the task model}" --optimizer-model "${OPTIMIZER_MODEL:?choose the reflection model}" \
     --skill github-code-review \
     --iterations 10 \
     --eval-source sessiondb --allow-session-data
 
 # Re-use a saved dataset, or a hand-written golden set
 python -m evolution.skills.evolve_skill \
+    --eval-model "${EVAL_MODEL:?choose the task model}" --optimizer-model "${OPTIMIZER_MODEL:?choose the reflection model}" \
     --skill github-code-review \
     --eval-source golden --dataset-path datasets/skills/github-code-review
 ```
@@ -64,7 +67,9 @@ python -m evolution.skills.evolve_skill \
 ### Models and providers
 
 Models are [LiteLLM model strings](https://docs.litellm.ai/docs/providers).
-`--eval-model` runs the skill, judges responses and builds datasets;
+Live runs require both model flags. `--dry-run` needs neither and does not check model availability. Set `EVAL_MODEL` and `OPTIMIZER_MODEL` in the quick start to provider-qualified IDs you have provisioned. The separate external importer also requires `--model` for scoring, independently of session consent.
+
+`--eval-model` runs the skill and supplies the default judge and dataset model;
 `--optimizer-model` writes GEPA's reflective edits and should be the stronger
 model. Any OpenAI-compatible endpoint works through LiteLLM's standard
 environment variables:

@@ -318,7 +318,8 @@ def test_cli_dead_endpoint_fails_closed_without_a_verdict(tmp_path):
 def test_cli_rejects_bad_model_settings_before_any_call(tmp_path, extra, msg, monkeypatch):
     monkeypatch.delenv("NOPE_UNSET_VAR", raising=False)
     skill, _ = _skill_dir(tmp_path)
-    args = ["--skill", str(skill), "--output-dir", str(tmp_path / "out"), *extra]
+    args = ["--skill", str(skill), "--eval-model", "openai/task", "--optimizer-model", "openai/refl",
+            "--output-dir", str(tmp_path / "out"), *extra]
     result = CliRunner().invoke(evolve_skill.main, args)
     assert result.exit_code == evolve_skill.EXIT_ERROR
     assert msg in result.output.replace("\n", " ")

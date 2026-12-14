@@ -273,6 +273,6 @@ def test_cli_passes_claude_projects_opt_in(tmp_path, monkeypatch):
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("fixture skill")
     with patch.object(ei, "build_dataset_from_external") as build:
-        r = CliRunner().invoke(ei.main, ["--skill", "fixture", "--allow-session-data", "--claude-projects",
+        r = CliRunner().invoke(ei.main, ["--skill", "fixture", "--allow-session-data", "--claude-projects", "--model", "openai/test",
                                          "--output", str(tmp_path / "o")])
     assert r.exit_code == 0 and build.call_args.kwargs["claude_projects"] is True

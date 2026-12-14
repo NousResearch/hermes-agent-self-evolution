@@ -10,11 +10,13 @@
 | `dataset` | judge model | synthetic generation |
 | `relevance` | eval model | session relevance scoring |
 
+Live runs require explicit task and reflection IDs. Offline dry runs validate local configuration, not the availability of any model.
+
 ## Local / custom endpoints
 
 ```bash
 python -m evolution.skills.evolve_skill --skill my-skill --eval-source golden --dataset-path ds/ \
-  --api-base http://127.0.0.1:8000/v1 --eval-model openai/qwen3-8b --optimizer-model openai/qwen3-32b \
+  --api-base http://127.0.0.1:8000/v1 --eval-model "${EVAL_MODEL:?}" --optimizer-model "${OPTIMIZER_MODEL:?}" \
   --request-timeout 60 --lm-retries 2 --max-lm-calls 2000 --max-wall-seconds 3600
 ```
 
