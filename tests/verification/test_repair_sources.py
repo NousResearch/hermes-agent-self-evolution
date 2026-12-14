@@ -25,6 +25,12 @@ def test_repair_sources_require_parent_and_reject_copied_fix(tmp_path):
     cached = Path(py_compile.compile(str(module), doraise=True))
     assert audit(tmp_path, targets)[0] == 2
     cached.unlink()
+    dotted = module.with_name('catalog.extra.py')
+    dotted.write_bytes(old)
+    bytecode = Path(py_compile.compile(str(dotted), optimize=1, doraise=True))
+    assert audit(tmp_path, [dict(targets[0], path='runtime/catalog.extra.py')])[0] == 2
+    assert audit(tmp_path, targets)[0] == 0
+    bytecode.unlink()
     copy = tmp_path / 'renamed.py'
     copy.write_bytes(fixed)
     status, report = audit(tmp_path, targets)

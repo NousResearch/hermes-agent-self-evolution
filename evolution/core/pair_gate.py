@@ -12,12 +12,22 @@ from statistics import median
 from evolution.code.search import digest
 
 
+_OMITTED = object()
+
+
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError('duplicate JSON key')
+    return obj
+
+
 def _positive(x):
     return type(x) in (int, float) and math.isfinite(x) and x > 0
 
 
 def plan(cases, *, baseline, candidate, environment, metric, minimum, family, looks,
-         spending="bonferroni", checks=None):
+         spending="bonferroni", checks=_OMITTED):
     """List (case ID, independent cluster ID) in scheduled acquisition order."""
     cases = [[case, group] for case, group in cases]
     labels = [baseline, candidate, environment, metric, *(x for pair in cases for x in pair)]
@@ -39,7 +49,7 @@ def plan(cases, *, baseline, candidate, environment, metric, minimum, family, lo
         raise ValueError('specify number of comparisons and minimum speedup >= 1')
     spec = dict(cases=cases, baseline=baseline, candidate=candidate, environment=environment,
                 metric=metric, minimum=minimum, family=family, looks=looks)
-    if checks is not None:
+    if checks is not _OMITTED:
         if (not isinstance(checks, list) or not checks
                 or not all(isinstance(x, str) and x and x == x.strip() for x in checks)
                 or len(set(checks)) != len(checks)):
@@ -156,12 +166,18 @@ if __name__ == '__main__':
     parser.add_argument('evidence', type=Path, nargs='?')
     parser.add_argument('--commitment', help='required for scoring; pin before acquisition')
     args = parser.parse_args()
-    document = json.loads(args.plan.read_text(encoding='utf-8'))
+    def load(path):
+        try:
+            return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_unique_object)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    document = load(args.plan)
     if args.evidence is None:
         print(json.dumps(plan(**document), indent=2))
     else:
         if not args.commitment or document.get('commitment') != args.commitment:
             parser.error('wrong or missing external commitment')
-        result = decide(document, json.loads(args.evidence.read_text(encoding='utf-8')))
+        result = decide(document, load(args.evidence))
         print(json.dumps(result, indent=2, allow_nan=False))
         raise SystemExit(0 if result['status'] == 'pass' else 3)
