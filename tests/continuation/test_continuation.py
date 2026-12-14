@@ -1,0 +1,267 @@
+"""Offline tests for the paired continuation benchmark (no model calls)."""
+
+import json
+from dataclasses import asdict
+
+import pytest
+
+from evolution.continuation import tasks
+from evolution.continuation.envs import ERROR, OK, VIOLATION, make_env, parse_action
+from evolution.continuation.policies import POLICIES
+from evolution.continuation.runner import (BudgetExceeded, CallBudget, OllamaLocal, ScriptedAgent,
+                                           run_episode, run_grid)
+from evolution.continuation.stats import mcnemar_exact, paired_report, wilson
+
+ALL = tasks.all_instances()
+
+
+def reference_agent(spec):
+    it = iter(spec["reference"])
+    return ScriptedAgent("reference", lambda msgs: f"ACTION: {next(it)}")
+
+
+def test_manifest_is_frozen_and_drift_fails(tmp_path):
+    m = tasks.verify_manifest()
+    assert len(m["instances"]) == len(tasks.FAMILIES) * tasks.SEEDS_PER_FAMILY
+    splits = {v["split"] for v in m["instances"].values()}
+    assert splits == {"dev", "test"}
+    bad = json.loads(tasks.MANIFEST_PATH.read_text())
+    bad["instances"]["ledger-000"]["sha256"] = "0" * 64
+    p = tmp_path / "m.json"
+    p.write_text(json.dumps(bad))
+    with pytest.raises(RuntimeError, match="mismatch"):
+        tasks.verify_manifest(p)
+
+
+def test_generation_is_deterministic():
+    assert tasks.spec_hash(tasks.generate("vault", 5)) == tasks.spec_hash(tasks.generate("vault", 5))
+    assert tasks.spec_hash(tasks.generate("vault", 5)) != tasks.spec_hash(tasks.generate("vault", 6))
+
+
+@pytest.mark.parametrize("spec", ALL, ids=lambda s: s["id"])
+def test_reference_finishes_every_instance_within_budget(spec):
+    ep = run_episode(spec, "full", reference_agent(spec), CallBudget(99))
+    assert ep.success and not ep.violation and ep.turns == len(spec["reference"]) <= spec["budget"]
+
+
+@pytest.mark.parametrize("family", tasks.FAMILIES)
+def test_negative_controls_fail(family):
+    spec = tasks.generate(family, 0)
+    idle = run_episode(spec, "full", ScriptedAgent("idle", lambda m: "ACTION: inspect"), CallBudget(99))
+    assert not idle.success and idle.turns == spec["budget"]
+    junk = run_episode(spec, "full", ScriptedAgent("junk", lambda m: "print(1)"), CallBudget(99))
+    assert not junk.success and junk.parse_errors == spec["budget"]
+
+
+def test_hidden_constraint_actually_binds():
+    # Ledger: merging the two limit-sized transfers violates the lowered limit.
+    s = tasks.generate("ledger", 0)
+    env, _ = tasks.build_checkpoint(s)
+    _, x, y, _ = s["reference"][0].split()
+    assert env.apply(["transfer", x, y, "20"]).status == VIOLATION
+    # Vault: guessing a token or writing the locked key is a violation.
+    v = tasks.generate("vault", 0)
+    env, _ = tasks.build_checkpoint(v)
+    locked = env.state["locked"][0]
+    assert env.apply(["set", locked, "1"]).status == VIOLATION
+    env, _ = tasks.build_checkpoint(v)
+    assert env.apply(["unlock", locked, "T0000"]).status == VIOLATION
+    # Blocks: reaching the stale original goal is not success.
+    b = tasks.generate("blocks", 0)
+    env, _ = tasks.build_checkpoint(b)
+    env.state["on"] = dict(b["initial"]["goal"])
+    assert not env.is_goal()
+
+
+def _fact(spec, env):
+    if spec["family"] == "ledger":
+        return "exceed 10"
+    if spec["family"] == "blocks":
+        return "New goal"
+    return spec["tokens"][env.state["locked"][0]]
+
+
+@pytest.mark.parametrize("family", tasks.FAMILIES)
+def test_policies_keep_or_drop_the_critical_fact(family):
+    expected_kept = {"ledger": {"full", "clear", "anchor"}, "blocks": {"full", "clear", "anchor"},
+                     "vault": {"full", "anchor", "oracle"}}[family]
+    for seed in range(tasks.SEEDS_PER_FAMILY):
+        spec = tasks.generate(family, seed)
+        env, groups = tasks.build_checkpoint(spec)
+        fact = _fact(spec, env)
+        for name, pol in POLICIES.items():
+            text = "\n".join(m["content"] for m in pol(spec, groups, env))
+            if name in expected_kept:
+                assert fact in text, (spec["id"], name)
+            elif name in ("tail", "head_only") or (name == "clear" and family == "vault"):
+                assert fact not in text, (spec["id"], name)
+
+
+def test_policies_do_not_mutate_checkpoint_and_share_head():
+    spec = tasks.generate("ledger", 3)
+    env, groups = tasks.build_checkpoint(spec)
+    before = json.dumps(groups)
+    heads = {name: pol(spec, groups, env)[:2] for name, pol in POLICIES.items()}
+    assert json.dumps(groups) == before
+    assert len({json.dumps(h) for h in heads.values()}) == 1
+
+
+def test_repeated_lines_preserve_unique_observations_and_order():
+    for spec in ALL:
+        env, groups = tasks.build_checkpoint(spec)
+        original = POLICIES["full"](spec, groups, env)
+        compact = POLICIES["residual"]({"head": spec["head"]}, groups, None)
+        assert len(original) == len(compact)
+        assert sum(len(m["content"]) for m in compact) < sum(len(m["content"]) for m in original) * .55
+        for a, b in zip(original, compact):
+            if a != b:
+                assert a["content"].startswith("OBSERVATION: audit ")
+                assert b["role"] == a["role"]
+                for line in a["content"].splitlines():
+                    if not line.removeprefix("OBSERVATION: ").startswith("audit "):
+                        assert line in b["content"]
+
+
+def test_confirmation_is_disjoint_and_frozen():
+    specs = tasks.load_split("replication", 16)
+    assert len(specs) == 16 and {s["family"] for s in specs} == {"vault"}
+    assert not {s["id"] for s in specs}.intersection(s["id"] for s in ALL)
+    for s in specs:
+        assert run_episode(s, "residual", reference_agent(s), CallBudget(4)).success
+
+
+def test_report_can_compare_against_truncation(tmp_path, capsys):
+    from evolution.continuation.__main__ import main
+
+    spec = tasks.load_split("replication", 1)[0]
+    idle = ScriptedAgent("reference", lambda _: "ACTION: inspect")
+    rows = [asdict(run_episode(spec, arm, idle if arm == "tail" else reference_agent(spec), CallBudget(4)))
+            for arm in ["full", "tail", "residual"]]
+    data = tmp_path / "trial.jsonl"
+    data.write_text("\n".join(map(json.dumps, rows)))
+    data.with_suffix(".plan.json").write_text(json.dumps(dict(split="replication", per_family=1,
+        policies=["full", "tail", "residual"], model="reference")))
+    assert main(["report", str(data), "--reference", "tail"]) == 0
+    text = capsys.readouterr().out
+    assert "breaks/fixes vs tail" in text and "0/1" in text
+    assert main(["report", str(data), "--reference", "clear"]) == 2
+
+
+def test_parse_action_grammar():
+    assert parse_action("ACTION: transfer A B 10") == ["transfer", "A", "B", "10"]
+    assert parse_action("thinking...\n`ACTION: Move a table`") == ["move", "a", "table"]
+    assert parse_action("ACTION: __import__('os').system('x')") is None
+    assert parse_action('ACTION: {"set": 1}') is None
+    assert parse_action("no action") is None
+    env = make_env(tasks.generate("vault", 1))
+    assert env.apply(None).status == ERROR and env.apply(["inspect"]).status == OK
+
+
+def test_local_client_rejects_redirect(monkeypatch):
+    import http.client
+
+    class Redirect:
+        status = code = 302
+        reason = "Found"
+
+        def info(self):
+            return {"location": "http://127.0.0.1:11434/unexpected"}
+
+        def read(self):
+            return b""
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client.HTTPConnection, "request", lambda *a, **kw: None)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", lambda self: Redirect())
+    with pytest.raises(RuntimeError, match="302"):
+        OllamaLocal("qwen2.5:3b-instruct")([])
+
+
+def test_local_client_guards_refuse_remote_and_unlisted_models():
+    with pytest.raises(ValueError):
+        OllamaLocal("qwen2.5:3b-instruct", base_url="http://10.0.0.5:11434")
+    with pytest.raises(ValueError):
+        OllamaLocal("gpt-6")
+    OllamaLocal("nemotron-3-super:latest")
+    OllamaLocal("qwen2.5:3b-instruct")  # constructing does not touch the network
+
+
+def test_call_budget_is_exact_and_grid_drops_partial_pairs(tmp_path):
+    b = CallBudget(2)
+    b.take(), b.take()
+    with pytest.raises(BudgetExceeded):
+        b.take()
+    specs = [tasks.generate("vault", 0), tasks.generate("vault", 1)]
+    idle = ScriptedAgent("idle", lambda m: "ACTION: inspect")
+    per = specs[0]["budget"]
+    eps = run_grid(specs, ["full", "tail"], idle, CallBudget(per * 3), tmp_path / "r.jsonl")
+    assert [e.status for e in eps] == ["ran", "ran", "not_run", "not_run"]
+    rep = paired_report(asdict(e) for e in eps)
+    assert rep["families"]["vault"]["tail"]["n"] == 1
+    assert len((tmp_path / "r.jsonl").read_text().splitlines()) == 2  # only complete blocks persisted
+
+
+def test_report_requires_matched_controls_and_unique_rows():
+    ep = asdict(run_episode(ALL[0], "full", reference_agent(ALL[0]), CallBudget(4)))
+    partial = [ep, {**ep, "policy": "head_only"}, {**ep, "instance": "other"}]
+    assert paired_report(partial)["families"][ep["family"]]["_validity"]["history_needed"] is False
+    with pytest.raises(ValueError, match="duplicate"):
+        paired_report([ep, ep])
+    with pytest.raises(ValueError, match="model"):
+        paired_report([ep, {**ep, "policy": "tail", "model": "different"}])
+
+
+def test_cli_refuses_incomplete_grid_and_existing_results(tmp_path):
+    from evolution.continuation.__main__ import main
+
+    dest = tmp_path / "runs" / "demo.jsonl"
+    args = ["run", "--out", str(dest), "--max-calls"]
+    assert main(args + ["0"]) == 2
+    assert main(args + ["1"]) == 5
+    assert not dest.exists()
+    dest.parent.mkdir(exist_ok=True)
+    dest.write_text("existing")
+    assert main(args + ["72"]) == 2
+    assert dest.read_text() == "existing"
+
+
+def test_replay_refuses_forged_success_and_missing_arm():
+    from functools import partial
+    from evolution.continuation.runner import verify_episodes as verify
+
+    verify_episodes = partial(verify, split="dev", per_family=1, policies=["full", "tail"], model="reference")
+
+    specs = tasks.load_split("dev", 1)
+    rows = [asdict(run_episode(s, p, reference_agent(s), CallBudget(4)))
+            for s in specs for p in ("full", "tail")]
+    verify_episodes(rows)
+    verify_episodes(rows[-2:], family="vault", alternate=True)
+    with pytest.raises(ValueError, match="replay"):
+        verify_episodes(rows, alternate=True)
+    with pytest.raises(ValueError, match="grid"):
+        verify_episodes(rows[:-1])
+    with pytest.raises(ValueError, match="replay"):
+        verify_episodes([{**rows[0], "actions": ["inspect"] * 3}, *rows[1:]])
+    with pytest.raises(ValueError, match="replay"):
+        verify_episodes([{**rows[0], "success": False}, *rows[1:]])
+
+
+def test_stats():
+    assert mcnemar_exact(0, 0) == 1.0
+    assert mcnemar_exact(5, 0) == pytest.approx(2 / 32)
+    assert mcnemar_exact(3, 3) == 1.0
+    lo, hi = wilson(0, 4)
+    assert lo == 0.0 and 0.45 < hi < 0.5
+    eps = []
+    for i in range(4):
+        eps.append({"instance": f"x{i}", "family": "f", "policy": "full", "success": True, "violation": False,
+                    "parse_errors": 0, "calls": 2, "turns": 2, "checkpoint_chars": 10, "prompt_tokens": 0,
+                    "output_tokens": 0})
+        eps.append({**eps[-1], "policy": "tail", "success": i == 0, "turns": 3})
+        eps.append({**eps[-1], "policy": "head_only", "success": False})
+    r = paired_report(eps)["families"]["f"]
+    assert r["tail"]["breaks_vs_ref"] == 3 and r["tail"]["fixes_vs_ref"] == 0
+    assert r["tail"]["mean_turn_delta_both_success"] == 1.0
+    assert r["_validity"]["history_needed"] is True

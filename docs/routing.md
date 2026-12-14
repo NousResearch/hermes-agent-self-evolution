@@ -1,0 +1,373 @@
+# Routing (skill discovery) evaluation
+
+Issue #186: a SKILL.md description competes with every other description in
+`skills_list()`. Per-skill guardrails can't see that, so a description edit can
+win its own eval while stealing neighbours' traffic. `evolution.routing`
+measures routing against the **whole catalog** and gates description
+candidates on paired, held-out, non-regression. Salvaged from #207 (credit:
+its author) with the abstention bug fixed.
+
+Fully offline: a deterministic BM25 router (`LexicalSelector`) and replay of
+recorded external selector outputs (`--predictions`). No model is called.
+
+## CLI
+
+```
+python -m evolution.routing catalog   --skills-dir ../hermes/skills
+python -m evolution.routing check     --skills-dir ../hermes/skills [--dataset F] [--no-blind]
+python -m evolution.routing eval      --skills-dir D [--split test] [--fields name,description]
+                                      [--threshold T --margin M | (dev-calibrated)] [--predictions P.jsonl]
+python -m evolution.routing compare   --skills-dir D --candidate C.json --pin DIGEST
+                                      [--max-token-increase N] [--baseline-execution x --candidate-execution y]
+python -m evolution.routing benchmark --skills-dir D [--broaden-skill github] [--output R.json]
+```
+
+Exit codes: `0` ok/accepted, `1` gate rejected, `2` integrity/usage error.
+`--dataset` defaults to the bundled `evolution/routing/data/hermes_public_v1.jsonl`.
+`C.json` is `{"skill-name": "new description", ...}`; names/order may not change.
+
+## Semantics
+
+* **Three-way decisions.** `Decision.selected` (skill in catalog), `abstained`
+  (explicit NONE), or `unknown` (hallucinated/unparseable/missing). Unknown is
+  always wrong — #207 mapped it to `None`, so a selector inventing names scored
+  100% "rejection" on no-skill queries (benchmark control below reproduces it).
+  `parse_selection` accepts exact name, quoted/backticked, `/name`, unambiguous
+  case-fold; empty, bare `/`, multi-name and unknown names are UNKNOWN.
+* **Metric vector:** accuracy (+Wilson 95% CI), positive_accuracy,
+  abstention_recall/precision, false_load_rate, missed_rate,
+  decoy_capture_rate (hard negatives), family_confusion_rate, unknown_rate,
+  catalog_tokens (chars/4 of the listing), per_skill, per_kind, top_confusions.
+* **Split integrity (`check_integrity`)** — errors on duplicate ids, unknown
+  split/kind, labels/decoys absent from the catalog, kind/label contradictions,
+  exact or near-duplicate (Jaccard ≥ 0.8) queries across splits, and
+  **blinding** failures on positives: the query names the skill verbatim or
+  >50% of its content words are copied from the expected description.
+* **Calibration** of abstention threshold/margin uses `dev` only; reports use `test`.
+* **Paired competitive routing (`compare`)** runs one selector over baseline
+  and candidate catalogs on the same queries: wins/losses, exact McNemar p,
+  `captured` (foreign queries newly pulled by an edited skill) and `victims`
+  (untouched skills that lost queries — including indirect IDF shifts).
+* **Regression gate (`regression_gate`, `GatePolicy`)** refuses outright on
+  integrity failure, empty/non-held-out split, pinned-digest mismatch, or a
+  candidate that changes names/empties/over-lengthens descriptions; otherwise
+  rejects on net losses, victim losses, captured traffic, abstention drop,
+  false-load increase, any unknowns, token budget overrun, or a drop in
+  `P(found) × P(success | loaded)` (execution rates are caller-supplied).
+  Independently require nondecreasing positive hits overall and per edited
+  skill, with at least one correct held-out route to each edited skill.
+  `edited_support_and_hits` gives `[labeled, baseline correct, candidate correct]`.
+  Missing evidence blocks acceptance; it does not prove an edit harmful.
+  Identity controls have no edited skills. Rate checks use counts, not rounded reports.
+
+### Negative control: erase one description at a time
+
+With Hermes `cb1298072fc9`, from each routing checkout run
+`PYTHONPATH=$PWD python /path/to/tests/routing/check_gate_controls.py ../h-skills-base/skills`.
+On the previously exposed 60 public test cases, replace each of 43 descriptions
+in turn with `x`. At `ada2f3b` an always-abstaining selector passed all 43;
+now it passes none. The default lexical selector passed 24 before and 5 now.
+Both identity controls still pass. Names remain visible, so an erased description
+can still route correctly. These correlated stress cases measure gate behavior,
+not a false-positive rate or independent validation of a proposed edit.
+Passing this gate is not evidence of semantic quality or authorization to deploy.
+
+## Oracle API for the targets lane
+
+```python
+from evolution.routing import (SkillCatalog, RoutingDataset, calibrate_lexical,
+                               regression_gate, GatePolicy, compare, evaluate)
+from evolution.routing.cli import DEFAULT_DATASET
+
+base = SkillCatalog.from_skills_dir(Path("../hermes/skills"))
+ds = RoutingDataset.load(DEFAULT_DATASET)
+router = calibrate_lexical(ds.split("dev"), base)            # deterministic, offline
+cand = base.with_descriptions({"github": proposed_text})      # ValueError on unknown skill
+res = regression_gate(ds, base, cand, router, GatePolicy(max_token_increase=0),
+                      pinned_digest=trusted_test_pin)  # saved before candidate search
+res.accepted, res.reasons, res.checks                         # bool, [str], dict
+```
+
+Use `text_selector(complete_fn)` to plug in an LLM call you make yourself, or
+`PredictionsSelector.load(path)` to score recorded outputs. Never tune
+descriptions against `test`; use `train`/`dev` and pin the test digest.
+
+## Replay pins
+
+Save the reviewed `test_digest` from validation independently, before search.
+Recomputing the expected pin from the file being checked defeats the check.
+Pins now use full SHA-256 over the ordered parsed examples (all fields), not
+ASCII-normalized words sorted by ID. Old short dataset pins are intentionally
+invalid; review the original data before regenerating. JSON key order and
+serialization whitespace outside field values do not matter. This is an input
+identity check, not a signature or proof that the test set was kept private.
+
+Run `PYTHONPATH=$PWD python /path/to/tests/routing/check_pin.py ../h-skills-base/skills`
+from `64eeb88` and this checkout. Appending a Chinese cancellation instruction
+to each public test request individually left 60/60 pins unchanged before,
+0/60 now. With all 60 changed, the old identity gate accepted the modified
+split against the original pin; the new gate refuses it before selection.
+
+Append `60` on the new checkout for 120 local Qwen 2.5 3B calls, alternating
+original/modified order by pair. In one run, 23 selections switched to abstain,
+4 kept the same skill and 33 abstained both times. This intentionally changes
+meaning; it tests the importance of preserving literal inputs, **not** model
+accuracy. The public split has already been used for exploration.
+
+## Benchmark: public Hermes catalog (43 skills, 785 listing tokens)
+
+Dataset `hermes_public_v1` (163 hand-written queries; regenerate with
+`data/build_hermes_public_v1.py`): 129 positives (3/skill → train/dev/test),
+22 hard negatives (12 routed to a sibling, 10 to no skill, each with a decoy),
+12 no-skill. Integrity passes; mean description-word overlap 0.11; test split
+digest `cfa1b3841ac4bf9a42e8fe3c3ebc9653c8e49ebc0584bd571d7884192281bd02` (n=60, 43/43 skills covered).
+
+Historical results below use the rounded threshold grid at `945b826`,
+not the exact calibration sweep described below. Do not treat this already
+exposed split as a new confirmation set.
+
+| test split (n=60) | acc [95% CI] | pos acc | abstain recall | decoy capture | family conf. |
+|---|---|---|---|---|---|
+| name+description (router view) | 0.600 [0.47,0.71] | 0.510 | 1.00 | 0.091 | 0.102 |
+| name only | 0.317 [0.21,0.44] | 0.163 | 1.00 | 0.273 | 0.102 |
+| description only | 0.567 [0.44,0.68] | 0.469 | 1.00 | 0.091 | 0.102 |
+| + category | 0.600 | 0.510 | 1.00 | 0.091 | 0.102 |
+| + body (privileged; Hermes router can't see it) | 0.667 [0.54,0.77] | 0.592 | 1.00 | 0.091 | 0.041 |
+| NEG descriptions shuffled | 0.183 | 0.000 | 1.00 | 0 | 0 |
+| NEG random selector | 0.050 | 0.000 | 0.27 | 0 | 0.061 |
+| NEG hallucinating selector | 0.000 (unknown_rate 1.0; #207 logic: rejection 1.0) | 0 | 0 | 0 | 0 |
+
+Competitive broadening control: appending a greedy keyword list to `github`
+is **rejected** (+23 tokens over budget; `test-driven-development` lost a
+query, a victim of the IDF shift). An identity candidate is accepted.
+
+## Limitations
+
+* The lexical router is a cheap *relative* oracle, not a model of the LLM that
+  routes in Hermes; absolute numbers are lexical-overlap bound. Its abstention
+  is trivially perfect here because no-skill queries share no vocabulary with
+  the catalog — LLM routers will over-load; score them via `--predictions`.
+* 60 test queries → wide CIs; one query per skill in test, so per-skill
+  numbers are 0/1. McNemar on this n only detects large shifts.
+* Queries were written by one author who had seen the descriptions; blinding
+  is enforced mechanically (no names, ≤50% copied words), not by process.
+* Families bootstrap from category dirs; confusion-based clustering, the
+  pairwise mutation operator and sessiondb mining (beyond the
+  `examples_from_events` adapter) are not implemented.
+* Bundled data is found via `__file__`; packaging it as package-data needs a
+  pyproject change outside this lane.
+
+## Does an edit survive a different catalog order?
+
+`compare --check-reverse` or `regression_gate(..., check_reverse=True)` requires
+both original and reversed baseline/candidate pairs to pass independently.
+Budget four selector calls per held-out request instead of two. Inspect
+`checks.reverse`; never pool repetitions as extra votes. This is an optional
+stress test, not a recommendation to randomize production prefixes. The CLI
+uses a lexical selector; use the Python API for model-backed comparisons.
+
+[BiasBusters](https://arxiv.org/html/2510.00307v2) rotates competing APIs;
+[registry experiments](https://arxiv.org/html/2605.23916v2) force a choice
+between two similar tools. Neither directly measures an abstaining selector
+with 43 distinct skills. Stable internal representations across permutations
+([list-order control](https://arxiv.org/html/2605.07990v1), appendix A.28)
+also do not guarantee identical decoded names. Here we test actual decisions.
+
+`python -m evolution.routing.order ../hermes-agent/skills trace.jsonl --collect`
+uses the pinned inputs and local model below. Omit `--collect` for replay.
+Two passes over the same shuffled requests, each alternating which listing
+comes first, with that order swapped on pass two. No description changes.
+The repeated-order control flags any within-list disagreement. Count a stable
+flip only if both repeats agree in each order, all four outputs are valid
+and the two orders differ.
+
+* 60 public requests, 240 calls per run. Original 32 then 31 correct; reverse
+  33 then 34. Nine stable flips: four gains, three losses and two wrong in
+  both orders. Two requests had repeat disagreement; six of 240 outputs
+  were invalid. A second complete run reproduced all raw answers. Same
+  requests and schedule, not independent replication.
+* Post-hoc control: on `pos-apple-reminders-test` alone, removing the final
+  period of the target description passed in original order. Both versions
+  chose `requesting-code-review` in reverse. The second gate blocked for lack
+  of positive evidence, **not** an edit-induced regression.
+* This exposed split measures sensitivity, not a directional preference or a
+  generalization rate. Reversal changes neighbors and prefix reuse too.
+
+## Shortlist pilot: a latency reversal under different request orders
+
+For the public skill tree at `NousResearch/hermes-agent@f085bcd201a`, run
+with a local Ollama instance and `qwen2.5:3b-instruct` already installed:
+
+```sh
+for order in paired full-first short-first; do
+  python -m evolution.routing.shortlist ../hermes-agent/skills "$order.jsonl" --collect --order "$order"
+done
+# Omit --collect to replay an individual file without inference.
+```
+
+120 local calls per order; only 60 distinct examples. Input is pinned to the
+public listing and test split. Fixed top 8 by BM25 name+description, preserving
+catalog order, versus all 43. No tuning or abstention threshold. Same prompt,
+temperature 0, seed 125, 36 output tokens maximum. Paired order alternates the
+first arm; blocks run each arm uninterrupted, reversing order on the last run.
+A separate training example warmed the model. Elapsed time sums HTTP calls and
+excludes retrieval, setup and replay. Prefill is Ollama prompt_eval_duration.
+
+| order | full / short seconds | full / short prefill seconds |
+|---|---:|---:|
+| paired | 11.063 / 8.485 | 4.453 / 1.916 |
+| full first | 7.787 / 8.361 | 1.128 / 1.858 |
+| short first | 7.959 / 8.355 | 1.229 / 1.857 |
+
+All orders: 52,016 vs 13,687 reported input tokens (73.7% fewer), 35 vs 38
+correct, 7 wins and 4 losses for short (two-sided exact McNemar p=0.548828;
+not evidence of equivalence or improvement). Wrong skills: 2 each. False loads:
+0 each on 11 no-label requests. Shortlisting excluded the correct answer on
+14/49 labelled queries, including two the full router answered correctly in
+the paired run. Same aggregate scores do not imply identical raw outputs.
+
+The apparent 23.3% speedup reverses to a 5.0–7.4% slowdown in blocks. This is
+consistent with prefix reuse for the stable listing; cache hits were not
+instrumented. Logical prompt size is not compute or billing. This is one local
+model and one previously used public split, not a production Hermes A/B.
+Do not replace a stable system prompt on this evidence.
+
+## Fixed-catalog response format stress test
+
+Same public tree and local model as above. No retrieval. Run each study with
+`python -m evolution.routing.formats ../hermes-agent/skills STUDY new.jsonl --collect`;
+omit `--collect` for offline replay. Uses 156 calls per development study,
+120 for `replicate`. Blocked arms, identical query order, fixed seed and
+temperature zero. Only `example` uses the train split (one example per skill).
+
+| Study | Plain name | Variant A | Variant B |
+|---|---:|---:|---:|
+| format (dev) | 28/52 | numeric ID 19 | JSON enum with plain prompt 14 |
+| format repeat (dev) | 27/52 | numeric ID 17 | JSON enum with plain prompt 12 |
+| json (dev) | 29/52 | JSON prompt alone 1 | JSON prompt + enum 28 |
+| intent (dev) | 28/52 | train example 29 | synonym cue 34 |
+| replicate (public test) | 33/60 | synonym cue 37 | — |
+
+Under an instruction requesting only a name, the JSON string constraint
+always produced legal labels, but loaded a skill on 3/6 and then 4/6
+requests needing none. Explicitly requesting a JSON string with the same
+constraint brought false loads back to 0/6. The unconstrained JSON prompt
+produced 50/52 invalid outputs under strict JSON parsing. This measures the
+contract, not latent semantic accuracy. There is no general evidence here
+against structured output. Baseline results varied despite a fixed seed.
+
+The intent cue won 6 and lost 0 on dev; on the previously used test split it
+won 6 and lost 2 (two-sided exact McNemar p=0.2891). Development comparisons
+are exploratory, not independent replications. No prompt is promoted. These
+results concern a standalone selector, not Hermes tool-call accuracy.
+
+## Exact cross-split similarity join
+
+Follow the [prefix-filter approach evaluated by Mann et al.](https://www.vldb.org/pvldb/vol9/p636-mann.pdf).
+Order tokens globally by document frequency, breaking ties by token. For a pair
+with Jaccard at least `t > 0`, its first shared token leaves a suffix in each
+set containing the entire intersection. Each suffix divided by its set size
+is therefore at least the Jaccard score. Indexing just positions meeting this
+bound cannot miss a match. Recheck candidates with the original set arithmetic
+and visit them in input order. At zero, even disjoint sets can qualify, so use
+the full scan. Common prefixes and quadratic output can still cost quadratic time.
+
+Run `python -m tests.routing.bench_integrity ../r-integrity-base ../h-skills-base/skills`
+with trusted baseline `d0ee681` and Hermes `cb1298072fc9`. Full reports matched
+in 1,000 randomized datasets. Seven randomized-order pairs per workload, one
+pinned core, Python allocation peaks measured separately with tracemalloc:
+
+| Full integrity check | Median ms before → after | Paired median speedup | Peak KB before → after |
+|---|---:|---:|---:|
+| Public 163 queries, 43 skills | 18.31 → 3.67 | 4.98× | 76 → 268 |
+| Synthetic sparse 1,500 queries, unique identifiers | 738.77 → 6.96 | 105.81× | 408 → 2,298 |
+| Synthetic dense 180 queries, 10,800 diagnostics | 28.99 → 21.00 | 1.38× | 1,118 → 1,342 |
+
+The sparse workload favors rare-token filtering; it is not a typical speedup.
+These are validation times, not agent latency. The full 24-seed catalog search
+report at factory `3ca1019` remained byte-identical.
+
+## Exact dev calibration
+
+Calibration refuses empty or non-dev data. For each supplied margin, sort
+once by decreasing top score and admit all tied rows together. Positive
+scores are accepted at equality, so each distinct score, zero and one float
+above the maximum cover every threshold partition. Explicit grids override
+these defaults. Zero scores always abstain. For P labeled and N no-skill
+queries maximize `N * correct_loads + P * correct_abstentions` (balanced
+accuracy times `2PN`), then total correct, then lower threshold and margin.
+With a single class use total correct. This eliminates display rounding
+and replaces repeated full reports with one sort and a linear scan per margin.
+
+Run `python -m tests.routing.bench_calibration ../r-cal-base ../h-skills-base/skills`
+with trusted baseline `945b826` and Hermes `cb1298072fc9`. An exhaustive
+rational oracle agreed in 1,000 randomized cases. In 21 randomized-order
+pairs on one pinned core, 52 dev queries, default fields took 15.73 → 0.77 ms
+(median paired 20.53×); body only 53.23 → 26.34 ms. Default decisions kept
+31/52 correct. The full 24-seed factory report at `3ca1019` was byte-identical.
+
+**Objective conflict:** name-only now abstains on every dev request. Balanced
+accuracy rises from 0.4312 to 0.5 but raw hits fall from 13 to 6 (46 labeled,
+6 no-skill). This is not a routing quality gain. Inspect positive recall before
+using a calibrated selector; calibration is not a promotion gate. See also
+[decision threshold tuning](https://scikit-learn.org/stable/modules/classification_threshold.html).
+
+## End-to-end catalog search throughput
+
+Run `python -m tests.routing.bench_search ../r-search-base ../r-catalog-base ../h-skills-base/skills`
+with trusted routing base `bd3d80a`, standalone factory `3ca1019` and Hermes
+`cb1298072fc9`. Pin to one core. Seven randomized-order pairs of fresh processes,
+24 seeds, four search methods, 60 policy budgets. Median wall time including
+startup and report writing: 5.796 → 2.518 s, paired 2.29–2.31×. All 14 reports
+matched byte for byte, including candidate histories' commitments and winners.
+This measures repeated offline search, not agent inference or accuracy.
+
+A selector retains token lists for at most 512 strings of at most 512 characters,
+not serialized with it. Rebuild corpus statistics after edits. For default BM25
+all matched scores are positive, so rank only matches for decisions. To fill
+up to three places with zeroes, the alphabetically first three names suffice:
+if k < 3 names matched, at least 3-k of those three did not (for catalogs of
+at least three). Full rankings and nondefault scorers retain the dense path.
+
+On the same workload, switching these mechanisms off individually in-process
+(two runs each, exploratory) took 4.30–4.32 s with sparse ranking alone,
+3.96 s with term reuse alone, 2.48 s together and 5.78 s with neither.
+The cold single-query default listing is slightly slower (0.247 → 0.255 ms)
+and traced peak allocations grew from 56 to 81 KB in `bench_lexical`. Full
+rankings and decision details agreed on 2,000 random cases plus the public
+train/dev requests. Repeats estimate timing noise, not generalization.
+
+## Repeated offline grading
+
+The lexical selector stores term → (document, count) postings. Unlike
+[BM25S](https://arxiv.org/html/2407.03618v1), it computes contributions at
+query time: experiments can change `k1` and `b` without rebuilding. Absent
+terms previously added nothing; each document still sees its matching terms
+in query order, duplicates included. Zero scores enter the same final sort.
+
+From the routing checkout, with a trusted baseline at `13e032d` and Hermes
+at `cb1298072fc9`, run:
+
+```sh
+python -m tests.routing.bench_lexical ../r-routing-baseline ../h-skills-base/skills
+```
+
+On one pinned CPU, 2,000 randomized comparisons and 103 train/dev queries
+on 43 public skills matched including unrounded scores. Median of 21 paired
+warm batch speedups: 2.48× name+description, 4.75× body. The cost is memory:
+tracemalloc retained 46,411 → 84,722 bytes and 1,766,396 → 2,609,487 bytes
+respectively for one index. Cold first queries took 0.245 → 0.248 ms and
+23.48 → 24.88 ms. Prefer this for repeated grading, not one-off lookups.
+
+For an end-to-end check, from the factory checkout at `a0c34ea`, repeat
+with `ROOT` pointing to each routing checkout and compare the JSON bytes:
+
+```sh
+python -m evolution.factory.catalog --skills-dir ../h-skills-base/skills \
+  --routing-root "$ROOT" --seeds 24 --policies 60 --output "$REPORT"
+```
+
+A single full pair took 9.83 → 5.85 seconds with identical reports. At
+`--seeds 2 --policies 20`, 11 randomized-order fresh-process pairs had
+median speedup 1.52× (range 1.51–1.53×), all reports identical. These are
+repeated timings of one workload, not independent quality trials.

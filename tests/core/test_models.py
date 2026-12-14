@@ -1,0 +1,325 @@
+"""Per-role model factory against a real loopback OpenAI-compatible server.
+
+Everything here drives DSPy's actual HTTP client stack; no network inference.
+"""
+
+import copy
+import json
+import time
+import uuid
+
+import dspy
+import pytest
+from click.testing import CliRunner
+
+from evolution.core.dataset_builder import SyntheticDatasetBuilder
+from evolution.core.external_importers import build_dataset_from_external
+from evolution.core.models import (
+    LOCAL_PLACEHOLDER_KEY,
+    BudgetExhausted,
+    CallBudget,
+    Endpoint,
+    ModelConfigError,
+    ModelFactory,
+    RoleSpec,
+    accepts_lm,
+    evolution_factory,
+)
+from evolution.skills import evolve_skill
+from tests.core.openai_fixture import OpenAIFixture, fields_answer, requested_fields
+
+pytestmark = pytest.mark.filterwarnings("ignore")
+
+
+def _uid(prefix="m"):
+    # Unique model ids keep DSPy's disk cache from replaying earlier responses.
+    return f"openai/{prefix}-{uuid.uuid4().hex[:8]}"
+
+
+def _qa(body):
+    return fields_answer(**{f: "fine" for f in requested_fields(body)})
+
+
+def _ask(lm, question="q"):
+    with dspy.context(lm=lm):
+        return dspy.Predict("question -> answer")(question=question).answer
+
+
+# ── Endpoint validation (negative controls) ─────────────────────────────────
+
+
+@pytest.mark.parametrize("url, msg", [
+    ("http://api.example.com/v1", "not a loopback"),
+    ("http://user:pw@127.0.0.1:8000/v1", "credentials"),
+    ("http://127.0.0.1:8000/v1?key=abc", "query"),
+    ("ftp://127.0.0.1/v1", "http"),
+    ("127.0.0.1:8000", "http"),
+])
+def test_endpoint_rejects_unsafe_urls(url, msg):
+    with pytest.raises(ModelConfigError, match=msg):
+        Endpoint(url)
+
+
+def test_remote_endpoint_needs_opt_in_and_https():
+    with pytest.raises(ModelConfigError, match="https"):
+        Endpoint("http://api.example.com/v1", allow_remote=True)
+    assert not Endpoint("https://api.example.com/v1", allow_remote=True).is_local
+    for local in ("http://localhost:11434/v1", "http://10.0.0.5:8000/v1", "http://[::1]:8000/v1"):
+        assert Endpoint(local).is_local
+    with pytest.raises(ModelConfigError, match="variable name"):
+        Endpoint("http://127.0.0.1/v1", api_key_env="sk-abc-123!")
+
+
+def test_factory_validates_limits_and_prefix():
+    ep = Endpoint("http://127.0.0.1:1/v1")
+    with pytest.raises(ModelConfigError, match="prefix"):
+        ModelFactory(roles={"task": RoleSpec("llama3")}, endpoint=ep)
+    with pytest.raises(ModelConfigError, match="timeout"):
+        ModelFactory(roles={"task": RoleSpec("openai/x")}, timeout=0)
+    with pytest.raises(ModelConfigError, match="retries"):
+        ModelFactory(roles={"task": RoleSpec("openai/x")}, num_retries=50)
+    with pytest.raises(ModelConfigError, match="unknown"):
+        ModelFactory(roles={"chef": RoleSpec("openai/x")})
+    with pytest.raises(ModelConfigError):
+        CallBudget(max_calls=0)
+
+
+def test_keys_come_from_named_env_and_never_leak():
+    ep = Endpoint("http://127.0.0.1:1/v1", api_key_env="LOCAL_LLM_KEY")
+    f = evolution_factory(optimizer_model="openai/a", eval_model="openai/b", endpoint=ep,
+                          environ={"LOCAL_LLM_KEY": "sk-secret-value"})
+    assert f.kwargs_for("task")["api_key"] == "sk-secret-value"
+    blob = repr(f) + json.dumps(f.describe()) + repr(f.lm("task"))
+    assert "sk-secret-value" not in blob
+    missing = evolution_factory(optimizer_model="openai/a", eval_model="openai/b", endpoint=ep, environ={})
+    with pytest.raises(ModelConfigError, match="LOCAL_LLM_KEY"):
+        missing.kwargs_for("task")
+
+
+# ── Real DSPy calls over HTTP ───────────────────────────────────────────────
+
+
+def test_roles_route_to_explicit_endpoint_with_their_settings(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-ambient-must-not-leak")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/ignored")
+    with OpenAIFixture(_qa) as fx:
+        task, opt = _uid("task"), _uid("refl")
+        f = evolution_factory(optimizer_model=opt, eval_model=task, endpoint=Endpoint(fx.base_url),
+                              timeout=5, num_retries=0)
+        assert _ask(f.lm("task")) == "fine"
+        assert _ask(f.lm("judge"), "j") == "fine"
+        assert _ask(f.lm("reflection"), "r") == "fine"
+    bodies = [r["body"] for r in fx.requests]
+    assert {r["path"] for r in fx.requests} == {"/v1/chat/completions"}
+    assert {r["authorization"] for r in fx.requests} == {f"Bearer {LOCAL_PLACEHOLDER_KEY}"}
+    assert [b["model"] for b in bodies] == [task.split("/", 1)[1]] * 2 + [opt.split("/", 1)[1]]
+    assert "temperature" not in bodies[0]
+    assert bodies[1]["temperature"] == 0.0
+    assert bodies[2]["temperature"] == 1.0 and bodies[2]["max_completion_tokens"] == 32_000
+    assert f.budget.snapshot()["calls"] == {"task": 1, "judge": 1, "reflection": 1}
+
+
+def test_reflection_can_use_its_own_endpoint():
+    with OpenAIFixture(_qa) as main_fx, OpenAIFixture(_qa) as refl_fx:
+        f = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(main_fx.base_url),
+                              reflection_endpoint=Endpoint(refl_fx.base_url), num_retries=0, timeout=5)
+        _ask(f.lm("task"))
+        _ask(f.lm("reflection"))
+    assert len(main_fx.requests) == 1 and len(refl_fx.requests) == 1
+
+
+def test_transient_errors_are_retried_a_bounded_number_of_times():
+    with OpenAIFixture(_qa) as fx:
+        f = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url),
+                              timeout=5, num_retries=2)
+        fx.script = [("status", 500)] * 10
+        with pytest.raises(dspy.utils.exceptions.LMError):
+            _ask(f.lm("task"))
+        assert len(fx.requests) == 3  # 1 + num_retries, then gives up
+        fx.script = [("status", 503), ("ok", fields_answer(answer="recovered"))]
+        assert _ask(f.lm("task"), "again") == "recovered"
+        before = len(fx.requests)
+        fx.script = [("status", 401)] * 5
+        with pytest.raises(dspy.utils.exceptions.LMError):
+            _ask(f.lm("task"), "auth")
+        assert len(fx.requests) - before == 1  # auth errors are not retried
+    assert f.budget.snapshot()["failures"]["task"]
+
+
+def test_hung_server_is_bounded_by_timeout_times_attempts():
+    with OpenAIFixture(_qa) as fx:
+        f = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url),
+                              timeout=0.5, num_retries=1)
+        fx.script = [("sleep", 3.0)] * 4
+        start = time.monotonic()
+        with pytest.raises(dspy.utils.exceptions.LMError):
+            _ask(f.lm("task"))
+        assert time.monotonic() - start < 2.9
+        assert len(fx.requests) == 2
+
+
+def test_budget_refuses_before_io_and_is_shared_by_copies():
+    with OpenAIFixture(_qa) as fx:
+        f = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url),
+                              num_retries=0, timeout=5, max_calls=2)
+        task = f.lm("task")
+        clone = copy.deepcopy(task)
+        assert clone.budget is f.budget
+        _ask(task, "1")
+        _ask(clone, "2")
+        with pytest.raises(BudgetExhausted):
+            _ask(f.lm("judge"), "3")
+        assert len(fx.requests) == 2
+    snap = f.budget.snapshot()
+    assert snap["exhausted"] and snap["refused_calls"] == 1 and snap["total_calls"] == 2
+
+
+def test_wall_clock_budget_is_cooperative():
+    now = [0.0]
+    budget = CallBudget(max_seconds=10, clock=lambda: now[0])
+    budget.charge("task")
+    now[0] = 11
+    with pytest.raises(BudgetExhausted, match="wall clock"):
+        budget.charge("task")
+
+
+# ── Hooks for consumers that still build their own LM ───────────────────────
+
+
+def test_lm_hook_refuses_endpoint_until_consumers_accept_lm():
+    f = evolution_factory(optimizer_model="openai/a", eval_model="openai/b",
+                          endpoint=Endpoint("http://127.0.0.1:1/v1"))
+    for consumer, role in ((SyntheticDatasetBuilder, "dataset"), (build_dataset_from_external, "relevance")):
+        if accepts_lm(consumer):  # another lane may already have added the hook
+            assert evolve_skill._lm_hook(consumer, f, role) == {"lm": f.lm(role)}
+        else:
+            with pytest.raises(evolve_skill.EvolutionError, match="endpoint"):
+                evolve_skill._lm_hook(consumer, f, role)
+
+    def adopts(config, lm=None):
+        return lm
+
+    assert evolve_skill._lm_hook(adopts, f, "dataset")["lm"] is f.lm("dataset")
+    no_endpoint = evolution_factory(optimizer_model="openai/a", eval_model="openai/b")
+    assert evolve_skill._lm_hook(lambda config: None, no_endpoint, "dataset") == {}
+
+
+# ── End to end: GEPA through the CLI against the fixture ────────────────────
+
+BODY = ("# Answering\n\nAnswer the user's question about arithmetic. Show the working briefly, check the\n"
+        "result by recomputing it a second way, and say when a question is ambiguous instead of guessing.\n"
+        "Prefer exact integers over decimals whenever the inputs are integers.\n\n```bash\necho check\n```\n")
+HINT = "State the final ANSWER on the first line."
+
+
+def _skill_dir(tmp_path):
+    d = tmp_path / "skills" / "arith"
+    d.mkdir(parents=True)
+    (d / "SKILL.md").write_text("---\nname: arith\ndescription: arithmetic helper\n---\n" + BODY)
+    rows = [{"task_input": f"What is {i} plus {i + 7}?", "expected_behavior": "Gives the ANSWER first"}
+            for i in range(8)]
+    data = tmp_path / "golden.jsonl"
+    data.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return d / "SKILL.md", data
+
+
+def _pipeline_responder(body):
+    fields = requested_fields(body)
+    text = " ".join(m.get("content", "") for m in body["messages"] if isinstance(m.get("content"), str))
+    if not fields:  # the skill-edit proposer: plain prompt, <skill> answer
+        return f"<skill>\n{BODY.strip()}\n\n{HINT}\n</skill>"
+    if "correctness" in fields:
+        good = "ANSWER:" in text.rsplit("agent_output", 2)[-2]  # the rendered <agent_output> value
+        s = "1.0" if good else "0.2"
+        values = {"correctness": s, "procedure_following": s, "conciseness": s,
+                  "feedback": "ok" if good else "Lead with the ANSWER."}
+        return fields_answer(**{f: values.get(f, "thinking") for f in fields})
+    out = "ANSWER: 42" if HINT in text else "it is 42"
+    return fields_answer(**{f: (out if f == "output" else "thinking") for f in fields})
+
+
+def _run_cli(tmp_path, fx, *extra):
+    skill, data = _skill_dir(tmp_path)
+    args = ["--skill", str(skill), "--eval-source", "golden", "--dataset-path", str(data),
+            "--iterations", "2", "--optimizer-model", _uid("refl"), "--eval-model", _uid("task"),
+            "--api-base", fx.base_url, "--request-timeout", "5", "--lm-retries", "1",
+            "--output-dir", str(tmp_path / "out"), *extra]
+    result = CliRunner().invoke(evolve_skill.main, args)
+    runs = list((tmp_path / "out").glob("*/*/metrics.json"))
+    return result, (json.loads(runs[0].read_text()) if runs else None), skill
+
+
+def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-ambient-must-not-leak")
+    with OpenAIFixture(_pipeline_responder) as fx:
+        result, metrics, skill = _run_cli(tmp_path, fx)
+    assert result.exit_code in (0, 3), result.output
+    assert metrics["status"] in ("improved", "not_improved")
+    calls = metrics["lm_budget"]["calls"]
+    assert calls["task"] > 0 and calls["judge"] > 0 and calls["reflection"] > 0
+    # Every LM call either reached the fixture or was a DSPy cache hit (the
+    # budget charges both); none failed, so none went to a default provider.
+    assert metrics["lm_budget"]["total_calls"] >= len(fx.requests) > 0
+    assert metrics["lm_budget"]["failures"] == {}
+    assert {r["body"]["model"] for r in fx.requests} == {
+        metrics["models"]["roles"][role]["model"].split("/", 1)[1] for role in ("task", "reflection")}
+    assert {r["authorization"] for r in fx.requests} == {f"Bearer {LOCAL_PLACEHOLDER_KEY}"}
+    assert metrics["models"]["roles"]["reflection"]["endpoint"]["api_base"] == fx.base_url
+    assert HINT in (skill.parent.parent.parent / "out").joinpath(
+        "arith", metrics["timestamp"], "evolved_skill.md").read_text()
+    assert metrics["evolved_score"] > metrics["baseline_score"]
+
+
+def test_dataset_budget_refusal_is_not_an_optimizer_error(tmp_path):
+    with OpenAIFixture(_pipeline_responder) as fx:
+        result, metrics, _ = _run_cli(tmp_path, fx, "--eval-source", "synthetic",
+                                      "--max-wall-seconds", "1e-9")
+    assert result.exit_code == evolve_skill.EXIT_BUDGET, result.output
+    assert "dataset" in result.output and not fx.requests
+    assert metrics["budget_stage"] == "dataset" and metrics["improvement"] is None
+    assert metrics["lm_budget"]["total_calls"] == 0
+    assert (tmp_path / "out" / "arith" / metrics["timestamp"] / "baseline_skill.md").is_file()
+
+
+def test_cli_budget_exhaustion_preserves_artifacts_and_reports_na(tmp_path):
+    with OpenAIFixture(_pipeline_responder) as fx:
+        result, metrics, skill = _run_cli(tmp_path, fx, "--max-lm-calls", "6")
+    assert result.exit_code == evolve_skill.EXIT_BUDGET, result.output
+    assert metrics["status"] == "budget_exhausted"
+    assert metrics["baseline_score"] is None and metrics["improvement"] is None
+    assert metrics["lm_budget"]["total_calls"] == 6 == len(fx.requests)
+    run_dir = tmp_path / "out" / "arith" / metrics["timestamp"]
+    assert (run_dir / "baseline_skill.md").read_text() == skill.read_text()
+    if metrics.get("candidate_preserved"):
+        assert (run_dir / "evolved_candidate.md").exists()
+        assert (run_dir / "evolved_skill.md").read_text() == skill.read_text()
+
+
+def test_cli_dead_endpoint_fails_closed_without_a_verdict(tmp_path):
+    with OpenAIFixture(lambda body: "") as fx:
+        fx.script = [("status", 500)] * 10_000
+        result, metrics, _ = _run_cli(tmp_path, fx, "--iterations", "1")
+    # GEPA scores failed rollouts as misses; the evolved text equals the
+    # baseline, or the holdout fails closed — never an "improved" verdict.
+    assert result.exit_code != 0
+    if metrics:
+        assert metrics["status"] == "evaluation_failed"
+        assert metrics["lm_budget"]["failures"]
+
+
+@pytest.mark.parametrize("extra, msg", [
+    (["--api-base", "http://api.example.com/v1"], "loopback"),
+    (["--api-key-env", "NOPE_UNSET_VAR", "--api-base", "http://127.0.0.1:1/v1"], "NOPE_UNSET_VAR"),
+    (["--api-key-env", "X"], "needs --api-base"),
+    (["--request-timeout", "0"], "timeout"),
+    (["--max-lm-calls", "0"], "positive"),
+    (["--reflection-api-key-env", "UNSET"], "needs --reflection-api-base"),
+])
+def test_cli_rejects_bad_model_settings_before_any_call(tmp_path, extra, msg, monkeypatch):
+    monkeypatch.delenv("NOPE_UNSET_VAR", raising=False)
+    skill, _ = _skill_dir(tmp_path)
+    args = ["--skill", str(skill), "--output-dir", str(tmp_path / "out"), *extra]
+    result = CliRunner().invoke(evolve_skill.main, args)
+    assert result.exit_code == evolve_skill.EXIT_ERROR
+    assert msg in result.output.replace("\n", " ")
+    assert not list((tmp_path / "out").glob("*/*/metrics.json"))

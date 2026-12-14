@@ -1,6 +1,7 @@
 """Small, dependency-free statistics for comparing baseline vs evolved scores."""
 
 import itertools
+import math
 import random
 from typing import Sequence
 
@@ -17,7 +18,9 @@ def paired_permutation_pvalue(
 
     Paired sign-flip randomization test on per-example differences: under
     the null hypothesis each difference is equally likely to have either
-    sign. Exact enumeration for up to ``exact_max_n`` non-zero differences,
+    sign. For up to 8192 nonzero differences all of magnitude one, count
+    the exact binomial tail (floored at the smallest positive float).
+    Otherwise enumerate up to ``exact_max_n`` non-zero differences and use
     seeded Monte Carlo above that. Returns 1.0 when there is no evidence
     (no pairs, or every difference is zero).
 
@@ -27,11 +30,28 @@ def paired_permutation_pvalue(
     """
     if len(baseline) != len(evolved):
         raise ValueError("baseline and evolved must be the same length")
+    if not all(math.isfinite(v) for v in itertools.chain(baseline, evolved)):
+        raise ValueError("paired scores must be finite")
     diffs = [e - b for b, e in zip(baseline, evolved) if e != b]
     if not diffs:
         return 1.0
     observed = sum(diffs)
+    if not math.isfinite(sum(map(abs, diffs))):
+        raise ValueError("paired score differences must have finite total magnitude")
     n = len(diffs)
+    if n <= 8192 and all(abs(d) == 1 for d in diffs):
+        # k wins score 2*k - n. Count the shorter binomial tail by
+        # recurrence, bounding bigint work and avoiding float underflow.
+        wins = sum(d > 0 for d in diffs)
+        total = 1 << n
+        term = 1
+        tail = 0
+        for i in range(min(wins, n - wins + 1)):
+            tail += term
+            term = term * (n - i) // (i + 1)
+        hits = tail if wins > n // 2 else total - tail
+        return max(hits / total, math.ulp(0.0))
+
     abs_diffs = [abs(d) for d in diffs]
     eps = 1e-12
 

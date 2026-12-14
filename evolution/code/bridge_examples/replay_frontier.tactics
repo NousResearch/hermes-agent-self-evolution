@@ -1,0 +1,28 @@
+unfold ref_fn opt_fn pre_fn at *
+simp only [bind, Except.bind, pure, Except.pure] at *
+have hk : 0 < x1 := by simpa using h
+have hk0 : x1 ≠ 0 := by omega
+have hk1 : 0 ≤ x1 := by omega
+simp only [Py.floordiv, hk0, Int.fdiv_eq_ediv, hk1, true_or] at *
+simp
+-- (t - k) / k = t / k - 1 and the floor-division bounds, then case on t > k
+have e : (x0 - x1) / x1 = x0 / x1 - 1 := by
+  have := Int.add_mul_ediv_right x0 (-1) hk0
+  simp only [Int.neg_one_mul, ← Int.sub_eq_add_neg] at this
+  omega
+have lo := Int.mul_ediv_self_le (x := x0) hk0
+have hi := Int.lt_mul_ediv_self_add (x := x0) hk
+have h3 : (x0 / x1 - 1) * x1 = x1 * (x0 / x1) - x1 := by rw [Int.sub_mul, Int.one_mul, Int.mul_comm]
+have h4 : x0 / x1 * x1 = x1 * (x0 / x1) := Int.mul_comm _ _
+rw [e, h3, h4]
+split
+· have q1 : 1 ≤ x0 / x1 := by
+    apply Classical.byContradiction
+    intro hq
+    have : x1 * (x0 / x1) ≤ 0 := Int.mul_nonpos_of_nonneg_of_nonpos (by omega) (by omega)
+    omega
+  have : x1 * 1 ≤ x1 * (x0 / x1) := Int.mul_le_mul_of_nonneg_left q1 (by omega)
+  simp only [Except.ok.injEq]
+  omega
+· simp only [Except.ok.injEq]
+  omega

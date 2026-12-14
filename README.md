@@ -94,6 +94,11 @@ python -m evolution.skills.evolve_skill --skill arxiv \
    groups are rejected. Keep a fresh holdout for each independent claim;
    reusing it to select among runs invalidates the nominal significance.
    An incomplete holdout gives no verdict. A heuristic run cannot `--apply`.
+   Significant keyword gains record `proxy_gain` and exit 3, not `improved`:
+   adding words like “decimal sum” can raise overlap while breaking a numeric-only
+   contract. Reproduce with `python -m tests.skills.check_proxy` (32 local Ollama
+   calls, `qwen2.5:3b-instruct`). This is a contrastive control, not an estimate of
+   how often optimizers game a metric. A judge score is also not ground truth.
 5. Writes `baseline_skill.md`, `evolved_skill.md`, `skill.diff`, `metrics.json`
    and the optimizer logs to `output/<skill>/<timestamp>/`. `--apply`
    overwrites the source `SKILL.md`, and only for an improved run.
@@ -104,6 +109,41 @@ python -m evolution.skills.evolve_skill --skill arxiv \
 | 1 | Error (skill not found, bad arguments, provider failure) |
 | 3 | No deployable improvement: unchanged, failed constraints, or gain not significant |
 | 4 | Skipped: too few examples (needs ≥2 train and ≥1 holdout) |
+
+### Literal answers without a model judge
+
+For tasks with one canonical answer, use `--eval-source golden --metric exact`.
+Every split must label `expected_behavior` as `exact:<answer>` (e.g. `exact:43`)
+or `json:<object>` (e.g. `json:{"path":"demo.txt","offset":1}`). JSON compares
+keys and typed values, not formatting or key order. Arrays remain ordered. Reject
+duplicate keys, non-integer numbers and surrounding prose. Invalid labels abort;
+nonblank malformed responses score zero. No tools are executed. This measures
+an explicit argument contract, not runtime equivalence under tool defaults.
+
+`python -m tests.skills.check_file_contract --demos --transfer` compares base
+vs four demonstrations on 12 synthetic read/search argument requests with local
+Qwen 2.5 3B. Frozen at `9a861b2`: 2/12 → 6/12 (4 fixes, 0 breaks; 2/4 each on
+sparse cases). The corresponding compact-string grader gave 0/12 → 2/12.
+Reported output tokens 453 → 265 but prompt tokens 1040 → 2684. No cost win
+claimed. Exploratory dev runs (16 cases) got 2 → 15 with demonstrations,
+2 → 0 with more prose, 2 → 0 with constrained decoding. The latter two used
+alternating order by row before switching to alternating by two-row block for
+the demo comparisons. These are prompt probes, not native tool dispatch.
+
+For `exact:` labels:
+The scorer strips surrounding whitespace only: `43.0` does not match `43`.
+This is not a numerical equivalence test. No judge requests; generation and
+reflection still use models. GEPA receives mismatch feedback without the literal
+label. This is not a secrecy boundary: use only shareable training examples.
+`--apply` remains disabled for this mode. Check labels independently; passing
+one fixed dataset does not establish generalization.
+
+Calibration: `python -m tests.skills.check_judge_calibration` sends 32 judgments
+through the real DSPy judge to local Ollama, cache off. DSPy adapter fallbacks
+can issue additional requests. On Qwen 2.5 3B Instruct, both the correct sum and
+an off-by-one answer received maximum correctness on all 16 inputs. Exact scoring
+accepted 16/16 correct strings and 0/16 distractors. Synthetic arithmetic only;
+this is not an estimate for other judges or open-ended tasks.
 
 ## Verified code search (experimental, offline)
 

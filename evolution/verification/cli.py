@@ -1,0 +1,113 @@
+"""Command line interface: python -m evolution.verification <command>.
+
+Exit codes: 0 accepted or done, 1 rejected by policy, 2 integrity failure.
+All inputs are local files and are read as data, never executed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from evolution.verification import harness
+from evolution.verification.arxiv import VerificationError, load_papers, papers_json
+
+
+def _read(path) -> dict:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _write(path, value, *, exclusive=False) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(value, indent=2, sort_keys=True) + "\n"
+    mode = "x" if exclusive else "w"
+    with open(path, mode, encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as fh:
+        fh.write(data)
+
+
+def _eval_args(a):
+    return (_read(a.manifest), _read(a.sealed), _read(a.freeze),
+            Path(a.control).read_bytes(), Path(a.candidate).read_bytes(),
+            _read(a.control_responses), _read(a.candidate_responses))
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="python -m evolution.verification", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    f = sub.add_parser("facts", help="convert a saved arXiv Atom response to a fact list")
+    f.add_argument("atom")
+    f.add_argument("--out", required=True)
+
+    s = sub.add_parser("seal", help="split papers and seal the hidden set")
+    s.add_argument("facts")
+    s.add_argument("--manifest", required=True, help="public manifest (visible tasks)")
+    s.add_argument("--sealed", required=True, help="hidden answers; keep outside the candidate workspace")
+    s.add_argument("--seed", type=int, required=True)
+    s.add_argument("--hidden-fraction", type=float, default=1 / 3)
+
+    q = sub.add_parser("questions", help="release hidden questions (no answers)")
+    q.add_argument("--manifest", required=True)
+    q.add_argument("--sealed", required=True)
+    q.add_argument("--out", required=True)
+    for key in ("freeze", "control", "candidate"):
+        q.add_argument("--" + key, required=True)
+
+    z = sub.add_parser("freeze", help="record control and candidate digests")
+    z.add_argument("--manifest", required=True)
+    z.add_argument("--control", required=True)
+    z.add_argument("--candidate", required=True)
+    z.add_argument("--out", required=True)
+
+    for name in ("evaluate", "replay"):
+        e = sub.add_parser(name)
+        for opt in ("manifest", "sealed", "freeze", "control", "candidate",
+                    "control-responses", "candidate-responses"):
+            e.add_argument(f"--{opt}", required=True)
+        if name == "evaluate":
+            e.add_argument("--out", required=True)
+        else:
+            e.add_argument("--verdict", required=True)
+
+    a = p.parse_args(argv)
+    try:
+        if a.cmd == "facts":
+            _write(a.out, papers_json(load_papers(a.atom)))
+            return 0
+        if a.cmd == "seal":
+            manifest, sealed = harness.seal(load_papers(a.facts), seed=a.seed,
+                                            hidden_fraction=a.hidden_fraction)
+            if Path(a.sealed).resolve().parent == Path(a.manifest).resolve().parent:
+                raise VerificationError("store the sealed file apart from the manifest")
+            _write(a.sealed, sealed, exclusive=True)
+            _write(a.manifest, manifest, exclusive=True)
+            print(json.dumps({"train": len(manifest["train"]), "val": len(manifest["val"]),
+                              "hidden": manifest["hidden"]}))
+            return 0
+        if a.cmd == "questions":
+            manifest = _read(a.manifest)
+            if _read(a.freeze) != harness.freeze(manifest, Path(a.control).read_bytes(), Path(a.candidate).read_bytes()):
+                raise VerificationError("freeze record mismatch")
+            _write(a.out, harness.hidden_questions(manifest, _read(a.sealed)), exclusive=True)
+            return 0
+        if a.cmd == "freeze":
+            _write(a.out, harness.freeze(_read(a.manifest), Path(a.control).read_bytes(),
+                                         Path(a.candidate).read_bytes()), exclusive=True)
+            return 0
+        if a.cmd == "evaluate":
+            verdict = harness.evaluate(*_eval_args(a))
+            _write(a.out, verdict)
+        else:
+            verdict = harness.replay(_read(a.verdict), *_eval_args(a))
+        summary = {k: verdict[k] for k in ("decision", "reasons", "control_mean", "candidate_mean",
+                                           "delta", "p_value", "improved_papers",
+                                           "regressed_papers", "verdict_sha256")}
+        print(json.dumps(summary))
+        return 0 if verdict["decision"] == "accept" else 1
+    except (VerificationError, OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        print(f"integrity failure: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2

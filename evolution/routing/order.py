@@ -1,0 +1,77 @@
+"""Counterbalanced catalog-order stress test with same-order repeat controls."""
+import argparse
+import json
+import random
+from pathlib import Path
+
+from evolution.routing import RoutingDataset, SkillCatalog, is_correct, parse_selection, text_selector
+from evolution.routing.cli import DEFAULT_DATASET
+from evolution.routing.shortlist import _complete
+
+
+def plan(dataset, catalog):
+    examples = list(dataset.examples)
+    if not examples or len({e.id for e in examples}) != len(examples):
+        raise ValueError('need nonempty unique request IDs')
+    random.Random(401).shuffle(examples)
+    reverse = SkillCatalog(catalog.entries[::-1])
+    # Repeat the same request sequence in a second pass, switching which arm goes first.
+    for rep in range(2):
+        for i, ex in enumerate(examples):
+            pair = [('original', catalog), ('reverse', reverse)]
+            for arm, pool in (pair[::-1] if (i + rep) % 2 else pair):
+                yield ex, f'{arm}{rep}', pool
+
+
+def replay(dataset, catalog, rows):
+    pin = dataset.digest()
+    decisions = {e.id: {} for e in dataset.examples}
+    hits = {}
+    unknown = 0
+    for (ex, arm, pool), row in zip(plan(dataset, catalog), rows, strict=True):
+        if (row['id'], row['arm'], row['catalog'], row['dataset']) != (ex.id, arm, pool.digest(), pin):
+            raise ValueError('trace does not match the frozen collection plan')
+        decision = parse_selection(row['output'], pool)
+        decisions[ex.id][arm] = decision
+        hits[arm] = hits.get(arm, 0) + is_correct(ex, decision)
+        unknown += decision.unknown is not None
+    stable = []
+    noisy = []
+    wins = losses = 0
+    for ex in dataset.examples:
+        d = decisions[ex.id]
+        if d['original0'] != d['original1'] or d['reverse0'] != d['reverse1']:
+            noisy.append(ex.id)
+        elif d['original0'] != d['reverse0'] and all(x.unknown is None for x in d.values()):
+            stable.append(ex.id)
+            delta = is_correct(ex, d['reverse0']) - is_correct(ex, d['original0'])
+            wins += delta > 0
+            losses += delta < 0
+    return dict(requests=len(decisions), correct=hits, unknown_outputs=unknown,
+                stable_order_flips=len(stable), repeat_disagreements=len(noisy),
+                reverse_wins_stable=wins, reverse_losses_stable=losses, flip_ids=stable, noisy_ids=noisy)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('skills', type=Path)
+    parser.add_argument('trace', type=Path)
+    parser.add_argument('--collect', action='store_true', help='240 local Ollama calls; default replay')
+    args = parser.parse_args()
+    catalog = SkillCatalog.from_skills_dir(args.skills)
+    ds = RoutingDataset.load(DEFAULT_DATASET).split('test')
+    pin = ds.digest()
+    if (catalog.digest(), pin) != ('96adc9a5f48fd92d', 'cfa1b3841ac4bf9a42e8fe3c3ebc9653c8e49ebc0584bd571d7884192281bd02'):
+        parser.error('requires pinned public listing and requests')
+    if args.collect:
+        with args.trace.open('x', encoding='utf-8') as out:
+            for ex, arm, pool in plan(ds, catalog):
+                row = dict(id=ex.id, arm=arm, catalog=pool.digest(), dataset=pin)
+                text_selector(lambda prompt: _complete(prompt, row))(ex.query, pool)
+                print(json.dumps(row), file=out, flush=True)
+    with args.trace.open(encoding='utf-8') as stream:
+        print(json.dumps(replay(ds, catalog, map(json.loads, stream)), sort_keys=True))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,110 @@
+"""CLI: evolve one tool description or prompt section against a frozen suite.
+
+    python -m evolution.targets.cli SUITE.json [--mode offline|live] [--out DIR]
+
+Offline (default) uses the deterministic lexical policy and term proposer: no
+network, reproducible. Live mode requires ``--task-model`` and
+``--reflection-model`` (LiteLLM model strings) and makes real LM calls.
+
+Exit codes: 0 improved, 1 no deployable improvement, 2 invalid suite /
+incomplete evaluation. Output: ``report.json`` (+ ``candidate.txt`` only when
+improved) in ``--out``. Nothing is written into hermes-agent.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from evolution.targets.contract import ContractError, load_suite, make_splits
+from evolution.targets.gate import INVALID, gate
+from evolution.targets.policy import LexicalPolicy, PolicyError
+from evolution.targets.search import LMProposer, TermFeedbackProposer, run_gepa
+from evolution.targets.source import SourceError, extract_text
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="evolution.targets.cli", description=__doc__.splitlines()[0])
+    p.add_argument("suite", type=Path)
+    p.add_argument("--mode", choices=("offline", "live"), default="offline")
+    p.add_argument("--from-source", metavar="PATH:SYMBOL",
+                   help="read the baseline text from hermes-agent source (AST, read-only)")
+    p.add_argument("--max-metric-calls", type=int, default=200)
+    p.add_argument("--seed", type=int, default=None, help="override the suite's split/search seed")
+    p.add_argument("--alpha", type=float, default=0.05)
+    p.add_argument("--out", type=Path, default=None)
+    p.add_argument("--task-model")
+    p.add_argument("--direct", action="store_true", help="live: one exact-label LM invocation per decision")
+    p.add_argument("--reflection-model")
+    return p
+
+
+def run(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if not 0 < args.alpha < 1 or args.max_metric_calls <= 0:
+            raise ContractError("invalid alpha or budget")
+        suite = load_suite(args.suite)
+        if args.from_source:
+            path, _, symbol = args.from_source.rpartition(":")
+            suite.target.text = extract_text(Path(path), symbol)
+            from evolution.targets.contract import validate_suite
+            validate_suite(suite)
+        if args.seed is not None:
+            suite.seed = args.seed
+        splits = make_splits(suite)
+    except (ValueError, TypeError, AttributeError, SourceError, OSError) as exc:
+        print(json.dumps({"decision": "invalid", "error": str(exc)}))
+        return INVALID
+
+    if args.direct and args.mode != "live":
+        print(json.dumps({"decision": "invalid", "error": "--direct requires --mode live"}))
+        return INVALID
+    if args.mode == "live":
+        if not (args.task_model and args.reflection_model):
+            print(json.dumps({"decision": "invalid", "error": "live mode needs --task-model and --reflection-model"}))
+            return INVALID
+        import dspy
+
+        from evolution.targets.policy import DSPyPolicy, DirectPolicy
+
+        if args.direct:
+            policy = DirectPolicy(dspy.LM(args.task_model, temperature=0.0, timeout=60,
+                                          max_tokens=24, num_retries=0, cache=False))
+        else:
+            policy = DSPyPolicy(dspy.LM(args.task_model, temperature=0.0, timeout=60))
+        proposer = LMProposer(dspy.LM(args.reflection_model, temperature=1.0, max_tokens=4000, timeout=120))
+    else:
+        policy, proposer = LexicalPolicy(), TermFeedbackProposer()
+
+    out = args.out
+    try:
+        if out:
+            out.mkdir(parents=True, exist_ok=False)
+        search = run_gepa(suite, policy, proposer, splits.train, splits.val,
+                          max_metric_calls=args.max_metric_calls, seed=suite.seed,
+                          run_dir=(out / "gepa") if out else None)
+        report = gate(suite, splits, policy, search["best_text"], alpha=args.alpha)
+    except (PolicyError, OSError, ContractError) as exc:
+        print(json.dumps({"decision": "incomplete", "error": str(exc)}))
+        return INVALID
+
+    doc = {"target": suite.target.name, "kind": suite.target.kind, "mode": args.mode,
+           "policy": policy.name, "search": {k: v for k, v in search.items() if k != "best_text"},
+           **report.to_dict()}
+    if out:
+        (out / "report.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        if report.decision == "improved":
+            (out / "candidate.txt").write_text(report.evolved_text + "\n", encoding="utf-8")
+    print(json.dumps(doc, indent=2))
+    return report.exit_code
+
+
+def main() -> None:
+    sys.exit(run())
+
+
+if __name__ == "__main__":
+    main()

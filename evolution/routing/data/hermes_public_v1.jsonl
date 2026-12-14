@@ -1,0 +1,163 @@
+{"id": "pos-apple-notes-train", "query": "jot this grocery list into the notes app on my mac", "expected": "apple-notes", "split": "train", "kind": "positive"}
+{"id": "pos-apple-notes-dev", "query": "find the note I wrote last week about the landlord on my macbook", "expected": "apple-notes", "split": "dev", "kind": "positive"}
+{"id": "pos-apple-notes-test", "query": "add a line to my mac notes titled 'gift ideas'", "expected": "apple-notes", "split": "test", "kind": "positive"}
+{"id": "pos-apple-reminders-train", "query": "remind me on my iphone to call the dentist tomorrow at 9", "expected": "apple-reminders", "split": "train", "kind": "positive"}
+{"id": "pos-apple-reminders-dev", "query": "what's still on my to-do list in the reminders app", "expected": "apple-reminders", "split": "dev", "kind": "positive"}
+{"id": "pos-apple-reminders-test", "query": "tick off 'pay rent' from my apple to-do list", "expected": "apple-reminders", "split": "test", "kind": "positive"}
+{"id": "pos-findmy-train", "query": "where is my airtag keychain right now", "expected": "findmy", "split": "train", "kind": "positive"}
+{"id": "pos-findmy-dev", "query": "locate my lost ipad, I think I left it at the office", "expected": "findmy", "split": "dev", "kind": "positive"}
+{"id": "pos-findmy-test", "query": "show me the last known spot of my partner's iphone that is shared with me", "expected": "findmy", "split": "test", "kind": "positive"}
+{"id": "pos-imessage-train", "query": "text my mom from my mac that I'll be late", "expected": "imessage", "split": "train", "kind": "positive"}
+{"id": "pos-imessage-dev", "query": "read the latest blue-bubble chats I got today", "expected": "imessage", "split": "dev", "kind": "positive"}
+{"id": "pos-imessage-test", "query": "send a message to +1 555 0100 saying the package arrived", "expected": "imessage", "split": "test", "kind": "positive"}
+{"id": "pos-claude-code-train", "query": "hand this feature off to anthropic's coding agent in the terminal and let it open a pull request", "expected": "claude-code", "split": "train", "kind": "positive"}
+{"id": "pos-claude-code-dev", "query": "spin up a claude cli session to refactor the auth module", "expected": "claude-code", "split": "dev", "kind": "positive"}
+{"id": "pos-claude-code-test", "query": "have the anthropic terminal coder implement the todo in main.rs", "expected": "claude-code", "split": "test", "kind": "positive"}
+{"id": "pos-codex-train", "query": "let openai's coding agent implement this ticket in the repo", "expected": "codex", "split": "train", "kind": "positive"}
+{"id": "pos-codex-dev", "query": "have the openai cli coder write the migration and open a pr", "expected": "codex", "split": "dev", "kind": "positive"}
+{"id": "pos-codex-test", "query": "offload this bugfix to openai's terminal coding tool", "expected": "codex", "split": "test", "kind": "positive"}
+{"id": "pos-computer-use-train", "query": "click through the settings window on my screen to turn on dark mode", "expected": "computer-use", "split": "train", "kind": "positive"}
+{"id": "pos-computer-use-dev", "query": "take control of the mouse and fill out this desktop app form", "expected": "computer-use", "split": "dev", "kind": "positive"}
+{"id": "pos-computer-use-test", "query": "operate the gui of the installer for me since there's no command line", "expected": "computer-use", "split": "test", "kind": "positive"}
+{"id": "pos-hermes-agent-train", "query": "how do I change the model hermes uses in its config file", "expected": "hermes-agent", "split": "train", "kind": "positive"}
+{"id": "pos-hermes-agent-dev", "query": "set up a new profile and change the theme of this agent", "expected": "hermes-agent", "split": "dev", "kind": "positive"}
+{"id": "pos-hermes-agent-test", "query": "write a plugin that adds a tool to hermes", "expected": "hermes-agent", "split": "test", "kind": "positive"}
+{"id": "pos-architecture-diagram-train", "query": "draw our aws vpc layout with the load balancer and databases as a nice dark picture", "expected": "architecture-diagram", "split": "train", "kind": "positive"}
+{"id": "pos-architecture-diagram-dev", "query": "make a system diagram of the microservices and message queue", "expected": "architecture-diagram", "split": "dev", "kind": "positive"}
+{"id": "pos-architecture-diagram-test", "query": "sketch the kubernetes cluster topology for the design doc", "expected": "architecture-diagram", "split": "test", "kind": "positive"}
+{"id": "pos-ascii-video-train", "query": "turn this mp4 clip into text-character art animation", "expected": "ascii-video", "split": "train", "kind": "positive"}
+{"id": "pos-ascii-video-dev", "query": "make a gif of my webcam recording rendered in colored terminal letters", "expected": "ascii-video", "split": "dev", "kind": "positive"}
+{"id": "pos-ascii-video-test", "query": "convert the music video into an animation made of characters", "expected": "ascii-video", "split": "test", "kind": "positive"}
+{"id": "pos-baoyu-infographic-train", "query": "make a visual one-pager summarizing these survey stats", "expected": "baoyu-infographic", "split": "train", "kind": "positive"}
+{"id": "pos-baoyu-infographic-dev", "query": "design a data poster explaining our quarterly numbers with icons", "expected": "baoyu-infographic", "split": "dev", "kind": "positive"}
+{"id": "pos-baoyu-infographic-test", "query": "create a chinese-style visual explainer graphic for this article", "expected": "baoyu-infographic", "split": "test", "kind": "positive"}
+{"id": "pos-claude-design-train", "query": "build me a single-file landing page mockup for my startup", "expected": "claude-design", "split": "train", "kind": "positive"}
+{"id": "pos-claude-design-dev", "query": "make a slide deck as one html page for tomorrow's pitch", "expected": "claude-design", "split": "dev", "kind": "positive"}
+{"id": "pos-claude-design-test", "query": "prototype a clickable signup screen I can open in a browser", "expected": "claude-design", "split": "test", "kind": "positive"}
+{"id": "pos-humanizer-train", "query": "this paragraph sounds like chatgpt wrote it, make it sound like me", "expected": "humanizer", "split": "train", "kind": "positive"}
+{"id": "pos-humanizer-dev", "query": "rewrite my blog intro so it doesn't read robotic", "expected": "humanizer", "split": "dev", "kind": "positive"}
+{"id": "pos-humanizer-test", "query": "remove the 'delve' and 'tapestry' vibe from this email", "expected": "humanizer", "split": "test", "kind": "positive"}
+{"id": "pos-manim-video-train", "query": "animate a proof of the pythagorean theorem like 3b1b", "expected": "manim-video", "split": "train", "kind": "positive"}
+{"id": "pos-manim-video-dev", "query": "make an explainer animation of how quicksort partitions an array", "expected": "manim-video", "split": "dev", "kind": "positive"}
+{"id": "pos-manim-video-test", "query": "render a math animation of a fourier series building a square wave", "expected": "manim-video", "split": "test", "kind": "positive"}
+{"id": "pos-p5js-train", "query": "make a generative art sketch with flowing perlin noise particles", "expected": "p5js", "split": "train", "kind": "positive"}
+{"id": "pos-p5js-dev", "query": "code an interactive canvas toy where circles follow the mouse", "expected": "p5js", "split": "dev", "kind": "positive"}
+{"id": "pos-p5js-test", "query": "write a creative coding piece with a glsl shader in the browser", "expected": "p5js", "split": "test", "kind": "positive"}
+{"id": "pos-popular-web-designs-train", "query": "make my site look like stripe's marketing pages", "expected": "popular-web-designs", "split": "train", "kind": "positive"}
+{"id": "pos-popular-web-designs-dev", "query": "style this dashboard after linear's look and feel", "expected": "popular-web-designs", "split": "dev", "kind": "positive"}
+{"id": "pos-popular-web-designs-test", "query": "give me a page in vercel's visual language", "expected": "popular-web-designs", "split": "test", "kind": "positive"}
+{"id": "pos-songwriting-and-ai-music-train", "query": "help me write lyrics and a chorus for a breakup song", "expected": "songwriting-and-ai-music", "split": "train", "kind": "positive"}
+{"id": "pos-songwriting-and-ai-music-dev", "query": "craft a prompt for suno to make a lo-fi track about rain", "expected": "songwriting-and-ai-music", "split": "dev", "kind": "positive"}
+{"id": "pos-songwriting-and-ai-music-test", "query": "what rhyme scheme should my verse use for a country ballad", "expected": "songwriting-and-ai-music", "split": "test", "kind": "positive"}
+{"id": "pos-sdlc-review-train", "query": "check the kanban card handoff from the dev agent before marking it done", "expected": "sdlc-review", "split": "train", "kind": "positive"}
+{"id": "pos-sdlc-review-dev", "query": "verify the outcome of the board ticket and send it to the right column", "expected": "sdlc-review", "split": "dev", "kind": "positive"}
+{"id": "pos-sdlc-review-test", "query": "review what the worker reported on the task board and decide next step", "expected": "sdlc-review", "split": "test", "kind": "positive"}
+{"id": "pos-email-inbox-triage-train", "query": "go through my inbox and tell me which emails actually need a reply today", "expected": "email-inbox-triage", "split": "train", "kind": "positive"}
+{"id": "pos-email-inbox-triage-dev", "query": "sort my unread mail by urgency and draft responses but don't send", "expected": "email-inbox-triage", "split": "dev", "kind": "positive"}
+{"id": "pos-email-inbox-triage-test", "query": "what's important in my email from this week", "expected": "email-inbox-triage", "split": "test", "kind": "positive"}
+{"id": "pos-himalaya-train", "query": "list folders on my imap account from the command line", "expected": "himalaya", "split": "train", "kind": "positive"}
+{"id": "pos-himalaya-dev", "query": "send an email over smtp from the shell", "expected": "himalaya", "split": "dev", "kind": "positive"}
+{"id": "pos-himalaya-test", "query": "configure a terminal mail client for my fastmail account", "expected": "himalaya", "split": "test", "kind": "positive"}
+{"id": "pos-youtube-content-train", "query": "summarize this youtube video for me", "expected": "youtube-content", "split": "train", "kind": "positive"}
+{"id": "pos-youtube-content-dev", "query": "turn the transcript of this talk on youtube into a blog post", "expected": "youtube-content", "split": "dev", "kind": "positive"}
+{"id": "pos-youtube-content-test", "query": "make a twitter thread from this youtube lecture", "expected": "youtube-content", "split": "test", "kind": "positive"}
+{"id": "pos-obsidian-train", "query": "add a page to my vault about the book I just finished", "expected": "obsidian", "split": "train", "kind": "positive"}
+{"id": "pos-obsidian-dev", "query": "search my markdown vault for notes linking to 'project x'", "expected": "obsidian", "split": "dev", "kind": "positive"}
+{"id": "pos-obsidian-test", "query": "update the daily note in my second brain app", "expected": "obsidian", "split": "test", "kind": "positive"}
+{"id": "pos-document-to-action-items-train", "query": "what deadlines and obligations are in this contract pdf, with page references", "expected": "document-to-action-items", "split": "train", "kind": "positive"}
+{"id": "pos-document-to-action-items-dev", "query": "pull out every task I owe from this policy document", "expected": "document-to-action-items", "split": "dev", "kind": "positive"}
+{"id": "pos-document-to-action-items-test", "query": "list the commitments this agreement puts on us with quotes", "expected": "document-to-action-items", "split": "test", "kind": "positive"}
+{"id": "pos-maps-train", "query": "how long is the drive from berlin to munich", "expected": "maps", "split": "train", "kind": "positive"}
+{"id": "pos-maps-dev", "query": "find coffee shops near the eiffel tower", "expected": "maps", "split": "dev", "kind": "positive"}
+{"id": "pos-maps-test", "query": "what's the latitude and longitude of this street address", "expected": "maps", "split": "test", "kind": "positive"}
+{"id": "pos-meeting-action-items-train", "query": "from these standup minutes, who owns what and what did we decide", "expected": "meeting-action-items", "split": "train", "kind": "positive"}
+{"id": "pos-meeting-action-items-dev", "query": "make jira cards with assignees from the transcript of our sync", "expected": "meeting-action-items", "split": "dev", "kind": "positive"}
+{"id": "pos-meeting-action-items-test", "query": "what came out of yesterday's call and who is doing what next", "expected": "meeting-action-items", "split": "test", "kind": "positive"}
+{"id": "pos-microsoft-office-train", "query": "make a spreadsheet with a budget table and formulas", "expected": "microsoft-office", "split": "train", "kind": "positive"}
+{"id": "pos-microsoft-office-dev", "query": "edit the docx report and fix the heading styles", "expected": "microsoft-office", "split": "dev", "kind": "positive"}
+{"id": "pos-microsoft-office-test", "query": "build a pptx presentation with five slides", "expected": "microsoft-office", "split": "test", "kind": "positive"}
+{"id": "pos-pdf-train", "query": "merge these three scans into one file", "expected": "pdf", "split": "train", "kind": "positive"}
+{"id": "pos-pdf-dev", "query": "fill the form fields in this tax form", "expected": "pdf", "split": "dev", "kind": "positive"}
+{"id": "pos-pdf-test", "query": "ocr this scanned contract so I can copy the text", "expected": "pdf", "split": "test", "kind": "positive"}
+{"id": "pos-product-price-monitor-train", "query": "tell me when this laptop drops below $900", "expected": "product-price-monitor", "split": "train", "kind": "positive"}
+{"id": "pos-product-price-monitor-dev", "query": "track the fare for flights to tokyo and ping me if it gets cheap", "expected": "product-price-monitor", "split": "dev", "kind": "positive"}
+{"id": "pos-product-price-monitor-test", "query": "keep an eye on this apartment listing's rent", "expected": "product-price-monitor", "split": "test", "kind": "positive"}
+{"id": "pos-teams-meeting-pipeline-train", "query": "set up graph webhooks so our microsoft meetings get auto-summarized", "expected": "teams-meeting-pipeline", "split": "train", "kind": "positive"}
+{"id": "pos-teams-meeting-pipeline-dev", "query": "replay the failed job that summarizes our teams calls", "expected": "teams-meeting-pipeline", "split": "dev", "kind": "positive"}
+{"id": "pos-teams-meeting-pipeline-test", "query": "subscribe to new microsoft teams call transcripts", "expected": "teams-meeting-pipeline", "split": "test", "kind": "positive"}
+{"id": "pos-weekly-review-planning-train", "query": "help me do my sunday catch-up and figure out the coming days", "expected": "weekly-review-planning", "split": "train", "kind": "positive"}
+{"id": "pos-weekly-review-planning-dev", "query": "what did I promise people this week that's slipping", "expected": "weekly-review-planning", "split": "dev", "kind": "positive"}
+{"id": "pos-weekly-review-planning-test", "query": "run my end-of-week review", "expected": "weekly-review-planning", "split": "test", "kind": "positive"}
+{"id": "pos-arxiv-train", "query": "find recent preprints on diffusion models for protein folding", "expected": "arxiv", "split": "train", "kind": "positive"}
+{"id": "pos-arxiv-dev", "query": "look up paper 2310.06825", "expected": "arxiv", "split": "dev", "kind": "positive"}
+{"id": "pos-arxiv-test", "query": "what has yann lecun posted on the preprint server lately", "expected": "arxiv", "split": "test", "kind": "positive"}
+{"id": "pos-competitor-news-monitor-train", "query": "keep tabs on what openai and anthropic announce and send me a digest", "expected": "competitor-news-monitor", "split": "train", "kind": "positive"}
+{"id": "pos-competitor-news-monitor-dev", "query": "alert me about acquisitions or layoffs at our rivals", "expected": "competitor-news-monitor", "split": "dev", "kind": "positive"}
+{"id": "pos-competitor-news-monitor-test", "query": "weekly briefing on news about companies we compete with", "expected": "competitor-news-monitor", "split": "test", "kind": "positive"}
+{"id": "pos-grounded-citations-train", "query": "back up every claim in this report with a source link", "expected": "grounded-citations", "split": "train", "kind": "positive"}
+{"id": "pos-grounded-citations-dev", "query": "answer this but only with facts you can cite", "expected": "grounded-citations", "split": "dev", "kind": "positive"}
+{"id": "pos-grounded-citations-test", "query": "add verifiable references to my essay", "expected": "grounded-citations", "split": "test", "kind": "positive"}
+{"id": "pos-xurl-train", "query": "post a tweet saying we shipped v2", "expected": "xurl", "split": "train", "kind": "positive"}
+{"id": "pos-xurl-dev", "query": "search tweets mentioning our product from today", "expected": "xurl", "split": "dev", "kind": "positive"}
+{"id": "pos-xurl-test", "query": "send a private message to @someone on the bird site", "expected": "xurl", "split": "test", "kind": "positive"}
+{"id": "pos-codebase-inspection-train", "query": "how many lines of code are in this repo by language", "expected": "codebase-inspection", "split": "train", "kind": "positive"}
+{"id": "pos-codebase-inspection-dev", "query": "give me a size breakdown of this project, code vs comments", "expected": "codebase-inspection", "split": "dev", "kind": "positive"}
+{"id": "pos-codebase-inspection-test", "query": "count sloc for the backend folder", "expected": "codebase-inspection", "split": "test", "kind": "positive"}
+{"id": "pos-dogfood-train", "query": "poke around our web app like a tester and report anything broken with screenshots", "expected": "dogfood", "split": "train", "kind": "positive"}
+{"id": "pos-dogfood-dev", "query": "do exploratory testing of the signup flow on staging", "expected": "dogfood", "split": "dev", "kind": "positive"}
+{"id": "pos-dogfood-test", "query": "find bugs in the website by clicking through it", "expected": "dogfood", "split": "test", "kind": "positive"}
+{"id": "pos-github-train", "query": "open a pull request for this branch", "expected": "github", "split": "train", "kind": "positive"}
+{"id": "pos-github-dev", "query": "list open issues labeled bug in our repo", "expected": "github", "split": "dev", "kind": "positive"}
+{"id": "pos-github-test", "query": "check the ci status of pr 42", "expected": "github", "split": "test", "kind": "positive"}
+{"id": "pos-requesting-code-review-train", "query": "before I commit, check my staged changes for security problems", "expected": "requesting-code-review", "split": "train", "kind": "positive"}
+{"id": "pos-requesting-code-review-dev", "query": "lint and security-check my changes before they land, patch obvious stuff", "expected": "requesting-code-review", "split": "dev", "kind": "positive"}
+{"id": "pos-requesting-code-review-test", "query": "review my diff for secrets and lint errors before pushing", "expected": "requesting-code-review", "split": "test", "kind": "positive"}
+{"id": "pos-simplify-code-train", "query": "clean up the code I just changed, it got messy", "expected": "simplify-code", "split": "train", "kind": "positive"}
+{"id": "pos-simplify-code-dev", "query": "refactor my last few commits to be simpler using several reviewers", "expected": "simplify-code", "split": "dev", "kind": "positive"}
+{"id": "pos-simplify-code-test", "query": "tidy recent edits: remove duplication and dead code", "expected": "simplify-code", "split": "test", "kind": "positive"}
+{"id": "pos-spike-train", "query": "quickly prototype whether this library can do streaming before we commit to it", "expected": "spike", "split": "train", "kind": "positive"}
+{"id": "pos-spike-dev", "query": "throw together a proof of concept to test the idea", "expected": "spike", "split": "dev", "kind": "positive"}
+{"id": "pos-spike-test", "query": "try a quick experiment to see if websockets work here", "expected": "spike", "split": "test", "kind": "positive"}
+{"id": "pos-systematic-debugging-train", "query": "my tests fail intermittently and I don't know why", "expected": "systematic-debugging", "split": "train", "kind": "positive"}
+{"id": "pos-systematic-debugging-dev", "query": "figure out the root cause of this segfault", "expected": "systematic-debugging", "split": "dev", "kind": "positive"}
+{"id": "pos-systematic-debugging-test", "query": "the api returns 500 only in prod, help me track it down", "expected": "systematic-debugging", "split": "test", "kind": "positive"}
+{"id": "pos-test-driven-development-train", "query": "write the failing test first, then the implementation", "expected": "test-driven-development", "split": "train", "kind": "positive"}
+{"id": "pos-test-driven-development-dev", "query": "let's do red green refactor for this function", "expected": "test-driven-development", "split": "dev", "kind": "positive"}
+{"id": "pos-test-driven-development-test", "query": "add this feature test-first", "expected": "test-driven-development", "split": "test", "kind": "positive"}
+{"id": "pos-blocked-page-recovery-train", "query": "the site says forbidden when I try to download it", "expected": "blocked-page-recovery", "split": "train", "kind": "positive"}
+{"id": "pos-blocked-page-recovery-dev", "query": "scraping this page gives me a captcha wall", "expected": "blocked-page-recovery", "split": "dev", "kind": "positive"}
+{"id": "pos-blocked-page-recovery-test", "query": "the article is paywalled, can you still get it", "expected": "blocked-page-recovery", "split": "test", "kind": "positive"}
+{"id": "hard-00", "query": "what's the capital of australia", "expected": null, "split": "test", "kind": "hard_negative", "decoy": "maps"}
+{"id": "hard-01", "query": "explain what a pdf file format is historically", "expected": null, "split": "dev", "kind": "hard_negative", "decoy": "pdf"}
+{"id": "hard-02", "query": "write a python function that reverses a string", "expected": null, "split": "test", "kind": "hard_negative", "decoy": "test-driven-development"}
+{"id": "hard-03", "query": "what is a git rebase, conceptually", "expected": null, "split": "train", "kind": "hard_negative", "decoy": "github"}
+{"id": "hard-04", "query": "tell me a fun fact about apples", "expected": null, "split": "test", "kind": "hard_negative", "decoy": "apple-notes"}
+{"id": "hard-05", "query": "what's the difference between a codex and a scroll in ancient history", "expected": null, "split": "dev", "kind": "hard_negative", "decoy": "codex"}
+{"id": "hard-06", "query": "translate 'good morning' into japanese", "expected": null, "split": "test", "kind": "hard_negative", "decoy": "humanizer"}
+{"id": "hard-07", "query": "who invented the telephone", "expected": null, "split": "train", "kind": "hard_negative", "decoy": "grounded-citations"}
+{"id": "hard-08", "query": "what's a good name for my cat", "expected": null, "split": "test", "kind": "hard_negative", "decoy": "songwriting-and-ai-music"}
+{"id": "hard-09", "query": "explain big-o notation", "expected": null, "split": "dev", "kind": "hard_negative", "decoy": "manim-video"}
+{"id": "hard-10", "query": "open a pull request with openai's coding cli doing the work", "expected": "codex", "split": "test", "kind": "hard_negative", "decoy": "github"}
+{"id": "hard-11", "query": "have claude's terminal agent fix the failing tests", "expected": "claude-code", "split": "train", "kind": "hard_negative", "decoy": "systematic-debugging"}
+{"id": "hard-12", "query": "summarize the notes from today's teams call into owners and tickets", "expected": "meeting-action-items", "split": "test", "kind": "hard_negative", "decoy": "teams-meeting-pipeline"}
+{"id": "hard-13", "query": "extract obligations from this pdf contract", "expected": "document-to-action-items", "split": "dev", "kind": "hard_negative", "decoy": "pdf"}
+{"id": "hard-14", "query": "read my email in the terminal over imap", "expected": "himalaya", "split": "test", "kind": "hard_negative", "decoy": "email-inbox-triage"}
+{"id": "hard-15", "query": "save this idea in my obsidian vault, not apple notes", "expected": "obsidian", "split": "train", "kind": "hard_negative", "decoy": "apple-notes"}
+{"id": "hard-16", "query": "search twitter for posts about the launch", "expected": "xurl", "split": "test", "kind": "hard_negative", "decoy": "competitor-news-monitor"}
+{"id": "hard-17", "query": "make a landing page in stripe's style", "expected": "popular-web-designs", "split": "dev", "kind": "hard_negative", "decoy": "claude-design"}
+{"id": "hard-18", "query": "animate this algorithm in manim, not as ascii", "expected": "manim-video", "split": "test", "kind": "hard_negative", "decoy": "ascii-video"}
+{"id": "hard-19", "query": "prototype a throwaway script to see if the api is fast enough", "expected": "spike", "split": "train", "kind": "hard_negative", "decoy": "test-driven-development"}
+{"id": "hard-20", "query": "review the kanban outcome, not my code diff", "expected": "sdlc-review", "split": "test", "kind": "hard_negative", "decoy": "requesting-code-review"}
+{"id": "hard-21", "query": "send a text to sam from my mac", "expected": "imessage", "split": "dev", "kind": "hard_negative", "decoy": "himalaya"}
+{"id": "none-00", "query": "hi, how are you doing today", "expected": null, "split": "test", "kind": "no_skill"}
+{"id": "none-01", "query": "what's 17 times 23", "expected": null, "split": "dev", "kind": "no_skill"}
+{"id": "none-02", "query": "tell me a joke about penguins", "expected": null, "split": "test", "kind": "no_skill"}
+{"id": "none-03", "query": "what year did the berlin wall fall", "expected": null, "split": "train", "kind": "no_skill"}
+{"id": "none-04", "query": "explain photosynthesis simply", "expected": null, "split": "test", "kind": "no_skill"}
+{"id": "none-05", "query": "is a tomato a fruit or a vegetable", "expected": null, "split": "dev", "kind": "no_skill"}
+{"id": "none-06", "query": "give me three synonyms for happy", "expected": null, "split": "test", "kind": "no_skill"}
+{"id": "none-07", "query": "how many ounces are in a pound", "expected": null, "split": "train", "kind": "no_skill"}
+{"id": "none-08", "query": "thanks, that's all for now", "expected": null, "split": "test", "kind": "no_skill"}
+{"id": "none-09", "query": "what's the plural of octopus", "expected": null, "split": "dev", "kind": "no_skill"}
+{"id": "none-10", "query": "recommend a sci-fi novel", "expected": null, "split": "test", "kind": "no_skill"}
+{"id": "none-11", "query": "convert 30 celsius to fahrenheit", "expected": null, "split": "train", "kind": "no_skill"}

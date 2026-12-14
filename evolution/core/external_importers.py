@@ -7,7 +7,8 @@ have golden datasets, but they do have session history from tools they
 already use.
 
 Supported sources:
-  - Claude Code (~/.claude/history.jsonl) — user inputs only
+  - Claude Code (~/.claude/history.jsonl) — user inputs only; with
+    --claude-projects also ~/.claude/projects/*/<session>.jsonl (prompt + reply)
   - GitHub Copilot (~/.copilot/session-state/*/events.jsonl) — full conversations
   - Hermes Agent ($HERMES_HOME/state.db, legacy sessions/*.json) — user + assistant
 
@@ -28,7 +29,7 @@ import random
 import re
 import sqlite3
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 import click
 import dspy
@@ -36,6 +37,16 @@ from rich.console import Console
 from rich.progress import Progress
 
 from evolution.core.dataset_builder import EvalExample, EvalDataset, split_examples
+from evolution.core.session_import import (
+    SkillRanker,
+    contains_extra_secret,
+    group_key,
+    iter_claude_project_files,
+    normalize_prompt,
+    parse_claude_project_session,
+    provenance_record,
+    scrub_for_dataset,
+)
 
 console = Console()
 
@@ -82,7 +93,9 @@ MIN_DATASET_SIZE = 3  # Minimum examples needed to produce a meaningful split
 
 def _contains_secret(text: str) -> bool:
     """Check if text contains potential API keys or tokens."""
-    return bool(SECRET_PATTERNS.search(text))
+    if not isinstance(text, str):
+        return False
+    return bool(SECRET_PATTERNS.search(text)) or contains_extra_secret(text)
 
 
 def _validate_eval_example(
@@ -122,6 +135,32 @@ def _validate_eval_example(
         "difficulty": difficulty,
         "category": category,
     }
+
+
+def _relevance_score(text: str, skill_name: str, skill_text: str) -> int:
+    """Strength of the original heuristic (0 = no signal).
+
+    +10 exact skill-name phrase, +3 per skill-name word (>3 chars), and +1 per
+    keyword from the skill's first 500 chars once at least two match.
+    ``score > 0`` is exactly the original boolean rule.
+    """
+    text_lower = text.lower()
+    skill_lower = skill_name.lower().replace("-", " ").replace("_", " ")
+    score = 0
+    if skill_lower in text_lower:
+        score += 10
+    for word in skill_lower.split():
+        if len(word) > 3 and word in text_lower:
+            score += 3
+    skill_keywords = set()
+    for word in skill_text[:500].lower().split():
+        word = re.sub(r'[^a-z]', '', word)
+        if len(word) > 4:
+            skill_keywords.add(word)
+    overlap = set(re.sub(r'[^a-z\s]', '', text_lower).split()) & skill_keywords
+    if len(overlap) >= 2:
+        score += len(overlap)
+    return score
 
 
 def _is_relevant_to_skill(text: str, skill_name: str, skill_text: str) -> bool:
@@ -169,22 +208,59 @@ class ClaudeCodeImporter:
     """
 
     HISTORY_PATH = Path.home() / ".claude" / "history.jsonl"
+    # Full transcripts (prompt + reply). Read only on explicit opt-in: they hold
+    # far more private content than the prompt-only history log.
+    PROJECTS_DIR = Path.home() / ".claude" / "projects"
+    INCLUDE_PROJECTS = False
 
     @staticmethod
-    def extract_messages(limit: int = 0) -> list[dict]:
+    def extract_messages(limit: int = 0, include_projects: Optional[bool] = None) -> list[dict]:
         """Read user messages from Claude Code history.
 
         Args:
             limit: Maximum messages to return (0 = no limit).
+            include_projects: Also parse ``PROJECTS_DIR`` transcripts into
+                (prompt, reply) pairs. ``None`` uses ``INCLUDE_PROJECTS``
+                (off by default). History prompts already covered by a
+                transcript pair from the same session are not repeated.
 
         Returns:
-            List of dicts with keys: source, task_input, project, session_id, timestamp.
+            List of dicts with keys: source, task_input, project, session_id,
+            timestamp (+ assistant_response for transcript pairs).
         """
+        if include_projects is None:
+            include_projects = ClaudeCodeImporter.INCLUDE_PROJECTS
+        if not include_projects:
+            return ClaudeCodeImporter._extract_history(limit)
+        pairs = ClaudeCodeImporter.extract_project_pairs(limit)
+        if limit and len(pairs) >= limit:
+            return pairs[:limit]
+        seen = {(p["session_id"], normalize_prompt(p["task_input"])) for p in pairs}
+        for msg in ClaudeCodeImporter._extract_history(0):
+            if (msg["session_id"], normalize_prompt(msg["task_input"])) in seen:
+                continue
+            pairs.append(msg)
+            if limit and len(pairs) >= limit:
+                break
+        return pairs
+
+    @staticmethod
+    def extract_project_pairs(limit: int = 0) -> list[dict]:
+        """(prompt, reply) pairs from project transcripts, newest sessions first."""
+        pairs: list[dict] = []
+        for path in iter_claude_project_files(ClaudeCodeImporter.PROJECTS_DIR):
+            pairs.extend(parse_claude_project_session(path, path.parent.name, _contains_secret))
+            if limit and len(pairs) >= limit:
+                return pairs[:limit]
+        return pairs
+
+    @staticmethod
+    def _extract_history(limit: int = 0) -> list[dict]:
         if not ClaudeCodeImporter.HISTORY_PATH.exists():
             return []
 
         messages = []
-        with open(ClaudeCodeImporter.HISTORY_PATH) as f:
+        with open(ClaudeCodeImporter.HISTORY_PATH, encoding="utf-8", errors="replace") as f:
             for line in f:
                 if not line.strip():
                     continue
@@ -192,9 +268,11 @@ class ClaudeCodeImporter:
                     entry = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(entry, dict):
+                    continue
 
                 text = entry.get("display", "")
-                if not text or len(text) < 10:
+                if not isinstance(text, str) or len(text) < 10:
                     continue
                 if _contains_secret(text):
                     continue
@@ -361,35 +439,53 @@ def _message_text(content) -> str:
     return ""
 
 
-def _pair_turns(rows: list[tuple[str, str]], session_id: str, limit_left: int) -> list[dict]:
-    """Pair each user message with the next assistant reply in one session."""
+def _pair_turns(rows: Iterable[tuple[str, object]], session_id: str, limit_left: int) -> list[dict]:
+    """Stream to the first nonblank reply or the next user boundary."""
     pairs = []
-    for i, (role, content) in enumerate(rows):
-        if role != "user":
-            continue
-        user_text = _message_text(content)
-        if len(user_text) < 10 or _contains_secret(user_text):
-            continue
-        assistant_text = ""
-        for next_role, next_content in rows[i + 1:]:
-            if next_role == "user":
-                break  # next user turn, no assistant response found
-            if next_role == "assistant":
-                text = _message_text(next_content)
-                if text.strip():
-                    assistant_text = text
-                    break
-        if assistant_text and _contains_secret(assistant_text):
-            continue
-        pairs.append({
-            "source": "hermes",
-            "task_input": user_text,
-            "assistant_response": assistant_text,
-            "session_id": session_id,
-        })
-        if limit_left and len(pairs) >= limit_left:
-            break
+    pending = None
+
+    def emit(reply: str):
+        pairs.append({"source": "hermes", "task_input": pending,
+                      "assistant_response": reply, "session_id": session_id})
+
+    for role, content in rows:
+        if role == "user":
+            if pending is not None:
+                emit("")
+                if limit_left and len(pairs) >= limit_left:
+                    return pairs
+            text = _message_text(content)
+            pending = text if len(text) >= 10 and not _contains_secret(text) else None
+        elif role == "assistant" and pending is not None:
+            text = _message_text(content)
+            if not text.strip():
+                continue
+            if not _contains_secret(text):
+                emit(text)
+                if limit_left and len(pairs) >= limit_left:
+                    return pairs
+            pending = None  # A filtered first reply still consumes its user turn.
+    if pending is not None:
+        emit("")
     return pairs
+
+
+def _lineage_root(conn, sid, roots):
+    """Follow only parent metadata, including ancestors outside the import window."""
+    path = {}
+    while sid not in roots:
+        if sid in path:
+            # A malformed cycle has no root. Use the same representative from any leaf.
+            sid = min(list(path)[path[sid]:], key=str)
+            break
+        path[sid] = len(path)
+        row = conn.execute("SELECT parent_session_id FROM sessions WHERE id = ?", (sid,)).fetchone()
+        if not row or row[0] in (None, ""):
+            break
+        sid = row[0]
+    root = roots.get(sid, sid)
+    roots.update(dict.fromkeys(path, root))
+    return root
 
 
 class HermesSessionImporter:
@@ -443,6 +539,7 @@ class HermesSessionImporter:
             return []
         messages: list[dict] = []
         try:
+            conn.execute("BEGIN")  # Keep parent links and paired turns on one read snapshot.
             session_cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
             message_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
             where, params = [], []
@@ -464,10 +561,17 @@ class HermesSessionImporter:
                 msg_sql += " AND active = 1"
             msg_sql += " ORDER BY id"
 
+            roots = {}
             for session_id in session_ids:
-                rows = [(role, content or "") for role, content in conn.execute(msg_sql, (session_id,))]
+                rows = conn.execute(msg_sql, (session_id,))
                 remaining = limit - len(messages) if limit else 0
-                messages.extend(_pair_turns(rows, session_id, remaining))
+                pairs = _pair_turns(rows, session_id, remaining)
+                if pairs and "parent_session_id" in session_cols:
+                    root = _lineage_root(conn, session_id, roots)
+                    if root != session_id:
+                        for pair in pairs:
+                            pair["lineage_root"] = root
+                messages.extend(pairs)
                 if limit and len(messages) >= limit:
                     break
         except sqlite3.Error as e:
@@ -537,9 +641,12 @@ class RelevanceFilter:
         assistant_response: str = dspy.InputField(desc="The assistant's actual response (may be empty)")
         scoring: str = dspy.OutputField(desc="JSON object with: relevant, expected_behavior, difficulty, category")
 
-    def __init__(self, model: str):
+    lm = None
+
+    def __init__(self, model: str, *, lm=None):
         self.scorer = dspy.ChainOfThought(self.ScoreRelevance)
         self.model = model
+        self.lm = lm
 
     def filter_and_score(
         self,
@@ -561,24 +668,49 @@ class RelevanceFilter:
         """
         skill_desc = skill_text[:800]
 
-        # Stage 0: drop messages missing required fields
-        messages = [m for m in messages if m.get("task_input") and m.get("source")]
-
-        # Stage 1: cheap heuristic pre-filter
-        candidates = [
+        # Stage 0: drop messages missing required fields (or non-text ones)
+        messages = [
             m for m in messages
-            if _is_relevant_to_skill(m["task_input"], skill_name, skill_text)
+            if isinstance(m, dict) and isinstance(m.get("task_input"), str)
+            and m["task_input"].strip() and m.get("source")
+            and not _contains_secret(m["task_input"])
+            and not _contains_secret(str(m.get("assistant_response") or ""))
         ]
+
+        # Stage 1: heuristic pre-filter, RANKED before the cap so the LLM
+        # budget goes to the strongest matches rather than the first ones.
+        # Identical prompts (within or across sources) are scored once.
+        ranker = SkillRanker(
+            skill_name, skill_text, (m["task_input"] for m in messages),
+            legacy=lambda t: _relevance_score(t, skill_name, skill_text),
+        )
+        scored = [(ranker.score(m["task_input"]), i, m) for i, m in enumerate(messages)]
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        seen_prompts: set[str] = set()
+        candidates, reasons = [], {}
+        rest = []
+        for score, _, m in scored:
+            norm = normalize_prompt(m["task_input"])
+            if norm in seen_prompts:
+                continue
+            seen_prompts.add(norm)
+            if score > 0:
+                candidates.append(m)
+                reasons[id(m)] = ("heuristic", score)
+            else:
+                rest.append(m)
 
         # If heuristics found too few, sample remaining messages
         if len(candidates) < max_examples:
-            candidate_ids = {id(m) for m in candidates}
-            remaining = [m for m in messages if id(m) not in candidate_ids]
-            random.Random(0).shuffle(remaining)
-            candidates.extend(remaining[:max_examples * 2])
+            random.Random(0).shuffle(rest)
+            for m in rest[:max_examples * 2]:
+                candidates.append(m)
+                reasons[id(m)] = ("sampled", 0.0)
 
         # Cap candidates to control LLM costs
         candidates = candidates[:max_examples * 3]
+        self.last_candidates = list(candidates)
+        self.last_provenance: dict[int, dict] = {}
 
         console.print(f"  Pre-filtered to {len(candidates)} candidates (from {len(messages)} total)")
 
@@ -587,7 +719,7 @@ class RelevanceFilter:
         errors = 0
         scored = 0
         first_error = ""
-        lm = dspy.LM(self.model)
+        lm = self.lm if self.lm is not None else dspy.LM(self.model)
 
         with Progress() as progress:
             task = progress.add_task("Scoring relevance...", total=len(candidates))
@@ -599,8 +731,8 @@ class RelevanceFilter:
                         result = self.scorer(
                             skill_name=skill_name,
                             skill_description=skill_desc,
-                            user_message=msg["task_input"][:1000],
-                            assistant_response=msg.get("assistant_response", "")[:1000],
+                            user_message=scrub_for_dataset(msg["task_input"])[:1000],
+                            assistant_response=scrub_for_dataset(str(msg.get("assistant_response") or ""))[:1000],
                         )
 
                     scoring = _parse_scoring_json(result.scoring)
@@ -616,14 +748,24 @@ class RelevanceFilter:
                             difficulty=scoring.get("difficulty", "medium"),
                             category=scoring.get("category", "general"),
                         )
+                        # Defense in depth: the judge may echo a secret.
+                        if validated and any(_contains_secret(v) for v in validated.values()):
+                            validated = None
                         if validated:
-                            examples.append(EvalExample(
+                            for key in ("task_input", "expected_behavior", "category"):
+                                validated[key] = scrub_for_dataset(validated[key])
+                            ex = EvalExample(
                                 source=msg["source"],
-                                group=str(msg.get("session_id") or ""),
+                                group=group_key(msg),
                                 **validated,
-                            ))
+                            )
+                            reason, hscore = reasons.get(id(msg), ("heuristic", 0.0))
+                            self.last_provenance[id(ex)] = provenance_record(msg, reason, hscore)
+                            examples.append(ex)
 
                 except Exception as e:
+                    if self.lm is not None:
+                        raise
                     errors += 1
                     if not first_error:
                         first_error = type(e).__name__
@@ -691,6 +833,9 @@ def build_dataset_from_external(
     output_path: Path,
     model: str,
     max_examples: int = 50,
+    claude_projects: bool = False,
+    write_provenance: bool = True,
+    *, lm=None,
 ) -> EvalDataset:
     """Extract messages from external tools, filter for relevance, and save.
 
@@ -704,6 +849,11 @@ def build_dataset_from_external(
         output_path: Directory to write train/val/holdout JSONL files.
         model: LiteLLM model string for relevance scoring.
         max_examples: Maximum eval examples to generate.
+        claude_projects: Opt in to Claude Code project transcripts
+            (``~/.claude/projects``) in addition to ``history.jsonl``.
+        write_provenance: Write ``provenance.jsonl`` beside the splits with
+            source, opaque conversation group, extraction reason and heuristic
+            score per example (no raw session IDs, paths or text).
 
     Returns:
         EvalDataset with train/val/holdout splits.
@@ -721,7 +871,10 @@ def build_dataset_from_external(
             continue
         label, importer_cls = importers[source]
         console.print(f"\n[bold]Importing from {label}...[/bold]")
-        msgs = importer_cls.extract_messages()
+        if source == "claude-code" and claude_projects:
+            msgs = importer_cls.extract_messages(include_projects=True)
+        else:
+            msgs = importer_cls.extract_messages()
         console.print(f"  Found {len(msgs)} messages")
         all_messages.extend(msgs)
 
@@ -732,7 +885,7 @@ def build_dataset_from_external(
     console.print(f"\n[bold]Total messages: {len(all_messages)}[/bold]")
     console.print(f"[bold]Filtering for relevance to skill: {skill_name}[/bold]")
 
-    relevance_filter = RelevanceFilter(model=model)
+    relevance_filter = RelevanceFilter(model=model, lm=lm) if lm is not None else RelevanceFilter(model=model)
     examples = relevance_filter.filter_and_score(
         all_messages, skill_name, skill_text, max_examples=max_examples,
     )
@@ -756,6 +909,15 @@ def build_dataset_from_external(
     dataset.save(output_path)
     console.print(f"\n[bold]Saved to {output_path}/[/bold]")
     console.print(f"  train: {len(dataset.train)}  val: {len(dataset.val)}  holdout: {len(dataset.holdout)}")
+    groups = {ex.group or f"__{i}" for i, ex in enumerate(examples)}
+    console.print(f"  independent conversations: {len(groups)}")
+    if not dataset.holdout:
+        console.print(
+            "[yellow]⚠ Holdout is empty: fewer than three independent conversations. "
+            "Results from this dataset cannot be trusted for promotion.[/yellow]"
+        )
+    if write_provenance:
+        _write_provenance(output_path, dataset, getattr(relevance_filter, "last_provenance", None))
 
     source_counts: dict[str, int] = {}
     for ex in examples:
@@ -764,6 +926,59 @@ def build_dataset_from_external(
         console.print(f"  {src}: {count}")
 
     return dataset
+
+
+def _write_provenance(output_path: Path, dataset: EvalDataset, provenance: Optional[dict]) -> None:
+    """Write per-example audit metadata aligned with the split JSONL lines."""
+    provenance = provenance if isinstance(provenance, dict) else {}
+    with open(Path(output_path) / "provenance.jsonl", "w", encoding="utf-8") as f:
+        for split in ("train", "val", "holdout"):
+            for index, ex in enumerate(getattr(dataset, split)):
+                rec = dict(provenance.get(id(ex)) or {"source": ex.source, "group": ex.group})
+                rec.update(split=split, index=index)
+                f.write(json.dumps(rec, sort_keys=True) + "\n")
+
+
+def source_report(
+    sources: list[str], skill_name: str, skill_text: str, claude_projects: bool = False,
+) -> list[dict]:
+    """Per-source availability and candidate counts, without any model call."""
+    hermes_db = HermesSessionImporter.state_db_path()
+    hermes_legacy = HermesSessionImporter.SESSION_DIR or (_hermes_home() / "sessions")
+    paths = {
+        "claude-code": [ClaudeCodeImporter.HISTORY_PATH]
+        + ([ClaudeCodeImporter.PROJECTS_DIR] if claude_projects else []),
+        "copilot": [CopilotImporter.SESSION_DIR],
+        "hermes": [hermes_db, hermes_legacy],
+    }
+    importers = {"claude-code": ClaudeCodeImporter, "copilot": CopilotImporter,
+                 "hermes": HermesSessionImporter}
+    rows = []
+    for src in sources:
+        if src not in importers:
+            continue
+        available = any(Path(p).exists() for p in paths[src])
+        if src == "claude-code":
+            msgs = ClaudeCodeImporter.extract_messages(include_projects=claude_projects)
+        else:
+            msgs = importers[src].extract_messages()
+        candidates = sum(
+            1 for m in msgs
+            if isinstance(m.get("task_input"), str)
+            and _is_relevant_to_skill(m["task_input"], skill_name, skill_text)
+        )
+        row = {
+            "source": src,
+            "available": available,
+            "messages": len(msgs),
+            "paired": sum(1 for m in msgs if m.get("assistant_response")),
+            "candidates": candidates,
+            "sessions": len({group_key(m) for m in msgs}),
+        }
+        if src == "claude-code":
+            row["claude_projects"] = "enabled" if claude_projects else "disabled (pass --claude-projects)"
+        rows.append(row)
+    return rows
 
 
 def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tuple[str, str]:
@@ -816,7 +1031,9 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
 @click.option("--max-examples", default=50, help="Max eval examples to generate")
 @click.option("--dry-run", is_flag=True, help="Show message counts without LLM scoring")
 @click.option("--allow-session-data", is_flag=True, help="Allow sending session content to the configured model")
-def main(source, skill, output, model, max_examples, dry_run, allow_session_data):
+@click.option("--claude-projects", is_flag=True,
+              help="Also read Claude Code transcripts in ~/.claude/projects (prompt + reply pairs)")
+def main(source, skill, output, model, max_examples, dry_run, allow_session_data, claude_projects=False):
     """Import external session data into golden eval datasets for self-evolution."""
     console.print(f"\n[bold cyan]External Session Importer[/bold cyan] — skill: [bold]{skill}[/bold]\n")
 
@@ -831,14 +1048,14 @@ def main(source, skill, output, model, max_examples, dry_run, allow_session_data
     sources = [source] if source != "all" else ["claude-code", "copilot", "hermes"]
 
     if dry_run:
-        importers = {
-            "claude-code": ClaudeCodeImporter,
-            "copilot": CopilotImporter,
-            "hermes": HermesSessionImporter,
-        }
-        for src in sources:
-            msgs = importers[src].extract_messages()
-            console.print(f"  {src}: {len(msgs)} messages")
+        for row in source_report(sources, skill_name, skill_text, claude_projects):
+            status = "available" if row["available"] else "unavailable"
+            extra = f"  claude projects: {row['claude_projects']}" if "claude_projects" in row else ""
+            console.print(
+                f"  {row['source']}: {status}, {row['messages']} messages "
+                f"({row['paired']} with replies, {row['sessions']} conversations), "
+                f"{row['candidates']} heuristic candidates{extra}"
+            )
         console.print("\n[bold green]DRY RUN — no LLM calls made.[/bold green]")
         return
 
@@ -856,6 +1073,7 @@ def main(source, skill, output, model, max_examples, dry_run, allow_session_data
         output_path=output,
         model=model,
         max_examples=max_examples,
+        claude_projects=claude_projects,
     )
 
 

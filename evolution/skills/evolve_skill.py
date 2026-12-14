@@ -11,11 +11,14 @@ Exit codes:
     3  no deployable improvement (no change, constraints failed, or no
        significant holdout gain) — artifacts are still saved for inspection
     4  skipped: not enough evaluation examples to optimize and verify
+    5  LM budget exhausted (--max-lm-calls / --max-wall-seconds); the
+       baseline and any optimizer candidate are saved, no holdout verdict
 """
 
 import difflib
 import hashlib
 import json
+import random
 import re
 import sys
 import time
@@ -32,8 +35,19 @@ from evolution.core.config import EvolutionConfig, _discover_hermes_agent_path
 from evolution.core.constraints import ConstraintResult, ConstraintValidator
 from evolution.core.dataset_builder import EvalDataset, GoldenDatasetLoader, SyntheticDatasetBuilder
 from evolution.core.external_importers import build_dataset_from_external
-from evolution.core.fitness import LLMJudge, make_skill_metric
+from evolution.core.fitness import LLMJudge, exact_target, make_skill_metric
+from evolution.core.models import (
+    DEFAULT_NUM_RETRIES,
+    DEFAULT_TIMEOUT_SECONDS,
+    BudgetExhausted,
+    Endpoint,
+    ModelConfigError,
+    ModelFactory,
+    accepts_lm,
+    evolution_factory,
+)
 from evolution.core.stats import paired_permutation_pvalue
+from evolution.skills import lesson_probes as lp
 from evolution.skills.proposer import SkillEditProposer
 from evolution.skills.skill_module import (
     SkillModule,
@@ -49,6 +63,7 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_NO_IMPROVEMENT = 3
 EXIT_SKIPPED = 4
+EXIT_BUDGET = 5
 
 STATUS_EXIT_CODES = {
     "improved": EXIT_OK,
@@ -56,7 +71,9 @@ STATUS_EXIT_CODES = {
     "no_change": EXIT_NO_IMPROVEMENT,
     "constraints_failed": EXIT_NO_IMPROVEMENT,
     "not_improved": EXIT_NO_IMPROVEMENT,
+    "proxy_gain": EXIT_NO_IMPROVEMENT,
     "too_few_examples": EXIT_SKIPPED,
+    "budget_exhausted": EXIT_BUDGET,
 }
 
 # MIPROv2 refuses trainsets smaller than this; GEPA needs a couple of examples
@@ -95,6 +112,8 @@ def _build_dataset(
     skill: dict,
     skill_slug: str,
     config: EvolutionConfig,
+    claude_projects: bool = False,
+    factory: Optional[ModelFactory] = None,
 ) -> EvalDataset:
     console.print(f"\n[bold]Building evaluation dataset[/bold] (source: {eval_source})")
     default_save = Path("datasets") / "skills" / skill_slug
@@ -102,7 +121,7 @@ def _build_dataset(
     if eval_source == "golden":
         if not dataset_path:
             raise EvolutionError("--eval-source golden requires --dataset-path")
-        dataset = GoldenDatasetLoader.load(Path(dataset_path).expanduser())
+        dataset = GoldenDatasetLoader.load(Path(dataset_path).expanduser(), skill=skill["name"] or skill_slug)
         console.print(f"  Loaded golden dataset: {len(dataset.all_examples)} examples")
     elif eval_source == "sessiondb":
         save_path = Path(dataset_path).expanduser() if dataset_path else default_save
@@ -112,11 +131,13 @@ def _build_dataset(
             sources=["claude-code", "copilot", "hermes"],
             output_path=save_path,
             model=config.eval_model,
+            claude_projects=claude_projects,
+            **_lm_hook(build_dataset_from_external, factory, "relevance"),
         )
         console.print(f"  Mined {len(dataset.all_examples)} examples from session history")
     elif eval_source == "synthetic":
         save_path = Path(dataset_path).expanduser() if dataset_path else default_save
-        dataset = SyntheticDatasetBuilder(config).generate(
+        dataset = SyntheticDatasetBuilder(config, **_lm_hook(SyntheticDatasetBuilder, factory, "dataset")).generate(
             artifact_text=skill["raw"],
             artifact_type="skill",
         )
@@ -128,6 +149,27 @@ def _build_dataset(
 
     console.print(f"  Split: {len(dataset.train)} train / {len(dataset.val)} val / {len(dataset.holdout)} holdout")
     return dataset
+
+
+def _lm_hook(consumer, factory: Optional[ModelFactory], role: str) -> dict:
+    """``{"lm": factory.lm(role)}`` when ``consumer`` accepts an injected LM.
+
+    The dataset builder and session relevance filter construct their own LM
+    today; once they take ``lm=`` they get the role's configured endpoint,
+    timeout, retries and budget. Until then a custom endpoint cannot be
+    honored there, so refuse instead of silently calling a default provider.
+    """
+    if factory is None:
+        return {}
+    if accepts_lm(consumer):
+        return {"lm": factory.lm(role)}
+    spec = factory.roles.get(role)
+    if spec is not None and (spec.endpoint or factory.endpoint) is not None:
+        raise EvolutionError(
+            f"{getattr(consumer, '__name__', consumer)} cannot use the configured endpoint yet "
+            f"({role} role); use --eval-source golden with a saved dataset"
+        )
+    return {}
 
 
 def _body_char_budget(skill: dict, config: EvolutionConfig) -> int:
@@ -175,11 +217,11 @@ def _holdout_units(dataset):
         for i, row in enumerate(getattr(dataset, split)):
             if not all(isinstance(t, str) and t.strip() for t in (row.task_input, row.expected_behavior)):
                 raise EvolutionError("Every example needs a task and rubric")
-            task = " ".join(row.task_input.casefold().split())
+            task = " ".join(re.findall(r"\w+", row.task_input.casefold())) or row.task_input.strip()
             if task in tasks:
                 raise EvolutionError("Repeated task; deduplicate the dataset before scoring")
             tasks.add(task)
-            key = (row.source, row.group) if row.group else (None, split, i)
+            key = ("group", row.group) if row.group else (None, split, i)
             if groups.setdefault(key, split) != split:
                 raise EvolutionError("A conversation occurs in multiple splits")
             if split == "holdout":
@@ -195,7 +237,32 @@ def _means(units, scores):
 
 
 def _score_holdout(module, examples, metric) -> list[float]:
-    return [float(metric(ex, module(task_input=ex.task_input))) for ex in examples]
+    scores = []
+    for ex in examples:
+        pred = module(task_input=ex.task_input)
+        output = getattr(pred, "output", None)
+        if not isinstance(output, str) or not output.strip():
+            raise EvolutionError("Missing or blank holdout output")
+        score = float(metric(ex, pred))
+        if not 0 <= score <= 1:
+            raise EvolutionError("Invalid holdout score")
+        scores.append(score)
+    return scores
+
+
+def _score_pairs(baseline, candidate, examples, metric, units, seed):
+    """One independent order draw per inference unit, not per turn."""
+    rng = random.Random(f"holdout-order:{seed}")
+    first = {unit: rng.getrandbits(1) for unit in dict.fromkeys(units)}
+    modules = (baseline, candidate)
+    scores = ([], [])
+    order = []
+    for ex, unit in zip(examples, units, strict=True):
+        start = first[unit]
+        order.append(start)
+        for arm in (start, 1 - start):
+            scores[arm].extend(_score_holdout(modules[arm], [ex], metric))
+    return scores[0], scores[1], order
 
 
 def evolve(
@@ -213,6 +280,19 @@ def evolve(
     apply: bool = False,
     output_dir: Optional[str] = None,
     allow_session_data: bool = False,
+    lesson_probes: bool = True,
+    claude_projects: bool = False,
+    judge_model: Optional[str] = None,
+    api_base: Optional[str] = None,
+    api_key_env: Optional[str] = None,
+    reflection_api_base: Optional[str] = None,
+    reflection_api_key_env: Optional[str] = None,
+    allow_remote_endpoint: bool = False,
+    request_timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    lm_retries: int = DEFAULT_NUM_RETRIES,
+    max_lm_calls: Optional[int] = None,
+    max_wall_seconds: Optional[float] = None,
+    model_factory: Optional[ModelFactory] = None,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
@@ -230,6 +310,32 @@ def evolve(
     if output_dir:
         config.output_dir = Path(output_dir).expanduser()
 
+    # All LMs come from one per-role factory: explicit endpoints, finite
+    # timeouts, bounded retries and a shared call/wall-clock budget.
+    try:
+        factory = model_factory or evolution_factory(
+            optimizer_model=optimizer_model,
+            eval_model=eval_model,
+            judge_model=judge_model,
+            endpoint=Endpoint(api_base, api_key_env, allow_remote_endpoint) if api_base else None,
+            reflection_endpoint=(
+                Endpoint(reflection_api_base, reflection_api_key_env, allow_remote_endpoint)
+                if reflection_api_base else None
+            ),
+            timeout=request_timeout,
+            num_retries=lm_retries,
+            max_calls=max_lm_calls,
+            max_seconds=max_wall_seconds,
+        )
+        if reflection_api_key_env and not reflection_api_base:
+            raise ModelConfigError("--reflection-api-key-env needs --reflection-api-base")
+        if api_key_env and not api_base:
+            raise ModelConfigError("--api-key-env needs --api-base")
+        for role in ("task", "judge", "reflection"):
+            factory.kwargs_for(role)  # resolves keys now: fail before any work
+    except ModelConfigError as exc:
+        raise EvolutionError(str(exc)) from exc
+
     # ── 1. Find and load the skill ──────────────────────────────────────
     console.print(f"\n[bold cyan]🧬 Hermes Agent Self-Evolution[/bold cyan] — Evolving skill: [bold]{skill_name}[/bold]\n")
 
@@ -245,11 +351,34 @@ def evolve(
     console.print(f"  Size: {len(skill['raw']):,} chars")
     console.print(f"  Description: {skill['description'][:80]}")
 
+    try:  # absent sidecar -> None; malformed/orphaned -> fail before spending calls
+        probes = lp.load_probes(lp.sidecar_for(skill_path), skill["body"]) if lesson_probes else None
+    except lp.ProbeFileError as e:
+        raise EvolutionError(f"Invalid lesson probes: {e}") from None
+    if probes is not None:
+        console.print(f"  Lesson probes: {len(probes)} probe(s), ≤{probes.worst_case_calls} uncached model calls "
+                      f"(sidecar budget {probes.max_model_calls}, {probes.samples} samples/arm)")
+    if probes is None and lesson_probes:
+        console.print(f"  [yellow]No {lp.SIDECAR_NAME}: {len(lp.unguarded_lessons(skill['body'], []))} "
+                      "lesson-like passage(s) are unguarded[/yellow]")
+
     if run_tests and hermes_path is None:
         raise EvolutionError("--run-tests needs a hermes-agent repo (--hermes-repo or HERMES_AGENT_REPO)")
 
-    if metric not in ("judge", "heuristic") or (apply and metric != "judge"):
-        raise EvolutionError("Choose judge or heuristic; --apply requires judge")
+    if metric not in ("judge", "heuristic", "exact") or (apply and metric != "judge"):
+        raise EvolutionError("Choose judge, heuristic or exact; --apply requires judge")
+    if metric == "exact" and eval_source != "golden":
+        raise EvolutionError("--metric exact requires --eval-source golden")
+    # Let large existing manuals shrink without allowing any further growth.
+    # Freeze this once, from the original, before proposing or contacting an LM.
+    config.max_skill_size = max(config.max_skill_size, min(len(skill["raw"]), 100_000))
+    validator = ConstraintValidator(config)
+    if not _print_constraints(validator.validate_all(skill["raw"], "skill")):
+        raise EvolutionError("Invalid baseline skill; repair it before optimization")
+    if iterations < 1:
+        raise EvolutionError("Iterations must be positive")
+    if claude_projects and (eval_source != "sessiondb" or not allow_session_data):
+        raise EvolutionError("--claude-projects requires --eval-source sessiondb and --allow-session-data")
     if dry_run:
         console.print("\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
         console.print(f"  Would build eval dataset (source: {eval_source})")
@@ -260,9 +389,44 @@ def evolve(
     if eval_source == "sessiondb" and not allow_session_data:
         raise EvolutionError("Session scoring sends history to model providers. Pass --allow-session-data to proceed.")
 
+    def open_run():
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        run_dir = config.output_dir / skill_slug / timestamp
+        run_dir.mkdir(parents=True, exist_ok=False)
+        (run_dir / "baseline_skill.md").write_text(baseline_full, encoding="utf-8")
+        return timestamp, run_dir
+
+    baseline_full = skill["raw"]
+
+    def early_stop(stage, exc):
+        # Nothing trustworthy came back; keep the baseline and the budget ledger.
+        console.print(f"[yellow]⚠ {exc} during {stage} — saved baseline only[/yellow]")
+        metrics = {
+            "skill_name": skill["name"], "skill_path": str(skill_path), "timestamp": timestamp,
+            "optimizer": optimizer, "fitness": metric, "iterations": iterations,
+            "models": factory.describe(), "lm_budget": factory.budget.snapshot(),
+            "elapsed_seconds": time.time() - start_time, "status": "budget_exhausted",
+            "budget_stage": stage, "candidate_preserved": False,
+            "baseline_score": None, "evolved_score": None, "improvement": None, "p_value": None,
+        }
+        (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+        console.print(f"\n  Output saved to {run_dir}/")
+        return {**metrics, "output_dir": str(run_dir)}
+
+    start_time = time.time()
     # ── 2. Build or load evaluation dataset ─────────────────────────────
-    dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config)
+    try:
+        dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config, claude_projects, factory)
+    except BudgetExhausted as exc:
+        timestamp, run_dir = open_run()
+        return early_stop("dataset", exc)
     units = _holdout_units(dataset)
+    if metric == "exact":
+        try:
+            for row in dataset.all_examples:
+                exact_target(row.expected_behavior)
+        except (ValueError, RecursionError) as exc:
+            raise EvolutionError("Expected exact:<nonblank answer> or json:<valid object>") from exc
     if len(dataset.train) < MIN_TRAIN_EXAMPLES or len(dataset.holdout) < MIN_HOLDOUT_EXAMPLES:
         console.print(
             f"[yellow]⚠ Skipping: need ≥{MIN_TRAIN_EXAMPLES} train and ≥{MIN_HOLDOUT_EXAMPLES} holdout "
@@ -270,36 +434,27 @@ def evolve(
         )
         return {"status": "too_few_examples", "skill_path": str(skill_path)}
 
-    # ── 3. Validate constraints on baseline ─────────────────────────────
-    console.print("\n[bold]Validating baseline constraints[/bold]")
-    validator = ConstraintValidator(config)
-    if not _print_constraints(validator.validate_all(skill["raw"], "skill")):
-        console.print("[yellow]⚠ Baseline skill has constraint violations — proceeding anyway[/yellow]")
-
     # ── 4. Set up DSPy + optimizer ──────────────────────────────────────
     console.print("\n[bold]Configuring optimizer[/bold]")
     console.print(f"  Optimizer: {optimizer.upper()} (budget: {iterations} full evals)")
     console.print(f"  Optimizer/reflection model: {optimizer_model}")
     console.print(f"  Task + judge model: {eval_model}")
-    console.print(f"  Fitness: {'LLM judge' if metric == 'judge' else 'keyword heuristic'}")
+    console.print(f"  Fitness: {metric}")
 
-    task_lm = dspy.LM(eval_model)
-    # Reasoning models spend output budget on thinking first; give them room
-    # (GEPA recommends 32k) or proposals come back empty.
-    reflection_lm = dspy.LM(optimizer_model, temperature=1.0, max_tokens=32_000)
-    dspy.configure(lm=task_lm)
+    task_lm = factory.lm("task")
+    # Reasoning models spend output budget on thinking first; the factory's
+    # reflection role keeps GEPA's recommended 32k output tokens.
+    reflection_lm = factory.lm("reflection")
 
-    judge = LLMJudge(config) if metric == "judge" else None
-    metric_fn = make_skill_metric(judge)
+    judge = LLMJudge(config, lm=factory.lm("judge")) if metric == "judge" else None
+    metric_fn = make_skill_metric(judge, exact=metric == "exact")
 
     baseline_module = SkillModule(skill["body"])
     trainset = dataset.to_dspy_examples("train")
     valset = dataset.to_dspy_examples("val") or None
     holdout = dataset.to_dspy_examples("holdout")
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    run_dir = config.output_dir / skill_slug / timestamp
-    run_dir.mkdir(parents=True, exist_ok=False)
+    timestamp, run_dir = open_run()
 
     # ── 5. Optimize ─────────────────────────────────────────────────────
     console.print(f"\n[bold cyan]Running {optimizer.upper()} optimization...[/bold cyan]\n")
@@ -314,7 +469,12 @@ def evolve(
     compile_kwargs = {"trainset": trainset, "valset": valset}
     if optimizer == "mipro":
         compile_kwargs["requires_permission_to_run"] = False
-    optimized_module = opt.compile(baseline_module, **compile_kwargs)
+    # Scoped, not dspy.configure(): the task LM is the default only for this run.
+    try:
+        with dspy.context(lm=task_lm):
+            optimized_module = opt.compile(baseline_module, **compile_kwargs)
+    except BudgetExhausted as exc:
+        return early_stop("optimization", exc)
     elapsed = time.time() - start_time
     console.print(f"\n  Optimization completed in {elapsed:.1f}s")
     if optimizer == "gepa" and proposer.rejected:
@@ -323,9 +483,6 @@ def evolve(
     # ── 6. Extract evolved skill text ───────────────────────────────────
     evolved_body = optimized_module.skill_text.strip()
     evolved_full = reassemble_skill(skill["frontmatter"], evolved_body)
-    baseline_full = skill["raw"]
-
-    (run_dir / "baseline_skill.md").write_text(baseline_full, encoding="utf-8")
     (run_dir / "evolved_skill.md").write_text(evolved_full, encoding="utf-8")
     diff = "".join(difflib.unified_diff(
         baseline_full.splitlines(keepends=True),
@@ -342,8 +499,9 @@ def evolve(
         "optimizer": optimizer,
         "fitness": metric,
         "iterations": iterations,
-        "optimizer_model": optimizer_model,
-        "eval_model": eval_model,
+        "optimizer_model": factory.roles["reflection"].model,
+        "eval_model": factory.roles["task"].model,
+        "models": factory.describe(),
         "train_examples": len(dataset.train),
         "val_examples": len(dataset.val),
         "holdout_examples": len(dataset.holdout),
@@ -356,10 +514,31 @@ def evolve(
 
     def finish(status: str, **extra) -> dict:
         metrics.update(extra)
+        metrics["lm_budget"] = factory.budget.snapshot()
         metrics["status"] = status
         (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
         console.print(f"\n  Output saved to {run_dir}/")
         return {**metrics, "output_dir": str(run_dir)}
+
+    def budget_stop(stage: str) -> dict:
+        # Scores would rest on refused calls (GEPA scores failed rollouts as
+        # misses), so report N/A — never 0.0 — and keep the candidate for reuse.
+        (run_dir / "evolved_candidate.md").write_text(evolved_full, encoding="utf-8")
+        (run_dir / "evolved_skill.md").write_text(baseline_full, encoding="utf-8")
+        console.print(f"[yellow]⚠ LM budget exhausted during {stage} ({factory.budget.exhausted_reason}); "
+                      "no holdout verdict. Candidate kept as evolved_candidate.md[/yellow]")
+        return finish("budget_exhausted", budget_stage=stage, candidate_preserved=True,
+                      baseline_score=None, evolved_score=None, improvement=None, p_value=None)
+
+    if factory.budget.exhausted:
+        return budget_stop("optimization")
+
+    if factory.budget.failures:
+        console.print("[red]Incomplete optimization: model failures. No holdout verdict.[/red]")
+        (run_dir / "evolved_candidate.md").write_text(evolved_full, encoding="utf-8")
+        (run_dir / "evolved_skill.md").write_text(baseline_full, encoding="utf-8")
+        return finish("evaluation_failed", failure_stage="optimization", baseline_score=None,
+                      evolved_score=None, improvement=None, p_value=None)
 
     if evolved_body == skill["body"].strip():
         console.print("\n[yellow]⚠ NO_CHANGE — the optimizer returned the baseline skill unchanged.[/yellow]")
@@ -371,6 +550,10 @@ def evolve(
     evolved_constraints = validator.validate_all(evolved_full, "skill", baseline_text=baseline_full)
     if run_tests and all(c.passed for c in evolved_constraints):
         evolved_constraints.append(validator.test_candidate(hermes_path, skill_path, baseline_full, evolved_full))
+    if probes is not None and all(c.passed for c in evolved_constraints):
+        probe_result, probe_report = lp.gate(probes, skill["body"].strip(), evolved_body, lp.dspy_responder(task_lm))
+        evolved_constraints.append(probe_result)
+        (run_dir / "lesson_probes.json").write_text(json.dumps(probe_report.to_dict(), indent=2), encoding="utf-8")
     all_pass = _print_constraints(evolved_constraints)
     constraint_report = [
         {"name": c.constraint_name, "passed": c.passed, "message": c.message} for c in evolved_constraints
@@ -382,8 +565,11 @@ def evolve(
     # ── 8. Evaluate on holdout set ──────────────────────────────────────
     console.print(f"\n[bold]Evaluating on holdout set ({len(holdout)} examples)[/bold]")
     try:
-        baseline_scores = _score_holdout(baseline_module, holdout, metric_fn)
-        evolved_scores = _score_holdout(optimized_module, holdout, metric_fn)
+        with dspy.context(lm=task_lm):
+            baseline_scores, evolved_scores, order = _score_pairs(
+                baseline_module, optimized_module, holdout, metric_fn, units, config.seed)
+    except BudgetExhausted:
+        return budget_stop("holdout")
     except Exception as exc:
         finish("evaluation_failed", failure_type=type(exc).__name__)
         raise EvolutionError(f"Incomplete holdout ({type(exc).__name__}); no verdict") from exc
@@ -401,7 +587,7 @@ def evolve(
     table.add_column("Baseline", justify="right")
     table.add_column("Evolved", justify="right")
     table.add_column("Change", justify="right")
-    change_color = "green" if significant else ("yellow" if improvement > 0 else "red")
+    change_color = "green" if significant and metric != "heuristic" else ("yellow" if improvement > 0 else "red")
     table.add_row(
         "Holdout Score",
         f"{avg_baseline:.3f}",
@@ -422,7 +608,9 @@ def evolve(
     if apply and significant and skill_path.read_text(encoding="utf-8") != baseline_full:
         finish("source_changed")
         raise EvolutionError("Skill changed during optimization; refusing to overwrite it")
-    status = "improved" if significant else "not_improved"
+    status = "not_improved"
+    if significant:
+        status = "improved" if metric != "heuristic" else "proxy_gain"
     result = finish(
         status,
         constraints_passed=True,
@@ -432,13 +620,17 @@ def evolve(
         improvement=improvement,
         p_value=p_value,
         holdout_units=len(base_units),
+        holdout_first_arm=order,
         baseline_unit_scores=base_units,
         evolved_unit_scores=new_units,
         baseline_scores=baseline_scores,
         evolved_scores=evolved_scores,
     )
 
-    if significant:
+    if status == "proxy_gain":
+        console.print("[yellow]Keyword overlap increased, not evidence of task quality. "
+                      "Confirm with an independent evaluator on fresh cases.[/yellow]")
+    elif significant:
         pct = improvement / max(0.001, avg_baseline) * 100
         console.print(f"\n[bold green]✓ Evolution improved skill by {improvement:+.3f} ({pct:+.1f}%, p={p_value:.3f})[/bold green]")
         console.print(f"  Review the diff: {run_dir}/skill.diff")
@@ -466,18 +658,35 @@ def evolve(
               help="golden: dataset dir or .jsonl to load. synthetic/sessiondb: where to save the built dataset")
 @click.option("--optimizer", default="gepa", show_default=True, type=click.Choice(["gepa", "mipro"]),
               help="DSPy optimizer. GEPA edits the skill body reflectively; MIPROv2 proposes whole new instructions")
-@click.option("--metric", "metric", default="judge", show_default=True, type=click.Choice(["judge", "heuristic"]),
-              help="Fitness: LLM-as-judge rubric scoring, or the free keyword-overlap heuristic")
+@click.option("--metric", "metric", default="judge", show_default=True, type=click.Choice(["judge", "heuristic", "exact"]),
+              help="Fitness: LLM judge, exact golden answers (exact:<answer> or json:<object>), or diagnostic keyword overlap")
 @click.option("--optimizer-model", default="openai/gpt-4.1", show_default=True, help="Model for GEPA reflection / MIPROv2 proposals")
 @click.option("--eval-model", default="openai/gpt-4.1-mini", show_default=True, help="Model that runs the skill, judges, and builds datasets")
+@click.option("--judge-model", default=None, help="Judge model (default: --eval-model)")
+@click.option("--api-base", default=None,
+              help="OpenAI-compatible endpoint for all roles, e.g. http://127.0.0.1:8000/v1 (models need a provider prefix such as openai/)")
+@click.option("--api-key-env", default=None, help="NAME of the env var holding the --api-base key (never the key itself)")
+@click.option("--reflection-api-base", default=None, help="Separate endpoint for the reflection/optimizer model")
+@click.option("--reflection-api-key-env", default=None, help="NAME of the env var holding the reflection endpoint key")
+@click.option("--allow-remote-endpoint", is_flag=True, help="Permit a non-loopback/private (https) endpoint")
+@click.option("--request-timeout", default=DEFAULT_TIMEOUT_SECONDS, show_default=True, type=float,
+              help="Per-request LM timeout, seconds")
+@click.option("--lm-retries", default=DEFAULT_NUM_RETRIES, show_default=True, type=int,
+              help="Retries per LM request for transient errors (auth errors are not retried)")
+@click.option("--max-lm-calls", default=None, type=int, help="Stop cleanly after this many LM calls across all roles")
+@click.option("--max-wall-seconds", default=None, type=float, help="Stop cleanly once this much time has elapsed")
 @click.option("--hermes-repo", default=None, help="Path to hermes-agent repo (default: auto-discover)")
 @click.option("--output-dir", default=None, help="Where run artifacts are written (default: ./output)")
 @click.option("--run-tests", is_flag=True, help="Run the hermes-agent pytest suite as a constraint gate")
 @click.option("--apply", is_flag=True, help="Overwrite the source SKILL.md when the evolved skill significantly improves")
 @click.option("--dry-run", is_flag=True, help="Validate setup without running optimization")
 @click.option("--allow-session-data", is_flag=True, help="Allow sending session content to model providers")
+@click.option("--claude-projects", is_flag=True, help="Include Claude project transcripts with session consent")
+@click.option("--no-lesson-probes", is_flag=True, help="Skip the SKILL.probes.jsonl behavioral gate")
 def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimizer_model, eval_model,
-         hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data):
+         judge_model, api_base, api_key_env, reflection_api_base, reflection_api_key_env, allow_remote_endpoint,
+         request_timeout, lm_retries, max_lm_calls, max_wall_seconds,
+         hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes, claude_projects):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     try:
         result = evolve(
@@ -495,6 +704,18 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             apply=apply,
             output_dir=output_dir,
             allow_session_data=allow_session_data,
+            lesson_probes=not no_lesson_probes,
+            claude_projects=claude_projects,
+            judge_model=judge_model,
+            api_base=api_base,
+            api_key_env=api_key_env,
+            reflection_api_base=reflection_api_base,
+            reflection_api_key_env=reflection_api_key_env,
+            allow_remote_endpoint=allow_remote_endpoint,
+            request_timeout=request_timeout,
+            lm_retries=lm_retries,
+            max_lm_calls=max_lm_calls,
+            max_wall_seconds=max_wall_seconds,
         )
     except EvolutionError as e:
         console.print(f"[red]✗ {e}[/red]")

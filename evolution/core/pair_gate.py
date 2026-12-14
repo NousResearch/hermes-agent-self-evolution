@@ -1,0 +1,144 @@
+"""Confirm a frozen performance candidate on independent workload clusters.
+
+Lower is better. This tests a typical-cluster speedup, not a fleet mean.
+See docs/pair-gate.md for assumptions, protocol and limitations.
+"""
+import json
+import math
+from collections import defaultdict
+from statistics import median
+
+from evolution.code.search import digest
+
+
+def _positive(x):
+    return type(x) in (int, float) and math.isfinite(x) and x > 0
+
+
+def plan(cases, *, baseline, candidate, environment, metric, minimum, family, looks, spending="bonferroni"):
+    """List (case ID, independent cluster ID) in scheduled acquisition order."""
+    cases = [[case, group] for case, group in cases]
+    labels = [baseline, candidate, environment, metric, *(x for pair in cases for x in pair)]
+    if not all(isinstance(x, str) and x.strip() for x in labels) or baseline == candidate:
+        raise ValueError('missing labels or identical revisions')
+    if len(dict(cases)) != len(cases):
+        raise ValueError('duplicate case')
+    groups = []
+    for _, group in cases:
+        if not groups or groups[-1] != group:
+            groups.append(group)
+    if len(set(groups)) != len(groups):
+        raise ValueError('clusters must be contiguous')
+    looks = list(looks)
+    if (not looks or any(type(x) is not int or x < 1 for x in looks)
+            or sorted(set(looks)) != looks or looks[-1] != len(groups)):
+        raise ValueError('invalid look schedule')
+    if type(family) is not int or family < 1 or not _positive(minimum) or minimum < 1:
+        raise ValueError('specify number of comparisons and minimum speedup >= 1')
+    spec = dict(cases=cases, baseline=baseline, candidate=candidate, environment=environment,
+                metric=metric, minimum=minimum, family=family, looks=looks)
+    if spending == "exact":
+        if looks[-1] > 1024:
+            raise ValueError("exact spending supports at most 1024 clusters")
+        spec["spending"] = spending
+    elif spending != "bonferroni":
+        raise ValueError("unknown spending rule")
+    return dict(spec, commitment=digest(spec))
+
+
+def boundaries(looks, family):
+    """Yield (required wins, cumulative fair-coin crossing probability) per look."""
+    surviving = [1]
+    crossed = previous = 0
+    denominator = 20 * family * len(looks)
+    for j, n in enumerate(looks, 1):
+        for _ in range(previous, n):
+            surviving = [a + b for a, b in zip([0] + surviving, surviving + [0])]
+        crossed <<= n - previous
+        previous = n
+        # Count first crossings only. A cutoff of n+1 disables this look.
+        k = n + 1
+        while k and (crossed + surviving[k - 1]) * denominator <= j << n:
+            k -= 1
+            crossed += surviving[k]
+            surviving[k] = 0
+        yield k, crossed / (1 << n)
+
+
+def tail(n, k):
+    """P(Binomial(n, 1/2) >= k), accumulating integers before division."""
+    if not 0 <= k <= n:
+        raise ValueError('invalid count')
+    term = total = 1
+    for i in range(n - k):
+        term = term * (n - i) // (i + 1)
+        total += term
+    return total / (1 << n)
+
+
+def decide(spec, rows):
+    """Fail closed on missing, unmatched or inequivalent evidence."""
+    validated = plan(**{k: v for k, v in spec.items() if k != 'commitment'})
+    if validated != spec:
+        raise ValueError('plan changed')
+    rows = list(rows)
+    cases = spec['cases']
+    if not rows or len(rows) > len(cases):
+        raise ValueError('invalid sample size')
+    paired = defaultdict(list)
+    for (case, cluster), row in zip(cases, rows):
+        if (row.get('commitment') != spec['commitment'] or row.get('case') != case or row.get('cluster') != cluster
+                or row.get('equivalent') is not True or row.get('error')
+                or not all(_positive(row.get(key)) for key in ('baseline', 'candidate'))):
+            raise ValueError(f'invalid pair: {case}')
+        ratio = row['baseline'] / row['candidate']
+        if not _positive(ratio):
+            raise ValueError('invalid ratio')
+        paired[cluster].append(ratio)
+    n = len(paired)
+    if n not in spec['looks'] or (len(rows) < len(cases) and cases[len(rows)][1] in paired):
+        raise ValueError('unscheduled look or partial cluster')
+    ratios = sorted(median(values) for values in paired.values())
+    wins = sum(x > spec['minimum'] for x in ratios)
+    p = tail(n, wins)
+    result = dict(clusters=n, pairs=len(rows), wins=wins, p=p,
+                  median_ratio=median(ratios), slowdowns=sum(x < 1 for x in ratios),
+                  worst_ratio=ratios[0], below_minimum=sum(x < spec['minimum'] for x in ratios),
+                  commitment=spec['commitment'], evidence=digest(rows))
+    fallback = 'continue' if n < spec['looks'][-1] else 'inconclusive'
+    if spec.get('spending') == 'exact':
+        schedule = boundaries(spec['looks'], spec['family'])
+        required, spent = next(entry for look, entry in zip(spec['looks'], schedule) if look == n)
+        return dict(result, status='pass' if wins >= required else fallback,
+                    required_wins=required, cumulative_null_crossing=spent,
+                    lower=ratios[n - required] if required <= n else 0)
+    alpha = 0.05 / (spec['family'] * len(spec['looks']))
+    # Invert the sign test to get a simultaneous one-sided lower bound.
+    lo, hi = 0, n
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if tail(n, n - mid + 1) <= alpha:
+            lo = mid
+        else:
+            hi = mid - 1
+    return dict(result, status='pass' if p <= alpha else fallback, alpha=alpha,
+                lower=ratios[lo - 1] if lo else 0)
+
+
+if __name__ == '__main__':
+    import argparse
+    from pathlib import Path
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('plan', type=Path)
+    parser.add_argument('evidence', type=Path, nargs='?')
+    parser.add_argument('--commitment', help='required for scoring; pin before acquisition')
+    args = parser.parse_args()
+    document = json.loads(args.plan.read_text(encoding='utf-8'))
+    if args.evidence is None:
+        print(json.dumps(plan(**document), indent=2))
+    else:
+        if not args.commitment or document.get('commitment') != args.commitment:
+            parser.error('wrong or missing external commitment')
+        result = decide(document, json.loads(args.evidence.read_text(encoding='utf-8')))
+        print(json.dumps(result, indent=2, allow_nan=False))
+        raise SystemExit(0 if result['status'] == 'pass' else 3)

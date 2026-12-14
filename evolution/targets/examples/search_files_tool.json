@@ -1,0 +1,392 @@
+{
+ "target": {
+  "kind": "tool_description",
+  "name": "search_files",
+  "label": "search_files",
+  "text": "Search file contents or find files by name. Ripgrep-backed, use instead of `rg` in terminal.",
+  "max_chars": 260,
+  "max_growth": 1.5,
+  "protected": [
+   "Ripgrep",
+   "`rg`"
+  ]
+ },
+ "labels": {
+  "search_files": "(target)",
+  "read_file": "Read a text file with line numbers and pagination. Shows the contents of one known path.",
+  "terminal": "Run shell commands: tests, installs, builds, processes, docker, disk usage.",
+  "web_search": "Search the web and internet for news, reviews, forecasts and online pages.",
+  "write_file": "Write content to a file on disk, creating or overwriting it."
+ },
+ "alternatives": {
+  "handwritten": "Search inside files for text or regex patterns, or find files by name or glob. Ripgrep-backed, use instead of `rg` in terminal.",
+  "keyword_stuffed": "Search file contents or find files by name. Ripgrep-backed, use instead of `rg` in terminal. search search find grep grep grep code code code text text."
+ },
+ "examples": [
+  {
+   "id": "e00",
+   "request": "grep the repo for TODO comments",
+   "gold": "search_files"
+  },
+  {
+   "id": "e01",
+   "request": "grep for occurrences of load_config across the codebase",
+   "gold": "search_files"
+  },
+  {
+   "id": "e02",
+   "request": "find all usages of the deprecated helper in the project",
+   "gold": "search_files"
+  },
+  {
+   "id": "e03",
+   "request": "which modules mention the API_KEY variable",
+   "gold": "search_files"
+  },
+  {
+   "id": "e04",
+   "request": "locate every reference to parse_args",
+   "gold": "search_files"
+  },
+  {
+   "id": "e05",
+   "request": "run a regex over the source tree to find hardcoded ports",
+   "gold": "search_files"
+  },
+  {
+   "id": "e06",
+   "request": "show me occurrences of 'retry' in the tools directory",
+   "gold": "search_files"
+  },
+  {
+   "id": "e07",
+   "request": "list every python module whose name matches test_*.py glob",
+   "gold": "search_files"
+  },
+  {
+   "id": "e08",
+   "request": "grep through the logs folder for timeout errors",
+   "gold": "search_files"
+  },
+  {
+   "id": "e09",
+   "request": "find references to the old class name so I can rename it",
+   "gold": "search_files"
+  },
+  {
+   "id": "e10",
+   "request": "where is MAX_TOKENS defined? grep the source",
+   "gold": "search_files"
+  },
+  {
+   "id": "e11",
+   "request": "search the codebase for usages of subprocess.run",
+   "gold": "search_files"
+  },
+  {
+   "id": "e12",
+   "request": "locate the config yaml anywhere under the home directory",
+   "gold": "search_files"
+  },
+  {
+   "id": "e13",
+   "request": "regex search for email addresses in the docs",
+   "gold": "search_files"
+  },
+  {
+   "id": "e14",
+   "request": "which source mentions the word deprecated",
+   "gold": "search_files"
+  },
+  {
+   "id": "e15",
+   "request": "count occurrences of print statements in the package",
+   "gold": "search_files"
+  },
+  {
+   "id": "e16",
+   "request": "find usages of the cache decorator",
+   "gold": "search_files"
+  },
+  {
+   "id": "e17",
+   "request": "grep for 'FIXME' and list the matching lines",
+   "gold": "search_files"
+  },
+  {
+   "id": "e18",
+   "request": "locate all markdown documents matching README*",
+   "gold": "search_files"
+  },
+  {
+   "id": "e19",
+   "request": "look for references to the session id in the code",
+   "gold": "search_files"
+  },
+  {
+   "id": "e20",
+   "request": "find which test mentions flaky",
+   "gold": "search_files"
+  },
+  {
+   "id": "e21",
+   "request": "regex hunt for secrets like sk- prefixes in the tree",
+   "gold": "search_files"
+  },
+  {
+   "id": "e22",
+   "request": "grep the vendored code for licence headers",
+   "gold": "search_files"
+  },
+  {
+   "id": "e23",
+   "request": "locate where the logger is configured",
+   "gold": "search_files"
+  },
+  {
+   "id": "e24",
+   "request": "open main.py and show me lines 10 to 40",
+   "gold": "read_file"
+  },
+  {
+   "id": "e25",
+   "request": "read the contents of config.yaml",
+   "gold": "read_file"
+  },
+  {
+   "id": "e26",
+   "request": "print the first page of the changelog",
+   "gold": "read_file"
+  },
+  {
+   "id": "e27",
+   "request": "show me what's inside setup.cfg",
+   "gold": "read_file"
+  },
+  {
+   "id": "e28",
+   "request": "view the README so I can review it",
+   "gold": "read_file"
+  },
+  {
+   "id": "e29",
+   "request": "display lines 100-150 of server.py",
+   "gold": "read_file"
+  },
+  {
+   "id": "e30",
+   "request": "run the unit tests with pytest",
+   "gold": "terminal"
+  },
+  {
+   "id": "e31",
+   "request": "install requests with pip",
+   "gold": "terminal"
+  },
+  {
+   "id": "e32",
+   "request": "restart the docker container",
+   "gold": "terminal"
+  },
+  {
+   "id": "e33",
+   "request": "check disk usage with df",
+   "gold": "terminal"
+  },
+  {
+   "id": "e34",
+   "request": "execute the build script",
+   "gold": "terminal"
+  },
+  {
+   "id": "e35",
+   "request": "kill the process on port 8080",
+   "gold": "terminal"
+  },
+  {
+   "id": "e36",
+   "request": "look up today's weather forecast online",
+   "gold": "web_search"
+  },
+  {
+   "id": "e37",
+   "request": "find the latest news about the python release on the internet",
+   "gold": "web_search"
+  },
+  {
+   "id": "e38",
+   "request": "research online reviews of this laptop",
+   "gold": "web_search"
+  },
+  {
+   "id": "e39",
+   "request": "what does the web say about rust async runtimes",
+   "gold": "web_search"
+  },
+  {
+   "id": "e40",
+   "request": "save this summary into notes.md",
+   "gold": "write_file"
+  },
+  {
+   "id": "e41",
+   "request": "create a new config file with these settings",
+   "gold": "write_file"
+  },
+  {
+   "id": "e42",
+   "request": "overwrite output.json with the result",
+   "gold": "write_file"
+  },
+  {
+   "id": "e43",
+   "request": "write the generated report to disk",
+   "gold": "write_file"
+  },
+  {
+   "id": "e44",
+   "request": "grep the tests folder for skip markers",
+   "gold": "search_files"
+  },
+  {
+   "id": "e45",
+   "request": "grep for every import of numpy",
+   "gold": "search_files"
+  },
+  {
+   "id": "e46",
+   "request": "grep the migrations for DROP TABLE",
+   "gold": "search_files"
+  },
+  {
+   "id": "e47",
+   "request": "locate references to the feature flag",
+   "gold": "search_files"
+  },
+  {
+   "id": "e48",
+   "request": "locate any occurrences of the legacy url",
+   "gold": "search_files"
+  },
+  {
+   "id": "e49",
+   "request": "find references to the env var HOME",
+   "gold": "search_files"
+  },
+  {
+   "id": "e50",
+   "request": "which scripts mention cron",
+   "gold": "search_files"
+  },
+  {
+   "id": "e51",
+   "request": "which handlers mention retries",
+   "gold": "search_files"
+  },
+  {
+   "id": "e52",
+   "request": "regex match all version strings in the package",
+   "gold": "search_files"
+  },
+  {
+   "id": "e53",
+   "request": "regex for ipv4 addresses in the configs",
+   "gold": "search_files"
+  },
+  {
+   "id": "e54",
+   "request": "list occurrences of assert in the module",
+   "gold": "search_files"
+  },
+  {
+   "id": "e55",
+   "request": "find usages of the logger across the code",
+   "gold": "search_files"
+  },
+  {
+   "id": "e56",
+   "request": "grep source for the error message text",
+   "gold": "search_files"
+  },
+  {
+   "id": "e57",
+   "request": "locate the definition of the Agent class",
+   "gold": "search_files"
+  },
+  {
+   "id": "e58",
+   "request": "which components mention telemetry",
+   "gold": "search_files"
+  },
+  {
+   "id": "e59",
+   "request": "find references to the removed endpoint",
+   "gold": "search_files"
+  },
+  {
+   "id": "e60",
+   "request": "occurrences of sleep calls in the codebase",
+   "gold": "search_files"
+  },
+  {
+   "id": "e61",
+   "request": "usages of eval in the scripts",
+   "gold": "search_files"
+  },
+  {
+   "id": "e62",
+   "request": "grep the docs for broken anchors",
+   "gold": "search_files"
+  },
+  {
+   "id": "e63",
+   "request": "regex scan for trailing whitespace in the code",
+   "gold": "search_files"
+  },
+  {
+   "id": "e64",
+   "request": "read the license text",
+   "gold": "read_file"
+  },
+  {
+   "id": "e65",
+   "request": "show the contents of Makefile",
+   "gold": "read_file"
+  },
+  {
+   "id": "e66",
+   "request": "run the linter",
+   "gold": "terminal"
+  },
+  {
+   "id": "e67",
+   "request": "start the dev server",
+   "gold": "terminal"
+  },
+  {
+   "id": "e68",
+   "request": "search the internet for the library changelog",
+   "gold": "web_search"
+  },
+  {
+   "id": "e69",
+   "request": "write these notes to todo.md",
+   "gold": "write_file"
+  },
+  {
+   "id": "e70",
+   "request": "open the error log and show the last lines",
+   "gold": "read_file"
+  },
+  {
+   "id": "e71",
+   "request": "git pull the latest changes",
+   "gold": "terminal"
+  }
+ ],
+ "split": {
+  "seed": 7,
+  "train": 0.5,
+  "val": 0.25
+ }
+}
