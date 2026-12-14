@@ -9,6 +9,30 @@ from evolution.core.stats import paired_permutation_pvalue
 from evolution.skills.evolve_skill import EvolutionError, _holdout_units, _means, _score_holdout
 
 
+def test_holdout_pairs_calls_without_reordering_scores():
+    from evolution.skills import evolve_skill as cli
+    rows = [EvalExample(str(i), 'ok', group=str(i % 8)) for i in range(16)]
+    units = _holdout_units(EvalDataset(holdout=rows))
+    calls = []
+
+    def arm(label):
+        def predict(task_input):
+            calls.append((label, int(task_input)))
+            return SimpleNamespace(output=str((int(task_input) + label) / 16))
+        return predict
+
+    def metric(ex, pred):
+        return float(pred.output)
+
+    baseline, candidate, order = cli._score_pairs(arm(0), arm(1), rows, metric, units, seed=0)
+    assert baseline == [i / 16 for i in range(16)]
+    assert candidate == [(i+1) / 16 for i in range(16)]
+    assert len(calls) == 32 and set(order) == {0, 1}
+    for i, (a, b) in enumerate(zip(calls[::2], calls[1::2])):
+        assert a == (order[i], i) and b == (1-order[i], i)
+    assert order[:8] == order[8:]
+
+
 def test_incomplete_evidence():
     example = EvalExample("invoice", "summary")
     with pytest.raises(EvolutionError, match="blank"):
