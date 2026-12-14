@@ -11,8 +11,8 @@ from evolution.skills.skill_module import SkillModule, TaskWithSkill
 from tests.skills.check_file_contract import DEMOS, cases, transfer
 
 
-def run(phase, direct, hybrid):
-    from tests.skills.check_demo_selection import frozen, select
+def run(phase, direct, hybrid, control):
+    from tests.skills.check_demo_selection import frozen, shape
     tasks = list(transfer() if phase == 'transfer' else cases())
     if phase == 'replay':
         tasks = [('replay', task, label) for task, label in frozen()]
@@ -29,10 +29,10 @@ def run(phase, direct, hybrid):
                             api_base='http://127.0.0.1:11434/v1', api_key='local', model_type='chat',
                             cache=False, max_tokens=384, temperature=0, num_retries=0, timeout=60)
             module = SkillModule(DEMOS)
-            simple = select(task)[2].rstrip().endswith(('"limit":20}', '"limit":2}'))
+            simple = shape(task) in {('read_file', True), ('search_files', False)}
             if arm and (direct or (hybrid and simple)):
                 module = dspy.Predict(TaskWithSkill.with_instructions(DEMOS))
-            adapter = dspy.JSONAdapter() if arm and not (direct or hybrid) else dspy.ChatAdapter()
+            adapter = dspy.JSONAdapter() if arm and not (direct or hybrid or control) else dspy.ChatAdapter()
             start = time.monotonic()
             with dspy.context(lm=lm, adapter=adapter):
                 prediction = module(task_input=task)
@@ -53,5 +53,6 @@ if __name__ == '__main__':
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--direct', action='store_true')
     group.add_argument('--hybrid', action='store_true')
+    group.add_argument('--control', action='store_true')
     args = parser.parse_args()
-    run(args.phase, args.direct, args.hybrid)
+    run(args.phase, args.direct, args.hybrid, args.control)
