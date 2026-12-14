@@ -106,6 +106,30 @@ def test_policies_do_not_mutate_checkpoint_and_share_head():
     assert len({json.dumps(h) for h in heads.values()}) == 1
 
 
+def test_repeated_lines_preserve_unique_observations_and_order():
+    for spec in ALL:
+        env, groups = tasks.build_checkpoint(spec)
+        original = POLICIES["full"](spec, groups, env)
+        compact = POLICIES["residual"]({"head": spec["head"]}, groups, None)
+        assert len(original) == len(compact)
+        assert sum(len(m["content"]) for m in compact) < sum(len(m["content"]) for m in original) * .55
+        for a, b in zip(original, compact):
+            if a != b:
+                assert a["content"].startswith("OBSERVATION: audit ")
+                assert b["role"] == a["role"]
+                for line in a["content"].splitlines():
+                    if not line.removeprefix("OBSERVATION: ").startswith("audit "):
+                        assert line in b["content"]
+
+
+def test_confirmation_is_disjoint_and_frozen():
+    specs = tasks.load_split("replication", 16)
+    assert len(specs) == 16 and {s["family"] for s in specs} == {"vault"}
+    assert not {s["id"] for s in specs}.intersection(s["id"] for s in ALL)
+    for s in specs:
+        assert run_episode(s, "residual", reference_agent(s), CallBudget(4)).success
+
+
 def test_parse_action_grammar():
     assert parse_action("ACTION: transfer A B 10") == ["transfer", "A", "B", "10"]
     assert parse_action("thinking...\n`ACTION: Move a table`") == ["move", "a", "table"]

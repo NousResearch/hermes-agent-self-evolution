@@ -151,7 +151,7 @@ def verify_episodes(rows, *, split, per_family, policies, model, family=None, al
     """Re-execute logged actions against the frozen grid, not self-reported wins."""
     from .tasks import load_split
 
-    if (split not in ("dev", "test") or type(per_family) is not int or per_family < 1
+    if (split not in ("dev", "test", "replication") or type(per_family) is not int or per_family < 1
             or not isinstance(policies, list) or "full" not in policies
             or len(set(policies)) != len(policies) or set(policies) - POLICIES.keys()):
         raise ValueError("invalid grid plan")

@@ -272,6 +272,12 @@ def verify_manifest(path: Path = MANIFEST_PATH) -> dict[str, Any]:
 
 def load_split(split: str, per_family: int | None = None) -> list[dict[str, Any]]:
     manifest = verify_manifest()
+    if split == "replication":
+        specs = [generate("vault", i) for i in range(100, 116)]
+        digest = hashlib.sha256("".join(map(spec_hash, specs)).encode()).hexdigest()
+        if digest != "424079ef31b2efd559bc3e3ffcdc5c58b3a618bfaf64b83350b65680e223f886":
+            raise RuntimeError("replication manifest mismatch")
+        return specs[:per_family]
     out = []
     for fam in FAMILIES:
         ids = [i for i, m in manifest["instances"].items() if m["split"] == split and i.startswith(fam + "-")]

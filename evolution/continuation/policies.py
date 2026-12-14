@@ -23,6 +23,7 @@ Candidates (transcript-only):
 from __future__ import annotations
 
 import re
+from itertools import groupby
 from typing import Any, Callable
 
 TAIL_GROUPS = 3
@@ -94,6 +95,25 @@ def anchor(spec, groups, env) -> Messages:
     return tail(spec, groups, env)[:2] + [{"role": "user", "content": anchor_index(groups)}] + tail(spec, groups, env)[2:]
 
 
+def residual(spec, groups, env) -> Messages:
+    """Collapse long numeric-template runs in place, not entire observations."""
+    messages = full(spec, groups, env)
+    prefix = "OBSERVATION: "
+    for m in messages[2:]:
+        if m["role"] != "user" or not m["content"].startswith(prefix):
+            continue
+        lines = m["content"][len(prefix):].split("\n")
+        kept = []
+        for template, run in groupby(lines, key=lambda line: re.sub(r"[0-9]+", "#", line)):
+            block = list(run)
+            if len(block) >= 8 and "#" in template:
+                kept.extend([block[0], f"[{len(block)-2} similar rows omitted]", block[-1]])
+            else:
+                kept.extend(block)
+        m["content"] = prefix + "\n".join(kept)
+    return messages
+
+
 def oracle(spec, groups, env) -> Messages:
     facts = [f"CHECKPOINT STATE (exact): {env.render()}"]
     if spec["family"] == "ledger":
@@ -107,6 +127,7 @@ def oracle(spec, groups, env) -> Messages:
 
 
 POLICIES: dict[str, Callable[..., Messages]] = {
+    "residual": residual,
     "full": full, "tail": tail, "clear": clear, "anchor": anchor, "head_only": head_only, "oracle": oracle,
 }
 CONTROLS = ("full", "head_only", "oracle")
