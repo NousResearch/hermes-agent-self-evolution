@@ -1,12 +1,11 @@
 """Paired public routing pilot, not an agent prompt modification or a promotion gate."""
-from evolution.core.local_probe import local_probe_model
+from evolution.core.local_probe import local_chat, local_probe_model
 import argparse
 import hashlib
 import json
 import math
 import random
 import time
-import urllib.request
 from pathlib import Path
 
 from evolution.routing.catalog import SkillCatalog
@@ -180,16 +179,9 @@ def _complete(prompt, row, choices=None):
                   stream=False, options=dict(seed=125, temperature=0, num_ctx=8192, num_predict=36))
     if choices is not None:
         packet['format'] = {'type': 'string', 'enum': choices}
-    request = urllib.request.Request('http://127.0.0.1:11434/api/chat', data=json.dumps(packet).encode(),
-                                     headers={'Content-Type': 'application/json'})
     start = time.monotonic()
-    with urllib.request.urlopen(request, timeout=90) as response:
-        data = json.load(response)
-    if data.get('model') != packet['model']:
-        raise ValueError('local probe returned a different model')
-    row['model'] = packet['model']
-    if not data['done'] or data['done_reason'] != 'stop' or not data['message']['content'].strip():
-        raise ValueError('incomplete model decision')
+    data = local_chat(packet, timeout=90)
+    row['model'] = data['model']
     row.update(output=data['message']['content'], seconds=time.monotonic()-start,
                input_tokens=data['prompt_eval_count'], output_tokens=data['eval_count'],
                prefill_ns=data['prompt_eval_duration'])

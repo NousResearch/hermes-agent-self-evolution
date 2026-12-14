@@ -7,7 +7,12 @@ Salvaged from #202 (lesion-validated lesson probes, Problem #200) with the lesso
 A missing decision is not evidence that a skill changed behavior. Use an explicit `unknown` option
 when removing a paragraph makes the question unanswerable. Require just the answer line.
 
-Reproduce with `python -m tests.skills.calibrate_choices` (local Ollama, Qwen 2.5 3B Instruct,
+For a new diagnostic, set `EVOLUTION_LOCAL_MODEL` to a provisioned `qwen4:35b` or
+`nemotron-3-super:latest` and run `python -m tests.skills.calibrate_choices --smoke` first.
+The local chat probes reject a different returned tag, a length stop or a blank answer rather
+than scoring an incomplete decision. A matching tag alone does not verify weights.
+
+Historical results below only (local Ollama, Qwen 2.5 3B Instruct,
 temperature 0.7, 48 generated tokens maximum, three seeds per project, shuffled arm order).
 Add `--smoke` for one call. The script samples the full matrix before replaying both graders on the
 same observations; the gate itself can stop early. It prints counts only.
@@ -128,7 +133,7 @@ inconclusive rather than as regressions. Under heavy noise a false regression is
 candidate sample happens to fail, with probability about `q^samples` per probe. More samples or a less noisy
 probe are the only fixes.
 
-## Live local check (Ollama qwen2.5:3b-instruct, temperature 0.7, free)
+## Historical local check (Ollama qwen2.5:3b-instruct, temperature 0.7)
 
 `self-evo/live/probe-local-aa.py` runs 6 substring probes with 2 samples and a budget of 36, the preflighted
 exact worst case. It made 62 calls in total.
