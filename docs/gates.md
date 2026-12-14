@@ -6,6 +6,30 @@ Grading is regex and normalization only: no model calls, no network, and no
 arm code is ever executed. Arms are judged on text responses they produced
 elsewhere.
 
+## Repair screening: keep each previously passing behavior
+
+`python -m evolution.verification.ratchet plan.json evidence.json --commitment "$PIN"`
+compares trusted grader outputs, not candidate self-reports. Before generation,
+freeze the suite (including its oracle and environment), run it on the current
+baseline, and save the SHA-256 of the exact plan bytes independently as `PIN`.
+Use immutable IDs and one boolean per behavioral case; aggregate scores hide
+regressions. Example plan and subsequent evidence (substitute the saved digest):
+
+```json
+{"suite":"sdk-v1","baseline":"main-sha","required":["wrapped"],"checks":{"wrapped":false,"compound":true}}
+```
+```json
+{"candidate":"patch-sha","commitment":"<PIN>","checks":{"wrapped":true,"compound":true}}
+```
+
+Exit 0 requires a gain, no losses, and every required case passing. Exit 1
+reports no improvement or a tradeoff; 2 means invalid input. A previously
+failing nonrequired case may remain failing. Do not encode errors, skips or
+unobserved behavior as false: abort grading. The digest binds the baseline,
+not provenance or truth of results. The caller must verify artifacts, execution
+and identity. Rebaseline both arms on any new suite, never silently add checks
+mid-comparison. This opt-in screen neither replaces final tests nor merges code.
+
 ## Historical repair: reproduce the first failure sooner
 
 When the grader has a previous test file and an updated regression test, it can
