@@ -20,7 +20,7 @@ from .policies import POLICIES
 from .tasks import build_checkpoint
 
 LOCAL_OLLAMA = "http://127.0.0.1:11434"
-ALLOWED_MODELS = frozenset({"qwen2.5:3b-instruct"})
+ALLOWED_MODELS = frozenset({"qwen2.5:3b-instruct", "nemotron-3-super:latest"})
 NUM_PREDICT = 32
 NUM_CTX = 8192
 
@@ -60,6 +60,7 @@ class OllamaLocal:
     def __call__(self, messages):
         body = json.dumps({
             "model": self.name, "messages": messages, "stream": False,
+            **({"think": False, "keep_alive": "90s"} if self.name == "nemotron-3-super:latest" else {}),
             "options": {"temperature": 0, "top_k": 1, "seed": 0, "num_predict": NUM_PREDICT, "num_ctx": NUM_CTX},
         }).encode()
         # Direct connection: ignore environment proxies and never follow redirects.
@@ -144,6 +145,45 @@ def run_episode(spec: dict[str, Any], policy: str, model: Model, budget: CallBud
         msgs = msgs + [{"role": "assistant", "content": text},
                        {"role": "user", "content": f"OBSERVATION: {res.observation}\n(actions left: {left - 1})"}]
     return ep
+
+
+def verify_episodes(rows, *, split, per_family, policies, model):
+    """Re-execute logged actions against the frozen grid, not self-reported wins."""
+    from .tasks import load_split
+
+    if (split not in ("dev", "test") or type(per_family) is not int or per_family < 1
+            or not isinstance(policies, list) or "full" not in policies
+            or len(set(policies)) != len(policies) or set(policies) - POLICIES.keys()):
+        raise ValueError("invalid grid plan")
+    grid = [(spec, policy) for spec in load_split(split, per_family) for policy in policies]
+    if not grid or len(rows) != len(grid):
+        raise ValueError("incomplete grid")
+    for row, (spec, policy) in zip(rows, grid):
+        actions = row["actions"]
+        if not isinstance(actions, list) or not all(isinstance(a, str) for a in actions):
+            raise ValueError("invalid replay actions")
+        commands = iter(actions)
+
+        def respond(_messages):
+            action = next(commands, None)
+            if action is None:
+                raise ValueError("truncated replay")
+            if action.startswith("<unparsed:") and action.endswith(">"):
+                return ""
+            text = "ACTION: " + action
+            if parse_action(text) is None:
+                raise ValueError("invalid replay command")
+            return text
+
+        replay = run_episode(spec, policy, ScriptedAgent(model, respond), CallBudget(spec["budget"]))
+        for key, value in asdict(replay).items():
+            if key in {"prompt_tokens", "output_tokens", "prompt_tokens_reported_calls"}:
+                continue  # not recoverable from actions
+            if key == "actions":
+                value = [a if not a.startswith("<unparsed:") else actions[i]
+                         for i, a in enumerate(value)]
+            if type(row.get(key)) is not type(value) or row[key] != value:
+                raise ValueError(f"replay mismatch: {spec['id']} {policy} {key}")
 
 
 def run_grid(specs, policies, model: Model, budget: CallBudget, out_path: Path | None = None) -> list[Episode]:
