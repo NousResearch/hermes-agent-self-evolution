@@ -5,7 +5,7 @@ This package evolves one text component, either a tool description or a system-p
 ```
 python -m evolution.targets.cli evolution/targets/examples/search_files_tool.json --seed 0 --out runs/sf0
 python -m evolution.targets.cli SUITE.json --from-source ../hermes-agent/tools/file_tools.py:SEARCH_FILES_SCHEMA
-python -m evolution.targets.cli SUITE.json --mode live --task-model openai/gpt-4.1-mini --reflection-model openai/gpt-4.1
+python -m evolution.targets.cli SUITE.json --mode live --task-model "${EVAL_MODEL:?}" --reflection-model "${OPTIMIZER_MODEL:?}"
 ```
 
 Exit codes: `0` improved (writes `candidate.txt`), `1` no deployable improvement, `2` invalid suite or incomplete evaluation. Each completed run with a fresh `--out` directory writes `report.json` and `gepa/gepa.log`. The CLI never writes into hermes-agent.

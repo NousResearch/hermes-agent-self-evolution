@@ -31,7 +31,7 @@ def test_keyword_win_is_not_a_quality_verdict(tmp_path, monkeypatch, metric):
     monkeypatch.setattr(cli.SkillModule, "forward", answer)
     monkeypatch.setattr(cli, "_make_optimizer", lambda *a, **k: SimpleNamespace(compile=lambda *a, **k: candidate))
     monkeypatch.setattr(cli.dspy, "configure", lambda **kwargs: None)
-    run = CliRunner().invoke(cli.main, ["--skill", str(skill), "--metric", metric,
+    run = CliRunner().invoke(cli.main, ["--skill", str(skill), "--metric", metric, "--optimizer-model", "openai/refl", "--eval-model", "openai/task",
         "--eval-source", "golden", "--dataset-path", str(data), "--output-dir", str(tmp_path / "out")],
         catch_exceptions=False)
     assert run.exit_code == 3, run.output
@@ -55,7 +55,8 @@ def test_exact_rejects_unlabeled_or_partial_gold(tmp_path):
         rows[-1].expected_behavior = invalid
         EvalDataset(train=rows[:2], val=rows[2:3], holdout=rows[3:]).save(data)
         with pytest.raises(cli.EvolutionError, match="exact:<nonblank"):
-            cli.evolve(str(skill), eval_source="golden", dataset_path=str(data), metric="exact")
+            cli.evolve(str(skill), eval_source="golden", dataset_path=str(data), metric="exact",
+                       eval_model="openai/task", optimizer_model="openai/refl")
     with pytest.raises(cli.EvolutionError, match="golden"):
         cli.evolve(str(skill), metric="exact")
     with pytest.raises(cli.EvolutionError, match="--apply"):

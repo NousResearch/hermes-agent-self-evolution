@@ -270,8 +270,8 @@ def evolve(
     iterations: int = 10,
     eval_source: str = "synthetic",
     dataset_path: Optional[str] = None,
-    optimizer_model: str = "openai/gpt-4.1",
-    eval_model: str = "openai/gpt-4.1-mini",
+    optimizer_model: str = "",
+    eval_model: str = "",
     hermes_repo: Optional[str] = None,
     run_tests: bool = False,
     dry_run: bool = False,
@@ -304,37 +304,11 @@ def evolve(
         iterations=iterations,
         optimizer_model=optimizer_model,
         eval_model=eval_model,
-        judge_model=eval_model,  # dataset generation uses the eval model
+        judge_model=judge_model or eval_model,
         run_pytest=run_tests,
     )
     if output_dir:
         config.output_dir = Path(output_dir).expanduser()
-
-    # All LMs come from one per-role factory: explicit endpoints, finite
-    # timeouts, bounded retries and a shared call/wall-clock budget.
-    try:
-        factory = model_factory or evolution_factory(
-            optimizer_model=optimizer_model,
-            eval_model=eval_model,
-            judge_model=judge_model,
-            endpoint=Endpoint(api_base, api_key_env, allow_remote_endpoint) if api_base else None,
-            reflection_endpoint=(
-                Endpoint(reflection_api_base, reflection_api_key_env, allow_remote_endpoint)
-                if reflection_api_base else None
-            ),
-            timeout=request_timeout,
-            num_retries=lm_retries,
-            max_calls=max_lm_calls,
-            max_seconds=max_wall_seconds,
-        )
-        if reflection_api_key_env and not reflection_api_base:
-            raise ModelConfigError("--reflection-api-key-env needs --reflection-api-base")
-        if api_key_env and not api_base:
-            raise ModelConfigError("--api-key-env needs --api-base")
-        for role in ("task", "judge", "reflection"):
-            factory.kwargs_for(role)  # resolves keys now: fail before any work
-    except ModelConfigError as exc:
-        raise EvolutionError(str(exc)) from exc
 
     # ── 1. Find and load the skill ──────────────────────────────────────
     console.print(f"\n[bold cyan]🧬 Hermes Agent Self-Evolution[/bold cyan] — Evolving skill: [bold]{skill_name}[/bold]\n")
@@ -379,15 +353,45 @@ def evolve(
         raise EvolutionError("Iterations must be positive")
     if claude_projects and (eval_source != "sessiondb" or not allow_session_data):
         raise EvolutionError("--claude-projects requires --eval-source sessiondb and --allow-session-data")
+    if not dry_run and eval_source == "sessiondb" and not allow_session_data:
+        raise EvolutionError("Session scoring sends history to model providers. Pass --allow-session-data to proceed.")
+    if not dry_run and model_factory is None and not all(
+        isinstance(m, str) and m.strip() for m in (eval_model, optimizer_model)
+    ):
+        raise EvolutionError("Choose --eval-model and --optimizer-model explicitly for live evolution.")
+
+    # All LMs come from one per-role factory: explicit endpoints, finite
+    # timeouts, bounded retries and a shared call/wall-clock budget.
+    try:
+        factory = model_factory or evolution_factory(
+            optimizer_model=optimizer_model or "offline/reflection",
+            eval_model=eval_model or "offline/task",
+            judge_model=judge_model,
+            endpoint=Endpoint(api_base, api_key_env, allow_remote_endpoint) if api_base else None,
+            reflection_endpoint=(
+                Endpoint(reflection_api_base, reflection_api_key_env, allow_remote_endpoint)
+                if reflection_api_base else None
+            ),
+            timeout=request_timeout,
+            num_retries=lm_retries,
+            max_calls=max_lm_calls,
+            max_seconds=max_wall_seconds,
+        )
+        if reflection_api_key_env and not reflection_api_base:
+            raise ModelConfigError("--reflection-api-key-env needs --reflection-api-base")
+        if api_key_env and not api_base:
+            raise ModelConfigError("--api-key-env needs --api-base")
+        for role in ("task", "judge", "reflection"):
+            factory.kwargs_for(role)  # resolves keys now: fail before any work
+    except ModelConfigError as exc:
+        raise EvolutionError(str(exc)) from exc
+
     if dry_run:
-        console.print("\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
+        console.print("\n[bold green]DRY RUN — local setup validated; model availability not checked.[/bold green]")
         console.print(f"  Would build eval dataset (source: {eval_source})")
         console.print(f"  Would run {optimizer.upper()} optimization (budget: {iterations} full evals)")
         console.print("  Would validate constraints and score baseline vs evolved on the holdout set")
         return {"status": "dry_run", "skill_path": str(skill_path)}
-
-    if eval_source == "sessiondb" and not allow_session_data:
-        raise EvolutionError("Session scoring sends history to model providers. Pass --allow-session-data to proceed.")
 
     def open_run():
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -437,8 +441,9 @@ def evolve(
     # ── 4. Set up DSPy + optimizer ──────────────────────────────────────
     console.print("\n[bold]Configuring optimizer[/bold]")
     console.print(f"  Optimizer: {optimizer.upper()} (budget: {iterations} full evals)")
-    console.print(f"  Optimizer/reflection model: {optimizer_model}")
-    console.print(f"  Task + judge model: {eval_model}")
+    for role in ("task", "reflection", "judge" if metric == "judge" else None):
+        if role:
+            console.print(f"  {role.title()} model: {factory.roles[role].model}", markup=False)
     console.print(f"  Fitness: {metric}")
 
     task_lm = factory.lm("task")
@@ -660,8 +665,8 @@ def evolve(
               help="DSPy optimizer. GEPA edits the skill body reflectively; MIPROv2 proposes whole new instructions")
 @click.option("--metric", "metric", default="judge", show_default=True, type=click.Choice(["judge", "heuristic", "exact"]),
               help="Fitness: LLM judge, exact golden answers (exact:<answer> or json:<object>), or diagnostic keyword overlap")
-@click.option("--optimizer-model", default="openai/gpt-4.1", show_default=True, help="Model for GEPA reflection / MIPROv2 proposals")
-@click.option("--eval-model", default="openai/gpt-4.1-mini", show_default=True, help="Model that runs the skill, judges, and builds datasets")
+@click.option("--optimizer-model", default="", help="Required for live runs. Model for GEPA reflection / MIPROv2 proposals")
+@click.option("--eval-model", default="", help="Required for live runs. Model that runs the skill, judges, and builds datasets")
 @click.option("--judge-model", default=None, help="Judge model (default: --eval-model)")
 @click.option("--api-base", default=None,
               help="OpenAI-compatible endpoint for all roles, e.g. http://127.0.0.1:8000/v1 (models need a provider prefix such as openai/)")

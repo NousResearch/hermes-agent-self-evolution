@@ -31,3 +31,14 @@ def test_cli_requires_explicit_opt_in_before_scoring(tmp_path, monkeypatch):
             result = CliRunner().invoke(cmd, ['--skill', 'fixture', *opts])
             assert result.exit_code and '--allow-session-data' in result.output
             build.assert_not_called()
+
+
+def test_import_consent_does_not_choose_a_provider(tmp_path, monkeypatch):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    skill = tmp_path / 'skills' / 'fixture'
+    skill.mkdir(parents=True)
+    (skill / 'SKILL.md').write_text('Local fixture skill')
+    with patch('evolution.core.external_importers.build_dataset_from_external') as build:
+        result = CliRunner().invoke(main, ['--skill', 'fixture', '--allow-session-data'])
+        assert result.exit_code and '--model' in result.output
+        build.assert_not_called()

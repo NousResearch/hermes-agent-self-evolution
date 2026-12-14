@@ -17,7 +17,7 @@ Usage as standalone CLI:
         --source all --skill my-skill --dry-run
 
     python -m evolution.core.external_importers \\
-        --source claude-code --skill my-skill --model openrouter/google/gemini-2.5-flash
+        --source claude-code --skill my-skill --model openrouter/qwen/qwen4-35b-a3b
 
 Usage from evolve_skill.py:
     python -m evolution.skills.evolve_skill --skill my-skill --eval-source sessiondb
@@ -1033,8 +1033,8 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
 @click.option("--skill", required=True, help="Skill name to generate eval data for")
 @click.option("--output", type=click.Path(), default=None,
               help="Output directory (default: datasets/skills/<skill>/)")
-@click.option("--model", default="openrouter/google/gemini-2.5-flash",
-              help="LiteLLM model string for relevance scoring")
+@click.option("--model", default=None,
+              help="Explicit LiteLLM model required for live scoring")
 @click.option("--max-examples", default=50, help="Max eval examples to generate")
 @click.option("--dry-run", is_flag=True, help="Show message counts without LLM scoring")
 @click.option("--allow-session-data", is_flag=True, help="Allow sending session content to the configured model")
@@ -1068,6 +1068,8 @@ def main(source, skill, output, model, max_examples, dry_run, allow_session_data
 
     if not allow_session_data:
         raise click.UsageError("Scoring sends private history to the model. Review first; pass --allow-session-data to proceed.")
+    if not model or not model.strip():
+        raise click.UsageError("Choose --model explicitly before sending session data for scoring.")
     if output is None:
         output = Path(__file__).parent.parent.parent / "datasets" / "skills" / skill_name
     else:
