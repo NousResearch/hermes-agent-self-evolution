@@ -75,10 +75,13 @@ def main(argv=None) -> int:
 
     order = sub.add_parser("select-order", help="screen pytest orders before timing")
     order.add_argument("panel")
+    pay = sub.add_parser("order-payback", help="screen a timed shortlist against its discovery cost")
+    pay.add_argument("panel")
+    pay.add_argument("--sweeps", type=int, required=True)
     a = p.parse_args(argv)
     try:
-        if a.cmd == "select-order":
-            from .order_selection import select
+        if a.cmd in ("select-order", "order-payback"):
+            from .order_selection import payback, select
 
             def unique(pairs):
                 obj = dict(pairs)
@@ -86,8 +89,11 @@ def main(argv=None) -> int:
                     raise ValueError("duplicate panel key")
                 return obj
 
-            result = select(**json.loads(Path(a.panel).read_text(encoding="utf-8"),
-                                         object_pairs_hook=unique))
+            panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
+            if a.cmd == "order-payback":
+                result = payback(**panel, sweeps=a.sweeps)
+            else:
+                result = select(**panel)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["selected"] is not None else 1
         if a.cmd == "facts":
@@ -123,6 +129,6 @@ def main(argv=None) -> int:
                                            "regressed_papers", "verdict_sha256")}
         print(json.dumps(summary))
         return 0 if verdict["decision"] == "accept" else 1
-    except (VerificationError, OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+    except (VerificationError, OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
         print(f"integrity failure: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2

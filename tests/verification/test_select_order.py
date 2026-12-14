@@ -39,3 +39,47 @@ def test_no_gain_or_incomplete_evidence_cannot_win(tmp_path):
     assert check({"one": invalid}) == 2
     path.write_text('{"control":{},"control":{},"candidates":{}}')
     assert main(["select-order", str(path)]) == 2
+
+def timed_panel():
+    a, b = pair("abc"), pair("cab")
+    for row in a + b:
+        row["seconds"] = 1
+    baseline = dict(a[0], arm="A", seconds=3)
+    trial = dict(b[0], arm="B", seconds=1, nodes={"c": b[0]["nodes"]["c"]},
+                 execution_order=["c"], covered=["c"])
+    return dict(timed_candidate="early", control={"one": a}, candidates={"early": {"one": b}}, extra_seconds=2,
+                timings={"one": [baseline, trial, trial, baseline]})
+
+
+def test_recovery_requires_strict_gain_in_both_positions(tmp_path, capsys):
+    path = tmp_path / "panel.json"
+    panel = timed_panel()
+    path.write_text(json.dumps(panel))
+    for n, rc in [(7, 1), (8, 0)]:
+        assert main(["order-payback", str(path), "--sweeps", str(n)]) == rc
+        result = json.loads(capsys.readouterr().out)
+        assert result["break_even"] == 8 and result["investment_seconds"] == 14
+        assert result["selected"] == ("early" if rc == 0 else None)
+    panel["timings"]["one"][1]["seconds"] = 3
+    path.write_text(json.dumps(panel))
+    assert main(["order-payback", str(path), "--sweeps", "100"]) == 1
+
+def test_bad_payback_receipts_are_not_savings(tmp_path):
+    path = tmp_path / "panel.json"
+
+    def check(panel):
+        path.write_text(json.dumps(panel))
+        return main(["order-payback", str(path), "--sweeps", "100"])
+
+    for change in [dict(timings={}), dict(timed_candidate="other"), dict(extra_seconds=-1)]:
+        assert check(dict(timed_panel(), **change)) == 2
+    for change in [dict(seconds=True), dict(seconds=0), dict(seconds=float("inf")),
+                   dict(arm="A"), dict(covered=[]), dict(execution_order=["a"]),
+                   dict(source_sha256="f" * 64), dict(failure_sites={"c": "f" * 64})]:
+        panel = timed_panel()
+        panel["timings"]["one"][1].update(change)
+        assert check(panel) == 2
+    panel = timed_panel()
+    runs = panel["timings"]["one"]
+    panel["timings"]["one"] = [runs[i] for i in (1, 0, 3, 2)]
+    assert check(panel) == 0

@@ -139,6 +139,31 @@ shortlists a strict improvement, 1 retains the control, 2 means invalid evidence
 proxy only: confirm on fresh cases with measured stop-on-first times before
 using a policy. No ordering is installed or run by this command.
 
+## Is a shortlisted order worth its cost?
+
+`python -m evolution.verification order-payback panel.json --sweeps 10`
+repeats the strict shortlist check, then screens a projected number of **future**
+complete sweeps of the same broken cases (not successful runs or edits).
+Use the select-order panel with positive `seconds` on every full report, plus:
+
+- `timed_candidate`: the exact winning policy name.
+- `timings`: each control case mapped to four chronological stop-on-first
+  reports, each with positive `seconds` and `arm` A (control) or B (winner),
+  in ABBA or BAAB order. Each must match its full broken run through the
+  first failure including execution order, coverage and failure site.
+- `extra_seconds`: explicit nonnegative overhead, including excluded cases,
+  unsuccessful attempts and any setup cost outside the submitted reports.
+
+Charge all supplied full runs (even losing policies), timing trials and overhead
+once. For each case take the smaller control-minus-candidate saving across
+first and second positions within adjacent pairs, then sum across cases. Losses
+count. `break_even` is the first whole number of sweeps with strictly positive
+net seconds, or null if savings are nonpositive. Exit 0 projects positive net
+savings at the requested horizon, 1 retains control, 2 indicates bad evidence.
+This is a scenario, not a forecast or an installer. Freeze the horizon, timing
+boundary, environment and IDs outside the panel. Labels cannot prove execution
+or distinct attempts. Do not transfer the projection to a changed workload.
+
 ## Screening a proposed pytest order
 
 Before timing early exits, collect four **full** `pytest_evidence` reports:
