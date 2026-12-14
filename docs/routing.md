@@ -193,6 +193,27 @@ and the two orders differ.
 * This exposed split measures sensitivity, not a directional preference or a
   generalization rate. Reversal changes neighbors and prefix reuse too.
 
+## Check reachability before buying inference
+
+`python -m evolution.routing.shortlist ../hermes-agent/skills --ceiling 8`
+uses the frozen public test inputs below without a trace, model or network.
+The strict parser cannot accept a target missing from the visible pool.
+Even granting every abstention and every visible target, the maximum is
+`n - excluded`. This is a necessary condition, not measured performance.
+
+| Width | Missing of 49 required skills | Maximum correct of 60 |
+|---:|---:|---:|
+| 8 | 14 | 46 |
+| 16 | 9 | 51 |
+| 24 | 6 | 54 |
+| 32 | 3 | 57 |
+| 43 | 0 | 60 |
+
+If this ceiling is below the required score, reject the fixed shortlist
+without a model run. Do not tune on these public test rows. The bound does
+not apply to a model that can search again or complete a task without the
+labelled skill. Evaluate such systems by task completion and total cost.
+
 ## Shortlist pilot: a latency reversal under different request orders
 
 For the public skill tree at `NousResearch/hermes-agent@f085bcd201a`, run
