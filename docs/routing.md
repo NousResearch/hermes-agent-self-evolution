@@ -209,6 +209,18 @@ Even granting every abstention and every visible target, the maximum is
 | 32 | 3 | 57 |
 | 43 | 0 | 60 |
 
+Run `python -m evolution.routing.shortlist ../hermes-agent/skills --frontier`
+to audit all widths with one ranking per labelled request. `strict_misses`
+counts targets below the cutoff score. `tie_excluded` and `tie_included`
+count targets on opposite sides of a tie spanning the cutoff, resolved by
+alphabetical name. `zero_target_included` counts visible targets scoring
+zero, including at full width. These counts overlap; only `strict_misses`
+plus `tie_excluded` equals `excluded`.
+
+At width 8, 16 test targets scored zero: two got in and 14 did not. At
+width 32, 13 of those same 16 got in. The higher ceiling comes entirely
+from admitting more zero-score targets, not better relevance ranking.
+
 If this ceiling is below the required score, reject the fixed shortlist
 without a model run. Do not tune on these public test rows. The bound does
 not apply to a model that can search again or complete a task without the
