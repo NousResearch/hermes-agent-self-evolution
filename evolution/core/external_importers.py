@@ -470,6 +470,24 @@ def _pair_turns(rows: Iterable[tuple[str, object]], session_id: str, limit_left:
     return pairs
 
 
+def _lineage_root(conn, sid, roots):
+    """Follow only parent metadata, including ancestors outside the import window."""
+    path = {}
+    while sid not in roots:
+        if sid in path:
+            # A malformed cycle has no root. Use the same representative from any leaf.
+            sid = min(list(path)[path[sid]:], key=str)
+            break
+        path[sid] = len(path)
+        row = conn.execute("SELECT parent_session_id FROM sessions WHERE id = ?", (sid,)).fetchone()
+        if not row or row[0] in (None, ""):
+            break
+        sid = row[0]
+    root = roots.get(sid, sid)
+    roots.update(dict.fromkeys(path, root))
+    return root
+
+
 class HermesSessionImporter:
     """Import conversations from Hermes Agent session history.
 
@@ -521,6 +539,7 @@ class HermesSessionImporter:
             return []
         messages: list[dict] = []
         try:
+            conn.execute("BEGIN")  # Keep parent links and paired turns on one read snapshot.
             session_cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
             message_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
             where, params = [], []
@@ -542,10 +561,17 @@ class HermesSessionImporter:
                 msg_sql += " AND active = 1"
             msg_sql += " ORDER BY id"
 
+            roots = {}
             for session_id in session_ids:
                 rows = conn.execute(msg_sql, (session_id,))
                 remaining = limit - len(messages) if limit else 0
-                messages.extend(_pair_turns(rows, session_id, remaining))
+                pairs = _pair_turns(rows, session_id, remaining)
+                if pairs and "parent_session_id" in session_cols:
+                    root = _lineage_root(conn, session_id, roots)
+                    if root != session_id:
+                        for pair in pairs:
+                            pair["lineage_root"] = root
+                messages.extend(pairs)
                 if limit and len(messages) >= limit:
                     break
         except sqlite3.Error as e:

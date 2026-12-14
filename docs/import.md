@@ -24,6 +24,13 @@ splits) and the ingestion slice of issue #54.
 - **Opaque groups.** `EvalExample.group` is now `sha256(source, session)[:16]`
   (or source + normalized prompt when no ID), so raw session IDs are not saved
   and ID-less repeats cannot straddle splits.
+- **Hermes state.db lineage.** Compression may assign a new ID mid-conversation.
+  Pair turns inside each physical session, but hash the root of `parent_session_id`
+  for splitting and dry-run conversation counts. Follow metadata beyond the
+  import cap without importing extra messages. Forks stay together conservatively;
+  siblings with the same missing parent share its key. A cycle uses its smallest
+  ID. Without parent metadata, grouping remains per session. Rebuild old splits;
+  saved hashes cannot recover ancestry.
 - **Provenance.** `provenance.jsonl` beside the splits: split, index, source,
   group, hashed project, extraction reason (`heuristic`/`sampled`), heuristic
   score, prompt hash, transcript kind. No raw IDs, paths or text.
@@ -45,6 +52,18 @@ if not dataset.holdout:   # from #211
     console.print("[red]✗ Too few independent conversations for a holdout[/red]")
     sys.exit(1)
 ```
+
+## Local lineage audit
+
+`python -m tests.core.bench_lineage /path/to/state.db` reads a local database
+read-only, checks grouping against an independent undirected graph traversal,
+then runs the real splitter for seeds 0–99 with both grouping policies. Use a
+stable database since the oracle and importer read separately. Only aggregate
+counts are printed on success; no judge, export or model calls. The audit keeps
+the first occurrence per normalized prompt **before** skill ranking and judging.
+Shared means another turn from the same linked family occurs in train or val,
+not that an answer was copied. Seed ranges measure sensitivity on one corpus,
+not independent replications or bias in any historical score.
 
 ## Benchmark (offline, synthetic, stub judge)
 
