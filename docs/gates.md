@@ -6,6 +6,31 @@ Grading is regex and normalization only: no model calls, no network, and no
 arm code is ever executed. Arms are judged on text responses they produced
 elsewhere.
 
+## Historical repair: record failures at the pytest boundary
+
+In a separate, isolated grading worker with CPython 3.12+ and pytest, load the opt-in plugin
+from a trusted checkout (or copy just `pytest_evidence.py` into a directory on `PYTHONPATH`
+and use `-p pytest_evidence`). Use a new output file outside the tested tree for each run:
+
+```sh
+python -m pytest -p evolution.verification.pytest_evidence \
+  --evidence-source path/to/module.py --evidence-out /work/results/red.json tests/test_module.py
+```
+
+Use the **pytest process** exit status, not a log reader's or final pipeline stage's. Check
+`exit` against it, `source_sha256` against the staged bytes and `source_unchanged` on both runs.
+`failed` lists call exceptions with a single failed call outcome and observed target execution;
+`covered` records non-module Python starts on the main thread during the call hook, not setup
+or teardown. Compare `nodes` across broken and repaired versions with the same tests. Require
+identical node sets, every expected failure covered on both sides and passing on the repair,
+and no skips, nonstandard outcomes, retries or fixture errors. Check compatibility separately.
+Never count missing reports or empty `failed` alone as success.
+
+This narrows the search for reproductions, not proof of causation or a trust boundary. Use
+one process without xdist or other instrumentation, fresh sources without stale bytecode,
+and trusted tests. Subprocesses, threads and alternate filename spellings can miss coverage.
+Keep reports local: node IDs may contain parameter values. Do not send them to repair workers.
+
 ## Historical repair: check the installed source before generation
 
 An offline worker can still read the answer from its own installed agent. Before starting

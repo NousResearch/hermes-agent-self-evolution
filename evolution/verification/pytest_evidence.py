@@ -1,0 +1,82 @@
+"""Opt-in, single-process pytest evidence for trusted historical regression tests."""
+import hashlib
+import json
+from pathlib import Path
+import sys
+import threading
+
+import pytest
+
+
+def pytest_addoption(parser):
+    parser.addoption('--evidence-source', type=Path, help='Python source to observe')
+    parser.addoption('--evidence-out', type=Path, help='Fresh local JSON report path')
+
+
+def pytest_configure(config):
+    src = config.getoption('evidence_source')
+    out = config.getoption('evidence_out')
+    if src is None and out is None:
+        return
+    if not (src and out and src.is_file() and not out.exists()):
+        raise pytest.UsageError('provide an existing --evidence-source and fresh --evidence-out')
+    if not hasattr(sys, 'monitoring') or getattr(config.option, 'numprocesses', None):
+        raise pytest.UsageError('evidence requires single-process CPython 3.12+')
+    observer = Observer(src.resolve(), out.resolve())
+    config.pluginmanager.register(observer)
+    config.add_cleanup(observer.close)
+
+
+class Observer:
+    active = None
+
+    def __init__(self, src, out):
+        self.src, self.out = src, out
+        self.digest = hashlib.sha256(src.read_bytes()).hexdigest()
+        self.covered = set()
+        self.reports = {}
+        m = sys.monitoring
+        self.slot = next((i for i in (3, 4) if m.get_tool(i) is None), None)
+        if self.slot is None:
+            raise pytest.UsageError('no free monitoring slot')
+        m.use_tool_id(self.slot, 'pytest-evidence')
+        m.register_callback(self.slot, m.events.PY_START, self.observe)
+        m.set_events(self.slot, m.events.PY_START)
+
+    def observe(self, code, offset):
+        if code.co_filename != str(self.src) or code.co_name == '<module>':
+            return sys.monitoring.DISABLE
+        if self.active is not None and threading.current_thread() is threading.main_thread():
+            self.covered.add(self.active)
+
+    def close(self):
+        m = sys.monitoring
+        m.set_events(self.slot, 0)
+        m.register_callback(self.slot, m.events.PY_START, None)
+        m.free_tool_id(self.slot)
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_call(self, item):
+        self.active = item.nodeid
+        try:
+            yield
+        finally:
+            self.active = None
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_runtest_makereport(self, item, call):
+        report = (yield).get_result()
+        if report.when == 'call' or not report.passed:
+            outcome = report.outcome
+            if hasattr(report, 'wasxfail') or (report.failed and call.excinfo is None):
+                # Strict XPASS has no wasxfail attribute and no call exception.
+                outcome = 'nonstandard'
+            self.reports.setdefault(report.nodeid, []).append([report.when, outcome])
+
+    def pytest_sessionfinish(self, session, exitstatus):
+        unchanged = self.src.is_file() and hashlib.sha256(self.src.read_bytes()).hexdigest() == self.digest
+        failed = sorted(n for n in self.covered if self.reports.get(n) == [['call', 'failed']])
+        with self.out.open('x', encoding='utf-8') as f:
+            json.dump(dict(exit=int(exitstatus), source_sha256=self.digest, source_unchanged=unchanged,
+                           nodes=self.reports, covered=sorted(self.covered),
+                           failed=failed if unchanged and exitstatus == 1 else []), f, sort_keys=True)
