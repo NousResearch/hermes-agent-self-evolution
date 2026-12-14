@@ -29,7 +29,7 @@ import random
 import re
 import sqlite3
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 import click
 import dspy
@@ -439,34 +439,34 @@ def _message_text(content) -> str:
     return ""
 
 
-def _pair_turns(rows: list[tuple[str, str]], session_id: str, limit_left: int) -> list[dict]:
-    """Pair each user message with the next assistant reply in one session."""
+def _pair_turns(rows: Iterable[tuple[str, object]], session_id: str, limit_left: int) -> list[dict]:
+    """Stream to the first nonblank reply or the next user boundary."""
     pairs = []
-    for i, (role, content) in enumerate(rows):
-        if role != "user":
-            continue
-        user_text = _message_text(content)
-        if len(user_text) < 10 or _contains_secret(user_text):
-            continue
-        assistant_text = ""
-        for next_role, next_content in rows[i + 1:]:
-            if next_role == "user":
-                break  # next user turn, no assistant response found
-            if next_role == "assistant":
-                text = _message_text(next_content)
-                if text.strip():
-                    assistant_text = text
-                    break
-        if assistant_text and _contains_secret(assistant_text):
-            continue
-        pairs.append({
-            "source": "hermes",
-            "task_input": user_text,
-            "assistant_response": assistant_text,
-            "session_id": session_id,
-        })
-        if limit_left and len(pairs) >= limit_left:
-            break
+    pending = None
+
+    def emit(reply: str):
+        pairs.append({"source": "hermes", "task_input": pending,
+                      "assistant_response": reply, "session_id": session_id})
+
+    for role, content in rows:
+        if role == "user":
+            if pending is not None:
+                emit("")
+                if limit_left and len(pairs) >= limit_left:
+                    return pairs
+            text = _message_text(content)
+            pending = text if len(text) >= 10 and not _contains_secret(text) else None
+        elif role == "assistant" and pending is not None:
+            text = _message_text(content)
+            if not text.strip():
+                continue
+            if not _contains_secret(text):
+                emit(text)
+                if limit_left and len(pairs) >= limit_left:
+                    return pairs
+            pending = None  # A filtered first reply still consumes its user turn.
+    if pending is not None:
+        emit("")
     return pairs
 
 
@@ -543,7 +543,7 @@ class HermesSessionImporter:
             msg_sql += " ORDER BY id"
 
             for session_id in session_ids:
-                rows = [(role, content or "") for role, content in conn.execute(msg_sql, (session_id,))]
+                rows = conn.execute(msg_sql, (session_id,))
                 remaining = limit - len(messages) if limit else 0
                 messages.extend(_pair_turns(rows, session_id, remaining))
                 if limit and len(messages) >= limit:
