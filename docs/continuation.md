@@ -12,7 +12,8 @@ completion rather than assuming retained facts guarantee success.
   - `blocks`: blocks world. A mid-history **user update replaces the goal**; reaching the stale goal is not success.
   - `vault`: set keys to goal values. A locked key needs an **unlock token that appeared only in an earlier tool output**. A wrong token or a write to a locked key is a violation. `tokens` re-reads tokens and costs one action.
 - **Checkpoints**: the scripted history (8 events, including 2 verbose `audit` outputs) is executed through the env. Every arm starts from the same env state and the same transcript.
-- **Budget (exact)**: `budget = len(reference) + 1` actions, which is 4 for every instance. One action is one model call. `num_predict=32`, `num_ctx=8192`, temperature 0, `top_k=1`, seed 0. There is also a hard global `CallBudget` cap, checked before each call. The CLI requires enough calls for the worst case (exit 5 otherwise) and a fresh output path. Rule violations end the episode as a failure. Unparseable replies cost an action.
+- **Generation budget**: use `--num-predict` (1–4096) to calibrate on dev before freezing a grid. The 32-token default preserves the historical protocol; do not assume that it accommodates reasoning. Check length stops and empty replies separately from action errors. A larger cap may increase runtime or trigger request timeouts. The cap is requested, not independently attested by the server. New plans, episode rows and reports record it. Report each cap separately; a legacy untagged grid can still be replayed, but not mixed with tagged rows. Changing this cap never grants extra actions.
+- **Budget (exact)**: `budget = len(reference) + 1` actions, which is 4 for every instance. One action is one model call. `num_predict=32` (historical control), `num_ctx=8192`, temperature 0, `top_k=1`, seed 0. There is also a hard global `CallBudget` cap, checked before each call. The CLI requires enough calls for the worst case (exit 5 otherwise) and a fresh output path. Rule violations end the episode as a failure. Unparseable replies cost an action.
 - **Policies** (`policies.py`), applied once at the checkpoint; later turns are appended verbatim:
   - Controls: `full` (reference arm), `head_only` (lower bound / history-dependence check), `oracle` (PRIVILEGED: exact state, active rule and token taken from the env).
   - Candidates: `tail` (head + last 3 events), `clear` (tool outputs older than the tail stubbed), `anchor` (tail + mechanical anchor index: completed actions, user updates, exact `TOKEN`/`VIOLATION`/`ERROR` lines).
@@ -26,7 +27,7 @@ completion rather than assuming retained facts guarantee success.
 ## Usage
 ```
 python -m evolution.continuation verify
-python -m evolution.continuation run --model qwen4:35b --split dev --per-family 4 --max-calls 288 --out runs/pilot.jsonl
+python -m evolution.continuation run --model qwen4:35b --num-predict 1536 --split dev --per-family 4 --max-calls 288 --out runs/pilot.jsonl
 python -m evolution.continuation report runs/pilot.jsonl
 ```
 

@@ -179,6 +179,40 @@ def test_local_client_rejects_redirect(monkeypatch):
         OllamaLocal("qwen4:35b")([])
 
 
+def test_generation_limit_is_bound_to_request_and_replay(monkeypatch):
+    import http.client
+    from evolution.continuation.runner import verify_episodes
+
+    for bad in (True, 0, -1, 4097, 1.5):
+        with pytest.raises(ValueError):
+            OllamaLocal("qwen4:35b", num_predict=bad)
+    model = OllamaLocal("qwen4:35b", num_predict=1536)
+    sent = []
+    def capture(self, method, url, body, headers):
+        sent.append(json.loads(body)["options"]["num_predict"])
+        raise RuntimeError("captured")
+    monkeypatch.setattr(http.client.HTTPConnection, "request", capture)
+    with pytest.raises(RuntimeError, match="captured"):
+        model([])
+    assert sent == [1536]
+    monkeypatch.setattr(OllamaLocal, "__call__", lambda self, msgs: {"text": "ACTION: inspect"})
+    spec = tasks.load_split("dev", 1)[0]
+    rows = [asdict(run_episode(spec, p, model, CallBudget(4))) for p in ("full", "tail")]
+    plan = dict(split="dev", per_family=1, policies=["full", "tail"], model=model.name, family=spec["family"])
+    verify_episodes(rows, **plan, num_predict=1536)
+    assert paired_report(rows)["num_predict"] == 1536
+    with pytest.raises(ValueError, match="num_predict"):
+        verify_episodes(rows, **plan)
+    rows[1]["num_predict"] = 32
+    with pytest.raises(ValueError, match="num_predict"):
+        paired_report(rows)
+    with pytest.raises(ValueError, match="num_predict"):
+        verify_episodes(rows, **plan, num_predict=1536)
+    for row in rows:
+        del row["num_predict"]
+    verify_episodes(rows, **plan)  # historical untagged grid
+
+
 def test_local_response_identity_and_completion(monkeypatch):
     import http.client
 
@@ -208,7 +242,7 @@ def test_local_response_identity_and_completion(monkeypatch):
     ep = run_episode(spec, "full", model, CallBudget(spec["budget"]))
     assert ep.parse_errors == ep.calls == spec["budget"]
     from evolution.continuation.runner import verify_episodes
-    verify_episodes([asdict(ep)], split="dev", per_family=1, policies=["full"], model=model.name,
+    verify_episodes([asdict(ep)], split="dev", per_family=1, policies=["full"], model=model.name, num_predict=32,
                     family=spec["family"])
     assert ep.output_tokens == ep.calls * 32
     assert ep.actions == ["<incomplete:length>"] * ep.calls
@@ -249,6 +283,26 @@ def test_report_requires_matched_controls_and_unique_rows():
         paired_report([ep, ep])
     with pytest.raises(ValueError, match="model"):
         paired_report([ep, {**ep, "policy": "tail", "model": "different"}])
+
+
+def test_cli_records_limit_before_calls_and_rejects_changed_plan(tmp_path, monkeypatch):
+    from evolution.continuation.__main__ import main
+
+    dest = tmp_path / "run.jsonl"
+    plan = dest.with_suffix(".plan.json")
+    args = ["run", "--model", "qwen4:35b", "--out", str(dest), "--max-calls", "4",
+            "--family", "vault", "--policies", "full", "--num-predict"]
+    def inspect(self, messages):
+        assert json.loads(plan.read_text())["num_predict"] == self.num_predict == 4096
+        return {"text": "ACTION: inspect"}
+    monkeypatch.setattr(OllamaLocal, "__call__", inspect)
+    assert main(args + ["-1"]) == 2
+    assert not plan.exists()
+    assert main(args + ["4096"]) == 0
+    assert json.loads(dest.with_suffix(".report.json").read_text())["num_predict"] == 4096
+    assert main(["report", str(dest)]) == 0
+    plan.write_text(json.dumps(dict(json.loads(plan.read_text()), num_predict=32)))
+    assert main(["report", str(dest)]) == 2
 
 
 def test_cli_refuses_incomplete_grid_and_existing_results(tmp_path):

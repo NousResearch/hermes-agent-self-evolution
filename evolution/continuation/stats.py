@@ -36,6 +36,13 @@ def mcnemar_exact(b: int, c: int) -> float:
 
 def paired_report(episodes: Iterable[dict[str, Any]], reference: str = "full") -> dict[str, Any]:
     eps = [e for e in episodes if e.get("status", "ran") == "ran"]
+    from .runner import validate_num_predict
+    limit = eps[0].get("num_predict") if eps else None
+    for ep in eps:
+        if ep.get("num_predict") is not None:
+            validate_num_predict(ep["num_predict"])
+        if ep.get("num_predict") != limit:
+            raise ValueError("mixed num_predict limits")
     by = defaultdict(dict)  # (family, policy) -> {instance: ep}
     if len({e.get("model") for e in eps}) > 1:
         raise ValueError("mixed model results")
@@ -47,6 +54,8 @@ def paired_report(episodes: Iterable[dict[str, Any]], reference: str = "full") -
     families = sorted({f for f, _ in by})
     policies = sorted({p for _, p in by}, key=lambda p: (p != reference, p))
     out: dict[str, Any] = {"reference": reference, "families": {}}
+    if limit is not None:
+        out["num_predict"] = limit
     for fam in families:
         ref = by.get((fam, reference), {})
         fam_out = {}
@@ -88,7 +97,7 @@ def paired_report(episodes: Iterable[dict[str, Any]], reference: str = "full") -
 
 
 def markdown(report: dict[str, Any]) -> str:
-    lines = []
+    lines = [f"Requested num_predict: {report['num_predict']}"] if "num_predict" in report else []
     for fam, rows in report["families"].items():
         lines.append(f"### {fam}")
         lines.append(f"| policy | n | success | rate [Wilson95] | breaks/fixes vs {report['reference']} | McNemar p | Δturns (both ok) | "
