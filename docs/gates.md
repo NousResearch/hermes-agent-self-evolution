@@ -40,6 +40,34 @@ cache detail on any request suppresses both cache totals, not cost. The remainde
 is not a price class: cache writes may be included. Avoid attributing savings to
 cache behavior from counts alone. Compare quality and elapsed time separately.
 
+## Screen generation cost before buying an artifact
+
+Run `python -m evolution.verification generation-budget plan.json` before
+spending. Example (illustrative prices only):
+
+```json
+{"model":"repair","provider":"api","verified":["r1"],
+ "attempts":{"r1":[{"models":["repair"],"provider":"api","prompt":100,"output":10,"cost":0.3}]},
+ "objective":"efficiency","uses":2,"saving_fraction":0.5,
+ "generation_cost":0.25,"per_use_cost":0.025}
+```
+
+Use one normalized baseline route and currency. Include failed attempts and
+retries; `verified` lists distinct externally graded successful attempt IDs.
+Freeze expected applicable completions, gross downstream saving fraction (0–1),
+one-time generation and validation expense, and incremental delivery expense
+per use. Do not double count delivery in the gross reduction. For a rejection
+bound use optimistic assumptions, including a defensible lower bound on cost.
+
+Net = uses × (baseline cost per verified completion × saving fraction −
+per-use expense) − fixed expense. The example ties, so retain baseline.
+`minimum_uses` requires strictly positive savings (null when impossible at the
+assumed rate); `possible_at_full_saving` sets the gross saving to 100%.
+Exit 0 means economically feasible under assumptions only, **not** spend
+approval, proof of transfer or deployment. Exit 1 rejects nonpositive efficiency
+or routes `quality`/`research` to separate review. Exit 2 rejects malformed
+inputs. Compare cache conditions and recheck realized outcomes separately.
+
 ## Measuring programmatic tool use (diagnostic only)
 
 Call `evolution.verification.composition.summarize(messages)` once per ordered,
