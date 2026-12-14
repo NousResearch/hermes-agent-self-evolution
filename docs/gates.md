@@ -6,6 +6,23 @@ Grading is regex and normalization only: no model calls, no network, and no
 arm code is ever executed. Arms are judged on text responses they produced
 elsewhere.
 
+## Reversed-order cost screen (follow-up only)
+
+Call `evolution.verification.crossover.screen(model, runs, minimum=0.10)` on
+four chronological runs of **one** task, ordered ABBA or BAAB. Each run has a
+unique string `id`, `arm` (A control, B candidate), boolean `verified` from
+the same independent grading contract and `receipts` as below. Pin the task,
+order, threshold, model, route and grading before generation. Verify ordering,
+request completeness and equivalent settings outside the helper.
+
+Advance to fresh evaluation only if all four runs pass, total reported cost
+falls by at least the threshold and B costs less both within each adjacent
+pair and at each matching position (first vs first, second vs second). This
+is equivalent to requiring the most expensive B to beat the cheapest A.
+It can reject good but noisy candidates. It does not isolate a cache effect,
+prove significance, measure latency or authorize deployment. Keep failures and
+their costs; an incomplete quality comparison has no relative saving.
+
 ## Comparing metered attempts (diagnostic only)
 
 Use `evolution.verification.economics.summarize(model, attempts, verified)`
