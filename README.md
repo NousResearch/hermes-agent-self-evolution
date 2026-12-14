@@ -110,6 +110,24 @@ python -m evolution.skills.evolve_skill --skill arxiv \
 | 3 | No deployable improvement: unchanged, failed constraints, or gain not significant |
 | 4 | Skipped: too few examples (needs ≥2 train and ≥1 holdout) |
 
+### Literal answers without a model judge
+
+For tasks with one canonical answer, use `--eval-source golden --metric exact`.
+Every split must label `expected_behavior` as `exact:<answer>` (e.g. `exact:43`).
+The scorer strips surrounding whitespace only: `43.0` does not match `43`.
+This is not a numerical equivalence test. No judge requests; generation and
+reflection still use models. GEPA receives mismatch feedback without the literal
+label. This is not a secrecy boundary: use only shareable training examples.
+`--apply` remains disabled for this mode. Check labels independently; passing
+one fixed dataset does not establish generalization.
+
+Calibration: `python -m tests.skills.check_judge_calibration` sends 32 judgments
+through the real DSPy judge to local Ollama, cache off. DSPy adapter fallbacks
+can issue additional requests. On Qwen 2.5 3B Instruct, both the correct sum and
+an off-by-one answer received maximum correctness on all 16 inputs. Exact scoring
+accepted 16/16 correct strings and 0/16 distractors. Synthetic arithmetic only;
+this is not an estimate for other judges or open-ended tasks.
+
 ## Verified code search (experimental, offline)
 
 With Lean 4.36.0 on PATH run `python -m evolution.code.summary`. No model, session history, or target checkout is used. The output is a JSON report, not an automatic patch. `--budget 100` demonstrates an inconclusive search (exit 3).

@@ -61,3 +61,11 @@ def test_exact_rejects_unlabeled_or_partial_gold(tmp_path):
     with pytest.raises(cli.EvolutionError, match="--apply"):
         cli.evolve(str(skill), metric="exact", eval_source="golden", apply=True)
 
+
+def test_exact_feedback_distinguishes_wrapped_answers_without_disclosing_labels():
+    metric = cli.make_skill_metric(exact=True)
+    gold = SimpleNamespace(expected_behavior="exact:12345")
+    for text, expected in [("The answer is 12345.", "extra text"), ("4321", "different value")]:
+        pred = metric(gold, SimpleNamespace(output=text), pred_name="predictor")
+        assert pred.score == 0 and expected in pred.feedback and "12345" not in pred.feedback
+    assert metric(gold, SimpleNamespace(output=" 12345\n")) == 1
