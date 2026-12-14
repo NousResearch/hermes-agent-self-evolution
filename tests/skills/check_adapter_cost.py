@@ -7,11 +7,11 @@ from types import SimpleNamespace
 
 import dspy
 from evolution.core.fitness import make_skill_metric
-from evolution.skills.skill_module import SkillModule
+from evolution.skills.skill_module import SkillModule, TaskWithSkill
 from tests.skills.check_file_contract import DEMOS, cases, transfer
 
 
-def run(phase):
+def run(phase, direct):
     tasks = list(transfer() if phase == 'transfer' else cases())
     if phase == 'smoke':
         tasks = tasks[:1]
@@ -26,7 +26,9 @@ def run(phase):
                             api_base='http://127.0.0.1:11434/v1', api_key='local', model_type='chat',
                             cache=False, max_tokens=384, temperature=0, num_retries=0, timeout=60)
             module = SkillModule(DEMOS)
-            adapter = dspy.JSONAdapter() if arm else dspy.ChatAdapter()
+            if direct and arm:
+                module = dspy.Predict(TaskWithSkill.with_instructions(DEMOS))
+            adapter = dspy.JSONAdapter() if arm and not direct else dspy.ChatAdapter()
             start = time.monotonic()
             with dspy.context(lm=lm, adapter=adapter):
                 prediction = module(task_input=task)
@@ -44,4 +46,6 @@ def run(phase):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('phase', choices=['smoke', 'dev', 'transfer'])
-    run(parser.parse_args().phase)
+    parser.add_argument('--direct', action='store_true')
+    args = parser.parse_args()
+    run(args.phase, args.direct)
