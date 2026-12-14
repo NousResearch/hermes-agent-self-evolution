@@ -78,9 +78,11 @@ def main(argv=None) -> int:
     pay = sub.add_parser("order-payback", help="screen a timed shortlist against its discovery cost")
     pay.add_argument("panel")
     pay.add_argument("--sweeps", type=int, required=True)
+    budget = sub.add_parser("generation-budget", help="screen artifact generation before spending")
+    budget.add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd in ("select-order", "order-payback"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget"):
             from .order_selection import payback, select
 
             def unique(pairs):
@@ -90,6 +92,11 @@ def main(argv=None) -> int:
                 return obj
 
             panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
+            if a.cmd == "generation-budget":
+                from .economics import generation_budget
+                result = generation_budget(**panel)
+                print(json.dumps(result, sort_keys=True, allow_nan=False))
+                return 0 if result["decision"] == "feasible" else 1
             if a.cmd == "order-payback":
                 result = payback(**panel, sweeps=a.sweeps)
             else:
