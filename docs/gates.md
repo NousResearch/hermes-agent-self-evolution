@@ -121,6 +121,24 @@ test definition. Reordering can also change fixture lifetimes and expose or hide
 order dependencies. Confirm the failure and verify the final repair in ordinary
 order **without** this plugin or `-x`. Keep historical tests out of generation.
 
+## Shortlisting pytest orders for timing
+
+Run `python -m evolution.verification select-order panel.json` with a trusted
+panel shaped like `{"control":{"case1":[red,green]},"candidates":{"policy1":{"case1":[red,green]}}}`.
+Replace red and green with full broken and corrected `pytest_evidence` JSON
+objects collected under each order. The plugin records `execution_order`
+explicitly because serializing a sorted object loses the actual test order.
+Pin cases and policy identities outside the panel; do not accept candidate-written reports.
+
+Each candidate must match the entire control roster and pass the strict
+comparison below on every case. From those that pass, select the smallest
+sum of tests through the first failure on broken sources (one run per case).
+Keep control on ties with control; break other ties by policy name. Exit 0
+shortlists a strict improvement, 1 retains the control, 2 means invalid evidence.
+`rejected` lists inequivalent cases, not slower policies. This is a discovery
+proxy only: confirm on fresh cases with measured stop-on-first times before
+using a policy. No ordering is installed or run by this command.
+
 ## Screening a proposed pytest order
 
 Before timing early exits, collect four **full** `pytest_evidence` reports:

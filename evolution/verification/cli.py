@@ -73,8 +73,23 @@ def main(argv=None) -> int:
         else:
             e.add_argument("--verdict", required=True)
 
+    order = sub.add_parser("select-order", help="screen pytest orders before timing")
+    order.add_argument("panel")
     a = p.parse_args(argv)
     try:
+        if a.cmd == "select-order":
+            from .order_selection import select
+
+            def unique(pairs):
+                obj = dict(pairs)
+                if len(obj) != len(pairs):
+                    raise ValueError("duplicate panel key")
+                return obj
+
+            result = select(**json.loads(Path(a.panel).read_text(encoding="utf-8"),
+                                         object_pairs_hook=unique))
+            print(json.dumps(result, sort_keys=True))
+            return 0 if result["selected"] is not None else 1
         if a.cmd == "facts":
             _write(a.out, papers_json(load_papers(a.atom)))
             return 0

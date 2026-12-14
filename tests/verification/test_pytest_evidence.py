@@ -32,6 +32,8 @@ def test_unexpected_pass(): assert subject.value() == 1
     report = json.loads((tmp_path / 'report.json').read_text())
     assert report['covered'] == ['test_sample.py::test_again', 'test_sample.py::test_direct',
                                  'test_sample.py::test_expected', 'test_sample.py::test_unexpected_pass']
+    assert [n.split('::')[-1] for n in report['execution_order']] == [
+        'test_fixture', 'test_direct', 'test_again', 'test_noise', 'test_expected', 'test_unexpected_pass']
     assert report['failed'] == ['test_sample.py::test_direct']
     assert report['exit'] == 1 and report['source_unchanged']
     assert 'secret' not in str(report)

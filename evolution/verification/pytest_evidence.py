@@ -93,5 +93,6 @@ class Observer:
         failed = sorted(n for n in self.covered if self.reports.get(n) == [['call', 'failed']])
         with self.out.open('x', encoding='utf-8') as f:
             json.dump(dict(exit=int(exitstatus), source_sha256=self.digest, source_unchanged=unchanged,
-                           nodes=self.reports, failure_sites=self.failure_sites, covered=sorted(self.covered),
+                           execution_order=list(self.reports), nodes=self.reports,
+                           failure_sites=self.failure_sites, covered=sorted(self.covered),
                            failed=failed if unchanged and exitstatus == 1 else []), f, sort_keys=True)
