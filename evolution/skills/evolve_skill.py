@@ -18,6 +18,7 @@ Exit codes:
 import difflib
 import hashlib
 import json
+import random
 import re
 import sys
 import time
@@ -247,6 +248,21 @@ def _score_holdout(module, examples, metric) -> list[float]:
             raise EvolutionError("Invalid holdout score")
         scores.append(score)
     return scores
+
+
+def _score_pairs(baseline, candidate, examples, metric, units, seed):
+    """One independent order draw per inference unit, not per turn."""
+    rng = random.Random(f"holdout-order:{seed}")
+    first = {unit: rng.getrandbits(1) for unit in dict.fromkeys(units)}
+    modules = (baseline, candidate)
+    scores = ([], [])
+    order = []
+    for ex, unit in zip(examples, units, strict=True):
+        start = first[unit]
+        order.append(start)
+        for arm in (start, 1 - start):
+            scores[arm].extend(_score_holdout(modules[arm], [ex], metric))
+    return scores[0], scores[1], order
 
 
 def evolve(
@@ -550,8 +566,8 @@ def evolve(
     console.print(f"\n[bold]Evaluating on holdout set ({len(holdout)} examples)[/bold]")
     try:
         with dspy.context(lm=task_lm):
-            baseline_scores = _score_holdout(baseline_module, holdout, metric_fn)
-            evolved_scores = _score_holdout(optimized_module, holdout, metric_fn)
+            baseline_scores, evolved_scores, order = _score_pairs(
+                baseline_module, optimized_module, holdout, metric_fn, units, config.seed)
     except BudgetExhausted:
         return budget_stop("holdout")
     except Exception as exc:
@@ -604,6 +620,7 @@ def evolve(
         improvement=improvement,
         p_value=p_value,
         holdout_units=len(base_units),
+        holdout_first_arm=order,
         baseline_unit_scores=base_units,
         evolved_unit_scores=new_units,
         baseline_scores=baseline_scores,
