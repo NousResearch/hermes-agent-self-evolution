@@ -5,7 +5,7 @@ from itertools import combinations, product
 import math
 import random
 from collections import Counter
-from statistics import fmean
+from fractions import Fraction
 
 
 def digest(value):
@@ -126,7 +126,7 @@ def search(grade, *, radices, baseline, tasks, budget, seed, method='archive', r
                 if method != 'static':
                     failures[i] += 1
                 break
-            if type(loss) not in (int, float) or not math.isfinite(loss) or loss < 0:
+            if type(loss) not in (int, float) or (type(loss) is float and not math.isfinite(loss)) or loss < 0:
                 raise ValueError('invalid grade')
             losses[i] = loss
         else:
@@ -138,7 +138,10 @@ def search(grade, *, radices, baseline, tasks, budget, seed, method='archive', r
             last = policy
             if method == 'flat':
                 niche = policy
-            rank = (fmean(losses), max(losses), sum(x != y for x, y in zip(policy, baseline)))
+            # Every survivor has the same denominator. Rank by exact total so a
+            # rounded mean cannot turn a real improvement into an edit-distance tie.
+            total = sum(v if type(v) is int else Fraction(v) for v in losses)
+            rank = (total, max(losses), sum(x != y for x, y in zip(policy, baseline)))
             if best is None or rank < best:
                 best, winner = rank, policy
             if niche not in archive or rank < archive[niche][0]:

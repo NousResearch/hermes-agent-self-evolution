@@ -18,6 +18,18 @@ def test_archive_and_budget():
         replay(result, grade, **config)
 
 
+def test_mean_rank_keeps_small_gains_and_finite_extremes():
+    cfg = dict(radices=(2,), baseline=(0,), tasks=(0, 1), budget=4, seed=12)
+    for original, better in [((1, 2**53), (0, 2**53)), ((1e308, 1e308), (1e308, 9e307)),
+                             ((1.0, 2.0**-55), (1.0, 0.0)), ((2, 0), (1, 1))]:
+        def grade(genes, task):
+            return (original, better)[genes[0]][task]
+
+        result = search(grade, **cfg)
+        assert result['winner'] == [1]
+        replay(result, grade, **cfg)
+
+
 def test_failed_grade_never_becomes_a_win():
     cfg = dict(radices=(3,), baseline=(0,), tasks=(1, 2), budget=6, seed=3)
     for bad in (None, float('nan'), -1, True):
