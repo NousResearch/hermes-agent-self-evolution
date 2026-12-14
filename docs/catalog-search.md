@@ -28,8 +28,8 @@ Scored counts include the control each seed. Two runs with PYTHONHASHSEED
 | Method | Scored | Refuted | Train mean | Dev mean |
 |---|---:|---:|---:|---:|
 | Random |1420|44|61.11%|59.62%|
-| Walk |1421|35|62.01%|59.06%|
-| Hill |1419|45|65.44%|59.22%|
+| Walk |1421|35|62.01%|59.05%|
+| Hill |1419|45|65.44%|59.21%|
 | Archive |1427|24|61.60%|59.54%|
 
 Archive vs random: 5 wins, 4 losses, 15 ties (two-sided paired sign p=1).
@@ -45,3 +45,19 @@ methods but its consensus changed nothing. **No edit recommended.** The
 public test split was exposed in the earlier experiment; this command checks
 dataset integrity but never grades test. Use a new independently pinned set
 for confirmation. Never deploy word swaps without reviewing their meaning.
+
+### Counting before rounding
+
+Each method grades the same dev examples for every seed, so maximizing mean
+accuracy is exactly maximizing total correct decisions. Rank on integers;
+round only for display. Reports include `train_n`, `dev_n` and each run's
+and arm's `train_hits` and `dev_hits` for independent checks.
+
+Reproduction (Hermes cb1298072fc9, routing 945b826): use `--seeds 4` above.
+Random gets 30, 31, 31, 32 correct; archive gets 31 every time. Both have
+124/208. Averaging four-decimal rates instead favored archive (0.596200
+vs 0.596175), violating the simplicity rule. Across all 300 contiguous
+windows of seeds 0–23, the selected method differed in 18 windows. These
+windows overlap; this is a sensitivity check, not a population estimate.
+All 96 full-run history commitments matched the prior search. The 24-seed
+choice remains random and the original catalog stays frozen.
