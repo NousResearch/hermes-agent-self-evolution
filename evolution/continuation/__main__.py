@@ -29,6 +29,7 @@ def main(argv=None) -> int:
     r.add_argument("--out", type=Path, required=True)
     rep = sub.add_parser("report")
     rep.add_argument("results", type=Path)
+    rep.add_argument("--reference", choices=tuple(POLICIES), default="full")
     a = ap.parse_args(argv)
 
     if a.cmd == "freeze":
@@ -93,7 +94,10 @@ def main(argv=None) -> int:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot verify results: {exc}", file=sys.stderr)
             return 2
-        print(markdown(paired_report(eps)))
+        if a.reference not in plan["policies"]:
+            print("reference was not run", file=sys.stderr)
+            return 2
+        print(markdown(paired_report(eps, reference=a.reference)))
         return 0
     return 2
 

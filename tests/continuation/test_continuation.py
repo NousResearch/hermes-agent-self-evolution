@@ -130,6 +130,23 @@ def test_confirmation_is_disjoint_and_frozen():
         assert run_episode(s, "residual", reference_agent(s), CallBudget(4)).success
 
 
+def test_report_can_compare_against_truncation(tmp_path, capsys):
+    from evolution.continuation.__main__ import main
+
+    spec = tasks.load_split("replication", 1)[0]
+    idle = ScriptedAgent("reference", lambda _: "ACTION: inspect")
+    rows = [asdict(run_episode(spec, arm, idle if arm == "tail" else reference_agent(spec), CallBudget(4)))
+            for arm in ["full", "tail", "residual"]]
+    data = tmp_path / "trial.jsonl"
+    data.write_text("\n".join(map(json.dumps, rows)))
+    data.with_suffix(".plan.json").write_text(json.dumps(dict(split="replication", per_family=1,
+        policies=["full", "tail", "residual"], model="reference")))
+    assert main(["report", str(data), "--reference", "tail"]) == 0
+    text = capsys.readouterr().out
+    assert "breaks/fixes vs tail" in text and "0/1" in text
+    assert main(["report", str(data), "--reference", "clear"]) == 2
+
+
 def test_parse_action_grammar():
     assert parse_action("ACTION: transfer A B 10") == ["transfer", "A", "B", "10"]
     assert parse_action("thinking...\n`ACTION: Move a table`") == ["move", "a", "table"]
