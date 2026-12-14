@@ -143,6 +143,27 @@ def test_candidate_contract():
     assert not r.accepted and "501" in r.reasons[0]
 
 
+def test_gate_refuses_vacuous_or_unmeasured_edits():
+    changed = CAT.with_descriptions({"maps": "Nearby places."})
+    silent = regression_gate(DS, CAT, changed, LexicalSelector(threshold=1e9))
+    assert not silent.accepted and any("zero" in r for r in silent.reasons)
+    missing = RoutingDataset([e for e in DS.examples if e.expected != "maps"])
+    unseen = regression_gate(missing, CAT, changed, LexicalSelector())
+    assert not unseen.accepted and any("maps" in r for r in unseen.reasons)
+
+
+def test_gate_rejects_lost_discovery_even_when_execution_offsets_it():
+    changed = CAT.with_descriptions({"maps": "Nearby places."})
+    def route(q, c):
+        if q == "tell me a joke" and c is CAT:
+            return Decision("maps")
+        return LexicalSelector()(q, c)
+
+    result = regression_gate(DS, CAT, changed, route, baseline_execution=0.5)
+    assert result.checks["wins"] == result.checks["losses"] == 1
+    assert not result.accepted and any("positive" in r for r in result.reasons)
+
+
 def test_mcnemar():
     assert mcnemar_p(0, 0) == 1.0
     assert mcnemar_p(10, 0) < 0.01
