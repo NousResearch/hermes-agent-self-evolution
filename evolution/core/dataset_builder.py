@@ -402,6 +402,22 @@ _TOKEN = re.compile(r"\w+", re.UNICODE)
 NEAR_DUPLICATE = 0.9
 
 
+def task_vote_key(text: str) -> str:
+    """Identity used by skill optimization, including punctuation-only tasks."""
+    return " ".join(re.findall(r"\w+", text.casefold())) or text.strip()
+
+
+def _repeated_tasks(dataset: EvalDataset) -> list[dict]:
+    first = {}
+    repeats = []
+    for split in ("train", "val", "holdout"):
+        for index, row in enumerate(getattr(dataset, split), 1):
+            origin = first.setdefault(task_vote_key(row.task_input), (split, index))
+            if origin != (split, index):
+                repeats.append({"first_split": origin[0], "first": origin[1], "split": split, "repeat": index})
+    return repeats
+
+
 def _norm(text: str) -> str:
     return " ".join(_TOKEN.findall(text.lower()))
 
@@ -706,8 +722,10 @@ def _main(argv: Optional[list[str]] = None) -> int:
         print(json.dumps(compare_sampling(dataset.all_examples, args.k, args.trials), indent=2))
         return 0
     findings = audit_leakage(dataset)
+    repeats = _repeated_tasks(dataset)
     report = {
-        "ok": not leakage_errors(findings),
+        "ok": not leakage_errors(findings) and not repeats,
+        "repeated_tasks": repeats,
         "splits": {s: len(getattr(dataset, s)) for s in ("train", "val", "holdout")},
         "linked_groups": len({ex.group for ex in dataset.all_examples if ex.group}),
         "diversity": diversity_report(dataset.all_examples),

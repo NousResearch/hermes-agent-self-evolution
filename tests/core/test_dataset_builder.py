@@ -192,6 +192,29 @@ def test_unlinked_split_would_leak_negative_control():
     assert not any(leakage_errors(audit_leakage(split_examples(link_related(rows), seed=s))) for s in range(20))
 
 
+@pytest.mark.parametrize("split", ["train", "val", "holdout"])
+def test_offline_audit_rejects_repeated_votes_without_printing_tasks(tmp_path, capsys, split):
+    from evolution.core.dataset_builder import _main
+
+    rows = [EvalExample("Private result from Straße!", "exact:7"),
+            EvalExample("PRIVATE result from STRASSE", "exact:0")]
+    EvalDataset(**{split: rows}).save(tmp_path)
+    assert _main(["audit", str(tmp_path)]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["repeated_tasks"] == [{"first_split": split, "split": split, "first": 1, "repeat": 2}]
+    assert not report["ok"] and "private" not in str(report).lower()
+
+
+def test_single_file_audit_distinguishes_punctuation_only_inputs(tmp_path, capsys):
+    from evolution.core.dataset_builder import _main
+
+    path = tmp_path / "golden.jsonl"
+    rows = [EvalExample(text, "exact:0") for text in ("!", "?", "!")]
+    path.write_text("".join(json.dumps(row.to_dict()) + "\n" for row in rows))
+    assert _main(["audit", str(path)]) == 1
+    assert len(json.loads(capsys.readouterr().out)["repeated_tasks"]) == 1
+
+
 def test_presplit_leak_is_rejected_and_clean_presplit_loads(tmp_path):
     EvalDataset(train=[_g("same question")], val=[_g("other")], holdout=[_g("same  QUESTION")]).save(tmp_path)
     with pytest.raises(GoldenCaseError, match="duplicate_input"):

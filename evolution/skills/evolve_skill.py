@@ -33,7 +33,7 @@ from rich.table import Table
 
 from evolution.core.config import EvolutionConfig, _discover_hermes_agent_path
 from evolution.core.constraints import ConstraintResult, ConstraintValidator
-from evolution.core.dataset_builder import EvalDataset, GoldenDatasetLoader, SyntheticDatasetBuilder
+from evolution.core.dataset_builder import EvalDataset, GoldenDatasetLoader, SyntheticDatasetBuilder, task_vote_key
 from evolution.core.external_importers import build_dataset_from_external
 from evolution.core.fitness import LLMJudge, exact_target, make_skill_metric
 from evolution.core.models import (
@@ -217,7 +217,7 @@ def _holdout_units(dataset):
         for i, row in enumerate(getattr(dataset, split)):
             if not all(isinstance(t, str) and t.strip() for t in (row.task_input, row.expected_behavior)):
                 raise EvolutionError("Every example needs a task and rubric")
-            task = " ".join(re.findall(r"\w+", row.task_input.casefold())) or row.task_input.strip()
+            task = task_vote_key(row.task_input)
             if task in tasks:
                 raise EvolutionError("Repeated task; deduplicate the dataset before scoring")
             tasks.add(task)
