@@ -6,6 +6,7 @@ See docs/pair-gate.md for assumptions, protocol and limitations.
 import json
 import math
 from collections import defaultdict
+from fractions import Fraction
 from statistics import median
 
 from evolution.code.search import digest
@@ -94,16 +95,18 @@ def decide(spec, rows):
         ratio = row['baseline'] / row['candidate']
         if not _positive(ratio):
             raise ValueError('invalid ratio')
-        paired[cluster].append(ratio)
+        # Compare decimal measurements before rounding ratios for display.
+        paired[cluster].append(Fraction(str(row['baseline'])) / Fraction(str(row['candidate'])))
     n = len(paired)
     if n not in spec['looks'] or (len(rows) < len(cases) and cases[len(rows)][1] in paired):
         raise ValueError('unscheduled look or partial cluster')
     ratios = sorted(median(values) for values in paired.values())
-    wins = sum(x > spec['minimum'] for x in ratios)
+    minimum = Fraction(str(spec['minimum']))
+    wins = sum(x > minimum for x in ratios)
     p = tail(n, wins)
     result = dict(clusters=n, pairs=len(rows), wins=wins, p=p,
-                  median_ratio=median(ratios), slowdowns=sum(x < 1 for x in ratios),
-                  worst_ratio=ratios[0], below_minimum=sum(x < spec['minimum'] for x in ratios),
+                  median_ratio=float(median(ratios)), slowdowns=sum(x < 1 for x in ratios),
+                  worst_ratio=float(ratios[0]), below_minimum=sum(x < minimum for x in ratios),
                   commitment=spec['commitment'], evidence=digest(rows))
     fallback = 'continue' if n < spec['looks'][-1] else 'inconclusive'
     if spec.get('spending') == 'exact':
@@ -111,7 +114,7 @@ def decide(spec, rows):
         required, spent = next(entry for look, entry in zip(spec['looks'], schedule) if look == n)
         return dict(result, status='pass' if wins >= required else fallback,
                     required_wins=required, cumulative_null_crossing=spent,
-                    lower=ratios[n - required] if required <= n else 0)
+                    lower=float(ratios[n - required]) if required <= n else 0)
     alpha = 0.05 / (spec['family'] * len(spec['looks']))
     # Invert the sign test to get a simultaneous one-sided lower bound.
     lo, hi = 0, n
@@ -122,7 +125,7 @@ def decide(spec, rows):
         else:
             hi = mid - 1
     return dict(result, status='pass' if p <= alpha else fallback, alpha=alpha,
-                lower=ratios[lo - 1] if lo else 0)
+                lower=float(ratios[lo - 1]) if lo else 0)
 
 
 if __name__ == '__main__':
