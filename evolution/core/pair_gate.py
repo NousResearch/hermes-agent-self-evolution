@@ -15,7 +15,7 @@ def _positive(x):
     return type(x) in (int, float) and math.isfinite(x) and x > 0
 
 
-def plan(cases, *, baseline, candidate, environment, metric, minimum, family, looks):
+def plan(cases, *, baseline, candidate, environment, metric, minimum, family, looks, spending="bonferroni"):
     """List (case ID, independent cluster ID) in scheduled acquisition order."""
     cases = [[case, group] for case, group in cases]
     labels = [baseline, candidate, environment, metric, *(x for pair in cases for x in pair)]
@@ -37,7 +37,32 @@ def plan(cases, *, baseline, candidate, environment, metric, minimum, family, lo
         raise ValueError('specify number of comparisons and minimum speedup >= 1')
     spec = dict(cases=cases, baseline=baseline, candidate=candidate, environment=environment,
                 metric=metric, minimum=minimum, family=family, looks=looks)
+    if spending == "exact":
+        if looks[-1] > 1024:
+            raise ValueError("exact spending supports at most 1024 clusters")
+        spec["spending"] = spending
+    elif spending != "bonferroni":
+        raise ValueError("unknown spending rule")
     return dict(spec, commitment=digest(spec))
+
+
+def boundaries(looks, family):
+    """Yield (required wins, cumulative fair-coin crossing probability) per look."""
+    surviving = [1]
+    crossed = previous = 0
+    denominator = 20 * family * len(looks)
+    for j, n in enumerate(looks, 1):
+        for _ in range(previous, n):
+            surviving = [a + b for a, b in zip([0] + surviving, surviving + [0])]
+        crossed <<= n - previous
+        previous = n
+        # Count first crossings only. A cutoff of n+1 disables this look.
+        k = n + 1
+        while k and (crossed + surviving[k - 1]) * denominator <= j << n:
+            k -= 1
+            crossed += surviving[k]
+            surviving[k] = 0
+        yield k, crossed / (1 << n)
 
 
 def tail(n, k):
@@ -76,6 +101,17 @@ def decide(spec, rows):
     ratios = sorted(median(values) for values in paired.values())
     wins = sum(x > spec['minimum'] for x in ratios)
     p = tail(n, wins)
+    result = dict(clusters=n, pairs=len(rows), wins=wins, p=p,
+                  median_ratio=median(ratios), slowdowns=sum(x < 1 for x in ratios),
+                  worst_ratio=ratios[0], below_minimum=sum(x < spec['minimum'] for x in ratios),
+                  commitment=spec['commitment'], evidence=digest(rows))
+    fallback = 'continue' if n < spec['looks'][-1] else 'inconclusive'
+    if spec.get('spending') == 'exact':
+        schedule = boundaries(spec['looks'], spec['family'])
+        required, spent = next(entry for look, entry in zip(spec['looks'], schedule) if look == n)
+        return dict(result, status='pass' if wins >= required else fallback,
+                    required_wins=required, cumulative_null_crossing=spent,
+                    lower=ratios[n - required] if required <= n else 0)
     alpha = 0.05 / (spec['family'] * len(spec['looks']))
     # Invert the sign test to get a simultaneous one-sided lower bound.
     lo, hi = 0, n
@@ -85,12 +121,8 @@ def decide(spec, rows):
             lo = mid
         else:
             hi = mid - 1
-    status = 'pass' if p <= alpha else ('continue' if n < spec['looks'][-1] else 'inconclusive')
-    return dict(status=status, clusters=n, pairs=len(rows), wins=wins, p=p, alpha=alpha,
-                median_ratio=median(ratios), lower=ratios[lo - 1] if lo else 0,
-                slowdowns=sum(x < 1 for x in ratios), worst_ratio=ratios[0],
-                below_minimum=sum(x < spec['minimum'] for x in ratios),
-                commitment=spec['commitment'], evidence=digest(rows))
+    return dict(result, status='pass' if p <= alpha else fallback, alpha=alpha,
+                lower=ratios[lo - 1] if lo else 0)
 
 
 if __name__ == '__main__':

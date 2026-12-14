@@ -24,6 +24,24 @@ def test_exact_false_positive_budget():
             assert tail(n, k) == sum(x >= k for x in totals)/len(totals)
 
 
+def test_exact_spending_and_bound():
+    cases = [(str(i), str(i)) for i in range(30)]
+    kwargs = dict(baseline="A", candidate="B", environment="host", metric="ms",
+                  minimum=1.5, family=4, looks=[10, 20, 30])
+    old = plan(cases, **kwargs)
+    spec = plan(cases, **kwargs, spending="exact")
+    assert spec["commitment"] != old["commitment"]
+    rows = [dict(case=c, cluster=g, baseline=2 if i % 5 else 1, candidate=1,
+                 equivalent=True, commitment=spec["commitment"]) for i, (c, g) in enumerate(cases)]
+    assert decide(spec, rows[:10])["status"] == "continue"
+    result = decide(spec, rows[:20])
+    assert result["status"] == "pass" and result["lower"] == 2
+    assert result["required_wins"] == 16
+    assert decide(old, [dict(r, commitment=old["commitment"]) for r in rows[:20]])["status"] == "continue"
+    with pytest.raises(ValueError):
+        decide(old, rows[:20])
+
+
 def test_refuse_bad_or_partial_evidence():
     spec, rows = fixture()
     for change in [dict(candidate=float('nan')), dict(baseline=0), dict(cluster='other'),
