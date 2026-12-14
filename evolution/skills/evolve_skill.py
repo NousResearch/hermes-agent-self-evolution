@@ -34,7 +34,7 @@ from evolution.core.config import EvolutionConfig, _discover_hermes_agent_path
 from evolution.core.constraints import ConstraintResult, ConstraintValidator
 from evolution.core.dataset_builder import EvalDataset, GoldenDatasetLoader, SyntheticDatasetBuilder
 from evolution.core.external_importers import build_dataset_from_external
-from evolution.core.fitness import LLMJudge, make_skill_metric
+from evolution.core.fitness import LLMJudge, exact_target, make_skill_metric
 from evolution.core.models import (
     DEFAULT_NUM_RETRIES,
     DEFAULT_TIMEOUT_SECONDS,
@@ -405,9 +405,12 @@ def evolve(
         timestamp, run_dir = open_run()
         return early_stop("dataset", exc)
     units = _holdout_units(dataset)
-    if metric == "exact" and any(not row.expected_behavior.startswith("exact:")
-                                 or not row.expected_behavior[6:].strip() for row in dataset.all_examples):
-        raise EvolutionError("Every exact rubric must be exact:<nonblank answer>")
+    if metric == "exact":
+        try:
+            for row in dataset.all_examples:
+                exact_target(row.expected_behavior)
+        except (ValueError, RecursionError) as exc:
+            raise EvolutionError("Expected exact:<nonblank answer> or json:<valid object>") from exc
     if len(dataset.train) < MIN_TRAIN_EXAMPLES or len(dataset.holdout) < MIN_HOLDOUT_EXAMPLES:
         console.print(
             f"[yellow]⚠ Skipping: need ≥{MIN_TRAIN_EXAMPLES} train and ≥{MIN_HOLDOUT_EXAMPLES} holdout "
@@ -639,7 +642,7 @@ def evolve(
 @click.option("--optimizer", default="gepa", show_default=True, type=click.Choice(["gepa", "mipro"]),
               help="DSPy optimizer. GEPA edits the skill body reflectively; MIPROv2 proposes whole new instructions")
 @click.option("--metric", "metric", default="judge", show_default=True, type=click.Choice(["judge", "heuristic", "exact"]),
-              help="Fitness: LLM judge, exact golden answers (exact:<answer>), or diagnostic keyword overlap")
+              help="Fitness: LLM judge, exact golden answers (exact:<answer> or json:<object>), or diagnostic keyword overlap")
 @click.option("--optimizer-model", default="openai/gpt-4.1", show_default=True, help="Model for GEPA reflection / MIPROv2 proposals")
 @click.option("--eval-model", default="openai/gpt-4.1-mini", show_default=True, help="Model that runs the skill, judges, and builds datasets")
 @click.option("--judge-model", default=None, help="Judge model (default: --eval-model)")
