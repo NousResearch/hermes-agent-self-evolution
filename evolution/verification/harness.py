@@ -31,7 +31,7 @@ from pathlib import Path
 
 from evolution.core.stats import paired_permutation_pvalue
 from evolution.verification.arxiv import (
-    Paper, VerificationError, assert_disjoint, grade, normalize, papers_json,
+    Paper, VerificationError, assert_disjoint, grade, papers_json, title_key,
     split_by_paper, tasks_for, validate_papers,
 )
 
@@ -123,9 +123,9 @@ def _task_key(t: dict) -> str:
 
 
 def _scan_leaks(text: str, hidden_papers: list[Paper], where: str) -> None:
-    compact = normalize(text).replace(" ", "")
+    compact = title_key(text)
     for p in hidden_papers:
-        if p.arxiv_id in text or normalize(p.title).replace(" ", "") in compact:
+        if p.arxiv_id in text or title_key(p.title) in compact:
             raise VerificationError(f"hidden paper {p.arxiv_id} leaked into {where}")
 
 

@@ -84,7 +84,9 @@ def validate_papers(papers) -> list[Paper]:
     for p in out:
         p.check()
     ids = [p.arxiv_id for p in out]
-    titles = [normalize(p.title) for p in out]
+    titles = [title_key(p.title) for p in out]
+    if not all(titles):
+        raise VerificationError("title is empty after grading normalization")
     if len(set(ids)) != len(ids) or len(set(titles)) != len(titles):
         raise VerificationError("duplicate papers in fact list")
     if len(out) < 3:
@@ -102,6 +104,11 @@ def load_papers(path: Path) -> list[Paper]:
 def normalize(text: str) -> str:
     text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
     return " ".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split())
+
+
+def title_key(text: str) -> str:
+    """The same equivalence relation for fact validation, scoring and leak checks."""
+    return normalize(text).replace(" ", "")
 
 
 def task_id(paper_id: str, kind: str) -> str:
@@ -185,7 +192,6 @@ def grade(task: dict, output: str, universe) -> tuple[float, str]:
     if not isinstance(output, str) or not output.strip():
         return 0.0, "empty response"
     kind, expected = task["kind"], task["answer"]
-    norm = normalize(output)
     others = [p for p in universe if p.arxiv_id != task["paper"]]
     if kind == "arxiv-id":
         ids = set(ID_RE.findall(output))
@@ -194,11 +200,12 @@ def grade(task: dict, output: str, universe) -> tuple[float, str]:
         years = set(YEAR_RE.findall(ID_RE.sub(" ", output)))
         return _hedge(expected in years, sorted(years - {expected}), "year", expected)
     if kind == "title":
-        want = normalize(expected)
+        want = title_key(expected)
         # Permit hyphen/spacing variation, not a substring of an answer dump.
-        ok = bool(want) and want.replace(" ", "") == norm.replace(" ", "")
+        ok = bool(want) and want == title_key(output)
         return _hedge(ok, [], "title", expected)
     if kind == "first-author":
+        norm = normalize(output)
         extra = [p.first_author for p in others
                  if _mentions_name(p.first_author, norm)
                  and normalize(p.first_author) != normalize(expected)]
