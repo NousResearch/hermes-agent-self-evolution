@@ -74,13 +74,16 @@ def normalize_prompt(text: str) -> str:
 def group_key(msg: dict) -> str:
     """Opaque split group for a mined message.
 
-    Turns sharing a source and session ID share a group. Rows without an ID
+    Hermes database turns share a group across a parent-linked lineage.
+    Other sources use physical session IDs. Rows without an ID
     are grouped by source + normalized prompt, so repeated identical prompts
     cannot straddle train and holdout. The value is a truncated SHA-256 so
     raw session identifiers are not written to the dataset.
     """
     source = str(msg.get("source") or "")
     session = msg.get("session_id")
+    if source == "hermes":
+        session = msg.get("lineage_root", session)
     if isinstance(session, (str, int)) and str(session).strip():
         return "s" + _digest(source, "session", str(session).strip())
     return "p" + _digest(source, "prompt", normalize_prompt(msg.get("task_input", "")))
