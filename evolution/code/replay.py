@@ -12,22 +12,34 @@ from evolution.code.search import digest, synthesize
 from evolution.code.summary import CASES, PROGRAMS, check, contract, run
 
 
+def _verified_program(report):
+    # Recompute the pinned winner once per replay, not once per share. No Lean invocation.
+    pinned = Path(__file__).with_name('challenge.sha256').read_text().strip()
+    if (not isinstance(report, dict) or report.get('status') != 'model_proved_python_sampled'
+            or report.get('challenge') != pinned or not isinstance(report.get('program'), (list, tuple))):
+        raise ValueError('expected a matching verified search report')
+    winner = synthesize(PROGRAMS, CASES, check, contract=contract(), expected=pinned, budget=20000)
+    if winner['status'] != 'candidate' or digest(report['program']) != digest(winner['program']):
+        raise ValueError('report does not match the frozen search winner')
+    return winner['program']
+
+
 def paired(report, batches, share, ceiling=24000, floor=2000):
     """Compare against equal shares on the same batches; fail on a regression."""
+    return _paired(_verified_program(report), batches, share, ceiling, floor)
+
+
+def _paired(program, batches, share, ceiling=24000, floor=2000):
     if not 0 < floor <= share <= ceiling:
         raise ValueError("invalid share")
-    if (report['status'] != 'model_proved_python_sampled'
-            or report['challenge'] != digest([contract(), PROGRAMS, CASES])
-            or tuple(report['program']) not in PROGRAMS):
-        raise ValueError("expected a matching verified search report")
     rescued = losses = ties = before = after = full = batches_helped = 0
     for xs in batches:
         if not xs or any(type(x) is not int or x < 1 for x in xs):
             raise ValueError("expected positive integer lengths")
         case = (share, max(share, min(ceiling, max(xs))), xs)
-        if check(report['program'], case) is not None:
+        if check(program, case) is not None:
             raise ValueError("failed replay obligation")
-        cap = share if share == floor else run(report['program'], case)
+        cap = share if share == floor else run(program, case)
         batches_helped += any(share < x <= cap for x in xs)
         for x in xs:
             before += min(x, share)
@@ -48,17 +60,13 @@ def main():
     parser.add_argument('--lengths', type=Path, help='trusted local JSON list of batches of positive lengths')
     args = parser.parse_args()
     report = json.loads(args.report.read_text(encoding='utf-8'))
-    # Reject a substituted winner; replay does not itself re-run Lean.
-    pinned = Path(__file__).with_name('challenge.sha256').read_text().strip()
-    winner = synthesize(PROGRAMS, CASES, check, contract=contract(), expected=pinned, budget=20000)
-    if tuple(report['program']) != winner['program']:
-        raise ValueError('report does not match the frozen search winner')
+    program = _verified_program(report)
     rng = random.Random(2026)
     if args.lengths:
         batches = json.loads(args.lengths.read_text(encoding='utf-8'))
     else:
         batches = [[rng.randint(1, 30000) for _ in range(rng.randint(2, 15))] for _ in range(1000)]
-    print(json.dumps([paired(report, batches, s) for s in (2000, 2004, 3000, 4000, 6000, 8000, 12000, 24000)], indent=2))
+    print(json.dumps([_paired(program, batches, s) for s in (2000, 2004, 3000, 4000, 6000, 8000, 12000, 24000)], indent=2))
 
 
 if __name__ == '__main__':
