@@ -44,6 +44,22 @@ def test_unequal_effects_still_use_their_magnitudes():
     assert paired_permutation_pvalue([0, 0, 1], [.25, .25, 0]) == 5 / 8
 
 
+def test_unequal_effects_keep_their_tail_when_units_change():
+    baseline = [0] * 6
+    gains = list(range(1, 7))
+    tiny = [math.ldexp(x, -50) for x in gains]
+    assert paired_permutation_pvalue(baseline, tiny) == 1 / 64
+    opts = dict(exact_max_n=0, samples=251, seed=17)
+    assert paired_permutation_pvalue(baseline, tiny, **opts) == paired_permutation_pvalue(
+        baseline, gains, **opts
+    )
+
+
+def test_cancellation_keeps_a_small_win_distinct_from_a_tie():
+    # Two large changes cancel. Only a positive middle term then reaches the observation.
+    assert paired_permutation_pvalue([0, 0, 1], [1, 2.0**-54, 0]) == 4 / 8
+
+
 def test_binary_gate_is_exact_at_the_decision_boundary():
     # 56 wins, 39 losses, two ties: the one-sided tail is just above .05.
     expected = sum(math.comb(95, k) for k in range(56, 96)) / 2**95

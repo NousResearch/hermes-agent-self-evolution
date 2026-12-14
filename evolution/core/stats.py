@@ -3,6 +3,7 @@
 import itertools
 import math
 import random
+from numbers import Integral
 from typing import Sequence
 
 
@@ -35,7 +36,6 @@ def paired_permutation_pvalue(
     diffs = [e - b for b, e in zip(baseline, evolved) if e != b]
     if not diffs:
         return 1.0
-    observed = sum(diffs)
     if not math.isfinite(sum(map(abs, diffs))):
         raise ValueError("paired score differences must have finite total magnitude")
     n = len(diffs)
@@ -53,13 +53,18 @@ def paired_permutation_pvalue(
         hits = tail if wins > n // 2 else total - tail
         return max(hits / total, math.ulp(0.0))
 
-    abs_diffs = [abs(d) for d in diffs]
-    eps = 1e-12
+    # Compare represented changes exactly, even after cancellation. Binary floats
+    # have power-of-two denominators; integer scalars need no conversion to float.
+    ratios = [(int(d), 1) if isinstance(d, Integral) else d.as_integer_ratio() for d in diffs]
+    scale = math.lcm(*(den for _, den in ratios))
+    weights = [num * (scale // den) for num, den in ratios]
+    observed = sum(weights)
+    abs_diffs = [abs(w) for w in weights]
 
     if n <= exact_max_n:
         hits = 0
         for signs in itertools.product((1, -1), repeat=n):
-            if sum(s * d for s, d in zip(signs, abs_diffs)) >= observed - eps:
+            if sum(s * d for s, d in zip(signs, abs_diffs)) >= observed:
                 hits += 1
         return hits / 2 ** n
 
@@ -67,7 +72,7 @@ def paired_permutation_pvalue(
     hits = 0
     for _ in range(samples):
         total = sum(d if rng.random() < 0.5 else -d for d in abs_diffs)
-        if total >= observed - eps:
+        if total >= observed:
             hits += 1
     # +1 smoothing keeps a Monte Carlo estimate from ever reporting exactly 0.
     return (hits + 1) / (samples + 1)
