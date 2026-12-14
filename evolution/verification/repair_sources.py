@@ -45,7 +45,10 @@ def audit(root, targets):
                 rel = (Path(directory) / filename).relative_to(root)
                 source = rel.with_suffix('.py')
                 if rel.parent.name == '__pycache__':
-                    source = rel.parent.parent / (filename.split('.')[0] + '.py')
+                    # Strip the interpreter tag and optional optimization, not dots in the stem.
+                    stem = re.sub(r'\.[^.]+(?:\.opt-[a-zA-Z0-9]+)?\.pyc$', '', filename)
+                    if stem != filename:
+                        source = rel.parent.parent / (stem + '.py')
                 if source.as_posix() in paths:
                     cached[source.as_posix()].append(rel.as_posix())
             if not filename.endswith('.py'):
