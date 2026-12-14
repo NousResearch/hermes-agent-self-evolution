@@ -40,6 +40,29 @@ cache detail on any request suppresses both cache totals, not cost. The remainde
 is not a price class: cache writes may be included. Avoid attributing savings to
 cache behavior from counts alone. Compare quality and elapsed time separately.
 
+## Check whether a cost ranking depends on warm starts
+
+`python -m evolution.verification cache-sensitivity pair.json` takes `model`,
+`provider`, `control` and `variant` (one chronological request list each),
+`residual_tokens` (fixed unclassified tokens per request), and a positive
+`write_premium_per_million` (write minus read price in the cost currency).
+Use the economics receipt format above, adding `provider` to each row and
+requiring `cache.cached_tokens` + `cache.cache_write_tokens` + residual =
+`prompt`. Only use append-only runs with nondecreasing prompt counts and a
+validated linear price difference. Do not fill in missing cache counters.
+
+Count reads beyond the preceding prompt minus residual (zero capacity at
+start) as excess. For each arm independently reprice anywhere from none to
+all of this excess as writes, holding generation and all other charges fixed.
+For variant minus control, the minimum charges only control and the maximum
+charges only variant. `both_adjusted_delta` reprices both fully. Exit 0 only
+if variant stays cheaper throughout; 1 for control or `replicate` (including
+ties); 2 for invalid inputs. This bounds a scenario, not statistical uncertainty.
+It cannot establish cache provenance or detect a rewritten prefix from lengths.
+Freeze prices and matched work externally. Verify outcome parity separately,
+keep actual expenditure and repeat ambiguous comparisons with controlled cache
+conditions before promotion. No live requests or automatic policy changes.
+
 ## Screen generation cost before buying an artifact
 
 Run `python -m evolution.verification generation-budget plan.json` before

@@ -79,3 +79,38 @@ def generation_budget(*, model, provider, attempts, verified, objective, uses,
                 baseline_per_verified=float(baseline), net_saving=float(net),
                 minimum_uses=fixed // gain + 1 if gain > 0 else None,
                 possible_at_full_saving=uses * (baseline - marginal) > fixed)
+
+def cache_sensitivity(*, model, provider, control, variant, residual_tokens,
+                      write_premium_per_million):
+    """Bound variant minus control cost under independent loss of excess reads."""
+    if not isinstance(provider, str) or not provider.strip():
+        raise ValueError("expected one provider")
+    if type(residual_tokens) is not int or residual_tokens < 0:
+        raise ValueError("expected a nonnegative token offset")
+    if (type(write_premium_per_million) not in (int, float)
+            or not 0 < write_premium_per_million < math.inf):
+        raise ValueError("expected a positive write minus read price")
+    summarize(model, {"control": control, "variant": variant}, set())
+    premium = Fraction(str(write_premium_per_million)) / 1_000_000
+
+    def arm(rows):
+        previous = excess = 0
+        for row in rows:
+            current = row["prompt"] - residual_tokens
+            reads = row["cache"]["cached_tokens"]
+            writes = row["cache"]["cache_write_tokens"]
+            if (row.get("provider") != provider or type(writes) is not int or writes < 0
+                    or reads + writes != current or current < previous):
+                raise ValueError("expected one route and growing, fully accounted prompts")
+            excess += max(0, reads - previous)
+            previous = current
+        return sum(Fraction(str(row["cost"])) for row in rows), excess
+
+    a, left = arm(control)
+    b, right = arm(variant)
+    delta = b - a
+    low, high = delta - premium * left, delta + premium * right
+    decision = "variant" if high < 0 else "control" if low > 0 else "replicate"
+    return dict(decision=decision, control_excess=left, variant_excess=right,
+                observed_delta=float(delta), both_adjusted_delta=float(delta + premium * (right - left)),
+                minimum_delta=float(low), maximum_delta=float(high))
