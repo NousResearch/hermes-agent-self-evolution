@@ -73,7 +73,7 @@ def schema(tool):
     return dict(type="object", properties=fields, required=required, additionalProperties=False)
 
 
-def ask(prompt, task, constrained):
+def ask(prompt, task, constrained, *, timing=None):
     conn = http.client.HTTPConnection('127.0.0.1', 11434, timeout=120)
     try:
         body = dict(model='qwen2.5:3b-instruct', stream=False, options=dict(seed=0, temperature=0, num_predict=128),
@@ -85,6 +85,8 @@ def ask(prompt, task, constrained):
         if response.status != 200:
             raise RuntimeError(response.status)
         data = json.loads(response.read())
+        if timing is not None:
+            timing.update(prefill_ns=data['prompt_eval_duration'], total_ns=data['total_duration'], load_ns=data['load_duration'])
         return data['message']['content'], data['eval_count'], data['prompt_eval_count']
     finally:
         conn.close()
