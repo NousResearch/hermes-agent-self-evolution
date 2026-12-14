@@ -319,6 +319,24 @@ def test_cli_refuses_incomplete_grid_and_existing_results(tmp_path):
     assert dest.read_text() == "existing"
 
 
+def test_replay_checks_usage_without_inventing_provider_counts():
+    from evolution.continuation.runner import verify_episodes
+
+    spec = tasks.load_split("dev", 1)[0]
+    row = asdict(run_episode(spec, "full", reference_agent(spec), CallBudget(4)))
+    plan = dict(split="dev", family=spec["family"], per_family=1, policies=["full"], model="reference")
+    verify_episodes([dict(row, prompt_tokens=20, prompt_tokens_reported_calls=1)], **plan)
+    for field in ("prompt_tokens", "output_tokens", "prompt_tokens_reported_calls"):
+        for value in (-1, True, 1.0, "1", None):
+            with pytest.raises(ValueError, match="usage"):
+                verify_episodes([{**row, field: value}], **plan)
+        with pytest.raises(ValueError, match="usage"):
+            verify_episodes([{k: v for k, v in row.items() if k != field}], **plan)
+    for change in (dict(prompt_tokens=1), dict(prompt_tokens_reported_calls=row["calls"] + 1)):
+        with pytest.raises(ValueError, match="usage"):
+            verify_episodes([{**row, **change}], **plan)
+
+
 def test_replay_refuses_forged_success_and_missing_arm():
     from functools import partial
     from evolution.continuation.runner import verify_episodes as verify
