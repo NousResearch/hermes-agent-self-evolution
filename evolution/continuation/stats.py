@@ -79,7 +79,7 @@ def paired_report(episodes: Iterable[dict[str, Any]], reference: str = "full") -
         hist = fam_out.get("head_only", {})
         fam_out["_validity"] = {
             "history_needed": hist["breaks_vs_ref"] > hist["fixes_vs_ref"]
-            if hist.get("n") and reference != "head_only" else None,
+            if hist.get("n") and reference == "full" else None,
         }
         out["families"][fam] = fam_out
     return out
@@ -89,7 +89,7 @@ def markdown(report: dict[str, Any]) -> str:
     lines = []
     for fam, rows in report["families"].items():
         lines.append(f"### {fam}")
-        lines.append("| policy | n | success | rate [Wilson95] | breaks/fixes vs full | McNemar p | Δturns (both ok) | "
+        lines.append(f"| policy | n | success | rate [Wilson95] | breaks/fixes vs {report['reference']} | McNemar p | Δturns (both ok) | "
                      "violations | parse err | calls | ckpt chars |")
         lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
         for pol, r in rows.items():
@@ -101,5 +101,6 @@ def markdown(report: dict[str, Any]) -> str:
             dt = r.get("mean_turn_delta_both_success", "")
             lines.append(f"| {pol} | {r['n']} | {r['success']} | {r['rate']} [{lo}, {hi}] | {bf} | {p} | {dt} | "
                          f"{r['violations']} | {r['parse_errors']} | {r['calls']} | {r['checkpoint_chars_mean']} |")
-        lines.append(f"history needed (head_only < full): {rows['_validity']['history_needed']}\n")
+        if report["reference"] == "full":
+            lines.append(f"history needed (head_only < full): {rows['_validity']['history_needed']}\n")
     return "\n".join(lines)

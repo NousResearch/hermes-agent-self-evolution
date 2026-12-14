@@ -20,15 +20,16 @@ def main(argv=None) -> int:
     sub.add_parser("verify", help="check regenerated instances match the frozen manifest")
     r = sub.add_parser("run", help="run the paired grid against local Ollama")
     r.add_argument("--model", default="qwen2.5:3b-instruct")
-    r.add_argument("--split", choices=("dev", "test"), default="dev")
+    r.add_argument("--split", choices=("dev", "test", "replication"), default="dev")
     r.add_argument("--family", choices=tasks.FAMILIES)
     r.add_argument("--alternate", action="store_true", help="reverse arm order on odd-indexed instances")
     r.add_argument("--per-family", type=int, default=1)
-    r.add_argument("--policies", default=",".join(POLICIES))
+    r.add_argument("--policies", default=",".join(p for p in POLICIES if p != "residual"))
     r.add_argument("--max-calls", type=int, required=True)
     r.add_argument("--out", type=Path, required=True)
     rep = sub.add_parser("report")
     rep.add_argument("results", type=Path)
+    rep.add_argument("--reference", choices=tuple(POLICIES), default="full")
     a = ap.parse_args(argv)
 
     if a.cmd == "freeze":
@@ -53,6 +54,9 @@ def main(argv=None) -> int:
             print(f"policies must include 'full' and be known: {sorted(unknown)}", file=sys.stderr)
             return 2
         specs = [s for s in tasks.load_split(a.split, a.per_family) if not a.family or s["family"] == a.family]
+        if not specs:
+            print("no instances for this family and split", file=sys.stderr)
+            return 2
         model = OllamaLocal(a.model)
         budget = CallBudget(a.max_calls)
         worst = sum(s["budget"] for s in specs) * len(pols)
@@ -90,7 +94,10 @@ def main(argv=None) -> int:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot verify results: {exc}", file=sys.stderr)
             return 2
-        print(markdown(paired_report(eps)))
+        if a.reference not in plan["policies"]:
+            print("reference was not run", file=sys.stderr)
+            return 2
+        print(markdown(paired_report(eps, reference=a.reference)))
         return 0
     return 2
 
