@@ -46,6 +46,18 @@ def test_keyword_win_is_not_a_quality_verdict(tmp_path, monkeypatch, metric):
     assert "Evolution improved skill" not in run.output
 
 
+@pytest.mark.parametrize("label", ["exact:14/49", 'json:{"excluded":14,"labelled":49}'])
+def test_default_judge_cannot_grade_golden_contracts(tmp_path, label):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("---\nname: routing\ndescription: Check shortlist coverage.\n---\nReport excluded targets.\n")
+    data = tmp_path / "data"
+    EvalDataset(train=[EvalExample("Audit width 4", "Report the count.")],
+                holdout=[EvalExample("Audit width 8", label)]).save(data)
+    with pytest.raises(cli.EvolutionError, match="--metric exact"):
+        cli.evolve(str(skill), eval_source="golden", dataset_path=str(data),
+                   eval_model="openai/task", optimizer_model="openai/refl", apply=True)
+
+
 def test_exact_rejects_unlabeled_or_partial_gold(tmp_path):
     skill = tmp_path / "SKILL.md"
     skill.write_text("---\nname: sample\ndescription: Choose a label.\n---\nReturn one label.\n")

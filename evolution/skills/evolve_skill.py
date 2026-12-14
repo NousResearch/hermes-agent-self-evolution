@@ -424,6 +424,13 @@ def evolve(
     except BudgetExhausted as exc:
         timestamp, run_dir = open_run()
         return early_stop("dataset", exc)
+    if eval_source == "golden" and metric == "judge" and any(
+        row.expected_behavior.startswith(("exact:", "json:")) for row in dataset.all_examples
+    ):
+        raise EvolutionError(
+            "Golden exact: or json: labels require --metric exact, not a model judge. "
+            "Separate prose rubrics from exact labels and omit --apply."
+        )
     units = _holdout_units(dataset)
     if metric == "exact":
         try:

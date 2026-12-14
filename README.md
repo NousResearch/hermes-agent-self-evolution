@@ -120,6 +120,9 @@ python -m evolution.skills.evolve_skill --skill arxiv \
 ### Literal answers without a model judge
 
 For tasks with one canonical answer, use `--eval-source golden --metric exact`.
+The default judge rejects golden datasets containing `exact:` or `json:` labels
+in any split before inference. Separate prose rubrics from these contracts;
+do not remove the prefixes to bypass the check. Exact runs cannot `--apply`.
 Every split must label `expected_behavior` as `exact:<answer>` (e.g. `exact:43`)
 or `json:<object>` (e.g. `json:{"path":"demo.txt","offset":1}`). JSON compares
 keys and typed values, not formatting or key order. Arrays remain ordered. Reject
