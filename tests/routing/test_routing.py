@@ -263,3 +263,16 @@ def test_format_pilot_does_not_credit_invalid_or_out_of_range_answers():
 
 def test_exact_p_does_not_round_small_tail_to_zero():
     assert mcnemar_p(0, 28) == 2 ** -27
+
+
+def test_shortlist_ceiling_counts_unreachable_targets_not_abstentions():
+    from evolution.routing import shortlist
+    sample = RoutingDataset([ex(1, 'driving routes', 'github'), ex(2, 'failing tests', 'debugging'),
+                             ex(3, 'write a haiku', None)])
+    assert shortlist.ceiling(sample, CAT, 1) == dict(n=3, k=1, labelled=2, excluded=1, max_correct=2)
+    assert shortlist.ceiling(sample, CAT, 3)['max_correct'] == 3
+    for k in (0, 4):
+        with pytest.raises(ValueError):
+            shortlist.ceiling(sample, CAT, k)
+    with pytest.raises(ValueError):
+        shortlist.ceiling(RoutingDataset([ex(1, 'a query', 'absent')]), CAT, 1)

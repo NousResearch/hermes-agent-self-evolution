@@ -21,6 +21,24 @@ def _pool(lex, query, catalog, k):
     return catalog.restrict(name for name, _ in lex.scores(query, catalog)[:k])
 
 
+def ceiling(dataset, catalog, k):
+    """Best possible score for a strict selector without a recovery path."""
+    if not dataset.examples or not 1 <= k <= len(catalog.entries):
+        raise ValueError('need a nonempty dataset and valid shortlist width')
+    lex = LexicalSelector()
+    names = catalog.names
+    labelled = excluded = 0
+    for ex in dataset.examples:
+        if ex.expected is None:
+            continue  # NONE is always available
+        if ex.expected not in names:
+            raise ValueError('expected skill missing from full catalog')
+        labelled += 1
+        excluded += ex.expected not in _pool(lex, ex.query, catalog, k).names
+    n = len(dataset.examples)
+    return dict(n=n, k=k, labelled=labelled, excluded=excluded, max_correct=n - excluded)
+
+
 def summarize(dataset, catalog, rows, k):
     full = len(catalog.entries)
     if not 0 < k < full or not dataset.examples:
@@ -89,7 +107,8 @@ def _complete(prompt, row, choices=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('skills', type=Path)
-    parser.add_argument('trace', type=Path)
+    parser.add_argument('trace', type=Path, nargs='?')
+    parser.add_argument('--ceiling', type=int, metavar='K', help='offline best possible correct count at width K')
     parser.add_argument('--collect', action='store_true', help='120 local Ollama decisions; default replay')
     parser.add_argument('--order', choices=('paired', 'full-first', 'short-first'), default='paired')
     args = parser.parse_args()
@@ -97,6 +116,17 @@ def main():
     dataset = RoutingDataset.load(DEFAULT_DATASET).split('test')
     if (catalog.digest(), dataset.digest()) != ('96adc9a5f48fd92d', 'cfa1b3841ac4bf9a42e8fe3c3ebc9653c8e49ebc0584bd571d7884192281bd02'):
         parser.error('pilot requires the frozen public listing and test split')
+    if args.ceiling is not None:
+        if args.trace or args.collect:
+            parser.error('--ceiling is offline; omit trace and --collect')
+        try:
+            result = ceiling(dataset, catalog, args.ceiling)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps(dict(result, catalog=catalog.digest(), dataset=dataset.digest())))
+        return
+    if not args.trace:
+        parser.error('provide a trace path or --ceiling K')
     if args.collect:
         local_probe_model()  # refuse before creating the trace
         lex = LexicalSelector()
