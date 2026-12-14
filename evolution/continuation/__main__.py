@@ -5,12 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from dataclasses import asdict
 from pathlib import Path
 
 from . import tasks
 from .policies import POLICIES
-from .runner import CallBudget, OllamaLocal, run_grid
+from .runner import CallBudget, OllamaLocal, run_grid, verify_episodes
 from .stats import markdown, paired_report
 
 
@@ -61,12 +60,18 @@ def main(argv=None) -> int:
             return 5
         a.out.parent.mkdir(parents=True, exist_ok=True)
         report_path = a.out.with_suffix(".report.json")
-        if report_path.exists() or a.out.exists():
+        plan_path = a.out.with_suffix(".plan.json")
+        if a.out in (report_path, plan_path) or report_path.exists() or a.out.exists() or plan_path.exists():
             print("choose a fresh output path", file=sys.stderr)
             return 2
+        plan = dict(split=a.split, per_family=a.per_family, policies=pols, model=model.name)
+        with plan_path.open("x") as f:
+            json.dump(plan, f)
         a.out.touch(exist_ok=False)
-        eps = run_grid(specs, pols, model, budget, a.out)
-        report = paired_report(asdict(e) for e in eps)
+        run_grid(specs, pols, model, budget, a.out)
+        rows = [json.loads(line) for line in a.out.read_text().splitlines()]
+        verify_episodes(rows, **plan)
+        report = paired_report(rows)
         report.update({"model": a.model, "split": a.split, "calls_used": budget.used, "call_cap": a.max_calls,
                        "instances": len(specs), "policies": pols})
         with report_path.open("x") as f:
@@ -75,7 +80,13 @@ def main(argv=None) -> int:
         print(f"calls used: {budget.used}/{a.max_calls}")
         return 0
     if a.cmd == "report":
-        eps = [json.loads(ln) for ln in a.results.read_text().splitlines() if ln.strip()]
+        try:
+            eps = [json.loads(ln) for ln in a.results.read_text().splitlines() if ln.strip()]
+            plan = json.loads(a.results.with_suffix(".plan.json").read_text())
+            verify_episodes(eps, **plan)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"cannot verify results: {exc}", file=sys.stderr)
+            return 2
         print(markdown(paired_report(eps)))
         return 0
     return 2

@@ -19,7 +19,7 @@ completion rather than assuming retained facts guarantee success.
   - All arms are mechanical, with no summarizer calls, so calls and turns are directly comparable.
 - **Frozen splits**: 24 seeds per family (72 instances), split dev/test 36/36 by sha256 of the id. Specs are hashed into `manifest.json`. `verify` and `run` fail closed on drift; `freeze` refuses to overwrite a different manifest.
 - **Stats** (`stats.py`, stdlib): per family only, complete pairs vs `full`. Reports breaks/fixes, exact two-sided McNemar, Wilson 95% intervals, and the mean paired turn delta on instances both arms finished. It also flags validity: if `head_only` does not trail `full`, the family has not shown that history matters. This flag is descriptive, not a significance test. The reported p-values are exploratory, without multiplicity correction. Pooled numbers are not tested.
-- **Safety**: only `http://127.0.0.1:11434` and an allowlist (`qwen2.5:3b-instruct`) are accepted. Actions use a whitespace grammar of `[A-Za-z0-9_-]` tokens; there is no eval/exec or generated code.
+- **Safety**: only `http://127.0.0.1:11434` and an allowlist (`qwen2.5:3b-instruct` by default, or `nemotron-3-super:latest` with thinking disabled to keep the same 32-token action budget) are accepted. Actions use a whitespace grammar of `[A-Za-z0-9_-]` tokens; there is no eval/exec or generated code.
 - **No cost claims**: we report calls, turns, checkpoint chars, and Ollama `prompt_eval_count`/`eval_count` as reported. Ollama KV prefix reuse can make `prompt_eval_count` undercount, so these are not prices.
 
 ## Usage
@@ -35,8 +35,18 @@ python -m evolution.continuation report runs/pilot.jsonl
 - Interpretation: this is a **capability floor**, not a context-policy effect. With exact state given (`oracle`), the 3B model still violates rules: overdrafts, merged over-limit transfers, moving non-clear blocks, writing locked keys. The benchmark cannot rank policies with this backbone. It needs a model whose `oracle` and `full` arms succeed on most instances.
 - The design was **not tuned** after the smoke run; `manifest.json` was frozen before any model call. No model calls used the test split. Smoke cases overlap the pilot; do not pool them.
 
+## Replay and evidence boundaries
+
+`run` records the split, per-family cap, ordered arms and model in a sibling `.plan.json` before acquisition. `report` requires that plan. For older files supply it from the original command, **not** by inferring the schedule from surviving rows. Example for the four-arm dev run:
+
+```json
+{"split":"dev","per_family":4,"policies":["full","oracle","tail","anchor"],"model":"nemotron-3-super:latest"}
+```
+
+Both paths re-execute the recorded commands from frozen checkpoints without model calls, checking row order, coverage, action counts, parse failures, rule violations and terminal success. Unparsed markers represent spent turns, not commands. The per-family cap takes at most that many cases (dev ledger/blocks/vault: 8/16/12; test: 16/8/12). The low-level statistics helper alone is not a verifier. Keep the plan independently: replay checks internal consistency, not the origin of a transcript, the authenticity of model calls, token counters or an edited plan.
+
 ## Offline verification
-`tests/continuation/test_continuation.py` (89 tests) checks:
+`tests/continuation/test_continuation.py` (90 tests) checks:
 - Reference continuations finish all 72 instances in exactly 3 actions. The blocks reference is BFS-shortest.
 - Negative controls fail: idle `inspect` and code-like replies.
 - The hidden constraints really bind.

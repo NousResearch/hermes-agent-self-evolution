@@ -143,6 +143,7 @@ def test_local_client_guards_refuse_remote_and_unlisted_models():
         OllamaLocal("qwen2.5:3b-instruct", base_url="http://10.0.0.5:11434")
     with pytest.raises(ValueError):
         OllamaLocal("gpt-6")
+    OllamaLocal("nemotron-3-super:latest")
     OllamaLocal("qwen2.5:3b-instruct")  # constructing does not touch the network
 
 
@@ -183,6 +184,24 @@ def test_cli_refuses_incomplete_grid_and_existing_results(tmp_path):
     dest.write_text("existing")
     assert main(args + ["72"]) == 2
     assert dest.read_text() == "existing"
+
+
+def test_replay_refuses_forged_success_and_missing_arm():
+    from functools import partial
+    from evolution.continuation.runner import verify_episodes as verify
+
+    verify_episodes = partial(verify, split="dev", per_family=1, policies=["full", "tail"], model="reference")
+
+    specs = tasks.load_split("dev", 1)
+    rows = [asdict(run_episode(s, p, reference_agent(s), CallBudget(4)))
+            for s in specs for p in ("full", "tail")]
+    verify_episodes(rows)
+    with pytest.raises(ValueError, match="grid"):
+        verify_episodes(rows[:-1])
+    with pytest.raises(ValueError, match="replay"):
+        verify_episodes([{**rows[0], "actions": ["inspect"] * 3}, *rows[1:]])
+    with pytest.raises(ValueError, match="replay"):
+        verify_episodes([{**rows[0], "success": False}, *rows[1:]])
 
 
 def test_stats():
