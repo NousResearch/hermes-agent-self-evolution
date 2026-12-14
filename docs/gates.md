@@ -49,7 +49,7 @@ Exit codes: `0` accept or done, `1` rejected by policy, `2` integrity failure.
   the verdict from raw inputs and requires byte-identical output. The
   verdict also carries a hash-chained trace of every grade.
 - **Anti-gaming grading.** Hedging across other known IDs, titles, authors or
-  years gets no credit. Titles require whole-answer equality after compact normalization. Authors need a full name or initials plus surname.
+  years gets no credit. Titles require whole-answer equality after compact normalization. Fact lists must have nonempty, distinct titles under that same rule. A title with no surviving ASCII letters or digits is unsupported by this grader. Re-seal with the updated grader before a new comparison. Authors need a full name or initials plus surname.
   Atom input with a DTD or entity declarations is refused.
 
 The binary grading revision requires a fresh seal (`hermes.verification.arxiv/2`); earlier verdicts are not interchangeable.

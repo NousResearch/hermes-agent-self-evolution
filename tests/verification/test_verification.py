@@ -34,6 +34,22 @@ def test_real_atom_facts(papers):
     assert by_id["2507.19457"].year == 2025
 
 
+def test_fact_titles_are_distinct_under_the_grader(papers):
+    from dataclasses import replace
+    from evolution.verification.arxiv import validate_papers
+
+    paper, other, third = papers[:3]
+    task = _task(papers, paper.arxiv_id, "title")
+    alias = paper.title.replace(" ", "")
+    assert grade(task, alias, papers)[0] == 1
+    for title in (alias, "---", "資料"):
+        with pytest.raises(VerificationError):
+            validate_papers([paper, replace(other, title=title), third])
+    for item in tasks_for(papers):
+        if item["kind"] == "title":
+            assert grade(item, item["answer"], papers)[0] == 1
+
+
 def test_atom_rejects_dtd_and_bad_year():
     with pytest.raises(VerificationError):
         parse_atom(b'<!DOCTYPE f [<!ENTITY x "y">]><feed/>')
