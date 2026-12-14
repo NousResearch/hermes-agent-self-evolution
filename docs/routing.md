@@ -181,3 +181,38 @@ The intent cue won 6 and lost 0 on dev; on the previously used test split it
 won 6 and lost 2 (two-sided exact McNemar p=0.2891). Development comparisons
 are exploratory, not independent replications. No prompt is promoted. These
 results concern a standalone selector, not Hermes tool-call accuracy.
+
+## Repeated offline grading
+
+The lexical selector stores term → (document, count) postings. Unlike
+[BM25S](https://arxiv.org/html/2407.03618v1), it computes contributions at
+query time: experiments can change `k1` and `b` without rebuilding. Absent
+terms previously added nothing; each document still sees its matching terms
+in query order, duplicates included. Zero scores enter the same final sort.
+
+From the routing checkout, with a trusted baseline at `13e032d` and Hermes
+at `cb1298072fc9`, run:
+
+```sh
+python -m tests.routing.bench_lexical ../r-routing-baseline ../h-skills-base/skills
+```
+
+On one pinned CPU, 2,000 randomized comparisons and 103 train/dev queries
+on 43 public skills matched including unrounded scores. Median of 21 paired
+warm batch speedups: 2.48× name+description, 4.75× body. The cost is memory:
+tracemalloc retained 46,411 → 84,722 bytes and 1,766,396 → 2,609,487 bytes
+respectively for one index. Cold first queries took 0.245 → 0.248 ms and
+23.48 → 24.88 ms. Prefer this for repeated grading, not one-off lookups.
+
+For an end-to-end check, from the factory checkout at `a0c34ea`, repeat
+with `ROOT` pointing to each routing checkout and compare the JSON bytes:
+
+```sh
+python -m evolution.factory.catalog --skills-dir ../h-skills-base/skills \
+  --routing-root "$ROOT" --seeds 24 --policies 60 --output "$REPORT"
+```
+
+A single full pair took 9.83 → 5.85 seconds with identical reports. At
+`--seeds 2 --policies 20`, 11 randomized-order fresh-process pairs had
+median speedup 1.52× (range 1.51–1.53×), all reports identical. These are
+repeated timings of one workload, not independent quality trials.

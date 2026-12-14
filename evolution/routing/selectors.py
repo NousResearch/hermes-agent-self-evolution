@@ -97,14 +97,19 @@ class LexicalSelector:
         self.margin = margin
         self.k1, self.b = k1, b
         self._cache = {}
+        self._last = None
 
     def _index(self, catalog: SkillCatalog):
+        # A grading batch reuses one frozen catalog. Avoid hashing every entry.
+        last = self._last
+        if last is not None and last[0] is catalog and last[1] == self.fields:
+            return last[2]
         key = (catalog, self.fields)
-        if len(self._cache) >= 16 and key not in self._cache:
-            self._cache.clear()
-        if key not in self._cache:
-            docs = []
-            for e in catalog.entries:
+        index = self._cache.get(key)
+        if index is None:
+            names, lengths = [], []
+            postings = {}
+            for i, e in enumerate(catalog.entries):
                 parts = []
                 if "name" in self.fields:
                     parts.append(e.name.replace("-", " "))
@@ -114,28 +119,31 @@ class LexicalSelector:
                     parts.append(e.category.replace("-", " "))
                 if "body" in self.fields:
                     parts.append(e.body)
-                docs.append((e.name, Counter(tokenize(" ".join(parts)))))
-            df = Counter()
-            for _, tf in docs:
-                df.update(tf.keys())
-            n = len(docs)
-            avg = sum(sum(tf.values()) for _, tf in docs) / max(1, n)
-            idf = {t: math.log(1 + (n - c + 0.5) / (c + 0.5)) for t, c in df.items()}
-            self._cache[key] = (docs, idf, avg)
-        return self._cache[key]
+                tokens = tokenize(" ".join(parts))
+                names.append(e.name)
+                lengths.append(len(tokens))
+                for term, count in Counter(tokens).items():
+                    postings.setdefault(term, []).append((i, count))
+            n = len(names)
+            avg = sum(lengths) / max(1, n)
+            idf = {t: math.log(1 + (n - len(rows) + 0.5) / (len(rows) + 0.5))
+                   for t, rows in postings.items()}
+            index = names, lengths, postings, idf, avg
+            if len(self._cache) >= 16:
+                self._cache.clear()
+            self._cache[key] = index
+        self._last = catalog, self.fields, index
+        return index
 
     def scores(self, query: str, catalog: SkillCatalog) -> list[tuple[str, float]]:
-        docs, idf, avg = self._index(catalog)
-        q = tokenize(query)
-        out = []
-        for name, tf in docs:
-            dl = sum(tf.values()) or 1
-            s = 0.0
-            for t in q:
-                f = tf.get(t, 0)
-                if f:
-                    s += idf[t] * f * (self.k1 + 1) / (f + self.k1 * (1 - self.b + self.b * dl / avg))
-            out.append((name, s))
+        names, lengths, postings, idf, avg = self._index(catalog)
+        scores = [0.0] * len(names)
+        # Preserve per-document addition order, including duplicate terms.
+        for t in tokenize(query):
+            for i, f in postings.get(t, ()):
+                dl = lengths[i]
+                scores[i] += idf[t] * f * (self.k1 + 1) / (f + self.k1 * (1 - self.b + self.b * dl / avg))
+        out = list(zip(names, scores))
         out.sort(key=lambda x: (-x[1], x[0]))
         return out
 
