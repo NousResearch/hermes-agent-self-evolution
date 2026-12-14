@@ -319,6 +319,30 @@ def test_cli_refuses_incomplete_grid_and_existing_results(tmp_path):
     assert dest.read_text() == "existing"
 
 
+def test_episode_rejects_invalid_usage_before_another_call():
+    spec = tasks.load_split("dev", 1)[0]
+
+    class Meter:
+        name = "offline"
+        counts = {}
+
+        def __call__(self, messages):
+            return {"text": "", **self.counts}
+
+    model = Meter()
+    for field in ("prompt_tokens", "output_tokens"):
+        for value in (False, True, "0", 1.5, -1, [], {}):
+            model.counts = {field: value}
+            budget = CallBudget(10)
+            with pytest.raises(ValueError, match=field):
+                run_episode(spec, "full", model, budget)
+            assert budget.used == 1
+    model.counts = {"prompt_tokens": 0, "output_tokens": None}
+    episode = run_episode(spec, "full", model, CallBudget(10))
+    assert episode.prompt_tokens_reported_calls == episode.calls > 0
+    assert episode.output_tokens == episode.prompt_tokens == 0
+
+
 def test_replay_checks_usage_without_inventing_provider_counts():
     from evolution.continuation.runner import verify_episodes
 
