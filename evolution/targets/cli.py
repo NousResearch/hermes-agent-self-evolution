@@ -37,6 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", type=Path, default=None)
     p.add_argument("--task-model")
     p.add_argument("--direct", action="store_true", help="live: one exact-label LM invocation per decision")
+    p.add_argument("--direct-max-tokens", type=int, help="live --direct: generation cap including reasoning (default 24)")
     p.add_argument("--reflection-model")
     return p
 
@@ -62,6 +63,9 @@ def run(argv: list[str] | None = None) -> int:
     if args.direct and args.mode != "live":
         print(json.dumps({"decision": "invalid", "error": "--direct requires --mode live"}))
         return INVALID
+    if args.direct_max_tokens is not None and (not args.direct or args.direct_max_tokens < 1):
+        print(json.dumps({"decision": "invalid", "error": "--direct-max-tokens requires --direct and a positive count"}))
+        return INVALID
     if args.mode == "live":
         if not (args.task_model and args.reflection_model):
             print(json.dumps({"decision": "invalid", "error": "live mode needs --task-model and --reflection-model"}))
@@ -71,8 +75,8 @@ def run(argv: list[str] | None = None) -> int:
         from evolution.targets.policy import DSPyPolicy, DirectPolicy
 
         if args.direct:
-            policy = DirectPolicy(dspy.LM(args.task_model, temperature=0.0, timeout=60,
-                                          max_tokens=24, num_retries=0, cache=False))
+            lm = dspy.LM(args.task_model, timeout=60, num_retries=0, cache=False)
+            policy = DirectPolicy(lm, max_tokens=args.direct_max_tokens or 24)
         else:
             policy = DSPyPolicy(dspy.LM(args.task_model, temperature=0.0, timeout=60))
         proposer = LMProposer(dspy.LM(args.reflection_model, temperature=1.0, max_tokens=4000, timeout=120))
@@ -94,6 +98,8 @@ def run(argv: list[str] | None = None) -> int:
     doc = {"target": suite.target.name, "kind": suite.target.kind, "mode": args.mode,
            "policy": policy.name, "search": {k: v for k, v in search.items() if k != "best_text"},
            **report.to_dict()}
+    if args.direct:
+        doc["direct_max_tokens"] = args.direct_max_tokens or 24
     if out:
         (out / "report.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
         if report.decision == "improved":

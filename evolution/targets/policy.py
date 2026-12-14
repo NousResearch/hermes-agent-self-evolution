@@ -70,19 +70,24 @@ class DirectPolicy:
 
     name = "direct"
 
-    def __init__(self, lm):
+    def __init__(self, lm, *, max_tokens: int = 24):
         self.lm = lm
+        self.max_tokens = max_tokens
 
     def decide(self, cards: dict[str, str], request: str) -> str:
         options = "\n".join(f"- {k}: {v}" for k, v in sorted(cards.items()))
         instruction = "Pick the single option that best handles the request. Answer with the option name only."
-        from dspy.lm15 import Message, Request
+        from dspy.lm15 import Config, Message, Request
         query = Request(model=self.lm.model, system=instruction + "\n" + options,
-                        messages=(Message.user(request),))
+                        messages=(Message.user(request),),
+                        config=Config(temperature=0.0, max_tokens=self.max_tokens))
         try:
-            result = self.lm(query).text
+            response = self.lm(query)
+            result = response.text
         except Exception as exc:
             raise PolicyError(type(exc).__name__) from exc
+        if response.finish_reason != "stop":
+            raise PolicyError("incomplete direct decision; check the generation budget")
         if not isinstance(result, str) or not result.strip():
             raise PolicyError("missing or malformed decision")
         choice = result.strip()
