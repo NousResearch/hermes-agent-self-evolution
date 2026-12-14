@@ -83,6 +83,10 @@ Dataset `hermes_public_v1` (163 hand-written queries; regenerate with
 12 no-skill. Integrity passes; mean description-word overlap 0.11; test split
 digest `75279ce041ecc03a` (n=60, 43/43 skills covered).
 
+Historical results below use the rounded threshold grid at `945b826`,
+not the exact calibration sweep described below. Do not treat this already
+exposed split as a new confirmation set.
+
 | test split (n=60) | acc [95% CI] | pos acc | abstain recall | decoy capture | family conf. |
 |---|---|---|---|---|---|
 | name+description (router view) | 0.600 [0.47,0.71] | 0.510 | 1.00 | 0.091 | 0.102 |
@@ -181,6 +185,31 @@ The intent cue won 6 and lost 0 on dev; on the previously used test split it
 won 6 and lost 2 (two-sided exact McNemar p=0.2891). Development comparisons
 are exploratory, not independent replications. No prompt is promoted. These
 results concern a standalone selector, not Hermes tool-call accuracy.
+
+## Exact dev calibration
+
+Calibration refuses empty or non-dev data. For each supplied margin, sort
+once by decreasing top score and admit all tied rows together. Positive
+scores are accepted at equality, so each distinct score, zero and one float
+above the maximum cover every threshold partition. Explicit grids override
+these defaults. Zero scores always abstain. For P labeled and N no-skill
+queries maximize `N * correct_loads + P * correct_abstentions` (balanced
+accuracy times `2PN`), then total correct, then lower threshold and margin.
+With a single class use total correct. This eliminates display rounding
+and replaces repeated full reports with one sort and a linear scan per margin.
+
+Run `python -m tests.routing.bench_calibration ../r-cal-base ../h-skills-base/skills`
+with trusted baseline `945b826` and Hermes `cb1298072fc9`. An exhaustive
+rational oracle agreed in 1,000 randomized cases. In 21 randomized-order
+pairs on one pinned core, 52 dev queries, default fields took 15.73 → 0.77 ms
+(median paired 20.53×); body only 53.23 → 26.34 ms. Default decisions kept
+31/52 correct. The full 24-seed factory report at `3ca1019` was byte-identical.
+
+**Objective conflict:** name-only now abstains on every dev request. Balanced
+accuracy rises from 0.4312 to 0.5 but raw hits fall from 13 to 6 (46 labeled,
+6 no-skill). This is not a routing quality gain. Inspect positive recall before
+using a calibrated selector; calibration is not a promotion gate. See also
+[decision threshold tuning](https://scikit-learn.org/stable/modules/classification_threshold.html).
 
 ## Repeated offline grading
 

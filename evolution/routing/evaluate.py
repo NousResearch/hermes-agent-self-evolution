@@ -104,21 +104,50 @@ def calibrate_lexical(dev: RoutingDataset, catalog: SkillCatalog, fields=("name"
                       thresholds: Optional[Iterable[float]] = None,
                       margins: Iterable[float] = (0.0, 0.05, 0.1, 0.2, 0.3)) -> LexicalSelector:
     """Pick abstention threshold/margin on the dev split only (balanced accuracy)."""
+    if not dev.examples or any(e.split != "dev" for e in dev.examples):
+        raise ValueError("calibration requires a nonempty dev split only")
     base = LexicalSelector(fields)
-    ranked = [base.scores(e.query, catalog) for e in dev.examples]
-    tops = sorted({round(r[0][1], 3) for r in ranked if r})
-    grid = list(thresholds) if thresholds is not None else [0.0] + tops
-    best, best_key = (0.0, 0.0), None
-    for t in grid:
-        for m in margins:
-            sel = LexicalSelector(fields, threshold=t, margin=m)
-            met = score(dev, catalog, [sel.decide(row) for row in ranked])
-            has_neg = any(e.expected is None for e in dev.examples)
-            bal = (met.positive_accuracy + met.abstention_recall) / 2 if has_neg else met.accuracy
-            key = (bal, met.accuracy, -t, -m)
+    margins = tuple(margins)
+    rows = []
+    negatives = sum(e.expected is None for e in dev.examples)
+    positives = len(dev.examples) - negatives
+    for e in dev.examples:
+        ranked = base.scores(e.query, catalog)
+        if not ranked or ranked[0][1] <= 0:
+            continue  # always abstains
+        name, top = ranked[0]
+        second = ranked[1][1] if len(ranked) > 1 else 0.0
+        rows.append((top, (top - second) / top, name == e.expected, e.expected is None))
+    rows.sort(reverse=True)
+    if thresholds is None:
+        # >= admits a whole tied group. Include the all-abstain partition.
+        grid = {0.0, *(row[0] for row in rows)}
+        if rows:
+            grid.add(math.nextafter(rows[0][0], math.inf))
+    else:
+        grid = set(thresholds)
+    if not grid or not margins or not all(math.isfinite(x) for x in (*grid, *margins)):
+        raise ValueError("calibration grids must be nonempty and finite")
+    ordered = sorted(grid, reverse=True)
+    best_key = None
+    for m in margins:
+        i = hits = 0
+        abstained = negatives
+        for t in ordered:
+            while i < len(rows) and rows[i][0] >= t:
+                _, gap, correct, negative = rows[i]
+                i += 1
+                if gap >= m:
+                    hits += correct
+                    abstained -= negative
+            # Common denominator 2 * positives * negatives; no display rounding.
+            total = hits + abstained
+            balanced = hits * negatives + abstained * positives if positives and negatives else total
+            key = (balanced, total, -t, -m)
             if best_key is None or key > best_key:
-                best_key, best = key, (t, m)
-    return LexicalSelector(fields, threshold=best[0], margin=best[1])
+                best_key = key
+                base.threshold, base.margin = t, m
+    return base
 
 
 def mcnemar_p(b: int, c: int) -> float:

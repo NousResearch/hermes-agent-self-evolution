@@ -62,6 +62,19 @@ def test_threshold_abstains_and_counts_missed():
 def test_calibration_uses_only_dev():
     sel = calibrate_lexical(DS.split("dev"), CAT)
     assert isinstance(sel, LexicalSelector)
+    with pytest.raises(ValueError, match="dev"):
+        calibrate_lexical(DS, CAT)
+
+
+def test_calibration_can_reject_even_the_strongest_match():
+    cat = SkillCatalog((SkillEntry("alpha", ""), SkillEntry("beta", "")))
+    dev = RoutingDataset([ex("n", "alpha", None, "dev")])
+    for grid in (None, [0, 1]):
+        sel = calibrate_lexical(dev, cat, fields=iter(["name"]),
+                                thresholds=grid, margins=iter([0]))
+        assert sel.fields == ("name",)
+        assert sel.threshold > LexicalSelector().scores("alpha", cat)[0][1]
+        assert sel("alpha", cat).abstained
 
 
 def test_integrity_detects_leaks_and_bad_labels():
