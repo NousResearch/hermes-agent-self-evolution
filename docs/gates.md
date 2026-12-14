@@ -121,6 +121,22 @@ test definition. Reordering can also change fixture lifetimes and expose or hide
 order dependencies. Confirm the failure and verify the final repair in ordinary
 order **without** this plugin or `-x`. Keep historical tests out of generation.
 
+## Screening a proposed pytest order
+
+Before timing early exits, collect four **full** `pytest_evidence` reports:
+original order on broken and fixed sources, then proposed order on each.
+Call `evolution.verification.order_equivalence.compare(broken, fixed,
+reordered_broken, reordered_fixed)` on the decoded dictionaries. Require
+`equivalent` on every case. A `ValueError` is unusable evidence, not a pass.
+The screen checks node outcomes and which tests entered the source; it does
+not compare exception details, execution paths or side effects. A failing
+node can fail for a different reason. Inspect traces separately.
+
+Only use trusted runs. Pin the full test roster, source hashes, test bytes,
+environment and ordering commands externally; the reports alone cannot detect
+four identically truncated rosters or establish which plugin actually ran.
+Passing is a prerequisite for timing, not permission to grade in reordered mode.
+
 ## Historical repair: record failures at the pytest boundary
 
 In a separate, isolated grading worker with CPython 3.12+ and pytest, load the opt-in plugin
