@@ -117,6 +117,20 @@ def frontier(dataset, catalog):
     return rows
 
 
+def trace_model(rows):
+    """Legacy traces may omit identity throughout, never on just one arm."""
+    identities = set()
+    for row in rows:
+        model = row.get('model')
+        if 'model' in row or 'requested' in row:
+            if not isinstance(model, str) or not model.strip() or row.get('requested', model) != model:
+                raise ValueError('invalid or mismatched model identity')
+        identities.add(model)
+    if len(identities) > 1:
+        raise ValueError('mixed or partially missing model identities')
+    return next(iter(identities), None)
+
+
 def summarize(dataset, catalog, rows, k):
     full = len(catalog.entries)
     if not 0 < k < full or not dataset.examples:
@@ -126,7 +140,7 @@ def summarize(dataset, catalog, rows, k):
     if len(index) != len(rows) or set(index) != expected or len(index) != 2 * len(dataset.examples):
         raise ValueError('duplicate, missing or extra predictions')
     lex = LexicalSelector()
-    report = dict(dataset=dataset.digest(), catalog=catalog.digest(), n=len(dataset.examples), k=k)
+    report = dict(model=trace_model(rows), dataset=dataset.digest(), catalog=catalog.digest(), n=len(dataset.examples), k=k)
     outcomes = {}
     for arm, width in [('full', full), ('short', k)]:
         stats = dict(correct=0, unknown=0, excluded=0, missed=0, false_load=0, wrong_skill=0,

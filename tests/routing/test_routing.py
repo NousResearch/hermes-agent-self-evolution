@@ -244,6 +244,10 @@ def test_shortlist_replay_requires_matched_arms_and_rescores_visible_names_only(
             for e in sample.examples for k in (3, 1)]
     rows[-1]['output'] = 'maps'  # absent from a one-card zero-overlap shortlist
     report = shortlist.summarize(sample, CAT, rows, 1)
+    mixed = [dict(r, model='full' if r['k'] == 3 else 'short') for r in rows]
+    with pytest.raises(ValueError, match='model'):
+        shortlist.summarize(sample, CAT, mixed, 1)
+    assert report['model'] is None
     assert report['full']['correct'] == 4
     assert report['short']['unknown'] == 1
     assert report['losses'] == 1 and report['short']['input_tokens'] == 400

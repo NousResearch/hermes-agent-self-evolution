@@ -7,7 +7,7 @@ from pathlib import Path
 
 from evolution.routing import RoutingDataset, SkillCatalog, is_correct, parse_selection, text_selector
 from evolution.routing.cli import DEFAULT_DATASET
-from evolution.routing.shortlist import _complete
+from evolution.routing.shortlist import _complete, trace_model
 
 
 def plan(dataset, catalog):
@@ -25,6 +25,7 @@ def plan(dataset, catalog):
 
 
 def replay(dataset, catalog, rows):
+    observed = []
     pin = dataset.digest()
     decisions = {e.id: {} for e in dataset.examples}
     hits = {}
@@ -32,10 +33,14 @@ def replay(dataset, catalog, rows):
     for (ex, arm, pool), row in zip(plan(dataset, catalog), rows, strict=True):
         if (row['id'], row['arm'], row['catalog'], row['dataset']) != (ex.id, arm, pool.digest(), pin):
             raise ValueError('trace does not match the frozen collection plan')
+        if not isinstance(row['output'], str) or not row['output'].strip():
+            raise ValueError('incomplete prediction')
+        observed.append(row)
         decision = parse_selection(row['output'], pool)
         decisions[ex.id][arm] = decision
         hits[arm] = hits.get(arm, 0) + is_correct(ex, decision)
         unknown += decision.unknown is not None
+    model = trace_model(observed)
     stable = []
     noisy = []
     wins = losses = 0
@@ -48,7 +53,7 @@ def replay(dataset, catalog, rows):
             delta = is_correct(ex, d['reverse0']) - is_correct(ex, d['original0'])
             wins += delta > 0
             losses += delta < 0
-    return dict(requests=len(decisions), correct=hits, unknown_outputs=unknown,
+    return dict(model=model, requests=len(decisions), correct=hits, unknown_outputs=unknown,
                 stable_order_flips=len(stable), repeat_disagreements=len(noisy),
                 reverse_wins_stable=wins, reverse_losses_stable=losses, flip_ids=stable, noisy_ids=noisy)
 

@@ -10,7 +10,7 @@ from evolution.routing.cli import DEFAULT_DATASET
 from evolution.routing.dataset import RoutingDataset
 from evolution.routing.evaluate import is_correct, mcnemar_p, score
 from evolution.routing.selectors import Decision, parse_selection, text_selector
-from evolution.routing.shortlist import _complete
+from evolution.routing.shortlist import _complete, trace_model
 
 ARMS = {'format': ('name', 'index', 'enum'), 'intent': ('name', 'example', 'cue'),
         'replicate': ('name', 'cue'), 'json': ('name', 'quoted', 'guided')}
@@ -89,6 +89,10 @@ def main():
         parser.error('duplicate, missing or extra predictions')
     if any(not isinstance(r['output'], str) or not r['output'].strip() for r in rows):
         parser.error('incomplete prediction')
+    try:
+        model = trace_model(rows)
+    except ValueError as exc:
+        parser.error(str(exc))
     report = {}
     for arm in arms:
         observations = [index[arm, e.id] for e in data.examples]
@@ -99,7 +103,7 @@ def main():
             base = correct
         pairs = list(zip(base, correct))
         wins, losses = pairs.count((False, True)), pairs.count((True, False))
-        report[arm] = dict(correct=sum(correct), n=len(correct), wins=wins, losses=losses,
+        report[arm] = dict(model=model, correct=sum(correct), n=len(correct), wins=wins, losses=losses,
                            p=mcnemar_p(wins, losses), false_load=metrics.false_load_rate,
                            unknown=metrics.unknown_rate, per_kind=metrics.per_kind,
                            input_tokens=sum(r['input_tokens'] for r in observations),
