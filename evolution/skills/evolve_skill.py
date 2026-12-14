@@ -249,8 +249,10 @@ def evolve(
     if run_tests and hermes_path is None:
         raise EvolutionError("--run-tests needs a hermes-agent repo (--hermes-repo or HERMES_AGENT_REPO)")
 
-    if metric not in ("judge", "heuristic") or (apply and metric != "judge"):
-        raise EvolutionError("Choose judge or heuristic; --apply requires judge")
+    if metric not in ("judge", "heuristic", "exact") or (apply and metric != "judge"):
+        raise EvolutionError("Choose judge, heuristic or exact; --apply requires judge")
+    if metric == "exact" and eval_source != "golden":
+        raise EvolutionError("--metric exact requires --eval-source golden")
     if dry_run:
         console.print("\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
         console.print(f"  Would build eval dataset (source: {eval_source})")
@@ -264,6 +266,9 @@ def evolve(
     # ── 2. Build or load evaluation dataset ─────────────────────────────
     dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config)
     units = _holdout_units(dataset)
+    if metric == "exact" and any(not row.expected_behavior.startswith("exact:")
+                                 or not row.expected_behavior[6:].strip() for row in dataset.all_examples):
+        raise EvolutionError("Every exact rubric must be exact:<nonblank answer>")
     if len(dataset.train) < MIN_TRAIN_EXAMPLES or len(dataset.holdout) < MIN_HOLDOUT_EXAMPLES:
         console.print(
             f"[yellow]⚠ Skipping: need ≥{MIN_TRAIN_EXAMPLES} train and ≥{MIN_HOLDOUT_EXAMPLES} holdout "
@@ -282,7 +287,7 @@ def evolve(
     console.print(f"  Optimizer: {optimizer.upper()} (budget: {iterations} full evals)")
     console.print(f"  Optimizer/reflection model: {optimizer_model}")
     console.print(f"  Task + judge model: {eval_model}")
-    console.print(f"  Fitness: {'LLM judge' if metric == 'judge' else 'keyword heuristic'}")
+    console.print(f"  Fitness: {metric}")
 
     task_lm = dspy.LM(eval_model)
     # Reasoning models spend output budget on thinking first; give them room
@@ -291,7 +296,7 @@ def evolve(
     dspy.configure(lm=task_lm)
 
     judge = LLMJudge(config) if metric == "judge" else None
-    metric_fn = make_skill_metric(judge)
+    metric_fn = make_skill_metric(judge, exact=metric == "exact")
 
     baseline_module = SkillModule(skill["body"])
     trainset = dataset.to_dspy_examples("train")
@@ -402,7 +407,7 @@ def evolve(
     table.add_column("Baseline", justify="right")
     table.add_column("Evolved", justify="right")
     table.add_column("Change", justify="right")
-    change_color = "green" if significant and metric == "judge" else ("yellow" if improvement > 0 else "red")
+    change_color = "green" if significant and metric != "heuristic" else ("yellow" if improvement > 0 else "red")
     table.add_row(
         "Holdout Score",
         f"{avg_baseline:.3f}",
@@ -425,7 +430,7 @@ def evolve(
         raise EvolutionError("Skill changed during optimization; refusing to overwrite it")
     status = "not_improved"
     if significant:
-        status = "improved" if metric == "judge" else "proxy_gain"
+        status = "improved" if metric != "heuristic" else "proxy_gain"
     result = finish(
         status,
         constraints_passed=True,
@@ -472,8 +477,8 @@ def evolve(
               help="golden: dataset dir or .jsonl to load. synthetic/sessiondb: where to save the built dataset")
 @click.option("--optimizer", default="gepa", show_default=True, type=click.Choice(["gepa", "mipro"]),
               help="DSPy optimizer. GEPA edits the skill body reflectively; MIPROv2 proposes whole new instructions")
-@click.option("--metric", "metric", default="judge", show_default=True, type=click.Choice(["judge", "heuristic"]),
-              help="Fitness: LLM-as-judge rubric scoring, or keyword overlap (diagnostic only; gains exit 3)")
+@click.option("--metric", "metric", default="judge", show_default=True, type=click.Choice(["judge", "heuristic", "exact"]),
+              help="Fitness: LLM judge, exact golden answers (exact:<answer>), or diagnostic keyword overlap")
 @click.option("--optimizer-model", default="openai/gpt-4.1", show_default=True, help="Model for GEPA reflection / MIPROv2 proposals")
 @click.option("--eval-model", default="openai/gpt-4.1-mini", show_default=True, help="Model that runs the skill, judges, and builds datasets")
 @click.option("--hermes-repo", default=None, help="Path to hermes-agent repo (default: auto-discover)")

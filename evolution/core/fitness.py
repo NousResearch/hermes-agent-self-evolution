@@ -160,11 +160,12 @@ def make_skill_metric(
     judge: Optional[LLMJudge] = None,
     artifact_size: Optional[int] = None,
     max_size: Optional[int] = None,
+    *, exact: bool = False,
 ) -> Callable:
     """Build a DSPy/GEPA-compatible metric.
 
     With ``judge`` the metric uses LLM-as-judge scoring, otherwise the
-    heuristic scorer. When GEPA asks for predictor-level feedback
+    heuristic scorer unless exact=True selects literal golden answers. When GEPA asks for predictor-level feedback
     (``pred_name`` is set) the metric returns ``dspy.Prediction(score,
     feedback)``; otherwise it returns a bare float, which is what MIPROv2 and
     holdout evaluation expect.
@@ -175,7 +176,14 @@ def make_skill_metric(
         expected = str(getattr(gold, "expected_behavior", "") or "")
         task = str(getattr(gold, "task_input", "") or "")
 
-        if not agent_output.strip():
+        if exact:
+            if not expected.startswith("exact:") or not expected[6:].strip():
+                raise ValueError("Missing exact answer")
+            if not isinstance(getattr(pred, "output", None), str) or not agent_output.strip():
+                raise ValueError("Missing exact response")
+            score = float(agent_output.strip() == expected[6:].strip())
+            feedback = "Exact match." if score else "Expected a literal match without extra text."
+        elif not agent_output.strip():
             score, feedback = 0.0, "The response was empty."
         elif judge is not None:
             # Infrastructure failures are not measurements. In particular, do
