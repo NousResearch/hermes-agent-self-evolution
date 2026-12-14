@@ -40,6 +40,34 @@ cache detail on any request suppresses both cache totals, not cost. The remainde
 is not a price class: cache writes may be included. Avoid attributing savings to
 cache behavior from counts alone. Compare quality and elapsed time separately.
 
+## Check instruction timing before deferring a workflow
+
+Run `python -m evolution.verification instruction-timing panel.json` with a
+frozen list of `required` rule names, `model`, `provider`, integer
+`minimum_percent` (1–100), and nonempty `cases`. Example case:
+
+```json
+{"id":"one", "family":"root", "model":"m", "provider":"p",
+ "baseline":100, "initial":85, "deliveries":[{"batch":1,"tokens":10}],
+ "rules":{"core":{"ready":0,"first":1}, "test":{"ready":1,"first":2}}}
+```
+
+With `required` set to `["core","test"]` this saves 5 of 100 instruction
+tokens. Batch numbers start at 1. `first` is the first decision needing the
+rule (null if unobserved); `ready` is 0 for initial context, the batch after
+which the instruction became available, or null for never. Same-batch tool
+results cannot inform a decision already issued. Record each delivery once,
+including unused fetches, even if several rules share it. Every positive
+ready batch must have a receipt. The caller supplies the mapping and evidence;
+the screen cannot prove the delivered text was sufficient or detect omissions
+from the frozen inventory. Never defer mandatory policy based on this screen.
+
+Exit 0 (`screen_only`) requires an observed need, zero late or absent
+prerequisites for observed needs, and aggregate savings meeting the threshold.
+Exit 1 (`hold`) retains misses and retrieval costs. Exit 2 rejects inconsistent
+panels. Use one token convention and one route. This does not measure money,
+additional model turns, or compliance. Confirm separately on held-out tasks.
+
 ## Isolate a tool-result representation change
 
 `python -m evolution.verification paired-requests panel.json` checks fixed
