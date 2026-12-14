@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
@@ -98,6 +99,40 @@ class IntegrityReport:
         return {"ok": self.ok, "errors": self.errors, "warnings": self.warnings, "counts": self.counts}
 
 
+def _check_near_duplicates(by_split, splits, threshold, rep):
+    """Exact Jaccard prefix join; preserve the original nested-loop error order."""
+    rows = {s: [(e, _tokens(e.query)) for e in by_split[s]] for s in splits}
+    freq = Counter(t for group in rows.values() for _, tokens in group for t in tokens)
+
+    def prefix(tokens):
+        # A qualifying pair's first shared token must leave a suffix (including
+        # itself) large enough for all matches. Divide as in verification to
+        # avoid a ceil(threshold * n) rounding error at an exact boundary.
+        n = len(tokens)
+        for i, t in enumerate(sorted(tokens, key=lambda t: (freq[t], t))):
+            if (n - i) / n < threshold:
+                break
+            yield t
+
+    for j, a in enumerate(splits):
+        for b in splits[j + 1:]:
+            postings = defaultdict(list)
+            for k, (_, ty) in enumerate(rows[b]):
+                for t in prefix(ty):
+                    postings[t].append(k)
+            for x, tx in rows[a]:
+                if not tx:
+                    continue
+                # At threshold zero even disjoint nonempty sets qualify.
+                candidates = (sorted({k for t in prefix(tx) for k in postings.get(t, ())})
+                              if threshold > 0 else range(len(rows[b])))
+                for k in candidates:
+                    y, ty = rows[b][k]
+                    if (ty and len(tx & ty) / len(tx | ty) >= threshold
+                            and normalize(x.query) != normalize(y.query)):
+                        rep.errors.append(f"near-duplicate across splits: {x.id}({a}) ~ {y.id}({b})")
+
+
 def check_integrity(
     dataset: RoutingDataset,
     catalog: Optional[SkillCatalog] = None,
@@ -113,6 +148,7 @@ def check_integrity(
     description, measures string matching rather than routing.
     """
     rep = IntegrityReport()
+    names = catalog.names if catalog is not None else frozenset()
     ids: set[str] = set()
     by_split: dict[str, list[RoutingExample]] = {}
     for e in dataset.examples:
@@ -133,7 +169,7 @@ def check_integrity(
             rep.errors.append(f"{e.id}: decoy equals expected")
         if catalog is not None:
             for label, what in ((e.expected, "expected"), (e.decoy, "decoy")):
-                if label is not None and label not in catalog.names:
+                if label is not None and label not in names:
                     rep.errors.append(f"{e.id}: {what} skill {label!r} not in catalog")
         by_split.setdefault(e.split, []).append(e)
 
@@ -145,27 +181,23 @@ def check_integrity(
             rep.errors.append(f"{e.id}: identical query also in split {seen[key][1]} ({seen[key][0]})")
         seen.setdefault(key, (e.id, e.split))
     splits = sorted(by_split)
-    for i, a in enumerate(splits):
-        for b in splits[i + 1:]:
-            for x in by_split[a]:
-                tx = _tokens(x.query)
-                for y in by_split[b]:
-                    ty = _tokens(y.query)
-                    if tx and ty and len(tx & ty) / len(tx | ty) >= near_dup_jaccard and normalize(x.query) != normalize(y.query):
-                        rep.errors.append(f"near-duplicate across splits: {x.id}({a}) ~ {y.id}({b})")
+    if len(splits) > 1:
+        _check_near_duplicates(by_split, splits, near_dup_jaccard, rep)
 
     if catalog is not None:
         stop = {"a", "an", "the", "to", "and", "or", "of", "for", "in", "on", "my", "me", "i", "it", "with", "via", "from", "is", "this", "that", "can", "you"}
+        name_patterns = [(name, re.compile(rf"(?<![a-z0-9]){re.escape(normalize(name))}(?![a-z0-9])"))
+                         for name in names if len(name) > 3]
         overlaps = []
         for e in dataset.examples:
             if e.kind != "positive":
                 continue  # hard negatives may name a decoy/sibling on purpose
             q = normalize(e.query)
-            for name in catalog.names:
-                if re.search(rf"(?<![a-z0-9]){re.escape(normalize(name))}(?![a-z0-9])", q) and len(name) > 3:
+            for name, pattern in name_patterns:
+                if pattern.search(q):
                     msg = f"{e.id}: query names skill {name!r} verbatim (unblinded)"
                     (rep.errors if blind else rep.warnings).append(msg)
-            if e.expected and e.expected in catalog.names:
+            if e.expected and e.expected in names:
                 qt = _tokens(e.query) - stop
                 dt = _tokens(catalog.get(e.expected).description) - stop
                 ov = len(qt & dt) / max(1, len(qt))

@@ -203,6 +203,32 @@ won 6 and lost 2 (two-sided exact McNemar p=0.2891). Development comparisons
 are exploratory, not independent replications. No prompt is promoted. These
 results concern a standalone selector, not Hermes tool-call accuracy.
 
+## Exact cross-split similarity join
+
+Follow the [prefix-filter approach evaluated by Mann et al.](https://www.vldb.org/pvldb/vol9/p636-mann.pdf).
+Order tokens globally by document frequency, breaking ties by token. For a pair
+with Jaccard at least `t > 0`, its first shared token leaves a suffix in each
+set containing the entire intersection. Each suffix divided by its set size
+is therefore at least the Jaccard score. Indexing just positions meeting this
+bound cannot miss a match. Recheck candidates with the original set arithmetic
+and visit them in input order. At zero, even disjoint sets can qualify, so use
+the full scan. Common prefixes and quadratic output can still cost quadratic time.
+
+Run `python -m tests.routing.bench_integrity ../r-integrity-base ../h-skills-base/skills`
+with trusted baseline `d0ee681` and Hermes `cb1298072fc9`. Full reports matched
+in 1,000 randomized datasets. Seven randomized-order pairs per workload, one
+pinned core, Python allocation peaks measured separately with tracemalloc:
+
+| Full integrity check | Median ms before → after | Paired median speedup | Peak KB before → after |
+|---|---:|---:|---:|
+| Public 163 queries, 43 skills | 18.31 → 3.67 | 4.98× | 76 → 268 |
+| Synthetic sparse 1,500 queries, unique identifiers | 738.77 → 6.96 | 105.81× | 408 → 2,298 |
+| Synthetic dense 180 queries, 10,800 diagnostics | 28.99 → 21.00 | 1.38× | 1,118 → 1,342 |
+
+The sparse workload favors rare-token filtering; it is not a typical speedup.
+These are validation times, not agent latency. The full 24-seed catalog search
+report at factory `3ca1019` remained byte-identical.
+
 ## Exact dev calibration
 
 Calibration refuses empty or non-dev data. For each supplied margin, sort
