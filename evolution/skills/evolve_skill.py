@@ -56,6 +56,7 @@ STATUS_EXIT_CODES = {
     "no_change": EXIT_NO_IMPROVEMENT,
     "constraints_failed": EXIT_NO_IMPROVEMENT,
     "not_improved": EXIT_NO_IMPROVEMENT,
+    "proxy_gain": EXIT_NO_IMPROVEMENT,
     "too_few_examples": EXIT_SKIPPED,
 }
 
@@ -401,7 +402,7 @@ def evolve(
     table.add_column("Baseline", justify="right")
     table.add_column("Evolved", justify="right")
     table.add_column("Change", justify="right")
-    change_color = "green" if significant else ("yellow" if improvement > 0 else "red")
+    change_color = "green" if significant and metric == "judge" else ("yellow" if improvement > 0 else "red")
     table.add_row(
         "Holdout Score",
         f"{avg_baseline:.3f}",
@@ -422,7 +423,9 @@ def evolve(
     if apply and significant and skill_path.read_text(encoding="utf-8") != baseline_full:
         finish("source_changed")
         raise EvolutionError("Skill changed during optimization; refusing to overwrite it")
-    status = "improved" if significant else "not_improved"
+    status = "not_improved"
+    if significant:
+        status = "improved" if metric == "judge" else "proxy_gain"
     result = finish(
         status,
         constraints_passed=True,
@@ -438,7 +441,10 @@ def evolve(
         evolved_scores=evolved_scores,
     )
 
-    if significant:
+    if status == "proxy_gain":
+        console.print("[yellow]Keyword overlap increased, not evidence of task quality. "
+                      "Confirm with an independent evaluator on fresh cases.[/yellow]")
+    elif significant:
         pct = improvement / max(0.001, avg_baseline) * 100
         console.print(f"\n[bold green]✓ Evolution improved skill by {improvement:+.3f} ({pct:+.1f}%, p={p_value:.3f})[/bold green]")
         console.print(f"  Review the diff: {run_dir}/skill.diff")
@@ -467,7 +473,7 @@ def evolve(
 @click.option("--optimizer", default="gepa", show_default=True, type=click.Choice(["gepa", "mipro"]),
               help="DSPy optimizer. GEPA edits the skill body reflectively; MIPROv2 proposes whole new instructions")
 @click.option("--metric", "metric", default="judge", show_default=True, type=click.Choice(["judge", "heuristic"]),
-              help="Fitness: LLM-as-judge rubric scoring, or the free keyword-overlap heuristic")
+              help="Fitness: LLM-as-judge rubric scoring, or keyword overlap (diagnostic only; gains exit 3)")
 @click.option("--optimizer-model", default="openai/gpt-4.1", show_default=True, help="Model for GEPA reflection / MIPROv2 proposals")
 @click.option("--eval-model", default="openai/gpt-4.1-mini", show_default=True, help="Model that runs the skill, judges, and builds datasets")
 @click.option("--hermes-repo", default=None, help="Path to hermes-agent repo (default: auto-discover)")

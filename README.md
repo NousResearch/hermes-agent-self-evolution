@@ -94,6 +94,11 @@ python -m evolution.skills.evolve_skill --skill arxiv \
    groups are rejected. Keep a fresh holdout for each independent claim;
    reusing it to select among runs invalidates the nominal significance.
    An incomplete holdout gives no verdict. A heuristic run cannot `--apply`.
+   Significant keyword gains record `proxy_gain` and exit 3, not `improved`:
+   adding words like “decimal sum” can raise overlap while breaking a numeric-only
+   contract. Reproduce with `python -m tests.skills.check_proxy` (32 local Ollama
+   calls, `qwen2.5:3b-instruct`). This is a contrastive control, not an estimate of
+   how often optimizers game a metric. A judge score is also not ground truth.
 5. Writes `baseline_skill.md`, `evolved_skill.md`, `skill.diff`, `metrics.json`
    and the optimizer logs to `output/<skill>/<timestamp>/`. `--apply`
    overwrites the source `SKILL.md`, and only for an improved run.
