@@ -41,6 +41,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--served-task-model", help="live: exact task ID expected in every response")
     p.add_argument("--served-reflection-model", help="live: exact reflection ID expected in every response")
     p.add_argument("--reflection-model")
+    p.add_argument("--reflection-max-tokens", type=int,
+                   help=f"live: output budget per proposal including reasoning (default {LMProposer.DEFAULT_MAX_TOKENS})")
     return p
 
 
@@ -71,6 +73,9 @@ def run(argv: list[str] | None = None) -> int:
         return INVALID
     if args.direct_max_tokens is not None and (not args.direct or args.direct_max_tokens < 1):
         print(json.dumps({"decision": "invalid", "error": "--direct-max-tokens requires --direct and a positive count"}))
+        return INVALID
+    if args.reflection_max_tokens is not None and (args.mode != "live" or args.reflection_max_tokens < 1):
+        print(json.dumps({"decision": "invalid", "error": "--reflection-max-tokens requires live mode and a positive count"}))
         return INVALID
     if args.mode == "live":
         if not (args.task_model and args.reflection_model):
@@ -103,7 +108,8 @@ def run(argv: list[str] | None = None) -> int:
             lm = CheckedLM(args.task_model, "task", args.served_task_model, temperature=0.0, timeout=60)
             policy = DSPyPolicy(lm)
         reflection = CheckedLM(args.reflection_model, "reflection", args.served_reflection_model, timeout=120)
-        proposer = LMProposer(reflection)
+        reflection_limit = args.reflection_max_tokens or LMProposer.DEFAULT_MAX_TOKENS
+        proposer = LMProposer(reflection, max_tokens=reflection_limit)
     else:
         policy, proposer = LexicalPolicy(), TermFeedbackProposer()
 
@@ -123,6 +129,7 @@ def run(argv: list[str] | None = None) -> int:
            "policy": policy.name, "search": {k: v for k, v in search.items() if k != "best_text"},
            **report.to_dict()}
     if args.mode == "live":
+        doc["reflection_max_tokens"] = reflection_limit
         doc["requested_models"] = {"task": args.task_model, "reflection": args.reflection_model}
         doc["verified_task_model"] = policy.served_model if args.direct else lm.expected
         doc["verified_reflection_model"] = reflection.expected if reflection.checked else None

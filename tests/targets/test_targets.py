@@ -236,6 +236,33 @@ def test_live_cli_rejects_wrong_model_before_scoring(tmp_path, monkeypatch, bad_
         assert not (out / "report.json").exists()
 
 
+def test_reflection_budget_reaches_only_proposal_requests(tmp_path, monkeypatch):
+    import dspy
+    from tests.core import openai_fixture as http
+
+    for args in ([], ['--mode', 'live']):
+        assert cli.run([str(EXAMPLE), *args, '--reflection-max-tokens', '0']) == INVALID
+    assert cli.run([str(EXAMPLE), '--reflection-max-tokens', '8192']) == INVALID
+    init = dspy.LM.__init__
+    with http.OpenAIFixture(lambda body: http.fields_answer(choice='search_files')) as server:
+        def local(self, model, **kwargs):
+            init(self, model, api_base=server.base_url, api_key='local', model_type='chat',
+                 cache=False, **kwargs)
+
+        monkeypatch.setattr(dspy.LM, '__init__', local)
+        for limit in (4000, 8192):
+            out = tmp_path / str(limit)
+            start = len(server.requests)
+            extra = [] if limit == 4000 else ['--reflection-max-tokens', str(limit)]
+            cli.run([str(EXAMPLE), '--mode', 'live', '--task-model', 'openai/task',
+                     '--reflection-model', 'openai/reflection', '--out', str(out),
+                     '--max-metric-calls', '60', *extra])
+            bodies = [r['body'] for r in server.requests[start:]]
+            assert {b['max_completion_tokens'] for b in bodies if b['model'] == 'reflection'} == {limit}
+            assert all(b.get('max_completion_tokens') != limit for b in bodies if b['model'] == 'task')
+            assert json.loads((out / 'report.json').read_text())['reflection_max_tokens'] == limit
+
+
 def test_cli_offline_exit_codes_and_outputs(tmp_path, capsys):
     out = tmp_path / "run"
     assert cli.run([str(EXAMPLE), "--seed", "0", "--out", str(out)]) == IMPROVED
