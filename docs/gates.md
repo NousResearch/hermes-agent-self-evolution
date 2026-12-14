@@ -6,6 +6,23 @@ Grading is regex and normalization only: no model calls, no network, and no
 arm code is ever executed. Arms are judged on text responses they produced
 elsewhere.
 
+## Measuring programmatic tool use (diagnostic only)
+
+Call `evolution.verification.composition.summarize(messages)` once per ordered,
+deduplicated session. Supply assistant `tool_calls` as lists of `{id, function:
+{name}}` objects and tool results with `tool_call_id` and raw JSON `content`.
+The result contains counts only. No code is executed or arguments inspected.
+
+- `tool_turns` counts assistant messages requesting tools; parallel calls
+  contribute one turn but multiple `outer_calls`. Neither is a billing meter.
+- `code_calls - unknown` is the denominator for `multi_dispatch_cells` (two
+  or more reported RPCs). Missing, malformed and ambiguous receipts are not
+  zero-work cells. Never concatenate sessions: IDs can repeat.
+- `reported_dispatches` sums Hermes `tool_calls_made`, including work in
+  `non_success_cells` (also broken out as `non_success_dispatches`). This
+  excludes ordinary Python operations. Dispatch does not prove successful
+  execution or persistence. Compare against separately verified outcomes.
+
 ## Recombining rejected Python repairs (experimental)
 
 `evolution.verification.recombine.proposals(base, current, donor, limit=8)`
