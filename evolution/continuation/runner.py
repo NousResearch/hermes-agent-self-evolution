@@ -27,6 +27,11 @@ NUM_PREDICT = 32
 NUM_CTX = 8192
 
 
+def validate_num_predict(value):
+    if type(value) is not int or not 1 <= value <= NUM_CTX // 2:
+        raise ValueError("num_predict must be an integer from 1 to 4096")
+
+
 class BudgetExceeded(RuntimeError):
     pass
 
@@ -52,7 +57,10 @@ class Model(Protocol):
 class OllamaLocal:
     """Chat client restricted to the loopback Ollama server and an allowlist."""
 
-    def __init__(self, model: str, base_url: str = LOCAL_OLLAMA, timeout: float = 120.0):
+    def __init__(self, model: str, base_url: str = LOCAL_OLLAMA, timeout: float = 120.0, *,
+                 num_predict: int = NUM_PREDICT):
+        validate_num_predict(num_predict)
+        self.num_predict = num_predict
         if base_url != LOCAL_OLLAMA:
             raise ValueError(f"only {LOCAL_OLLAMA} is allowed, got {base_url!r}")
         if model not in ALLOWED_MODELS:
@@ -63,7 +71,7 @@ class OllamaLocal:
         body = json.dumps({
             "model": self.name, "messages": messages, "stream": False,
             **({"think": False, "keep_alive": "90s"} if self.name == "nemotron-3-super:latest" else {}),
-            "options": {"temperature": 0, "top_k": 1, "seed": 0, "num_predict": NUM_PREDICT, "num_ctx": NUM_CTX},
+            "options": {"temperature": 0, "top_k": 1, "seed": 0, "num_predict": self.num_predict, "num_ctx": NUM_CTX},
         }).encode()
         # Direct connection: ignore environment proxies and never follow redirects.
         conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=self.timeout)
@@ -118,6 +126,7 @@ class Episode:
     prompt_tokens_reported_calls: int = 0
     status: str = "ran"
     actions: list[str] = field(default_factory=list)
+    num_predict: int | None = None
 
 
 def resume_message(budget: int) -> dict[str, str]:
@@ -130,6 +139,7 @@ def run_episode(spec: dict[str, Any], policy: str, model: Model, budget: CallBud
     env, groups = build_checkpoint(spec)
     msgs = POLICIES[policy](spec, groups, env)
     ep = Episode(spec["id"], spec["family"], policy, model.name, budget=spec["budget"],
+                 num_predict=getattr(model, "num_predict", None),
                  checkpoint_chars=sum(len(m["content"]) for m in msgs), checkpoint_messages=len(msgs))
     msgs = msgs + [resume_message(spec["budget"])]
     for left in range(spec["budget"], 0, -1):
@@ -163,10 +173,12 @@ def run_episode(spec: dict[str, Any], policy: str, model: Model, budget: CallBud
     return ep
 
 
-def verify_episodes(rows, *, split, per_family, policies, model, family=None, alternate=False):
+def verify_episodes(rows, *, split, per_family, policies, model, family=None, alternate=False, num_predict=None):
     """Re-execute logged actions against the frozen grid, not self-reported wins."""
     from .tasks import load_split
 
+    if num_predict is not None:
+        validate_num_predict(num_predict)
     if (split not in ("dev", "test", "replication") or type(per_family) is not int or per_family < 1
             or not isinstance(policies, list) or "full" not in policies
             or len(set(policies)) != len(policies) or set(policies) - POLICIES.keys()):
@@ -196,13 +208,14 @@ def verify_episodes(rows, *, split, per_family, policies, model, family=None, al
             return text
 
         replay = run_episode(spec, policy, ScriptedAgent(model, respond), CallBudget(spec["budget"]))
+        replay.num_predict = num_predict
         for key, value in asdict(replay).items():
             if key in {"prompt_tokens", "output_tokens", "prompt_tokens_reported_calls"}:
                 continue  # not recoverable from actions
             if key == "actions":
                 value = [a if not a.startswith("<unparsed:") else actions[i]
                          for i, a in enumerate(value)]
-            if type(row.get(key)) is not type(value) or row[key] != value:
+            if type(row.get(key)) is not type(value) or row.get(key) != value:
                 raise ValueError(f"replay mismatch: {spec['id']} {policy} {key}")
 
 

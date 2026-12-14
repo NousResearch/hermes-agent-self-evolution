@@ -10,7 +10,7 @@ from pathlib import Path
 from . import tasks
 from .policies import POLICIES
 from evolution.core.local_probe import LOCAL_MODELS
-from .runner import CallBudget, OllamaLocal, run_grid, verify_episodes
+from .runner import NUM_PREDICT, CallBudget, OllamaLocal, run_grid, verify_episodes
 from .stats import markdown, paired_report
 
 
@@ -27,6 +27,8 @@ def main(argv=None) -> int:
     r.add_argument("--per-family", type=int, default=1)
     r.add_argument("--policies", default=",".join(p for p in POLICIES if p != "residual"))
     r.add_argument("--max-calls", type=int, required=True)
+    r.add_argument("--num-predict", type=int, default=NUM_PREDICT,
+                   help="requested generation limit per action (1–4096; default %(default)s for historical runs)")
     r.add_argument("--out", type=Path, required=True)
     rep = sub.add_parser("report")
     rep.add_argument("results", type=Path)
@@ -58,7 +60,11 @@ def main(argv=None) -> int:
         if not specs:
             print("no instances for this family and split", file=sys.stderr)
             return 2
-        model = OllamaLocal(a.model)
+        try:
+            model = OllamaLocal(a.model, num_predict=a.num_predict)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         budget = CallBudget(a.max_calls)
         worst = sum(s["budget"] for s in specs) * len(pols)
         print(f"{len(specs)} instances x {len(pols)} policies; worst-case calls {worst}; cap {a.max_calls}")
@@ -72,7 +78,7 @@ def main(argv=None) -> int:
             print("choose a fresh output path", file=sys.stderr)
             return 2
         plan = dict(split=a.split, per_family=a.per_family, policies=pols, model=model.name,
-                    family=a.family, alternate=a.alternate)
+                    family=a.family, alternate=a.alternate, num_predict=model.num_predict)
         with plan_path.open("x") as f:
             json.dump(plan, f)
         a.out.touch(exist_ok=False)
