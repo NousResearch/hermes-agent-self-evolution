@@ -147,7 +147,7 @@ def run_episode(spec: dict[str, Any], policy: str, model: Model, budget: CallBud
     return ep
 
 
-def verify_episodes(rows, *, split, per_family, policies, model):
+def verify_episodes(rows, *, split, per_family, policies, model, family=None, alternate=False):
     """Re-execute logged actions against the frozen grid, not self-reported wins."""
     from .tasks import load_split
 
@@ -155,7 +155,9 @@ def verify_episodes(rows, *, split, per_family, policies, model):
             or not isinstance(policies, list) or "full" not in policies
             or len(set(policies)) != len(policies) or set(policies) - POLICIES.keys()):
         raise ValueError("invalid grid plan")
-    grid = [(spec, policy) for spec in load_split(split, per_family) for policy in policies]
+    specs = [s for s in load_split(split, per_family) if family is None or s["family"] == family]
+    grid = [(spec, policy) for i, spec in enumerate(specs)
+            for policy in (policies[::-1] if alternate and i % 2 else policies)]
     if not grid or len(rows) != len(grid):
         raise ValueError("incomplete grid")
     for row, (spec, policy) in zip(rows, grid):
@@ -186,23 +188,24 @@ def verify_episodes(rows, *, split, per_family, policies, model):
                 raise ValueError(f"replay mismatch: {spec['id']} {policy} {key}")
 
 
-def run_grid(specs, policies, model: Model, budget: CallBudget, out_path: Path | None = None) -> list[Episode]:
+def run_grid(specs, policies, model: Model, budget: CallBudget, out_path: Path | None = None, *, alternate=False) -> list[Episode]:
     """Run every (instance, policy) pair, instance-major so pairs stay complete.
 
     If the call budget runs out mid-instance, that instance's partial pairs
     are marked ``not_run`` and must be dropped by the paired analysis.
     """
     episodes: list[Episode] = []
-    for spec in specs:
+    for i, spec in enumerate(specs):
+        order = policies[::-1] if alternate and i % 2 else policies
         block = []
         try:
-            for p in policies:
+            for p in order:
                 block.append(run_episode(spec, p, model, budget))
         except BudgetExceeded:
             for e in block:
                 e.status = "not_run"
             block += [Episode(spec["id"], spec["family"], p, model.name, status="not_run")
-                      for p in policies[len(block):]]
+                      for p in order[len(block):]]
             episodes += block
             break
         episodes += block

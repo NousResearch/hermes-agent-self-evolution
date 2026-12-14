@@ -21,6 +21,8 @@ def main(argv=None) -> int:
     r = sub.add_parser("run", help="run the paired grid against local Ollama")
     r.add_argument("--model", default="qwen2.5:3b-instruct")
     r.add_argument("--split", choices=("dev", "test"), default="dev")
+    r.add_argument("--family", choices=tasks.FAMILIES)
+    r.add_argument("--alternate", action="store_true", help="reverse arm order on odd-indexed instances")
     r.add_argument("--per-family", type=int, default=1)
     r.add_argument("--policies", default=",".join(POLICIES))
     r.add_argument("--max-calls", type=int, required=True)
@@ -50,7 +52,7 @@ def main(argv=None) -> int:
         if unknown or "full" not in pols:
             print(f"policies must include 'full' and be known: {sorted(unknown)}", file=sys.stderr)
             return 2
-        specs = tasks.load_split(a.split, a.per_family)
+        specs = [s for s in tasks.load_split(a.split, a.per_family) if not a.family or s["family"] == a.family]
         model = OllamaLocal(a.model)
         budget = CallBudget(a.max_calls)
         worst = sum(s["budget"] for s in specs) * len(pols)
@@ -64,11 +66,12 @@ def main(argv=None) -> int:
         if a.out in (report_path, plan_path) or report_path.exists() or a.out.exists() or plan_path.exists():
             print("choose a fresh output path", file=sys.stderr)
             return 2
-        plan = dict(split=a.split, per_family=a.per_family, policies=pols, model=model.name)
+        plan = dict(split=a.split, per_family=a.per_family, policies=pols, model=model.name,
+                    family=a.family, alternate=a.alternate)
         with plan_path.open("x") as f:
             json.dump(plan, f)
         a.out.touch(exist_ok=False)
-        run_grid(specs, pols, model, budget, a.out)
+        run_grid(specs, pols, model, budget, a.out, alternate=a.alternate)
         rows = [json.loads(line) for line in a.out.read_text().splitlines()]
         verify_episodes(rows, **plan)
         report = paired_report(rows)

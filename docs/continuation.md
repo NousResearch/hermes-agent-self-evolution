@@ -35,6 +35,25 @@ python -m evolution.continuation report runs/pilot.jsonl
 - Interpretation: this is a **capability floor**, not a context-policy effect. With exact state given (`oracle`), the 3B model still violates rules: overdrafts, merged over-limit transfers, moving non-clear blocks, writing locked keys. The benchmark cannot rank policies with this backbone. It needs a model whose `oracle` and `full` arms succeed on most instances.
 - The design was **not tuned** after the smoke run; `manifest.json` was frozen before any model call. No model calls used the test split. Smoke cases overlap the pilot; do not pool them.
 
+## Local Nemotron follow-up (Q4_K_M, 123.6B, thinking off)
+
+Ollama digest `95acc78b3ffdf21e34b4182a08e1b06c49b5966b6821ccabd359f0ece770aa8d` (check tags before comparing). One smoke call, then the original four dev instances per family. No changes to tasks, context policies, generation or terminal objectives. Dev successes out of four (126/192 calls):
+
+|Family|full|oracle|tail|anchor|
+|---|---:|---:|---:|---:|
+|ledger|0|1|0|0|
+|blocks|1|2|0|1|
+|vault|4|4|0|2|
+
+Only vault cleared the descriptive capability check. Based on dev, specified **one** comparison before opening test results: all 12 frozen vault test instances, full vs tail, alternating order, no early stopping, two-sided exact McNemar at .05. Ran via `run_grid` per instance, then independently replayed from the saved action log using the plan reconstructed from the invocation. Equivalent CLI:
+
+```sh
+python -m evolution.continuation run --model nemotron-3-super:latest --split test --family vault --per-family 12 --policies full,tail --alternate --max-calls 96 --out runs/vault.jsonl
+python -m evolution.continuation report runs/vault.jsonl
+```
+
+**Full 11/12** (Wilson 95% 0.646–0.985) vs **tail 0/12** (0–0.242), 11 breaks, 0 fixes, exact p=0.0009765625. Full succeeded 5/6 when first, 6/6 when second. Mean checkpoint 4153.6 → 2298.1 characters, but 34 → 36 calls and 1 → 9 violations. Zero parse errors. The tail loses both earlier state transitions and the synthetic unlock token. `tokens` can recover the latter at a cost; this is **not** proof of a token-only mechanism. The result concerns this generator, one local model and one decoding setting; it does not measure Hermes production compression. No test ranking of anchor or other policies. Do not reuse this exposed split to confirm a tuned fix.
+
 ## Replay and evidence boundaries
 
 `run` records the split, per-family cap, ordered arms and model in a sibling `.plan.json` before acquisition. `report` requires that plan. For older files supply it from the original command, **not** by inferring the schedule from surviving rows. Example for the four-arm dev run:

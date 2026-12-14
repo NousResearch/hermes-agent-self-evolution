@@ -196,6 +196,9 @@ def test_replay_refuses_forged_success_and_missing_arm():
     rows = [asdict(run_episode(s, p, reference_agent(s), CallBudget(4)))
             for s in specs for p in ("full", "tail")]
     verify_episodes(rows)
+    verify_episodes(rows[-2:], family="vault", alternate=True)
+    with pytest.raises(ValueError, match="replay"):
+        verify_episodes(rows, alternate=True)
     with pytest.raises(ValueError, match="grid"):
         verify_episodes(rows[:-1])
     with pytest.raises(ValueError, match="replay"):
