@@ -54,6 +54,23 @@ Exit codes: `0` ok/accepted, `1` gate rejected, `2` integrity/usage error.
   rejects on net losses, victim losses, captured traffic, abstention drop,
   false-load increase, any unknowns, token budget overrun, or a drop in
   `P(found) × P(success | loaded)` (execution rates are caller-supplied).
+  Independently require nondecreasing positive hits overall and per edited
+  skill, with at least one correct held-out route to each edited skill.
+  `edited_support_and_hits` gives `[labeled, baseline correct, candidate correct]`.
+  Missing evidence blocks acceptance; it does not prove an edit harmful.
+  Identity controls have no edited skills. Rate checks use counts, not rounded reports.
+
+### Negative control: erase one description at a time
+
+With Hermes `cb1298072fc9`, from each routing checkout run
+`PYTHONPATH=$PWD python /path/to/tests/routing/check_gate_controls.py ../h-skills-base/skills`.
+On the previously exposed 60 public test cases, replace each of 43 descriptions
+in turn with `x`. At `ada2f3b` an always-abstaining selector passed all 43;
+now it passes none. The default lexical selector passed 24 before and 5 now.
+Both identity controls still pass. Names remain visible, so an erased description
+can still route correctly. These correlated stress cases measure gate behavior,
+not a false-positive rate or independent validation of a proposed edit.
+Passing this gate is not evidence of semantic quality or authorization to deploy.
 
 ## Oracle API for the targets lane
 
