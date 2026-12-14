@@ -35,6 +35,7 @@ import inspect
 import ipaddress
 import math
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -205,29 +206,79 @@ class CallBudget:
             }
 
 
+# ── Sampling-parameter compatibility ───────────────────────────────────────
+
+# OpenAI reasoning families (o-series and every gpt-N with N >= 5, dotted or
+# suffixed: gpt-5.4-mini, gpt-6.3-astra, gpt-7...) accept only the default
+# temperature. DSPy's own check covers only gpt-5 and lets temperature=0 through,
+# so the provider rejects every call. "-chat" variants keep sampling controls.
+_FIXED_TEMPERATURE_RE = re.compile(r"^(?:o\d+(?:-[a-z0-9.-]+)?|gpt-(?:[5-9]|\d{2,})(?:\.\d+)*(?:-(?!chat\b)[a-z0-9.-]+)?)$")
+
+
+def fixed_temperature_model(model: str) -> bool:
+    """True when ``model`` rejects any temperature other than the provider default."""
+    family = model.rsplit("/", 1)[-1].lower()
+    return _FIXED_TEMPERATURE_RE.match(family) is not None
+
+
+def effective_temperature(model: str, temperature: Optional[float]) -> Optional[float]:
+    """The temperature to actually send: ``None`` (provider default) for fixed-temperature models."""
+    return None if temperature is None or fixed_temperature_model(model) else temperature
+
+
+def lm_kwargs(model: str, temperature: Optional[float] = None, **kwargs) -> dict[str, Any]:
+    """``dspy.LM`` kwargs with ``temperature`` dropped where the model would reject it."""
+    temperature = effective_temperature(model, temperature)
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    return kwargs
+
+
+def _rejects_temperature(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "temperature" in text and ("unsupported" in text or "not supported" in text
+                                      or "only the default" in text)
+
+
 class BudgetedLM(dspy.LM):
-    """A ``dspy.LM`` that charges a shared :class:`CallBudget` per call."""
+    """A ``dspy.LM`` that charges a shared :class:`CallBudget` per call.
+
+    If a provider rejects the temperature setting (a model the static check does
+    not know yet), the setting is dropped for this LM and the call retried once.
+    """
 
     def __init__(self, model: str, *, role: str, budget: CallBudget, **kwargs):
         super().__init__(model, **kwargs)
         self.role = role
         self.budget = budget
+        self.dropped_temperature = False
+
+    def _drop_temperature(self, exc: BaseException) -> bool:
+        if self.dropped_temperature or self.kwargs.get("temperature") is None or not _rejects_temperature(exc):
+            return False
+        self.kwargs.pop("temperature", None)
+        self.dropped_temperature = True
+        return True
 
     def __call__(self, *args, **kwargs):
         self.budget.charge(self.role)
         try:
             return super().__call__(*args, **kwargs)
         except BaseException as exc:
-            self.budget.record_failure(self.role, exc)
-            raise
+            if not self._drop_temperature(exc):
+                self.budget.record_failure(self.role, exc)
+                raise
+        return self.__call__(*args, **kwargs)
 
     async def acall(self, *args, **kwargs):
         self.budget.charge(self.role)
         try:
             return await super().acall(*args, **kwargs)
         except BaseException as exc:
-            self.budget.record_failure(self.role, exc)
-            raise
+            if not self._drop_temperature(exc):
+                self.budget.record_failure(self.role, exc)
+                raise
+        return await self.acall(*args, **kwargs)
 
     def __repr__(self) -> str:
         return f"BudgetedLM(role={self.role!r}, model={self.model!r})"
@@ -291,8 +342,9 @@ class ModelFactory:
             "num_retries": self.num_retries,
             "cache": self.cache,
         }
-        if spec.temperature is not None:
-            kwargs["temperature"] = spec.temperature
+        temperature = effective_temperature(spec.model, spec.temperature)
+        if temperature is not None:
+            kwargs["temperature"] = temperature
         if spec.max_tokens is not None:
             kwargs["max_tokens"] = spec.max_tokens
         endpoint = self._endpoint_for(spec)
@@ -317,7 +369,7 @@ class ModelFactory:
             endpoint = self._endpoint_for(spec)
             out[role] = {
                 "model": spec.model,
-                "temperature": spec.temperature,
+                "temperature": effective_temperature(spec.model, spec.temperature),
                 "max_tokens": spec.max_tokens,
                 "endpoint": endpoint.describe() if endpoint else None,
             }
