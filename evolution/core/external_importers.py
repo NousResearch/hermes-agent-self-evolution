@@ -419,21 +419,27 @@ def _hermes_home() -> Path:
     return Path(os.getenv("HERMES_HOME", "") or Path.home() / ".hermes").expanduser()
 
 
+def _decode_sqlite_content(value):
+    """Undo Hermes' storage envelope once. Never export a malformed payload."""
+    prefix = "\x00json:"
+    if isinstance(value, str) and value.startswith(prefix):
+        try:
+            return json.loads(value[len(prefix):])
+        except (ValueError, RecursionError):
+            return None
+    return value
+
+
 def _message_text(content) -> str:
-    """Flatten message content (plain text or OpenAI multimodal parts) to text."""
+    """Extract text parts; a JSON-looking user string is still literal text."""
     if isinstance(content, str):
-        stripped = content.lstrip()
-        if stripped.startswith("[{"):
-            try:
-                content = json.loads(stripped)
-            except json.JSONDecodeError:
-                return content
-        else:
-            return content
+        return content
+    if isinstance(content, dict):
+        content = [content]
     if isinstance(content, list):
         parts = [
             p.get("text", "") for p in content
-            if isinstance(p, dict) and p.get("type") in (None, "text", "input_text")
+            if isinstance(p, dict) and p.get("type") in (None, "text", "input_text", "output_text")
         ]
         return "\n".join(t for t in parts if isinstance(t, str) and t)
     return ""
@@ -565,7 +571,8 @@ class HermesSessionImporter:
             for session_id in session_ids:
                 rows = conn.execute(msg_sql, (session_id,))
                 remaining = limit - len(messages) if limit else 0
-                pairs = _pair_turns(rows, session_id, remaining)
+                decoded = ((role, _decode_sqlite_content(value)) for role, value in rows)
+                pairs = _pair_turns(decoded, session_id, remaining)
                 if pairs and "parent_session_id" in session_cols:
                     root = _lineage_root(conn, session_id, roots)
                     if root != session_id:
