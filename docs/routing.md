@@ -226,6 +226,22 @@ without a model run. Do not tune on these public test rows. The bound does
 not apply to a model that can search again or complete a task without the
 labelled skill. Evaluate such systems by task completion and total cost.
 
+### Offline zero-score tie experiment
+
+`python -m evolution.routing.shortlist ../hermes-agent/skills --body-fill 8`
+keeps the positive name/description hits in the top eight. It fills vacant
+slots by local BM25 over skill bodies, breaking remaining ties by name.
+Only names and descriptions appear in the resulting listing, in catalog
+order. No model is called. This does not change default selection.
+
+Compare the separate `bodies` hash as well as the listing and split hashes:
+changing a manual can change these results without changing its description.
+At Hermes `cb1298072fc9206c6ee5a2ad66f6d9857b231e93`, reachable labelled
+requests rose from 36 to 45 of 46 on dev and 35 to 45 of 49 on public test,
+with no lost targets. These are exposed diagnostics. A visible target may
+still be missed, and a changed pool may induce false loads. Character counts
+exclude prompt wrappers and are not token counts or prices.
+
 ## Shortlist pilot: a latency reversal under different request orders
 
 For the public skill tree at `NousResearch/hermes-agent@f085bcd201a`, run
