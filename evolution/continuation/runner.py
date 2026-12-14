@@ -147,10 +147,14 @@ def run_episode(spec: dict[str, Any], policy: str, model: Model, budget: CallBud
         out = model(msgs)
         ep.calls += 1
         ep.turns += 1
+        for field in ("prompt_tokens", "output_tokens"):
+            value = out.get(field)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"invalid {field} usage")
         if out.get("prompt_tokens") is not None:
-            ep.prompt_tokens += int(out["prompt_tokens"])
+            ep.prompt_tokens += out["prompt_tokens"]
             ep.prompt_tokens_reported_calls += 1
-        ep.output_tokens += int(out.get("output_tokens") or 0)
+        ep.output_tokens += out.get("output_tokens") or 0
         incomplete = out.get("incomplete")
         if incomplete not in (None, "length", "empty"):
             raise ValueError("unsupported incomplete response reason")
