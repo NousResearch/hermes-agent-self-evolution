@@ -100,6 +100,23 @@ def test_sparsity_contract_and_equal_budgets():
             cs.replay(res, cs.make_grader(cat, slots, train, sel), **cfg)
 
 
+def test_search_rejects_holdout_in_train_and_duplicate_dev_votes():
+    cat, ds = toy()
+    train, dev = ds.split('train'), ds.split('dev')
+    mixed = RoutingDataset(train.examples + ds.split('test').examples)
+    for data in (mixed, ds.split('dev')):
+        with pytest.raises(ValueError, match='train'):
+            cs.discover(cat, data, LexicalSelector())
+        with pytest.raises(ValueError, match='train'):
+            cs.make_grader(cat, [], data, LexicalSelector())
+    from dataclasses import replace
+    for row in (train.examples[0], dev.examples[0]):
+        extra = replace(row, id='duplicate', split='dev', query=row.query.upper() + '!')
+        with pytest.raises(ValueError, match='duplicate'):
+            cs.develop(cat, train, RoutingDataset(dev.examples + [extra]),
+                       seeds=[0], policies=2, handwritten={})
+
+
 def test_develop_never_sees_test_and_ties_keep_original():
     cat, ds = toy()
     rep, frozen, _ = cs.develop(cat, ds.split('train'), ds.split('dev'), seeds=[0, 1], policies=4,
