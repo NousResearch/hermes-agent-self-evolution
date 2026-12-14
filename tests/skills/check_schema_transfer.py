@@ -5,6 +5,7 @@ request. Require zero net losses in every family and >=20% lower total elapsed
 in each pass to advance to a wider trial. Not a noninferiority test. Do not pool
 passes as independent samples. Invalid outputs fail, infrastructure errors abort.
 """
+from evolution.core.local_probe import local_probe_model
 import argparse
 import ast
 from collections import Counter
@@ -112,7 +113,7 @@ def main():
             scores = [0, 0]
             first = (rep+i)%2
             for arm in (first, 1-first):
-                lm = dspy.LM('openai/qwen2.5:3b-instruct', api_base='http://127.0.0.1:11434/v1',
+                lm = dspy.LM('openai/' + local_probe_model(), api_base='http://127.0.0.1:11434/v1',
                              api_key='local', model_type='chat', cache=False, max_tokens=384,
                              temperature=0, num_retries=0, timeout=60)
                 module = dspy.Predict(TaskWithSkill.with_instructions(prompt)) if arm else SkillModule(prompt)

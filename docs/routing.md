@@ -196,7 +196,7 @@ and the two orders differ.
 ## Shortlist pilot: a latency reversal under different request orders
 
 For the public skill tree at `NousResearch/hermes-agent@f085bcd201a`, run
-with a local Ollama instance and `qwen2.5:3b-instruct` already installed:
+with a local Ollama instance and an explicitly provisioned model. Set `EVOLUTION_LOCAL_MODEL` to `qwen4:35b` or `nemotron-3-super:latest` before any `--collect` command. Historical Qwen 2.5 measurements below are not evidence for current agents:
 
 ```sh
 for order in paired full-first short-first; do

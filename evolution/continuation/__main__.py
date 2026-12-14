@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import tasks
 from .policies import POLICIES
+from evolution.core.local_probe import LOCAL_MODELS
 from .runner import CallBudget, OllamaLocal, run_grid, verify_episodes
 from .stats import markdown, paired_report
 
@@ -19,7 +20,7 @@ def main(argv=None) -> int:
     sub.add_parser("freeze", help="write manifest.json (refuses to overwrite a different one)")
     sub.add_parser("verify", help="check regenerated instances match the frozen manifest")
     r = sub.add_parser("run", help="run the paired grid against local Ollama")
-    r.add_argument("--model", default="qwen2.5:3b-instruct")
+    r.add_argument("--model", required=True, choices=LOCAL_MODELS)
     r.add_argument("--split", choices=("dev", "test", "replication"), default="dev")
     r.add_argument("--family", choices=tasks.FAMILIES)
     r.add_argument("--alternate", action="store_true", help="reverse arm order on odd-indexed instances")

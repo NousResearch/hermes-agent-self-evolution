@@ -19,17 +19,17 @@ completion rather than assuming retained facts guarantee success.
   - All arms are mechanical, with no summarizer calls, so calls and turns are directly comparable.
 - **Frozen splits**: 24 seeds per family (72 instances), split dev/test 36/36 by sha256 of the id. Specs are hashed into `manifest.json`. `verify` and `run` fail closed on drift; `freeze` refuses to overwrite a different manifest.
 - **Stats** (`stats.py`, stdlib): per family only, complete pairs vs `full`. Reports breaks/fixes, exact two-sided McNemar, Wilson 95% intervals, and the mean paired turn delta on instances both arms finished. It also flags validity: if `head_only` does not trail `full`, the family has not shown that history matters. This flag is descriptive, not a significance test. The reported p-values are exploratory, without multiplicity correction. Pooled numbers are not tested.
-- **Safety**: only `http://127.0.0.1:11434` and an allowlist (`qwen2.5:3b-instruct` by default, or `nemotron-3-super:latest` with thinking disabled to keep the same 32-token action budget) are accepted. Actions use a whitespace grammar of `[A-Za-z0-9_-]` tokens; there is no eval/exec or generated code.
+- **Safety**: only `http://127.0.0.1:11434` and an allowlist (explicit `--model` required: `qwen4:35b` or `nemotron-3-super:latest`) are accepted. Actions use a whitespace grammar of `[A-Za-z0-9_-]` tokens; there is no eval/exec or generated code.
 - **No cost claims**: we report calls, turns, checkpoint chars, and Ollama `prompt_eval_count`/`eval_count` as reported. Ollama KV prefix reuse can make `prompt_eval_count` undercount, so these are not prices.
 
 ## Usage
 ```
 python -m evolution.continuation verify
-python -m evolution.continuation run --split dev --per-family 4 --max-calls 288 --out runs/pilot.jsonl
+python -m evolution.continuation run --model qwen4:35b --split dev --per-family 4 --max-calls 288 --out runs/pilot.jsonl
 python -m evolution.continuation report runs/pilot.jsonl
 ```
 
-## Results (2026-12-13, local qwen2.5:3b-instruct, dev split)
+## Historical diagnostics only; not current agent evidence (2026-12-13, local qwen2.5:3b-instruct, dev split)
 - Smoke: 1 instance per family × 6 policies, 52 calls. **0/18 successes.**
 - Pilot: 4 instances per family × 6 policies, 72 episodes, **188/288 calls**. Ollama reported 153,011 prompt tokens and 1,687 output tokens. There were 43 violations and 18 parse errors. **0/72 successes, including the privileged `oracle` arm.** Every McNemar p is 1.0, and history-dependence is unestablished (`head_only` = `full` = 0).
 - Interpretation: this is a **capability floor**, not a context-policy effect. With exact state given (`oracle`), the 3B model still violates rules: overdrafts, merged over-limit transfers, moving non-clear blocks, writing locked keys. The benchmark cannot rank policies with this backbone. It needs a model whose `oracle` and `full` arms succeed on most instances.

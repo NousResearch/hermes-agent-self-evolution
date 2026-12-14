@@ -1,5 +1,7 @@
 # 🧬 Hermes Agent Self-Evolution
 
+> **Research scope:** Historical local probe results are diagnostic controls, not evidence of current Hermes performance. Routing collection and local skill probes require an explicit `EVOLUTION_LOCAL_MODEL` (`qwen4:35b` or `nemotron-3-super:latest`); continuation requires `--model`. These are local tags, not Portal model IDs. Verify installed weights and record the digest before interpreting a run. Offline replay needs no inference.
+
 **Evolutionary self-improvement for [Hermes Agent](https://github.com/NousResearch/hermes-agent).**
 
 Hermes Agent Self-Evolution uses DSPy + GEPA (Genetic-Pareto Prompt Evolution) to automatically evolve and optimize Hermes Agent's skills, tool descriptions, system prompts, and code — producing measurably better versions through reflective evolutionary search.

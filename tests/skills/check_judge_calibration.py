@@ -2,6 +2,7 @@
 from collections import Counter
 from statistics import mean
 
+from evolution.core.local_probe import local_probe_model
 import dspy
 
 from evolution.core.config import EvolutionConfig
@@ -9,7 +10,7 @@ from evolution.core.fitness import LLMJudge, make_skill_metric
 
 
 def main():
-    lm = dspy.LM('openai/qwen2.5:3b-instruct', api_base='http://127.0.0.1:11434/v1',
+    lm = dspy.LM('openai/' + local_probe_model(), api_base='http://127.0.0.1:11434/v1',
                  api_key='local', temperature=0, cache=False, num_retries=0, max_tokens=512)
     judge = LLMJudge(EvolutionConfig(), lm=lm)
     scores = [[], []]

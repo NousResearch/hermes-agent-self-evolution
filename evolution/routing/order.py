@@ -1,5 +1,6 @@
 """Counterbalanced catalog-order stress test with same-order repeat controls."""
 import argparse
+from evolution.core.local_probe import local_probe_model
 import json
 import random
 from pathlib import Path
@@ -64,6 +65,7 @@ def main():
     if (catalog.digest(), pin) != ('96adc9a5f48fd92d', 'cfa1b3841ac4bf9a42e8fe3c3ebc9653c8e49ebc0584bd571d7884192281bd02'):
         parser.error('requires pinned public listing and requests')
     if args.collect:
+        local_probe_model()  # refuse before creating the trace
         with args.trace.open('x', encoding='utf-8') as out:
             for ex, arm, pool in plan(ds, catalog):
                 row = dict(id=ex.id, arm=arm, catalog=pool.digest(), dataset=pin)
