@@ -27,6 +27,18 @@ def pytest_configure(config):
     config.add_cleanup(observer.close)
 
 
+def _failure_site(excinfo):
+    # Omit exception text, locals and absolute paths. Keep the caller chain:
+    # different assertions can route through the same failing helper.
+    exc = excinfo.type
+    frames = [(entry.frame.raw.f_globals.get('__name__'), entry.frame.raw.f_code.co_qualname,
+               entry.lineno) for entry in excinfo.traceback]
+    if not frames:
+        return None
+    payload = [exc.__module__, exc.__qualname__, frames]
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
+
+
 class Observer:
     active = None
 
@@ -35,6 +47,7 @@ class Observer:
         self.digest = hashlib.sha256(src.read_bytes()).hexdigest()
         self.covered = set()
         self.reports = {}
+        self.failure_sites = {}
         m = sys.monitoring
         self.slot = next((i for i in (3, 4) if m.get_tool(i) is None), None)
         if self.slot is None:
@@ -71,6 +84,8 @@ class Observer:
             if hasattr(report, 'wasxfail') or (report.failed and call.excinfo is None):
                 # Strict XPASS has no wasxfail attribute and no call exception.
                 outcome = 'nonstandard'
+            if report.when == 'call' and outcome == 'failed':
+                self.failure_sites[report.nodeid] = _failure_site(call.excinfo)
             self.reports.setdefault(report.nodeid, []).append([report.when, outcome])
 
     def pytest_sessionfinish(self, session, exitstatus):
@@ -78,5 +93,5 @@ class Observer:
         failed = sorted(n for n in self.covered if self.reports.get(n) == [['call', 'failed']])
         with self.out.open('x', encoding='utf-8') as f:
             json.dump(dict(exit=int(exitstatus), source_sha256=self.digest, source_unchanged=unchanged,
-                           nodes=self.reports, covered=sorted(self.covered),
+                           nodes=self.reports, failure_sites=self.failure_sites, covered=sorted(self.covered),
                            failed=failed if unchanged and exitstatus == 1 else []), f, sort_keys=True)

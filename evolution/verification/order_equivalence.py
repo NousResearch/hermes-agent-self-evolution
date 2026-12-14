@@ -29,14 +29,25 @@ def _validate(row):
         raise ValueError("inconsistent covered failures")
     if type(row.get("exit")) is not int or row["exit"] != int(bool(failures)):
         raise ValueError("inconsistent pytest exit")
+    if "failure_sites" in row:
+        sites = row["failure_sites"]
+        if not isinstance(sites, dict) or sites.keys() != failures or not all(
+            isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in sites.values()
+        ):
+            raise ValueError("invalid failure sites")
     return failures
 
 
-def compare(broken, fixed, reordered_broken, reordered_fixed):
+def compare(broken, fixed, reordered_broken, reordered_fixed, *, require_sites=False):
     """Compare full reports from trusted single-process pytest_evidence runs."""
     failures = _validate(broken)
+    signed = "failure_sites" in broken
+    if require_sites and not signed:
+        raise ValueError("missing failure sites")
     for row in (fixed, reordered_broken, reordered_fixed):
         _validate(row)
+        if ("failure_sites" in row) != signed:
+            raise ValueError("mixed failure site evidence")
         if row["nodes"].keys() != broken["nodes"].keys():
             raise ValueError("test population changed")
     if (not failures or fixed["exit"] != 0
@@ -53,6 +64,11 @@ def compare(broken, fixed, reordered_broken, reordered_fixed):
         result[side + "_changed"] = sorted(
             n for n, events in before["nodes"].items() if after["nodes"][n] != events
         )
+        if signed:
+            left, right = before["failure_sites"], after["failure_sites"]
+            result[side + "_site_changes"] = sorted(
+                n for n in left.keys() & right.keys() if left[n] != right[n]
+            )
         result[side + "_coverage_delta"] = sorted(set(before["covered"]) ^ set(after["covered"]))
     result["equivalent"] = not any(result.values())
     return result

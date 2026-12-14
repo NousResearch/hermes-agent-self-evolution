@@ -126,11 +126,15 @@ order **without** this plugin or `-x`. Keep historical tests out of generation.
 Before timing early exits, collect four **full** `pytest_evidence` reports:
 original order on broken and fixed sources, then proposed order on each.
 Call `evolution.verification.order_equivalence.compare(broken, fixed,
-reordered_broken, reordered_fixed)` on the decoded dictionaries. Require
-`equivalent` on every case. A `ValueError` is unusable evidence, not a pass.
-The screen checks node outcomes and which tests entered the source; it does
-not compare exception details, execution paths or side effects. A failing
-node can fail for a different reason. Inspect traces separately.
+reordered_broken, reordered_fixed, require_sites=True)` on the decoded dictionaries.
+Require `equivalent` on every case. A `ValueError` is unusable evidence, not a pass.
+The screen checks outcomes, which tests entered the source and failure sites
+for nodes failing in both orders. `failure_sites` fingerprints the exception
+class and traceback modules, qualified functions and line numbers, not messages,
+locals or full paths. Pin the interpreter, plugins and dependencies: a changed
+wrapper can change the fingerprint. The same line can still fail on different
+values; inspect traces separately. Mixed old/new reports are rejected. Omitting
+`require_sites` allows four legacy reports to use the old outcome/coverage check.
 
 Only use trusted runs. Pin the full test roster, source hashes, test bytes,
 environment and ordering commands externally; the reports alone cannot detect
