@@ -46,6 +46,34 @@ public test split was exposed in the earlier experiment; this command checks
 dataset integrity but never grades test. Use a new independently pinned set
 for confirmation. Never deploy word swaps without reviewing their meaning.
 
+### Two ways to count the same evidence twice
+
+With routing `6aa3d4d` and Hermes `cb1298072fc9`, run the command above on
+factory `3ca1019`, then repeat with `--first-seed -23 --seeds 47` replacing
+`--seeds 24`. [Python seeds integers by absolute value](https://docs.python.org/3/library/random.html#random.seed).
+All four methods produced 47 distinct history commitments apiece because the
+configuration includes the signed label, but every ± pair selected the same
+winner. The extra 23 labels added **zero** new RNG streams.
+
+| Archive versus walk on dev | Wins | Losses | Ties | Two-sided sign p |
+|---|---:|---:|---:|---:|
+| 0 through 23 | 6 | 1 | 17 | 0.125 |
+| −23 through 23 (invalid) | 11 | 2 | 34 | 0.022461 |
+
+The latter crosses a nominal 5% threshold, not a corrected family threshold.
+Neither is a test of accuracy on new users. `develop` now rejects empty or
+repeated seed streams (including opposite signs) before starting any search.
+
+Separately, append two copies of `pos-apple-notes-dev` to the public JSONL,
+changing only their IDs to `clone0` and `clone1`, then pass it via `--dataset`.
+This deliberately selected stress case flipped the frozen winner from original
+(31 vs 30 of 52) to handwritten (32 vs 31 of 54) without a single new query.
+Both malformed commands now exit 2 before writing a report. The ordinary
+24-seed report is byte-identical. Duplicate IDs or case-folded word sequences
+within train/dev are rejected; this conservative filter can conflate punctuation
+variants and cannot detect every paraphrase. Direct discovery and grading APIs
+also refuse non-train rows. The full CLI still checks all split boundaries.
+
 ### Counting before rounding
 
 Each method grades the same dev examples for every seed, so maximizing mean

@@ -100,12 +100,26 @@ def apply_edit(desc, edit):
     return None
 
 
+def _check_examples(dataset, split):
+    seen = set()
+    ids = set()
+    for ex in dataset.examples:
+        if ex.split != split:
+            raise ValueError(f'expected only {split} examples')
+        key = tuple(re.findall(r'\w+', ex.query.casefold()))
+        if not key or key in seen or ex.id in ids:
+            raise ValueError(f'empty or duplicate {split} request or ID: {ex.id}')
+        seen.add(key)
+        ids.add(ex.id)
+
+
 def discover(catalog, train, selector):
     """Edit slots from train confusion pairs (expected E, routed P).
 
     Boost slot: swap a generic word of E for a rarer query word (len(new) <= len(old)).
     Suppress slot: delete the word of P that matched the query. Option 0 is no-op.
     """
+    _check_examples(train, 'train')
     routing, stop, tokenize = _r()
     df = Counter()
     for e in catalog.entries:
@@ -163,6 +177,7 @@ def build(catalog, slots, policy):
 def make_grader(catalog, slots, dataset, selector):
     """grade(policy, example_id) -> 0/1 loss; None = contract violation."""
     routing, *_ = _r()
+    _check_examples(dataset, 'train')
     by_id = {e.id: e for e in dataset.examples}
     memo = {}
 
@@ -209,10 +224,22 @@ def _descs(base, cand):
 
 def develop(catalog, train, dev, *, seeds, policies, handwritten=None):
     """Everything up to the frozen winner. Never receives the test split."""
+    seeds = tuple(seeds)
+    # random.Random seeds integer streams by absolute value. Distinct signed
+    # labels are not distinct trials, even though their commitments differ.
+    if (not seeds or any(type(s) is not int for s in seeds)
+            or len({abs(s) for s in seeds}) != len(seeds)):
+        raise ValueError('need nonempty integer seeds with distinct absolute values')
     routing, *_ = _r()
     nt, nd = len(train.examples), len(dev.examples)
     if not nt or not nd:
         raise ValueError('train and dev must both be nonempty')
+    _check_examples(train, 'train')
+    _check_examples(dev, 'dev')
+    combined = routing.RoutingDataset([*train.examples, *dev.examples])
+    integrity = routing.check_integrity(combined, catalog, blind=False)
+    if not integrity.ok:
+        raise ValueError('duplicate or invalid development data: ' + '; '.join(integrity.errors[:5]))
     selector = routing.calibrate_lexical(dev, catalog)
     slots = discover(catalog, train, selector)
     if not slots:

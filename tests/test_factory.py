@@ -54,3 +54,9 @@ def test_catalog_tie_uses_counts_not_display_accuracy():
     assert _paired(hits['random'], hits['archive'], 52)['mean_diff'] == 0
     hits['archive'][0] += 1
     assert _select_method(hits) == 'archive'
+
+@pytest.mark.parametrize('seeds', [[5, 5], [-5, 5], [True], []])
+def test_reject_repeated_rng_streams_before_loading_routing(seeds):
+    from evolution.factory.catalog import develop
+    with pytest.raises(ValueError, match='seed'):
+        develop(None, None, None, seeds=seeds, policies=2)
