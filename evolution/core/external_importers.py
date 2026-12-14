@@ -23,6 +23,7 @@ Usage from evolve_skill.py:
     python -m evolution.skills.evolve_skill --skill my-skill --eval-source sessiondb
 """
 
+import hashlib
 import json
 import os
 import random
@@ -36,7 +37,7 @@ import dspy
 from rich.console import Console
 from rich.progress import Progress
 
-from evolution.core.dataset_builder import EvalExample, EvalDataset, split_examples
+from evolution.core.dataset_builder import EvalExample, EvalDataset
 from evolution.core.session_import import (
     SkillRanker,
     contains_extra_secret,
@@ -625,6 +626,35 @@ class HermesSessionImporter:
 # ── Relevance Filtering ───────────────────────────────────────────────────
 
 
+def _family_split(group: str) -> str:
+    """Stable across imports if the underlying conversation lineage is unchanged."""
+    bucket = hashlib.sha256(group.encode()).digest()[-1] % 4
+    return ("train", "train", "val", "holdout")[bucket]
+
+
+def _task_key(msg):
+    return normalize_prompt(scrub_for_dataset(msg["task_input"][:2000]))
+
+
+def _partition_candidates(messages):
+    """Exclude collisions across partitions before any corpus statistics are fit."""
+    partitions = {name: [] for name in ("train", "val", "holdout")}
+    owners: dict[str, str] = {}
+    collisions = set()
+    keyed = []
+    for msg in messages:
+        split = _family_split(group_key(msg))
+        # Compare the persisted task, not a raw address or suffix the agent never sees.
+        key = _task_key(msg)
+        if owners.setdefault(key, split) != split:
+            collisions.add(key)
+        keyed.append((key, msg))
+    for key, msg in keyed:
+        if key not in collisions:
+            partitions[owners[key]].append(msg)
+    return partitions
+
+
 class RelevanceFilter:
     """Use LLM-as-judge to determine which messages are relevant to a skill.
 
@@ -661,6 +691,7 @@ class RelevanceFilter:
         skill_name: str,
         skill_text: str,
         max_examples: int = 50,
+        *, partitioned: bool = False,
     ) -> list[EvalExample]:
         """Filter messages by relevance and generate eval examples.
 
@@ -673,8 +704,8 @@ class RelevanceFilter:
         Returns:
             List of EvalExample objects for relevant messages.
         """
-        skill_desc = skill_text[:800]
-
+        if max_examples < 1:
+            raise ValueError("max_examples must be positive")
         # Stage 0: drop messages missing required fields (or non-text ones)
         messages = [
             m for m in messages
@@ -684,6 +715,23 @@ class RelevanceFilter:
             and not _contains_secret(str(m.get("assistant_response") or ""))
         ]
 
+        if partitioned:
+            # No borrowing: a judge rejection must not allocate a slot to another split.
+            partitions = _partition_candidates(messages)
+            quarter, extra = divmod(max_examples, 4)
+            quotas = (2 * quarter + int(extra > 0), quarter + int(extra > 1), quarter + int(extra > 2))
+            selected, provenance, candidates = [], {}, []
+            for subset, quota in zip(partitions.values(), quotas):
+                if subset and quota:
+                    selected.extend(self._score_partition(subset, skill_name, skill_text, quota))
+                    provenance.update(self.last_provenance)
+                    candidates.extend(self.last_candidates)
+            self.last_provenance, self.last_candidates = provenance, candidates
+            return selected
+        return self._score_partition(messages, skill_name, skill_text, max_examples)
+
+    def _score_partition(self, messages, skill_name, skill_text, max_examples):
+        skill_desc = skill_text[:800]
         # Stage 1: heuristic pre-filter, RANKED before the cap so the LLM
         # budget goes to the strongest matches rather than the first ones.
         # Identical prompts (within or across sources) are scored once.
@@ -697,7 +745,7 @@ class RelevanceFilter:
         candidates, reasons = [], {}
         rest = []
         for score, _, m in scored:
-            norm = normalize_prompt(m["task_input"])
+            norm = _task_key(m)
             if norm in seen_prompts:
                 continue
             seen_prompts.add(norm)
@@ -894,7 +942,7 @@ def build_dataset_from_external(
 
     relevance_filter = RelevanceFilter(model=model, lm=lm) if lm is not None else RelevanceFilter(model=model)
     examples = relevance_filter.filter_and_score(
-        all_messages, skill_name, skill_text, max_examples=max_examples,
+        all_messages, skill_name, skill_text, max_examples=max_examples, partitioned=True,
     )
 
     console.print(f"\n[bold green]Found {len(examples)} relevant examples[/bold green]")
@@ -909,9 +957,11 @@ def build_dataset_from_external(
             f"recommended for meaningful train/val/holdout split)[/yellow]"
         )
 
-    # Split 50/25/25, keeping turns from one conversation in one split so
-    # near-duplicate turns can't leak from train into holdout.
-    dataset = split_examples(examples)
+    dataset = EvalDataset()
+    for ex in examples:
+        if not ex.group:
+            ex.group = group_key({"source": ex.source, "task_input": ex.task_input})
+        getattr(dataset, _family_split(ex.group)).append(ex)
 
     dataset.save(output_path)
     console.print(f"\n[bold]Saved to {output_path}/[/bold]")
@@ -920,7 +970,7 @@ def build_dataset_from_external(
     console.print(f"  independent conversations: {len(groups)}")
     if not dataset.holdout:
         console.print(
-            "[yellow]⚠ Holdout is empty: fewer than three independent conversations. "
+            "[yellow]⚠ No eligible holdout examples survived the fixed family split. "
             "Results from this dataset cannot be trusted for promotion.[/yellow]"
         )
     if write_provenance:
@@ -1035,7 +1085,7 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
               help="Output directory (default: datasets/skills/<skill>/)")
 @click.option("--model", default=None,
               help="Explicit LiteLLM model required for live scoring")
-@click.option("--max-examples", default=50, help="Max eval examples to generate")
+@click.option("--max-examples", type=click.IntRange(min=1), default=50, help="Max eval examples to generate")
 @click.option("--dry-run", is_flag=True, help="Show message counts without LLM scoring")
 @click.option("--allow-session-data", is_flag=True, help="Allow sending session content to the configured model")
 @click.option("--claude-projects", is_flag=True,

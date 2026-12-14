@@ -6,6 +6,16 @@ splits) and the ingestion slice of issue #54.
 
 ## Behaviour
 
+- **Assign families before ranking.** For external datasets, hash the opaque group
+  with SHA-256 and use its low two bits (0/1 train, 2 validation, 3 holdout).
+  Rank, sample, cap and judge separately within each partition. Slots repeat
+  train, validation, holdout, train. Unused slots stay empty; do not backfill
+  from another partition. Small imports can lack a holdout even with many groups.
+  Rebuild previous imports and do not treat previously exposed groups as fresh.
+  A changed lineage root can change assignment. Quarantine prompts matching
+  across splits after the saved 2,000-character cap, redaction, case folding
+  and whitespace normalization. This global exclusion can affect eligibility;
+  it does not change assignment. It is not a near-duplicate detector.
 - **Rank before cap.** `RelevanceFilter.filter_and_score` scores every message
   with `SkillRanker` (original heuristic strength + IDF-weighted terms from the
   whole skill body + phrases from name/description/headings), sorts by score,

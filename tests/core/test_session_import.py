@@ -160,6 +160,41 @@ def test_dataset_and_provenance_contain_no_raw_ids_or_paths(tmp_path, no_llm):
     assert all(p["project"].startswith("p") for p in prov)
 
 
+def test_judge_rejections_cannot_reassign_surviving_families(tmp_path, no_llm):
+    messages = [dict(source="hermes", session_id=f"s{i}", task_input=f"github code review diff number {i}")
+                for i in range(40)]
+
+    def collect(name, accept):
+        rf, seen = _stub_filter(accept)
+        with patch.object(HermesSessionImporter, "extract_messages", return_value=messages), \
+             patch.object(ei, "RelevanceFilter", return_value=rf):
+            ds = build_dataset_from_external("github-code-review", SKILL, ["hermes"], tmp_path / name, "stub", 80)
+        assert len(seen) <= 3 * 80
+        return {ex.group: split for split in ("train", "val", "holdout") for ex in getattr(ds, split)}
+
+    baseline = collect("all", lambda _: True)
+    reduced = collect("filtered", lambda task: int(task.split()[-1]) % 3 != 0)
+    assert len(baseline) == 40 and len(reduced) == 26
+    assert {key: baseline[key] for key in reduced} == reduced
+
+
+def test_fixed_partitions_isolate_caps_and_quarantine_persisted_duplicates(no_llm):
+    examples = [dict(source="hermes", session_id=f"s{i}", task_input=f"github code review diff {i}")
+                for i in range(120)]
+    by_split = {ei._family_split(group_key(m)): m for m in examples}
+    left, right = by_split["train"], by_split["holdout"]
+    duplicate_rows = [dict(left, task_input="review changes from a@example.org"),
+                      dict(right, task_input="review changes from b@example.org")]
+    assert not any(ei._partition_candidates(duplicate_rows).values())
+    rf, seen = _stub_filter(lambda _: False)
+    assert not rf.filter_and_score(examples, "github-code-review", SKILL, 8, partitioned=True)
+    assert len(seen) == 24
+    train = [m for m in examples if ei._family_split(group_key(m)) == "train"]
+    rf, train_only = _stub_filter(lambda _: False)
+    rf.filter_and_score(train, "github-code-review", SKILL, 8, partitioned=True)
+    assert seen[:12] == train_only and len(train_only) == 12
+
+
 # ── Claude project transcripts (#40) ──────────────────────────────────────
 
 def _rec(kind, content, sid="S1", **kw):
