@@ -6,6 +6,23 @@ Grading is regex and normalization only: no model calls, no network, and no
 arm code is ever executed. Arms are judged on text responses they produced
 elsewhere.
 
+## Comparing metered attempts (diagnostic only)
+
+Use `evolution.verification.economics.summarize(model, attempts, verified)`
+separately per arm, provider, currency and model. `attempts` maps unique attempt
+IDs to nonempty lists of normalized provider receipts, e.g.
+`{"models": ["example"], "prompt": 100, "output": 5, "cost": 0.1,
+"cache": {"cached_tokens": 70}}`. `verified` is the set of IDs passing the
+independent grader. Include failed attempts and retries exactly once. Check the
+attempt roster, request counts and provider identity upstream: this helper cannot
+detect omitted receipts. Never fill a missing price with zero.
+
+`cost_per_verified` divides **all** spend by verified completions; it is null
+when none passed. Cache reads must be included in the prompt counter. Missing
+cache detail on any request suppresses both cache totals, not cost. The remainder
+is not a price class: cache writes may be included. Avoid attributing savings to
+cache behavior from counts alone. Compare quality and elapsed time separately.
+
 ## Measuring programmatic tool use (diagnostic only)
 
 Call `evolution.verification.composition.summarize(messages)` once per ordered,
