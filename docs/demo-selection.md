@@ -76,3 +76,31 @@ control changed two verdicts and took 13.5% longer in the second arm. No claim
 of stable latency savings, equivalence or accuracy lift. No production change.
 The next test needs new schemas and independent repetitions, not more tuning
 on these cases.
+
+## Six additional schemas: direct prediction did not clear the gate
+
+`python -m tests.skills.check_schema_transfer HERMES_CHECKOUT run` (install
+`jsonschema` if missing; use `validate` for zero calls, `smoke` for one separate
+pair). Pinned Hermes `cb1298072fc9206c6ee5a2ad66f6d9857b231e93`. Literal schema
+extraction via AST, no imported tool code. Gold labels validated against the
+actual parameters with extra fields forbidden. No demonstrations. Same local
+model and DSPy settings as above, two passes with both request and arm order
+reversed. These new requests test direct prediction, not the file-specific
+hybrid. Frozen at `3cc1af2` before inference, including the stop rule. The
+machine-readable verdict function was added after and checked on the [recorded
+scores](schema-transfer.txt) (pass, request index, tool, baseline, direct).
+
+|Pass|Exact / 24|Elapsed ms|Generated tokens|LM calls|
+|---|---|---|---|---|
+|1|7 → 13|20254 → 11306|1481 → 707|26 → 28|
+|2|6 → 13|23640 → 12383|1713 → 737|28 → 29|
+
+Four direct predictions remained unparsed after fallback and counted as misses.
+Elapsed improved 44.2% and 47.6% (required ≥20% each). But web_extract went
+from 4 to 3 correct over both passes, violating the no-family-loss requirement.
+The other family deltas were +6 skills_list, +4 vision_analyze, +2 web_search,
++1 skill_view, +1 process_manage. Across 24 request means: 10 wins, 3 losses,
+11 ties. Exploratory exact two-sided sign flips (enumerate all signs of nonzero
+paired differences, absolute sum at least observed): p=0.06543 by request,
+p=0.125 by tool family. Neither assumes 48 independent cases. Small synthetic
+sample, no proof of downstream performance; do not change the default.

@@ -15,7 +15,6 @@ import time
 from types import SimpleNamespace
 
 import dspy
-import jsonschema
 from dspy.utils.exceptions import AdapterParseError
 from evolution.core.fitness import make_skill_metric
 from evolution.skills.skill_module import SkillModule, TaskWithSkill
@@ -61,7 +60,22 @@ SUITE = {
 }
 
 
+def verdict(results, times):
+    families = [name for name, (_, _, cases) in SUITE.items() for _ in cases]
+    if set(results) != {(r, i) for r in range(2) for i in range(len(families))} or len(times) != 2:
+        raise ValueError('Incomplete crossover')
+    delta = Counter()
+    diffs = []
+    for i, name in enumerate(families):
+        diff = sum(results[r, i][1] - results[r, i][0] for r in range(2))
+        delta[name] += diff
+        diffs.append(diff)
+    return dict(advance=min(delta.values()) >= 0 and all(0 < b*5 <= a*4 for a, b in times),
+                family_delta=delta, wins=sum(d > 0 for d in diffs), losses=sum(d < 0 for d in diffs))
+
+
 def fixtures(root):
+    import jsonschema
     for name, (file, symbol, cases) in SUITE.items():
         tree = ast.parse((root / 'tools' / (file+'.py')).read_text(encoding='utf-8'))
         node, = [n for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == symbol]
@@ -88,6 +102,7 @@ def main():
     metric = make_skill_metric(exact=True)
     if args.mode == 'smoke':
         rows = [('smoke', 'Look up ocean', {'query':'ocean'}, rows[0][3])]
+    results, times = {}, []
     order = list(range(len(rows)))
     random.Random(374).shuffle(order)
     for rep in range(2 if args.mode == 'run' else 1):
@@ -116,9 +131,13 @@ def main():
                 stats[arm].update(calls=len(lm.history), correct=scores[arm], ms=round(1000*elapsed),
                                   prompt=sum(h['usage']['prompt_tokens'] for h in lm.history),
                                   completion=sum(h['usage']['completion_tokens'] for h in lm.history))
+            results[rep, i] = scores
             print(rep, i, name, *scores, flush=True)
+        times.append((stats[0]['ms'], stats[1]['ms']))
         print(json.dumps(stats), flush=True)
         order.reverse()
+    if args.mode == 'run':
+        print(json.dumps(verdict(results, times)))
 
 
 if __name__ == '__main__':
