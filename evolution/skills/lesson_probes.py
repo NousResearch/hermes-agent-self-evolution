@@ -349,7 +349,8 @@ class ProbeReport:
 
 
 def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], responder: Responder,
-               samples: Optional[int] = None, max_model_calls: Optional[int] = None) -> ProbeReport:
+               samples: Optional[int] = None, max_model_calls: Optional[int] = None, *,
+               stop_on: tuple[type[Exception], ...] = ()) -> ProbeReport:
     """Classify each probe by lesion with an A/A reliability veto, then test the candidate.
 
     Every arm (baseline, lesion, candidate) is sampled ``samples`` times with
@@ -420,6 +421,8 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
                 continue
             cand, why = arm(p, candidate)
             o.samples["candidate"] = cand
+        except stop_on:  # A shared run limit cannot recover on the next probe.
+            raise
         except Exception as e:  # fail closed on any responder failure
             o.status, o.detail = "error", type(e).__name__
             continue
@@ -504,7 +507,9 @@ def gate(probes: Optional[list[LessonProbe]], baseline: str, candidate: str, res
 
     if probes is None:
         return None, None
-    report = run_probes(baseline, candidate, probes, responder)
+    from evolution.core.models import BudgetExhausted
+
+    report = run_probes(baseline, candidate, probes, responder, stop_on=(BudgetExhausted,))
     if report.passed:
         msg = f"Lesson probes OK: {report.summary()}"
     elif report.regressions:

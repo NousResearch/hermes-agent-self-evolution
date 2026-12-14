@@ -43,6 +43,8 @@ python -m evolution.skills.evolve_skill --skill my-skill --eval-source golden --
 - On exhaustion the run exits **5** with status `budget_exhausted`: `baseline_skill.md` is always saved; if the
   optimizer returned, its candidate is kept as `evolved_candidate.md` while `evolved_skill.md` stays the baseline.
   Holdout scores, improvement and p-value are `null`, never `0.0`. `--apply` never fires.
+  This includes a refused call during behavioral lesson checks (`budget_stage: lesson_probes`):
+  the first refusal ends the run, not a failed skill constraint. No partial probe verdict is written.
 - `metrics.json` gains `models` (roles, endpoints, limits; no keys) and `lm_budget` (calls per role, failures by
   error type, refused calls, elapsed time, exhaustion reason).
 
