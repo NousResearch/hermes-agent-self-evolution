@@ -1,5 +1,7 @@
 """An optimizer can win keyword overlap by violating the output contract."""
 import json
+
+import pytest
 from types import SimpleNamespace
 
 from click.testing import CliRunner
@@ -8,12 +10,13 @@ from evolution.core.dataset_builder import EvalDataset, EvalExample
 from evolution.skills import evolve_skill as cli
 
 
-def test_keyword_win_is_not_a_quality_verdict(tmp_path, monkeypatch):
+@pytest.mark.parametrize("metric", ["heuristic", "exact"])
+def test_keyword_win_is_not_a_quality_verdict(tmp_path, monkeypatch, metric):
     skill = tmp_path / "SKILL.md"
     body = "# Addition\nReturn only the decimal sum of the two supplied integers."
     skill.write_text("---\nname: addition\ndescription: Add integers.\n---\n" + body + "\n")
     rubric = "Return only the decimal sum without explanation."
-    rows = [EvalExample(f"{i} + {i+1}", rubric) for i in range(12)]
+    rows = [EvalExample(f"{i} + {i+1}", rubric if metric == "heuristic" else f"exact:{2*i+1}") for i in range(12)]
     data = tmp_path / "data"
     EvalDataset(train=rows[:2], val=rows[2:4], holdout=rows[4:]).save(data)
 
@@ -28,11 +31,33 @@ def test_keyword_win_is_not_a_quality_verdict(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.SkillModule, "forward", answer)
     monkeypatch.setattr(cli, "_make_optimizer", lambda *a, **k: SimpleNamespace(compile=lambda *a, **k: candidate))
     monkeypatch.setattr(cli.dspy, "configure", lambda **kwargs: None)
-    run = CliRunner().invoke(cli.main, ["--skill", str(skill), "--metric", "heuristic",
+    run = CliRunner().invoke(cli.main, ["--skill", str(skill), "--metric", metric,
         "--eval-source", "golden", "--dataset-path", str(data), "--output-dir", str(tmp_path / "out")],
         catch_exceptions=False)
+    assert run.exit_code == 3, run.output
     metrics = json.loads(next(tmp_path.rglob("metrics.json")).read_text())
+    if metric == "exact":
+        assert metrics["baseline_scores"] == [1.0] * 8 and metrics["evolved_scores"] == [0.0] * 8
+        assert metrics["status"] == "not_improved"
+        return
     assert metrics["baseline_scores"] == [0.3] * 8 and metrics["evolved_scores"] == [1.0] * 8
     assert metrics["p_value"] == 1 / 256
     assert metrics["status"] == "proxy_gain" and run.exit_code == 3
     assert "Evolution improved skill" not in run.output
+
+
+def test_exact_rejects_unlabeled_or_partial_gold(tmp_path):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("---\nname: sample\ndescription: Choose a label.\n---\nReturn one label.\n")
+    rows = [EvalExample(str(i), "exact:yes") for i in range(4)]
+    data = tmp_path / "data"
+    for invalid in ("yes", "exact:  "):
+        rows[-1].expected_behavior = invalid
+        EvalDataset(train=rows[:2], val=rows[2:3], holdout=rows[3:]).save(data)
+        with pytest.raises(cli.EvolutionError, match="exact:<nonblank"):
+            cli.evolve(str(skill), eval_source="golden", dataset_path=str(data), metric="exact")
+    with pytest.raises(cli.EvolutionError, match="golden"):
+        cli.evolve(str(skill), metric="exact")
+    with pytest.raises(cli.EvolutionError, match="--apply"):
+        cli.evolve(str(skill), metric="exact", eval_source="golden", apply=True)
+
