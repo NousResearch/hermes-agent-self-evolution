@@ -6,6 +6,35 @@ Grading is regex and normalization only: no model calls, no network, and no
 arm code is ever executed. Arms are judged on text responses they produced
 elsewhere.
 
+## Before metered historical repairs: offline tool dispatch
+
+An older module overlaid on a newer Hermes install can import at startup but
+fail during tool dispatch. A first request alone does not establish readiness.
+Use `evolution.verification.dispatch.preflight(model, exchange)` in the trusted
+broker **before** giving a separate trial access to paid inference:
+
+```python
+def exchange(path, marker, respond):
+    # Runner-specific context manager: fresh workspace, identical image,
+    # mounts, tools, model and cwd; no credentials or external network.
+    with disposable_worker(timeout=30) as worker:
+        worker.stage_text(path, marker)  # relative to the agent cwd, before start
+        worker.start()
+        stream = respond(worker.receive_request())
+        worker.reply(stream, content_type="text/event-stream")
+        return worker.receive_request()  # do not forward; destroy this worker
+
+preflight(model, exchange)  # any exception or timeout blocks the paid launch
+```
+
+The callback is the runner's adapter, not a hosted endpoint. The probe sends a
+scripted streaming Chat Completions tool call and requires its fresh file contents
+in the next request under the matching call ID. A retry without a tool result
+fails. Never attach the marker to the prompt, reuse the probe session for training
+or count this offline exchange as model performance. This checks one read path,
+not all tools, provider health, sandbox integrity or defect reproduction. Keep
+historical red/green controls and candidate grading separate.
+
 ## Reversed-order cost screen (follow-up only)
 
 Call `evolution.verification.crossover.screen(model, runs, minimum=0.10)` on
