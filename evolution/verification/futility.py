@@ -2,10 +2,10 @@
 from decimal import Decimal
 from fractions import Fraction
 
-from .economics import summarize
-
 
 def screen(*, model, provider, control, candidate, min_saving_pct):
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("expected one model")
     if not isinstance(provider, str) or not provider.strip():
         raise ValueError("expected one provider")
     if type(min_saving_pct) is not int or not 0 <= min_saving_pct <= 100:
@@ -23,12 +23,11 @@ def screen(*, model, provider, control, candidate, min_saving_pct):
             if case["verified"]:
                 verified.add(key)
             rows = case["receipts"]
-            if not isinstance(rows, list):
-                raise ValueError("expected request list")
-            normalized = []
+            if not isinstance(key, str) or not key.strip() or not isinstance(rows, list) or not rows:
+                raise ValueError("each attempt needs an ID and at least one receipt")
             for row in rows:
-                if not isinstance(row, dict):
-                    raise ValueError("expected request object")
+                if not isinstance(row, dict) or row.get("models") != [model]:
+                    raise ValueError("missing or mismatched request model")
                 rid, cost = row["id"], row["cost"]
                 if not isinstance(rid, str) or not rid.strip() or rid in seen or row["provider"] != provider:
                     raise ValueError("missing, duplicate or mismatched receipt")
@@ -38,12 +37,14 @@ def screen(*, model, provider, control, candidate, min_saving_pct):
                 if isinstance(cost, Decimal) and abs(cost.adjusted()) > 1000:
                     raise ValueError("unsupported receipt precision")
                 cache = row.get("cache", {})
+                if not isinstance(cache, dict):
+                    raise ValueError("invalid cache details")
+                reads = cache.get("cached_tokens", 0)
                 writes = cache.get("cache_write_tokens", 0)
-                if type(writes) is not int or not 0 <= writes <= row["prompt"] - cache.get("cached_tokens", 0):
-                    raise ValueError("invalid cache writes")
+                counters = (row["prompt"], row["output"], reads, writes)
+                if any(type(n) is not int or n < 0 for n in counters) or reads + writes > row["prompt"]:
+                    raise ValueError("invalid token counts")
                 paid += Fraction(cost)
-                normalized.append(dict(row, cost=float(cost)))
-            summarize(model, {key: normalized}, set())
         return paid, verified
 
     baseline, passes = measure(control)

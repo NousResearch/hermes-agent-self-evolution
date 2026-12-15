@@ -468,7 +468,10 @@ meet the target if its last success costs zero:
 ```
 
 Supply every charge including retries and failed cases, in one currency,
-with distinct request IDs across both arms. The caller owns receipt completeness,
+with distinct request IDs across both arms. Decimal costs are compared exactly
+(adjusted exponent from −1000 to 1000); token counters must be nonnegative
+JSON integers, with reads plus writes no greater than the inclusive prompt.
+The caller owns receipt completeness,
 case identity, and final grading. Do not omit failures or revise settled costs.
 `stop_regression` means a control pass was lost. `stop_cost` means even granting
 every remaining case a free success would miss the required reduction in total

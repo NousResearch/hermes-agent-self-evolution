@@ -30,6 +30,13 @@ def test_still_recoverable_is_not_a_pass(tmp_path, capsys):
     panel["candidate"]["b"] = arm("6", 0, False)
     check(1, "stop_regression")
 
+    panel["control"] = {"a": arm("1", "base")}
+    panel["candidate"] = {"a": arm("2", "trial")}
+    for trial, code in [("8e308", 0), ("8.00000000000000000000000000001e308", 1)]:
+        path.write_text(json.dumps(panel).replace('"base"', '1e309').replace('"trial"', trial))
+        assert main(["futility", str(path)]) == code
+        assert json.loads(capsys.readouterr().out)["decision"] == ("met" if code == 0 else "stop_cost")
+
 
 def test_integrity_before_stop(tmp_path):
     path = tmp_path / "panel.json"
@@ -40,4 +47,9 @@ def test_integrity_before_stop(tmp_path):
                    dict(cost=-1), dict(cost=True), dict(cache={"cached_tokens": 20, "cache_write_tokens": 1})]:
         row["receipts"][0] = dict(arm("2", 1)["receipts"][0], **change)
         path.write_text(json.dumps(panel))
+        assert main(["futility", str(path)]) == 2
+
+    for change in [dict(prompt="bad"), dict(cache={"cached_tokens": "bad"})]:
+        row["receipts"][0] = dict(arm("2", 1)["receipts"][0], **change)
+        path.write_text(json.dumps(panel).replace('"bad"', '1e1000000'))
         assert main(["futility", str(path)]) == 2
