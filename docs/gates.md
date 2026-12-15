@@ -40,6 +40,34 @@ cache detail on any request suppresses both cache totals, not cost. The remainde
 is not a price class: cache writes may be included. Avoid attributing savings to
 cache behavior from counts alone. Compare quality and elapsed time separately.
 
+## Check focused and expanded pytest evidence
+
+`python -m evolution.verification scope-evidence panel.json` reads a trusted
+panel with `source_sha256` (one frozen Python source), `required` (nonempty
+list of distinct pytest node IDs fixed before testing), and nonempty `runs`.
+Each run contains `report` (the full object written by `pytest_evidence`),
+`stages` (Bash pipeline statuses, pytest first), and `shell_exit` (the
+pipeline's status). For a direct invocation use a one-element stage list.
+Capture statuses together, immediately after the pipeline:
+
+```bash
+python -m pytest -p evolution.verification.pytest_evidence \
+  --evidence-source module.py --evidence-out fresh.json tests/ | tail -n 8
+rc=$? stages=("${PIPESTATUS[@]}")
+```
+
+Use a trusted single-process runner, an immutable checkout, identical tests
+and environment across runs, and a fresh report per run. Only plain Bash
+pipelines with or without pipefail are supported. No parsing of terminal
+prose. `masked` counts pipelines with a zero shell status and a failed stage.
+Exit 1 (`hold`) for missing required nodes, **any** observed failure (even
+outside the required set or outside the instrumented source), or any failed
+stage. Passing retries cannot erase failures. Exit 2 rejects inconsistent
+reports, changed source, or invalid receipts. Exit 0 (`scope_only`) means
+the union of runs satisfies the listed scope, not that the tests exercised
+the intended behavior, the whole repository was unchanged, or the task is
+complete. The caller must verify checkout identity, inventory and provenance.
+
 ## Locate a changed tool decision
 
 `python -m evolution.verification action-divergence pair.json` compares one
