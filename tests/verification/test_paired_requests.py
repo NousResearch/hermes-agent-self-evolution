@@ -32,6 +32,7 @@ def test_reject_incomparable_or_reused_receipts(tmp_path):
     path = tmp_path / "panel.json"
     for change in (dict(masked="0"*64), dict(body="0"*64), dict(gold_hash="0"*64),
                    dict(wire="d"*64), dict(wire="invalid"), dict(provider="other"),
+                   dict(cache={"cached_tokens": 0}), dict(cache={"cache_write_tokens": 0}),
                    dict(models=["other"]), dict(cache={}), dict(cache={"cached_tokens": 99,
                    "cache_write_tokens": 2}), dict(indices=[False]), dict(tools_requested=0)):
         data = panel()

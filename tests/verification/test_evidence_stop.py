@@ -86,6 +86,8 @@ def test_invalid_timelines_do_not_earn_credit(tmp_path):
     for rows in ([done], [batch], [batch, batch, done], [batch, dict(done, calls=1)],
                  [batch, dict(done, evidence=True)], [batch, dict(done, provider="other")],
                  [batch, dict(done, prompt=30)], [dict(batch, evidence=1), done],
+                 [batch, dict(done, cache={"cached_tokens": 0})],
+                 [batch, dict(done, cache={"cache_write_tokens": 0})],
                  [batch, dict(done, models=["other"])], []):
         path.write_text(json.dumps(dict(model="m", provider="p", attempts={"a": rows})))
         assert main(["evidence-stop", str(path)]) == 2
