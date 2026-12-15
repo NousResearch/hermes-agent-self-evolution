@@ -386,6 +386,17 @@ answers backed by an earlier batch count toward cost per success. Charge all
 requests, including unfinished cases. Labels come from the external grader;
 exit 0 means a valid report, not permission to stop or promote a policy.
 
+Optionally set `"request_cap": 3` (positive integer) to replay a shorter
+budget on the same recorded requests. Full totals remain at the top level.
+`at_cap` charges through the last allowed response but treats any tool batch
+requested there as pending: it executes no calls and adds no evidence.
+`beyond_cap` counts attempts with observed continuations (`continued`), those
+verified later (`verified`), additional metered requests and their cost, and
+pending attempts with no recorded continuation from that cutoff (`unobserved`).
+Do not add these costs to full spend. This is a prefix comparison, not a
+prediction for missing turns or a controller that changes prompts near its
+limit. Use only when the controller stops before dispatch at the cutoff.
+
 `python -m evolution.verification paired-requests panel.json` checks fixed
 single-response measurements, **not** autonomous repairs. Supply `model`,
 `provider` and a nonempty `pairs` list of `{control, variant}` receipt objects.

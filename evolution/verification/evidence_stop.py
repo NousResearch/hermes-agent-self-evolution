@@ -1,10 +1,36 @@
 """Report externally graded evidence timing without retaining tool or answer text."""
 from collections import Counter
+from math import fsum
 
 from .economics import summarize
 
 
-def report(*, model, provider, attempts):
+def report(*, model, provider, attempts, request_cap=None):
+    full = _summarize(model, provider, attempts)
+    if request_cap is None:
+        return full
+    if type(request_cap) is not int or request_cap < 1:
+        raise ValueError("expected a positive integer request cap")
+
+    prefixes = {}
+    suffix_costs = []
+    continued = 0
+    for key, rows in attempts.items():
+        prefix = rows[:request_cap]
+        if len(rows) > request_cap:
+            # The last request was charged, but its proposed actions would not run.
+            prefix[-1] = dict(prefix[-1], kind="pending", calls=0, evidence=False)
+            continued += 1
+            suffix_costs.extend(row["cost"] for row in rows[request_cap:])
+        prefixes[key] = prefix
+    cut = _summarize(model, provider, prefixes)
+    beyond = dict(continued=continued, verified=full["verified"] - cut["verified"],
+                  unobserved=cut["terminal"].get("pending", 0) - continued,
+                  requests=len(suffix_costs), cost=fsum(suffix_costs))
+    return dict(**full, request_cap=request_cap, at_cap=cut, beyond_cap=beyond)
+
+
+def _summarize(model, provider, attempts):
     if not isinstance(provider, str) or not provider.strip():
         raise ValueError("expected one provider")
     if not isinstance(attempts, dict) or not attempts:
