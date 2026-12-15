@@ -94,9 +94,11 @@ def main(argv=None) -> int:
     parity.add_argument("panel")
     shared = sub.add_parser("shared-decision", help="reconcile shared first requests with standalone arms")
     shared.add_argument("panel")
+    ceiling = sub.add_parser("decision-ceiling", help="detect conflicting labels for identical observations")
+    ceiling.add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "environment-parity", "shared-decision"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "environment-parity", "shared-decision", "decision-ceiling"):
             from .order_selection import payback, select
 
             def unique(pairs):
@@ -106,6 +108,11 @@ def main(argv=None) -> int:
                 return obj
 
             panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
+            if a.cmd == "decision-ceiling":
+                from .decision_ceiling import screen
+                result = screen(**panel)
+                print(json.dumps(result, sort_keys=True))
+                return 1 if result["min_errors"] else 0
             if a.cmd == "shared-decision":
                 from .shared_decision import reconcile
                 result = reconcile(**panel)
