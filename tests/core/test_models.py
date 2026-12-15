@@ -119,6 +119,24 @@ def test_roles_route_to_explicit_endpoint_with_their_settings(monkeypatch):
     assert f.budget.snapshot()["calls"] == {"task": 1, "judge": 1, "reflection": 1}
 
 
+def test_parseable_truncated_judgment_records_model_failure(monkeypatch):
+    from tests.core import openai_fixture
+
+    original = openai_fixture.completion
+
+    def clipped(text, model):
+        payload = original(text, model)
+        payload["choices"][0]["finish_reason"] = "length"
+        return payload
+
+    monkeypatch.setattr(openai_fixture, "completion", clipped)
+    with OpenAIFixture(_qa) as fx:
+        factory = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url))
+        with pytest.raises(RuntimeError, match="length"):
+            _ask(factory.lm("judge"))
+        assert factory.budget.snapshot()["failures"] == {"judge": {"IncompleteGeneration": 1}}
+
+
 def test_reflection_can_use_its_own_endpoint():
     with OpenAIFixture(_qa) as main_fx, OpenAIFixture(_qa) as refl_fx:
         f = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(main_fx.base_url),
@@ -268,6 +286,26 @@ def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypat
     assert HINT in (skill.parent.parent.parent / "out").joinpath(
         "arith", metrics["timestamp"], "evolved_skill.md").read_text()
     assert metrics["evolved_score"] > metrics["baseline_score"]
+
+
+def test_cli_withholds_holdout_when_judge_hits_output_limit(tmp_path, monkeypatch):
+    from tests.core import openai_fixture
+
+    original = openai_fixture.completion
+
+    def clipped(text, model):
+        payload = original(text, model)
+        if "correctness" in text:
+            payload["choices"][0]["finish_reason"] = "length"
+        return payload
+
+    monkeypatch.setattr(openai_fixture, "completion", clipped)
+    with OpenAIFixture(_pipeline_responder) as fx:
+        result, metrics, _ = _run_cli(tmp_path, fx)
+    assert result.exit_code != 0
+    assert metrics["status"] == "evaluation_failed"
+    assert metrics["lm_budget"]["failures"]["judge"]["IncompleteGeneration"] > 0
+    assert metrics["baseline_score"] is metrics["evolved_score"] is metrics["improvement"] is None
 
 
 def test_dataset_budget_refusal_is_not_an_optimizer_error(tmp_path):

@@ -45,6 +45,10 @@ python -m evolution.skills.evolve_skill --skill my-skill --eval-source golden --
   Holdout scores, improvement and p-value are `null`, never `0.0`. `--apply` never fires.
   This includes a refused call during behavioral lesson checks (`budget_stage: lesson_probes`):
   the first refusal ends the run, not a failed skill constraint. No partial probe verdict is written.
+- For normalized DSPy responses, `finish_reason=length` records an `IncompleteGeneration`
+  failure against the calling role, even if the partial text parses. This prevents a clipped
+  judge result from contributing to a holdout verdict. Legacy plain-string calls that
+  return only a list do not expose a finish reason to this check.
 - `metrics.json` gains `models` (roles, endpoints, limits; no keys) and `lm_budget` (calls per role, failures by
   error type, refused calls, elapsed time, exhaustion reason).
 
