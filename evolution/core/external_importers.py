@@ -37,7 +37,7 @@ import dspy
 from rich.console import Console
 from rich.progress import Progress
 
-from evolution.core.dataset_builder import EvalExample, EvalDataset
+from evolution.core.dataset_builder import EvalExample, EvalDataset, task_vote_key
 from evolution.core.session_import import (
     SkillRanker,
     contains_extra_secret,
@@ -654,7 +654,9 @@ def _saved_task(text: str) -> str:
 
 
 def _task_key(msg):
-    return normalize_prompt(_saved_task(msg["task_input"]))
+    # Match the optimizer before paying for a judge. Preserve the existing
+    # whitespace normalization for punctuation-only prompts as well.
+    return normalize_prompt(task_vote_key(_saved_task(msg["task_input"])))
 
 
 def _partition_candidates(messages):

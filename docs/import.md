@@ -29,8 +29,10 @@ splits) and the ingestion slice of issue #54.
   from another partition. Small imports can lack a holdout even with many groups.
   Rebuild previous imports and do not treat previously exposed groups as fresh.
   A changed lineage root can change assignment. Quarantine prompts matching
-  across splits after the saved 2,000-character cap, redaction, case folding
-  and whitespace normalization. This global exclusion can affect eligibility;
+  across splits after the saved 2,000-character cap and redaction, using the
+  optimizer’s case-folded word sequence and normalizing whitespace. This can
+  group distinct punctuation variants (such as `x < y` and `x > y`) that the
+  optimizer would otherwise reject as duplicate votes. This global exclusion can affect eligibility;
   it does not change assignment. It is not a near-duplicate detector.
 - **Rank before cap.** `RelevanceFilter.filter_and_score` scores every message
   with `SkillRanker` (original heuristic strength + IDF-weighted terms from the

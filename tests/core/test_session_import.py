@@ -329,3 +329,16 @@ def test_saved_task_scoring_is_opt_in_and_matches_dataset(no_llm):
     rf.filter_and_score([{"source": "hermes", "task_input": cut}], "github-code-review", SKILL,
                         partitioned=True, score_saved_task=True)
     assert not seen
+
+def test_import_uses_optimizer_vote_identity_before_judging(no_llm):
+    rows = [dict(source="hermes", session_id=f"s{i}", task_input="Review GitHub code!")
+            for i in range(40)]
+    by_split = {ei._family_split(group_key(m)): m for m in rows}
+    train = by_split["train"]
+    variant = dict(by_split["holdout"], task_input="REVIEW github code?")
+    rf, seen = _stub_filter()
+    rf.filter_and_score([train, variant], "github-code-review", SKILL, partitioned=True)
+    assert not seen
+    rf.filter_and_score([train, dict(train, task_input=variant["task_input"])],
+                        "github-code-review", SKILL, partitioned=True)
+    assert len(seen) == 1
