@@ -260,6 +260,29 @@ def test_local_client_guards_refuse_remote_and_unlisted_models():
     OllamaLocal("qwen4:35b")  # constructing does not touch the network
 
 
+def test_permuted_grid_replays_the_declared_order_and_wraps(tmp_path):
+    from evolution.continuation.__main__ import main
+    from evolution.continuation.runner import verify_episodes
+
+    policies = ["full", "tail", "residual"]
+    specs = tasks.load_split("replication", 7)
+    actor = ScriptedAgent("reference", lambda _: "ACTION: inspect")
+    out = tmp_path / "grid.jsonl"
+    episodes = run_grid(specs, policies, actor, CallBudget(84), out, permute=True)
+    assert ["".join(e.policy[0] for e in episodes[i:i + 3]) for i in range(0, 21, 3)] == [
+        "ftr", "frt", "tfr", "trf", "rft", "rtf", "ftr"]
+    plan = dict(split="replication", per_family=7, policies=policies, model="reference", permute=True)
+    out.with_suffix(".plan.json").write_text(json.dumps(plan))
+    assert main(["report", str(out)]) == 0
+    rows = list(map(asdict, episodes))
+    for change in (dict(permute=False), dict(permute="false"), dict(alternate=True)):
+        with pytest.raises(ValueError):
+            verify_episodes(rows, **dict(plan, **change))
+    rows[4], rows[5] = rows[5], rows[4]
+    with pytest.raises(ValueError, match="replay mismatch"):
+        verify_episodes(rows, **plan)
+
+
 def test_call_budget_is_exact_and_grid_drops_partial_pairs(tmp_path):
     b = CallBudget(2)
     b.take(), b.take()

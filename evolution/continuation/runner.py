@@ -9,6 +9,7 @@ objective is the environment's ``is_goal`` after real state transitions.
 from __future__ import annotations
 
 import http.client
+import itertools
 import json
 import time
 from dataclasses import asdict, dataclass, field
@@ -177,7 +178,25 @@ def run_episode(spec: dict[str, Any], policy: str, model: Model, budget: CallBud
     return ep
 
 
-def verify_episodes(rows, *, split, per_family, policies, model, family=None, alternate=False, num_predict=None):
+def _schedule(specs, policies, alternate, permute):
+    """Cycle three-arm orders independently per family; keep legacy reversal global."""
+    if type(alternate) is not bool or type(permute) is not bool:
+        raise ValueError("expected boolean scheduling flags")
+    if permute and (alternate or len(policies) != 3 or len(set(policies)) != 3):
+        raise ValueError("permutation requires three distinct policies and no alternation")
+    cycles = {}
+    for i, spec in enumerate(specs):
+        if permute:
+            family = spec["family"]
+            if family not in cycles:
+                cycles[family] = itertools.cycle(itertools.permutations(policies))
+            yield spec, next(cycles[family])
+        else:
+            yield spec, policies[::-1] if alternate and i % 2 else policies
+
+
+def verify_episodes(rows, *, split, per_family, policies, model, family=None, alternate=False,
+                    num_predict=None, permute=False):
     """Re-execute logged actions against the frozen grid, not self-reported wins."""
     from .tasks import load_split
 
@@ -188,8 +207,8 @@ def verify_episodes(rows, *, split, per_family, policies, model, family=None, al
             or len(set(policies)) != len(policies) or set(policies) - POLICIES.keys()):
         raise ValueError("invalid grid plan")
     specs = [s for s in load_split(split, per_family) if family is None or s["family"] == family]
-    grid = [(spec, policy) for i, spec in enumerate(specs)
-            for policy in (policies[::-1] if alternate and i % 2 else policies)]
+    grid = [(spec, policy) for spec, order in _schedule(specs, policies, alternate, permute)
+            for policy in order]
     if not grid or len(rows) != len(grid):
         raise ValueError("incomplete grid")
     for row, (spec, policy) in zip(rows, grid):
@@ -229,15 +248,15 @@ def verify_episodes(rows, *, split, per_family, policies, model, family=None, al
                 raise ValueError(f"replay mismatch: {spec['id']} {policy} {key}")
 
 
-def run_grid(specs, policies, model: Model, budget: CallBudget, out_path: Path | None = None, *, alternate=False) -> list[Episode]:
+def run_grid(specs, policies, model: Model, budget: CallBudget, out_path: Path | None = None, *,
+             alternate=False, permute=False) -> list[Episode]:
     """Run every (instance, policy) pair, instance-major so pairs stay complete.
 
     If the call budget runs out mid-instance, that instance's partial pairs
     are marked ``not_run`` and must be dropped by the paired analysis.
     """
     episodes: list[Episode] = []
-    for i, spec in enumerate(specs):
-        order = policies[::-1] if alternate and i % 2 else policies
+    for spec, order in _schedule(specs, policies, alternate, permute):
         block = []
         try:
             for p in order:
