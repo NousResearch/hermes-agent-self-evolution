@@ -40,6 +40,34 @@ def test_no_gain_or_incomplete_evidence_cannot_win(tmp_path):
     path.write_text('{"control":{},"control":{},"candidates":{}}')
     assert main(["select-order", str(path)]) == 2
 
+def test_mismatched_controls_and_timed_metadata_are_not_evidence(tmp_path):
+    path = tmp_path / "panel.json"
+    panel = timed_panel()
+    red, green = panel["control"]["one"]
+    candidate = panel["candidates"]["early"]["one"]
+    runs = panel["timings"]["one"]
+    for row in [red, green, *candidate, *runs]:
+        row.update(test_files=dict.fromkeys("abc", "d" * 64),
+                   runtime=dict(implementation="cpython", python="3.14", platform="linux",
+                                machine="arm64", pytest="9"))
+
+    def check():
+        path.write_text(json.dumps(panel))
+        return main(["order-payback", str(path), "--sweeps", "100"])
+
+    assert check() == 0
+    for row, key, value in [(green, "execution_order", list("cab")),
+                            (candidate[0], "test_files", dict.fromkeys("abc", "e" * 64)),
+                            (red, "test_files", dict.fromkeys("abcd", "d" * 64)),
+                            (runs[1], "runtime", dict(red["runtime"], python="3.13")),
+                            (runs[1], "test_files", {"c": "d" * 64}),
+                            (green, "runtime", None)]:
+        original = row[key]
+        row[key] = value
+        assert check() == 2
+        row[key] = original
+
+
 def timed_panel():
     a, b = pair("abc"), pair("cab")
     for row in a + b:

@@ -2,7 +2,7 @@
 
 from fractions import Fraction
 
-from .order_equivalence import _validate, compare
+from .order_equivalence import _check_inventory, _validate, compare
 
 
 def _prefix(red):
@@ -16,11 +16,8 @@ def _check_panel(panel, control):
     for case, pair in panel.items():
         if not case.strip() or not isinstance(pair, list) or len(pair) != 2:
             raise ValueError("expected a named [broken, fixed] pair")
-        for row in pair:
-            order = row["execution_order"]
-            if (not isinstance(order, list) or len(order) != len(row["nodes"])
-                    or set(order) != row["nodes"].keys()):
-                raise ValueError("execution order must list each test exactly once")
+        if not all(isinstance(row, dict) and "execution_order" in row for row in pair):
+            raise ValueError("selection requires execution order")
 
 
 def select(control, candidates):
@@ -53,6 +50,7 @@ def _seconds(value, *, allow_zero=False):
 
 def _timed_prefix(run, full):
     _validate(run)
+    _check_inventory(full, run)
     prefix = full["execution_order"][:_prefix(full)]
     last = prefix[-1]
     if (run["source_sha256"] != full["source_sha256"] or run["execution_order"] != prefix
