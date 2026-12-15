@@ -116,7 +116,18 @@ def main(argv=None) -> int:
     mix.add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd in ("futility", "select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support", "workload-mix"):
+        if a.cmd == "futility":
+            from decimal import Decimal, InvalidOperation
+            from .answer import _unique as unique_pairs
+            from .futility import screen
+            data = Path(a.panel).read_text(encoding="utf-8")
+            try:
+                result = screen(**json.loads(data, object_pairs_hook=unique_pairs, parse_float=Decimal))
+            except InvalidOperation as exc:
+                raise ValueError("invalid receipt decimal") from exc
+            print(json.dumps(result, sort_keys=True))
+            return int(result["decision"].startswith("stop_"))
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support", "workload-mix"):
             from .order_selection import payback, select
 
             def unique(pairs):
@@ -125,17 +136,7 @@ def main(argv=None) -> int:
                     raise ValueError("duplicate panel key")
                 return obj
 
-            data = Path(a.panel).read_text(encoding="utf-8")
-            if a.cmd == "futility":
-                from decimal import Decimal, InvalidOperation
-                from .futility import screen
-                try:
-                    result = screen(**json.loads(data, object_pairs_hook=unique, parse_float=Decimal))
-                except InvalidOperation as exc:
-                    raise ValueError("invalid receipt decimal") from exc
-                print(json.dumps(result, sort_keys=True))
-                return int(result["decision"].startswith("stop_"))
-            panel = json.loads(data, object_pairs_hook=unique)
+            panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
             if a.cmd == "workload-mix":
                 from .workload_mix import screen
                 result = screen(**panel)
