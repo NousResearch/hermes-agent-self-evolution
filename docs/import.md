@@ -6,6 +6,12 @@ splits) and the ingestion slice of issue #54.
 
 ## Behaviour
 
+- **Pair Hermes prompts with answers, not tool progress.** In SQLite and legacy
+  JSON sessions, skip assistant text attached to a tool call and take the first
+  nonblank reply without calls. A new user turn ends the search; unfinished
+  turns keep an empty response. Secret-bearing assistant text still drops the
+  pair. Without tool metadata, the legacy first-nonblank rule applies.
+
 - **Assign families before ranking.** For external datasets, hash the opaque group
   with SHA-256 and use its low two bits (0/1 train, 2 validation, 3 holdout).
   Rank, sample, cap and judge separately within each partition. Slots repeat
