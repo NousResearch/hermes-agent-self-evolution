@@ -293,6 +293,43 @@ def test_invalid_alpha_and_stale_run_are_refused(tmp_path):
     assert cli.run([str(EXAMPLE), '--out', str(tmp_path)]) == INVALID
 
 
+def test_repeating_one_train_family_cannot_promote_a_constant_predictor():
+    from evolution.targets.contract import DecisionExample
+
+    suite = parse_suite(raw())
+    candidate = suite.target.text + " Include symbols."
+
+    class Constant:
+        name = "constant"
+
+        def decide(self, cards, request):
+            return "search_files" if cards["search_files"] == candidate else "read_file"
+
+    def examples(prefix, count, label, group=""):
+        return [DecisionExample(f"{prefix}{i}", f"{prefix} task {i}", label, group) for i in range(count)]
+
+    train = examples("a", 2, "search_files") + examples("b", 8, "read_file", "one-session")
+    splits = Splits(train, examples("v", 2, "search_files"), examples("t", 6, "search_files"))
+    result = gate(suite, splits, Constant(), candidate)
+    assert result.p_vs_baseline < 0.05
+    assert result.decision == "no_improvement"
+    assert result.test["control:majority"] == 0
+    assert result.test["control:group_majority"] == 1
+
+
+def test_fractional_group_scores_cannot_win_by_rounding():
+    from evolution.targets.contract import DecisionExample
+    from evolution.targets.gate import group_scores, majority_score
+    from evolution.targets.search import Scored
+
+    rows = [DecisionExample(str(i), str(i), "a" if i % 10 == 0 else "b", str(i // 10))
+            for i in range(60)]
+    labels = [e.gold for e in rows]
+    splits = Splits([DecisionExample("train", "a", "a")], [], rows)
+    constant = Scored(group_scores(rows, [float(g == "a") for g in labels]), [])
+    assert constant.mean == majority_score(splits, labels, grouped=True)
+
+
 def test_test_set_is_not_spent_on_val_loser_and_pairs_are_clustered():
     from evolution.targets.gate import group_scores
     from evolution.targets.contract import DecisionExample
