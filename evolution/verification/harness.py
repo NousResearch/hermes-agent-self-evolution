@@ -59,7 +59,7 @@ def commitment(salt: str, hidden: list[dict]) -> str:
 
 
 def seal(papers, *, seed: int, hidden_fraction: float = 1 / 3,
-         salt: str | None = None) -> tuple[dict, dict]:
+         salt: str | None = None, preserve_primary: bool = False) -> tuple[dict, dict]:
     papers = validate_papers(papers)
     split = split_by_paper(papers, seed=seed, hidden_fraction=hidden_fraction)
     salt = salt or secrets.token_hex(32)
@@ -67,6 +67,7 @@ def seal(papers, *, seed: int, hidden_fraction: float = 1 / 3,
     manifest = {
         "schema": SCHEMA,
         "seed": seed,
+        "preserve_primary": preserve_primary,
         "grader_sha256": grader_digest(),
         "train": tasks_for(split["train"]),
         "val": tasks_for(split["val"]),
@@ -98,6 +99,8 @@ def _open(manifest: dict, sealed: dict):
         raise VerificationError("sealed file belongs to a different manifest")
     if manifest.get("grader_sha256") != grader_digest():
         raise VerificationError("grader changed since the hidden set was sealed")
+    if not isinstance(manifest.get("preserve_primary"), bool):
+        raise VerificationError("invalid primary task policy")
     hidden = sealed.get("tasks")
     salt = sealed.get("salt")
     if not isinstance(hidden, list) or not isinstance(salt, str) or len(salt) != 64:
@@ -179,6 +182,8 @@ def evaluate(manifest: dict, sealed: dict, frozen: dict, control: bytes, candida
     cand = [sum(per_paper[p]["candidate"]) / len(per_paper[p]["candidate"]) for p in papers]
     delta = sum(c - a for c, a in zip(cand, base)) / len(papers)
     regressions = sum(c < b for b, c in zip(base, cand))
+    task_losses = sum(c < b for row in per_paper.values()
+                      for b, c in zip(row["control"], row["candidate"], strict=True))
     p_value = paired_permutation_pvalue(base, cand)
     reasons = []
     if 2 ** -len(papers) > alpha:
@@ -187,6 +192,8 @@ def evaluate(manifest: dict, sealed: dict, frozen: dict, control: bytes, candida
         reasons.append(f"mean gain {delta} below {min_delta}")
     if p_value > alpha:
         reasons.append(f"p={p_value} above {alpha}")
+    if manifest["preserve_primary"] and task_losses:
+        reasons.append(f"{task_losses} primary tasks regressed (limit 0)")
     if regressions > max_regressions:
         reasons.append(f"{regressions} papers regressed (limit {max_regressions})")
     body = {
@@ -210,6 +217,8 @@ def evaluate(manifest: dict, sealed: dict, frozen: dict, control: bytes, candida
         "p_value": p_value,
         "improved_papers": sum(c > b for b, c in zip(base, cand)),
         "regressed_papers": regressions,
+        "regressed_primary_tasks": task_losses,
+        "preserve_primary": manifest["preserve_primary"],
         "tied_papers": sum(c == b for b, c in zip(base, cand)),
         "trace_sha256": trace,
         "candidate_feedback": feedback,
