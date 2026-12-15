@@ -108,6 +108,29 @@ It can reject good but noisy candidates. It does not isolate a cache effect,
 prove significance, measure latency or authorize deployment. Keep failures and
 their costs; an incomplete quality comparison has no relative saving.
 
+## Replaying repeated judge calls
+
+`evolution.verification.judge_repeats.compare(model=..., provider=...,
+wires=[left_sha256, right_sha256], rounds=3, threshold=0.05, pairs=...)`
+compares four policies on **one** task and rubric: first pair, mean of all
+pairs, strict unanimity (otherwise abstain), and stopping when the absolute
+running mean margin reaches the threshold. At the cap the latter uses the
+mean even below threshold. Exact ties have no winner. Margins are left minus
+right. Freeze the request hashes, repeat count and threshold before testing.
+
+Pass an ordered list of rounds, each `[left, right]`. Each entry is a receipt
+as below plus `provider`, `wire` (the frozen SHA-256 of that outbound request),
+`finish: ["stop"]`, unique `request_id` from the collection ledger, and numeric
+`score` in [0, 1]. Use the same task, rubric and settings; change only the answer
+between sides. Validate that pairing and score provenance upstream: opaque
+hashes cannot prove semantic equivalence or that calls were independently run.
+Only complete single-attempt panels are supported. Do not drop failures to fit.
+
+`billed` includes **every** call, with no external verification labels supplied.
+`replay_cost` prices only the observed prefix, not actual savings on a different
+cache schedule. Order matters. Repeats measure variance, not independent tasks;
+compare winners against external gold across fresh families before deployment.
+
 ## Comparing metered attempts (diagnostic only)
 
 Use `evolution.verification.economics.summarize(model, attempts, verified)`
