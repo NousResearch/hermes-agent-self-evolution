@@ -104,6 +104,33 @@ the union of runs satisfies the listed scope, not that the tests exercised
 the intended behavior, the whole repository was unchanged, or the task is
 complete. The caller must verify checkout identity, inventory and provenance.
 
+## Does a proposed suite still catch known faults?
+
+`python -m evolution.verification fault-panel manifest.json evidence.json`
+checks a test suite, not a repair. First calibrate with a reviewed suite:
+run one known-good source and each independently chosen faulty version of
+that same module under identical conditions. Verify each expected failure
+is for the intended reason. Freeze these manifest fields outside the agent:
+
+- `required`: exact ordered node IDs; `runtime`: observer runtime object.
+- `reference_sha256`: known-good source digest.
+- `faults`: object mapping each distinct faulty source SHA-256 to its
+  nonempty list of expected failing node IDs. Do not infer these from the
+  proposed suite or discard a fault that survived.
+
+For the proposed suite, supply `reference` (one full pipeline receipt) and
+`runs` (one receipt per fault) in evidence.json. Use the same read-only
+suite throughout this panel. The test files may differ from calibration,
+but node identities and order must remain fixed. Review and recalibrate
+renames, changed contracts and environment upgrades separately.
+
+Exit 0 (`panel_only`) means all pinned faults produced exactly the expected
+covered failures and the reference passed. Exit 1 (`hold`) counts silent
+misses separately from unexpected or uncovered failures. Exit 2 rejects
+invalid evidence, including an unusable reference. This cannot prove why
+an assertion fired, prevent overfitting, or detect unrepresented faults.
+Keep independent holdouts and full verification.
+
 ## Did a candidate repair the intended failure?
 
 Run `python -m evolution.verification repair-outcome panel.json` with

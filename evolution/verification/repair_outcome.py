@@ -4,8 +4,7 @@ import re
 from .scope_evidence import check
 
 
-def compare(*, required, targets, baseline, candidate):
-    """A red control is necessary; a passing subset cannot establish a repair."""
+def _pair(required, baseline, candidate):
     before, after = baseline["report"], candidate["report"]
     runtime = before.get("runtime")
     fields = {"implementation", "python", "platform", "machine", "pytest"}
@@ -29,19 +28,29 @@ def compare(*, required, targets, baseline, candidate):
     if any(before["test_files"][node] != after["test_files"][node]
            for node in before["nodes"].keys() & after["nodes"].keys()):
         raise ValueError("test file changed; compare both sources against the same frozen tests")
-    inventory = set(required)
+    return scopes[1]
+
+
+def _targets(targets, inventory):
     if (not isinstance(targets, list) or not targets
             or not all(isinstance(n, str) and n in inventory for n in targets)
             or len(set(targets)) != len(targets)):
         raise ValueError("expected distinct target IDs from required inventory")
-    red = set(targets)
+    return set(targets)
+
+
+def compare(*, required, targets, baseline, candidate):
+    """A red control is necessary; a passing subset cannot establish a repair."""
+    scope = _pair(required, baseline, candidate)
+    before, after = baseline["report"], candidate["report"]
+    inventory = set(required)
+    red = _targets(targets, inventory)
     if (before["nodes"].keys() != inventory or set(before["failed"]) != red
             or any(before["nodes"][n] != [["call", "passed"]] for n in inventory - red)
             or any(baseline["stages"][1:])):
         raise ValueError("baseline must reproduce only the covered targets with clean downstream stages")
 
     failed = {n for n, events in after["nodes"].items() if events == [["call", "failed"]]}
-    scope = scopes[1]
     result = dict(scope, order_changed=before["execution_order"] != after["execution_order"],
                   unresolved=len(red & failed), regressions=len((inventory - red) & failed),
                   extra=len(after["nodes"].keys() - inventory),
@@ -53,3 +62,33 @@ def compare(*, required, targets, baseline, candidate):
     else:
         result["decision"] = "hold"
     return result
+
+
+def fault_panel(*, required, reference_sha256, runtime, faults, reference, runs):
+    """Screen a proposed suite, not a proposed repair, against frozen faults."""
+    clean = check(source_sha256=reference_sha256, required=required, runs=[reference])
+    gold = reference["report"]
+    if gold["runtime"] != runtime:
+        raise ValueError("runtime differs from calibrated fault panel")
+    if clean["decision"] != "scope_only" or gold["execution_order"] != required:
+        raise ValueError("reference must pass the complete ordered suite")
+    if (not isinstance(faults, dict) or not faults or reference_sha256 in faults
+            or not isinstance(runs, list) or len(runs) != len(faults)):
+        raise ValueError("expected one run per distinct frozen fault")
+    seen = set()
+    missed = off_target = 0
+    for run in runs:
+        _pair(required, run, reference)
+        report = run["report"]
+        digest = report["source_sha256"]
+        if digest not in faults or digest in seen or report["execution_order"] != required or any(run["stages"][1:]):
+            raise ValueError("unexpected fault, duplicate, order change or pipeline failure")
+        seen.add(digest)
+        expected = _targets(faults[digest], set(required))
+        failed = {n for n, events in report["nodes"].items() if events == [["call", "failed"]]}
+        if not failed:
+            missed += 1
+        elif failed != expected or set(report["failed"]) != expected or not expected.issubset(gold["covered"]):
+            off_target += 1
+    return dict(decision="hold" if missed or off_target else "panel_only",
+                detected=len(runs) - missed - off_target, missed=missed, off_target=off_target)
