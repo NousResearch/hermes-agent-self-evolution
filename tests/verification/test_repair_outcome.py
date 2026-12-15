@@ -72,6 +72,23 @@ def test_positive(): assert subject.clamp(3) == 3
     assert grade(dict(fixed, stages=[0, 1, 0]))["pipeline_failures"] == 1
     missing = dict(fixed, report={k: v for k, v in fixed["report"].items() if k != "test_files"})
     assert "test file" in grade(missing, 2)
+    manifest = tmp_path / "manifest.json"
+    evidence = tmp_path / "evidence.json"
+    digest = broken["report"]["source_sha256"]
+    contract = dict(required=ids, runtime=fixed["report"]["runtime"], reference_sha256=fixed["report"]["source_sha256"],
+                    faults={digest: ids[:1]})
+    manifest.write_text(json.dumps(contract))
+
+    def screen(fault, code):
+        evidence.write_text(json.dumps(dict(reference=fixed, runs=[fault])))
+        assert main(["fault-panel", str(manifest), str(evidence)]) == code
+        return capsys.readouterr().out
+
+    assert json.loads(screen(broken, 0))["detected"] == 1
+    assert json.loads(screen(dict(fixed, report=dict(fixed["report"], source_sha256=digest)), 1))["missed"] == 1
+    screen(fixed, 2)  # substituted source
+    manifest.write_text(json.dumps(dict(contract, faults={digest: ids[1:2]})))
+    assert json.loads(screen(broken, 1))["off_target"] == 1
     tests = tmp_path / "test_subject.py"
     tests.write_text(tests.read_text().replace("clamp(-2) == 0", "clamp(-2) <= 0"))
     placebo = run("placebo", "x  # unchanged behavior")
