@@ -37,6 +37,13 @@ provider before retrying with a fresh output path. A single dev pair is a
 transport check, not confirmation. Keep model and cache conditions separate.
 
 ## Design
+
+- **Order controls**: with three policies, `--policies full,tail,residual --permute` cycles through
+  `FTR, FRT, TFR, TRF, RFT, RTF` separately in each family, starting in the supplied order.
+  It adds no calls. Complete six-instance blocks put each policy in each position twice;
+  partial blocks are not balanced. This is deterministic, not randomized or a cache reset.
+  Replay checks `"permute": true` against the original row order. Do not reorder receipts.
+  Without the flag, fixed order and `--alternate` (reverse on odd indices) work as before.
 - **Families**: public, seeded, deterministic (`tasks.py`). Each is a real state machine (`envs.py`) with an executable terminal objective (`is_goal`). Observations confirm actions but do not show state; `inspect` does, at the cost of one action.
   - `ledger`: reach goal balances. No overdraft. A mid-history **user update** lowers the per-transfer limit from 40 to 10, and the reference continuation needs a net flow of 20 split across two transfers.
   - `blocks`: blocks world. A mid-history **user update replaces the goal**; reaching the stale goal is not success.
@@ -48,12 +55,6 @@ transport check, not confirmation. Keep model and cache conditions separate.
   - Controls: `full` (reference arm), `head_only` (lower bound / history-dependence check), `oracle` (PRIVILEGED: exact state, active rule and token taken from the env).
   - Candidates: `tail` (head + last 3 events), `clear` (tool outputs older than the tail stubbed), `anchor` (tail + mechanical anchor index: completed actions, user updates, exact `TOKEN`/`VIOLATION`/`ERROR` lines).
   - All arms are mechanical, with no summarizer calls, so calls and turns are directly comparable.
-- **Order controls**: with three policies, `--policies full,tail,residual --permute` cycles through
-  `FTR, FRT, TFR, TRF, RFT, RTF` separately in each family, starting in the supplied order.
-  It adds no calls. Complete six-instance blocks put each policy in each position twice;
-  partial blocks are not balanced. This is deterministic, not randomized or a cache reset.
-  Replay checks `"permute": true` against the original row order. Do not reorder receipts.
-  Without the flag, fixed order and `--alternate` (reverse on odd indices) work as before.
 - **Frozen splits**: 24 seeds per family (72 instances), split dev/test 36/36 by sha256 of the id. Specs are hashed into `manifest.json`. `verify` and `run` fail closed on drift; `freeze` refuses to overwrite a different manifest.
 - **Stats** (`stats.py`, stdlib): per family only, complete pairs vs `full`. Reports breaks/fixes, exact two-sided McNemar, Wilson 95% intervals, and the mean paired turn delta on instances both arms finished. It also flags validity: if `head_only` does not trail `full`, the family has not shown that history matters. This flag is descriptive, not a significance test. The reported p-values are exploratory, without multiplicity correction. Pooled numbers are not tested.
 - **Local diagnostic safety**: only `http://127.0.0.1:11434` and an allowlist (explicit `--model` required: `qwen4:35b` or `nemotron-3-super:latest`) are accepted. Actions use a whitespace grammar of `[A-Za-z0-9_-]` tokens; there is no eval/exec or generated code.
