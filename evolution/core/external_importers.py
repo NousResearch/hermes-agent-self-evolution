@@ -446,8 +446,21 @@ def _message_text(content) -> str:
     return ""
 
 
-def _pair_turns(rows: Iterable[tuple[str, object]], session_id: str, limit_left: int) -> list[dict]:
-    """Stream to the first nonblank reply or the next user boundary."""
+def _has_tool_calls(value: object) -> bool:
+    # SQLite stores JSON; legacy transcripts may already contain a list.
+    if isinstance(value, str):
+        if not value.strip():
+            return False
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return True  # Malformed action metadata is not evidence of a reply.
+    return bool(value)
+
+
+def _pair_turns(rows: Iterable[tuple[str, object] | tuple[str, object, object]],
+                session_id: str, limit_left: int) -> list[dict]:
+    """Stream to the first nonblank answer without tool calls or the next user boundary."""
     pairs = []
     pending = None
 
@@ -455,7 +468,8 @@ def _pair_turns(rows: Iterable[tuple[str, object]], session_id: str, limit_left:
         pairs.append({"source": "hermes", "task_input": pending,
                       "assistant_response": reply, "session_id": session_id})
 
-    for role, content in rows:
+    for row in rows:
+        role, content = row[:2]
         if role == "user":
             if pending is not None:
                 emit("")
@@ -468,6 +482,8 @@ def _pair_turns(rows: Iterable[tuple[str, object]], session_id: str, limit_left:
             if not text.strip():
                 continue
             if not _contains_secret(text):
+                if len(row) == 3 and _has_tool_calls(row[2]):
+                    continue
                 emit(text)
                 if limit_left and len(pairs) >= limit_left:
                     return pairs
@@ -504,7 +520,7 @@ class HermesSessionImporter:
     read-only (newest sessions first, never locking or writing the live DB),
     and falls back to the legacy per-session JSON layout for old installs.
 
-    Each user message is paired with the assistant's next reply, giving the
+    Each user message is paired with the next non-tool reply, giving the
     LLM judge both the task and how it was actually handled. Sessions started
     by subagents and cron jobs are skipped: their "user" turns are generated
     prompts, not things a person asked.
@@ -560,8 +576,9 @@ class HermesSessionImporter:
             sql += f" ORDER BY {order} LIMIT ?"
             session_ids = [r[0] for r in conn.execute(sql, (*params, cls.MAX_SESSIONS))]
 
+            calls_col = "tool_calls" if "tool_calls" in message_cols else "NULL"
             msg_sql = (
-                "SELECT role, content FROM messages WHERE session_id = ? "
+                f"SELECT role, content, {calls_col} FROM messages WHERE session_id = ? "
                 "AND role IN ('user', 'assistant')"
             )
             if "active" in message_cols:
@@ -572,7 +589,7 @@ class HermesSessionImporter:
             for session_id in session_ids:
                 rows = conn.execute(msg_sql, (session_id,))
                 remaining = limit - len(messages) if limit else 0
-                decoded = ((role, _decode_sqlite_content(value)) for role, value in rows)
+                decoded = ((role, _decode_sqlite_content(value), calls) for role, value, calls in rows)
                 pairs = _pair_turns(decoded, session_id, remaining)
                 if pairs and "parent_session_id" in session_cols:
                     root = _lineage_root(conn, session_id, roots)
@@ -613,7 +630,7 @@ class HermesSessionImporter:
                 continue
             session_id = str(data.get("session_id") or session_file.stem)
             rows = [
-                (m.get("role", ""), m.get("content", ""))
+                (m.get("role", ""), m.get("content", ""), m.get("tool_calls"))
                 for m in msg_list if isinstance(m, dict)
             ]
             remaining = limit - len(messages) if limit else 0

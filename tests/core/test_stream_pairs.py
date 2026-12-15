@@ -71,3 +71,39 @@ def test_sqlite_content_is_decoded_once_and_only_at_storage_boundary(tmp_path):
     assert [(p["task_input"], p["assistant_response"]) for p in pairs] == [
         ("Check the attached plot", "OK"), (literal, tag + literal)]
     assert _pair_turns([("user", tag + literal)], "s", 0)[0]["task_input"] == tag + literal
+
+def test_hermes_pairs_answer_not_tool_progress_in_both_layouts(tmp_path):
+    import json
+    import sqlite3
+    from evolution.core.external_importers import HermesSessionImporter
+
+    class Import(HermesSessionImporter):
+        STATE_DB = tmp_path / "state.db"
+        SESSION_DIR = tmp_path
+
+    action = [{"id": "c", "function": {"name": "read_file"}}]
+    rows = [
+        ("user", "Check the report totals", None),
+        ("assistant", "I'll inspect the file.", action),
+        ("assistant", "The totals match.", []),
+        ("user", "Now validate the records", None),
+        ("assistant", "Reading records...", action),
+        ("user", "Which report is final?", None),
+        ("assistant", "The June report.", None),
+        ("user", "Never reuse a filtered answer", None),
+        ("assistant", "sk-" + "x" * 48, action),
+        ("assistant", "Not a substitute", None),
+    ]
+    expected = ["The totals match.", "", "The June report."]
+    (tmp_path / "s.json").write_text(json.dumps({"messages": [
+        dict(role=r, content=c, tool_calls=t) for r, c, t in rows]}))
+    legacy = Import.extract_messages()
+    with sqlite3.connect(tmp_path / "state.db") as db:
+        db.execute("CREATE TABLE sessions (id TEXT)")
+        db.execute("INSERT INTO sessions VALUES ('s')")
+        db.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_calls TEXT)")
+        db.executemany("INSERT INTO messages VALUES (NULL, 's', ?, ?, ?)",
+                       [(r, c, json.dumps(t)) for r, c, t in rows])
+    stored = Import.extract_messages()
+    assert [x["assistant_response"] for x in stored] == expected
+    assert legacy == stored and Import.extract_messages(limit=1) == stored[:1]
