@@ -47,6 +47,37 @@ def test_positive(): assert subject.clamp(3) == 3
         return json.loads(captured.out)
 
     assert grade(fixed, 0)["decision"] == "repair_only"
+    contract = tmp_path / "limits.json"
+    contract.write_text(json.dumps(dict(cases=["a" * 64, "b" * 64], cpu_percent=150, rss_percent=200)))
+    panel = tmp_path / "panel.json"
+    args = ["repair-outcome", str(panel), "--resource-contract", str(contract)]
+    base = json.loads(panel.read_text())
+    for key in ("baseline", "candidate"):
+        report = base[key]["report"]
+        base[key]["resources"] = dict(source_sha256=report["source_sha256"], runtime=report["runtime"],
+                                      peak_rss_bytes=200, samples=[[c * 64, True, 100] for c in "ab"])
+    evidence = base["candidate"]["resources"]
+    for cost, peak, code in [(200, 400, 0), (201, 400, 1), (200, 401, 1), (True, 200, 2)]:
+        evidence["samples"][1][2] = cost
+        evidence["peak_rss_bytes"] = peak
+        panel.write_text(json.dumps(base))
+        assert main(args) == code
+        captured = capsys.readouterr()
+        if code != 2:
+            assert json.loads(captured.out)["decision"] == ("hold" if code else "repair_only")
+    evidence["samples"][1][2] = 100
+    evidence["samples"][0][1] = False
+    panel.write_text(json.dumps(base))
+    assert main(args) == 1
+    assert not json.loads(capsys.readouterr().out)["resources"]["correct"]
+    evidence["samples"][0][1] = True
+    assert main(args[:2]) == 2
+    capsys.readouterr()
+    evidence["samples"].reverse()
+    panel.write_text(json.dumps(base))
+    assert main(args) == 2
+    capsys.readouterr()
+
     foreign = dict(fixed, report=dict(fixed["report"], runtime={
         "implementation": "cpython", "python": "3.11.9", "platform": sys.platform,
         "machine": "other", "pytest": pytest.__version__,

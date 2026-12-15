@@ -279,6 +279,31 @@ source passed that same panel. Counts describe the candidate, not the red
 control. Source entry is not branch coverage; a passing panel does not
 prove general correctness, faster execution or readiness for deployment.
 
+### Can the fix still handle ordinary inputs within budget?
+
+Use `repair-outcome panel.json --resource-contract limits.json` for a resource
+veto. Freeze `limits.json` separately before the run: `cases` is a nonempty
+ordered list of distinct lowercase SHA-256 digests of the complete input and
+expected output for each shared-work case. Set positive integer `cpu_percent`
+and `rss_percent` (100 means no growth, 200 allows up to twice baseline).
+Use cases already solved by the baseline, not failures that return early.
+
+Add `resources` next to `report` on **both** runs. Include the measured
+`source_sha256` and `runtime` matching that report, `peak_rss_bytes` for the
+whole benchmark process and `samples`, one `[case_digest, correct, median_cpu_ns]`
+row per case in order. `correct` is a boolean from checking every repetition
+against the frozen expected result. Measure positive integer CPU nanoseconds
+and RSS bytes with a trusted external harness; use fresh processes on the same
+worker with identical limits, warmups and repetition counts. The command
+compares receipts, not hardware or provenance. Keep candidate code isolated.
+
+The CPU check uses the median of per-case candidate/baseline ratios; memory
+uses the ratio of process peaks. A candidate output mismatch or a ratio above
+its ceiling holds the repair (exit 1). A failed baseline control, missing or
+mismatched evidence, or supplying resource data without limits is an integrity
+error (exit 2). Without either, the original behavior-only check is unchanged.
+A pass cannot override a behavioral hold or establish an agent speedup.
+
 ## Does a child keep only its own Python state?
 
 In a **fresh disposable worker** with a trusted target Hermes checkout on
