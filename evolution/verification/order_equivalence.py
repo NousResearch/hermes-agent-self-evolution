@@ -38,6 +38,23 @@ def _validate(row):
     return failures
 
 
+def _check_inventory(full, *others):
+    # Legacy panels predate both fields. Never mix them with modern reports.
+    rows = (full, *others)
+    if not any("runtime" in r or "test_files" in r for r in rows):
+        return
+    runtime, files = full.get("runtime"), full.get("test_files")
+    if (not isinstance(runtime, dict)
+            or runtime.keys() != {"implementation", "python", "platform", "machine", "pytest"}
+            or not all(isinstance(v, str) and v.strip() for v in runtime.values())
+            or not isinstance(files, dict) or files.keys() != full["nodes"].keys()
+            or not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in files.values())):
+        raise ValueError("expected complete runtime and collected test inventory")
+    # Even -x runs collect the full suite before executing a prefix.
+    if any(r.get("runtime") != runtime or r.get("test_files") != files for r in others):
+        raise ValueError("runtime or collected tests changed across runs")
+
+
 def compare(broken, fixed, reordered_broken, reordered_fixed, *, require_sites=False):
     """Compare full reports from trusted single-process pytest_evidence runs."""
     failures = _validate(broken)
@@ -50,6 +67,17 @@ def compare(broken, fixed, reordered_broken, reordered_fixed, *, require_sites=F
             raise ValueError("mixed failure site evidence")
         if row["nodes"].keys() != broken["nodes"].keys():
             raise ValueError("test population changed")
+    _check_inventory(broken, fixed, reordered_broken, reordered_fixed)
+    rows = (broken, fixed, reordered_broken, reordered_fixed)
+    if any("execution_order" in r for r in rows):
+        for r in rows:
+            order = r.get("execution_order")
+            if (not isinstance(order, list) or not all(isinstance(n, str) for n in order)
+                    or len(order) != len(r["nodes"]) or set(order) != r["nodes"].keys()):
+                raise ValueError("execution order must list each test exactly once")
+        if (broken["execution_order"] != fixed["execution_order"]
+                or reordered_broken["execution_order"] != reordered_fixed["execution_order"]):
+            raise ValueError("broken and fixed controls ran different orders")
     if (not failures or fixed["exit"] != 0
             or not failures.issubset(broken["covered"])
             or not failures.issubset(fixed["covered"])

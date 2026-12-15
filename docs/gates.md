@@ -584,6 +584,11 @@ wrapper can change the fingerprint. The same line can still fail on different
 values; inspect traces separately. Mixed old/new reports are rejected. Omitting
 `require_sites` allows four legacy reports to use the old outcome/coverage check.
 
+When present, execution order must match within each broken/fixed pair.
+Modern reports must agree on runtime and every collected test-module digest,
+including tests collected but never reached by a timed `-x` run. Do not mix
+these with legacy panels lacking both fields. Legacy panels cannot prove parity.
+
 Only use trusted runs. Pin the full test roster, source hashes, test bytes,
 environment and ordering commands externally; the reports alone cannot detect
 four identically truncated rosters or establish which plugin actually ran.
