@@ -20,6 +20,32 @@ def reference_agent(spec):
     return ScriptedAgent("reference", lambda msgs: f"ACTION: {next(it)}")
 
 
+def test_verify_rejects_width_leak_without_manifest_drift(monkeypatch, capsys, tmp_path):
+    from evolution.continuation.__main__ import main
+
+    tail = POLICIES["tail"]
+
+    def leaky(spec, groups, env):
+        messages = tail(spec, groups, env)
+        messages[2]["content"] += "-" * len(groups[2]["messages"][0]["content"])
+        return messages
+
+    assert main(["verify"]) == 0
+    monkeypatch.setitem(POLICIES, "tail", leaky)
+    assert main(["verify"]) == 2
+    assert "tail" in capsys.readouterr().err
+    monkeypatch.delenv("NOUS_API_KEY", raising=False)
+    out = tmp_path / "fresh" / "results.jsonl"
+    assert main(["run", "--provider", "nous", "--model", "openai/gpt-6.3-astra",
+                 "--policies", "full,tail", "--family", "vault", "--max-calls", "8",
+                 "--out", str(out)]) == 2
+    assert "visibility check failed" in capsys.readouterr().err and not out.parent.exists()
+    monkeypatch.setitem(POLICIES, "tail", tail)
+    monkeypatch.setitem(POLICIES, "full", tail)
+    assert main(["verify"]) == 2
+    assert "full" in capsys.readouterr().err
+
+
 def test_manifest_is_frozen_and_drift_fails(tmp_path):
     m = tasks.verify_manifest()
     assert len(m["instances"]) == len(tasks.FAMILIES) * tasks.SEEDS_PER_FAMILY

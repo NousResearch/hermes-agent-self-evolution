@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import tasks, nous
 from .policies import POLICIES
+from .visibility import verify_vault_controls
 from evolution.core.local_probe import LOCAL_MODELS
 from .runner import NUM_PREDICT, CallBudget, OllamaLocal, run_grid, verify_episodes
 from .stats import markdown, paired_report
@@ -47,6 +48,11 @@ def main(argv=None) -> int:
         return 0
     if a.cmd == "verify":
         m = tasks.verify_manifest()
+        try:
+            verify_vault_controls(POLICIES)
+        except ValueError as exc:
+            print(f"visibility check failed: {exc}", file=sys.stderr)
+            return 2
         print(f"ok: {len(m['instances'])} instances match {m['generator']}")
         return 0
     if a.cmd == "run":
@@ -68,6 +74,13 @@ def main(argv=None) -> int:
         if a.max_calls < worst:
             print("reduce --per-family or fund the entire grid", file=sys.stderr)
             return 5
+        try:
+            # A single seed may happen to use equal-width names in every variant.
+            if any(s["family"] == "vault" for s in specs):
+                verify_vault_controls(pols)
+        except ValueError as exc:
+            print(f"visibility check failed: {exc}", file=sys.stderr)
+            return 2
         a.out.parent.mkdir(parents=True, exist_ok=True)
         report_path = a.out.with_suffix(".report.json")
         plan_path = a.out.with_suffix(".plan.json")
