@@ -35,6 +35,36 @@ or count this offline exchange as model performance. This checks one read path,
 not all tools, provider health, sandbox integrity or defect reproduction. Keep
 historical red/green controls and candidate grading separate.
 
+## Preserve destination cache policy at a relay
+
+A worker talking to a local broker can send plain strings even when Hermes
+would add cache markers for the upstream provider. For **text-only Chat
+Completions** trials, prepare each request in the trusted broker after the
+worker dispatch preflight. Use the approved upstream configuration, never a
+worker-supplied URL. Preserve the operator's cache setting. For example:
+
+```python
+from agent.agent_runtime_helpers import plan_cache_sections_for_destination
+from evolution.verification.relay import prepare
+
+route = dict(provider=provider, base_url=upstream_url)
+packet = prepare(worker_request, planner=plan_cache_sections_for_destination,
+                 model=model, cache_disabled=disabled, cache_ttl=ttl, **route)
+body = packet.body()
+# Check the final JSON and actual route after all broker middleware.
+packet.verify(body, provider=outbound_provider, base_url=outbound_url)
+```
+
+On any exception stop **before** forwarding. Use a fresh body for each call;
+do not replace the worker's history. The guard checks ordered JSON including
+marker locations, tools and effort. No markers is valid when the upstream
+planner expects none. Only text-block wrapping and block cache metadata may
+differ from the source; apply this to undecorated worker requests, not native
+Messages, image blocks or schema-rewriting transports. The planner is a trusted
+injected dependency, not bundled here. Pin its revision and the model/route
+outside the sandbox. This is not a network allowlist or a guarantee of cache
+hits: check provider usage and charges separately. Never publish packet bodies.
+
 ## Reversed-order cost screen (follow-up only)
 
 Call `evolution.verification.crossover.screen(model, runs, minimum=0.10)` on
