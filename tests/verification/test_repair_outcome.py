@@ -51,12 +51,24 @@ def test_positive(): assert subject.clamp(3) == 3
     contract.write_text(json.dumps(dict(cases=["a" * 64, "b" * 64], cpu_percent=150, rss_percent=200)))
     panel = tmp_path / "panel.json"
     args = ["repair-outcome", str(panel), "--resource-contract", str(contract)]
+    for path in ("", str(contract)):  # explicit opt-in must not accept a legacy panel
+        assert main([*args[:3], path]) == 2
+        assert not capsys.readouterr().out
     base = json.loads(panel.read_text())
     for key in ("baseline", "candidate"):
         report = base[key]["report"]
         base[key]["resources"] = dict(source_sha256=report["source_sha256"], runtime=report["runtime"],
                                       peak_rss_bytes=200, samples=[[c * 64, True, 100] for c in "ab"])
+    control = base["baseline"]["resources"]
     evidence = base["candidate"]["resources"]
+    for invalid in (dict(control, samples=[["a" * 64, False, 100], control["samples"][1]]), evidence):
+        panel.write_text(json.dumps(dict(base, baseline=dict(base["baseline"], resources=invalid))))
+        assert main(args) == 2
+        assert not capsys.readouterr().out
+    panel.write_text(json.dumps(dict(base, candidate=dict(base["candidate"], stages=[0, 1, 0]))))
+    assert main(args) == 1
+    held = json.loads(capsys.readouterr().out)
+    assert held["decision"] == "hold" and held["resources"]["correct"]
     for cost, peak, code in [(200, 400, 0), (201, 400, 1), (200, 401, 1), (True, 200, 2)]:
         evidence["samples"][1][2] = cost
         evidence["peak_rss_bytes"] = peak
