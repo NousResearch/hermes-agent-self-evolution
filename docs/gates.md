@@ -279,6 +279,23 @@ exercise spawning, model generation, actual summarization or remote kernels.
 
 ## Can the decision be made from the available evidence?
 
+Run `python -m evolution.verification decision-support panel.json` before using
+an empirical positive-outcome estimate to prioritize requests. Supply a positive
+integer `min_families` and nonempty `training` and `target` lists. Every row
+contains a globally unique decision `id`, a stable `family` string and an
+`observation` (lowercase SHA-256 of the canonical decision-time state). Only
+training rows include `verified` (boolean outcome of the next request). Group
+related variants and repeated arms under the same family. Split families before
+fitting. Hash the route, workload stage (including any supplied opening) and
+features available before dispatch, never the answer or future receipt.
+
+Target rows are counted once, in order of precedence: unseen state, too few
+independent training families (`sparse`), enough families but no observed
+success (`no_positive`), or supported. Exit 1 if any target row lacks support,
+2 on invalid input including overlapping families or target labels, 0 otherwise.
+A hold means abstain from this estimate, not that the task will fail. This does
+not authenticate family IDs, prove calibration or authorize deployment.
+
 Run `python -m evolution.verification decision-ceiling panel.json` before optimizing
 a one-shot router or evaluator. Supply `{"cases":[...]}`. Each row has a unique
 string `id`, `observation` (lowercase SHA-256 of exactly what the policy can see),
