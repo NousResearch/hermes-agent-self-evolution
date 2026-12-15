@@ -26,6 +26,12 @@ Keep the adjacent `.receipts.jsonl` with its plan and episodes. The offline
 report checks the ordered request counts, model, provider, finish status,
 limit and episode token totals, and sums reported spend, including failed
 attempts. Receipts are local records, not independently authenticated bills.
+New plans record `provider` alongside the model. For legacy plans without it,
+`report` infers the route only for listed models and the offline `reference` fixture.
+An adjacent receipts file is mandatory for Nous and invalid for other routes;
+reserve its path even for local runs. Plans, episodes and receipts must have
+unique JSON keys. Keep originals independently: coordinated changes to the plan,
+rows and receipt files cannot be authenticated by replay.
 A transport failure can leave a partial file or unreported cost; check the
 provider before retrying with a fresh output path. A single dev pair is a
 transport check, not confirmation. Keep model and cache conditions separate.

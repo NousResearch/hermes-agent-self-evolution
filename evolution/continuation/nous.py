@@ -6,7 +6,7 @@ import os
 import time
 
 from evolution.verification.economics import summarize
-from .runner import validate_num_predict
+from .runner import load_record, validate_num_predict
 
 MODELS = ("anthropic/claude-opus-5.5", "openai/gpt-6.3-astra")
 
@@ -76,7 +76,7 @@ class Nous:
 
 
 def verify_meter(rows, path):
-    receipts = [json.loads(line) for line in path.read_text().splitlines()]
+    receipts = [load_record(line) for line in path.read_text().splitlines()]
     if len(receipts) != sum(row["calls"] for row in rows):
         raise ValueError("incomplete or extra Nous receipts")
     offset = 0
@@ -88,6 +88,7 @@ def verify_meter(rows, path):
                 or row["prompt_tokens_reported_calls"] != row["calls"]):
             raise ValueError("episode usage differs from receipts")
         for receipt, action in zip(group, row["actions"]):
+            validate_num_predict(receipt["num_predict"])
             expected = "length" if action == "<incomplete:length>" else "stop"
             if (receipt["provider"] != "nous" or receipt["num_predict"] != row["num_predict"]
                     or receipt["finish"] != [expected]):

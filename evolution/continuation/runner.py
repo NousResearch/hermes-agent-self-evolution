@@ -27,6 +27,20 @@ NUM_PREDICT = 32
 NUM_CTX = 8192
 
 
+def load_record(raw):
+    """A duplicate field can silently replace a recorded model, action or charge."""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate continuation field")
+        return obj
+
+    obj = json.loads(raw, object_pairs_hook=unique)
+    if not isinstance(obj, dict):
+        raise ValueError("expected a continuation record")
+    return obj
+
+
 def validate_num_predict(value):
     if type(value) is not int or not 1 <= value <= NUM_CTX // 2:
         raise ValueError("num_predict must be an integer from 1 to 4096")

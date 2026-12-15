@@ -39,7 +39,11 @@ def test_nous_replay_reconciles_receipts_with_each_episode(tmp_path):
     path.write_text(json.dumps(receipt))
     assert nous.verify_meter([row], path)["cost"] == 0.001
     for change in [dict(prompt=51), dict(output=8), dict(finish=["length"]), dict(num_predict=32),
+                   dict(num_predict=1536.0),
                    dict(provider="local"), dict(models=["other"]), dict(cache={"cache_write_tokens": 51})]:
         path.write_text(json.dumps(dict(receipt, **change)))
         with pytest.raises(ValueError):
             nous.verify_meter([row], path)
+    path.write_text('{"provider":"other",' + json.dumps(receipt)[1:])
+    with pytest.raises(ValueError, match="duplicate"):
+        nous.verify_meter([row], path)
