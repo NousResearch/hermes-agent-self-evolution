@@ -90,6 +90,8 @@ def main(argv=None) -> int:
     divergence.add_argument("panel")
     scope = sub.add_parser("scope-evidence", help="check test coverage and pipeline exit evidence")
     scope.add_argument("panel")
+    repair = sub.add_parser("repair-outcome", help="check a covered red control and its proposed fix")
+    repair.add_argument("panel")
     parity = sub.add_parser("environment-parity", help="check scratch probes and same-action replays")
     parity.add_argument("panel")
     shared = sub.add_parser("shared-decision", help="reconcile shared first requests with standalone arms")
@@ -100,7 +102,7 @@ def main(argv=None) -> int:
     lifecycle.add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle"):
             from .order_selection import payback, select
 
             def unique(pairs):
@@ -130,6 +132,11 @@ def main(argv=None) -> int:
                 result = compare(**panel)
                 print(json.dumps(result, sort_keys=True))
                 return 1 if result["decision"] == "hold" else 0
+            if a.cmd == "repair-outcome":
+                from .repair_outcome import compare
+                result = compare(**panel)
+                print(json.dumps(result, sort_keys=True))
+                return 0 if result["decision"] == "repair_only" else 1
             if a.cmd == "scope-evidence":
                 from .scope_evidence import check
                 result = check(**panel)

@@ -104,6 +104,26 @@ the union of runs satisfies the listed scope, not that the tests exercised
 the intended behavior, the whole repository was unchanged, or the task is
 complete. The caller must verify checkout identity, inventory and provenance.
 
+## Did a candidate repair the intended failure?
+
+Run `python -m evolution.verification repair-outcome panel.json` with
+`required` (frozen node IDs), `targets` (nonempty subset expected to fail),
+`baseline` and `candidate` (one full pipeline receipt each, as above).
+Freeze tests, runtime, selection, order and environment **outside** the
+candidate before collecting either receipt. Both reports must include
+`execution_order`. Use isolated, trusted workers; do not take receipts
+from generated code or select a passing retry. This is a single-pair
+check, not authentication or a stability test.
+
+Exit 2 rejects malformed evidence or a baseline that fails to reproduce
+exactly the covered target failures. A masked pytest failure is still a
+valid red control if downstream stages succeeded. Exit 1 holds a candidate
+for any pipeline failure, changed node sequence, unchanged source, or loss
+of previously observed source entry. Exit 0 (`repair_only`) means a distinct
+source passed that same panel. Counts describe the candidate, not the red
+control. Source entry is not branch coverage; a passing panel does not
+prove general correctness, faster execution or readiness for deployment.
+
 ## Does a child keep only its own Python state?
 
 In a **fresh disposable worker** with a trusted target Hermes checkout on
