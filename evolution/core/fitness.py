@@ -80,7 +80,7 @@ class LLMJudge:
         self.judge = dspy.ChainOfThought(JudgeSignature)
         # Build the LM once; temperature 0 keeps repeat judgments of the same
         # output stable (DSPy's cache then makes them identical).
-        self.lm = lm or dspy.LM(config.eval_model, temperature=0.0)
+        self.lm = lm if lm is not None else dspy.LM(config.judge_model or config.eval_model, temperature=0.0)
 
     def score(
         self,
