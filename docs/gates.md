@@ -40,6 +40,42 @@ cache detail on any request suppresses both cache totals, not cost. The remainde
 is not a price class: cache writes may be included. Avoid attributing savings to
 cache behavior from counts alone. Compare quality and elapsed time separately.
 
+## Check scratch capabilities before blaming an agent
+
+Before inference run `python3 -I -S -B environment_parity.py` (the standalone
+file under `evolution/verification/`) in each **disposable trusted Linux**
+worker, as the actual tool user in its working directory, with the exact tool
+PATH, mounts and environment. Use a trusted shell and utilities, no secrets or
+host mounts. Record stdout externally. It exercises creation, writing and
+cleanup in cwd, Python default temporary storage and shell `mktemp`. Python
+can silently fall back to cwd. Do not probe only the harness parent if the
+child resets its environment. A probe exception is missing evidence.
+
+Run `python -m evolution.verification environment-parity panel.json` on the
+trusted host with a measured reference and trial, e.g.:
+
+```json
+{"reference":{"cwd":true,"python_temp":true,"mktemp":true},
+ "trial":{"cwd":true,"python_temp":true,"mktemp":false}}
+```
+
+This example exits 1 (`hold`) **before** spending on a model. Check intended
+capabilities separately: two equally broken workers can match. Fix the runner
+or explicitly separate the stress condition. Do not broaden sandbox access.
+
+For already generated, safe-to-repeat actions, optionally add nonempty `pairs`.
+Each item has `reference` and `trial` objects, each with `action`, `fixture`,
+`grader` (lowercase SHA-256 of exact command bytes, frozen input manifest and
+scoring rules) and `passed` (independent boolean verdict). Fix everything but
+the tested environment dimension; use separate clean workers. Never replay
+live side effects. Pin the roster externally; submit one result per distinct
+triple, investigate inconsistent repeats separately. Retain truncations and
+costs outside this executable-only comparison. The CLI never executes panel
+contents. Exit 2 rejects malformed, duplicate or mismatched receipts. Exit 1
+holds any capability difference or outcome flip in either direction. Exit 0
+means only equal observed capabilities (`preflight_only`) or also matching
+verdicts (`matched_only`), **not** success, causal proof or complete parity.
+
 ## Check focused and expanded pytest evidence
 
 `python -m evolution.verification scope-evidence panel.json` reads a trusted

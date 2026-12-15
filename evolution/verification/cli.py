@@ -90,9 +90,11 @@ def main(argv=None) -> int:
     divergence.add_argument("panel")
     scope = sub.add_parser("scope-evidence", help="check test coverage and pipeline exit evidence")
     scope.add_argument("panel")
+    parity = sub.add_parser("environment-parity", help="check scratch probes and same-action replays")
+    parity.add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "environment-parity"):
             from .order_selection import payback, select
 
             def unique(pairs):
@@ -102,6 +104,11 @@ def main(argv=None) -> int:
                 return obj
 
             panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
+            if a.cmd == "environment-parity":
+                from .environment_parity import compare
+                result = compare(**panel)
+                print(json.dumps(result, sort_keys=True))
+                return 1 if result["decision"] == "hold" else 0
             if a.cmd == "scope-evidence":
                 from .scope_evidence import check
                 result = check(**panel)
