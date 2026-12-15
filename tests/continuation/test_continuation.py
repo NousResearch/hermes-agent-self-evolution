@@ -272,6 +272,38 @@ def test_local_client_guards_refuse_remote_and_unlisted_models():
     OllamaLocal("qwen4:35b")  # constructing does not touch the network
 
 
+def test_cli_permutation_plan_resets_for_each_family(tmp_path, monkeypatch):
+    from evolution.continuation import nous
+    from evolution.continuation.__main__ import main
+
+    out = tmp_path / "cycle.jsonl"
+    plan = out.with_suffix(".plan.json")
+    class OfflineActor(ScriptedAgent):
+        def __init__(self, name, limit, receipts):
+            super().__init__(name, lambda _: "ACTION: inspect")
+            self.num_predict = limit
+
+    monkeypatch.setattr(nous, "Nous", OfflineActor)
+
+    class ReachedMeter(Exception):
+        pass
+
+    def stop_before_billing(rows, receipts):
+        raise ReachedMeter  # Scripted episodes have no provider receipts.
+
+    monkeypatch.setattr(nous, "verify_meter", stop_before_billing)
+    with pytest.raises(ReachedMeter):
+        main(["run", "--provider", "nous", "--model", nous.MODELS[0], "--split", "dev",
+              "--per-family", "7", "--policies", "full,tail,residual", "--permute",
+              "--max-calls", "1000", "--out", str(out)])
+    assert json.loads(plan.read_text())["permute"] is True
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    # Seven instances deliberately leave a global six-order cycle off by one.
+    for family in tasks.FAMILIES:
+        orders = "".join(r["policy"][0] for r in rows if r["family"] == family)
+        assert orders == "".join(["ftr", "frt", "tfr", "trf", "rft", "rtf", "ftr"])
+
+
 def test_permuted_grid_replays_the_declared_order_and_wraps(tmp_path):
     from evolution.continuation.__main__ import main
     from evolution.continuation.runner import verify_episodes
