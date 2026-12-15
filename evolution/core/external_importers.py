@@ -79,12 +79,16 @@ SECRET_PATTERNS = re.compile(
     r'|GITHUB_TOKEN'
     r'|AWS_SECRET_ACCESS_KEY'
     r'|DATABASE_URL'
-    # Also match quoted keys in pasted JSON/dicts and JSON-encoded text.
-    r"|\b(?:password|secret|client[_-]?secret|(?:access|refresh|auth|id)[_-]?token)"
-    r"(?:\\*[\"'])?\s*[=:]\s*\S+"
+    r"|\b(?:password|secret|client[_-]?secret|(?:access|refresh|auth|id)[_-]?token)\s*[=:]\s*\S+"
     r"|\btoken\s*[=:]\s*\S{10,}"  # retain the unquoted assignment policy
-    r"|\b(?:token|api[_-]?key)\\*[\"']\s*[=:]\s*(?:\\*[\"'])?"
-    r"[^\s\"'\\,}\]]{10,}"  # don't count closing quotes or the next field
+    # Quoted keys in pasted JSON/dicts, including JSON-encoded text. Only
+    # skip literal null and empty fields, not the string "null".
+    r"|\b(?:password|secret|client[_-]?secret|(?:access|refresh|auth|id)[_-]?token)"
+    r"\\*[\"']\s*[=:]\s*(?!null\s*(?:[,}\]]|$)|(?P<empty>\\*[\"'])(?P=empty))\S"
+    # Count inside the value: commas and spaces can be token characters,
+    # but a closing delimiter and the next field never count toward ten.
+    r"|\b(?:token|api[_-]?key)\\*[\"']\s*[=:]\s*"
+    r"(?:(?P<quote>\\*[\"'])(?:(?!(?P=quote)).){10}|[^\s\"'\\,}\]]{10})"
     r')',
     re.IGNORECASE,
 )

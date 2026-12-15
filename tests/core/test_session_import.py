@@ -312,6 +312,17 @@ def test_cli_passes_claude_projects_opt_in(tmp_path, monkeypatch):
                                          "--output", str(tmp_path / "o")])
     assert r.exit_code == 0 and build.call_args.kwargs["claude_projects"] is True
 
+def test_quoted_field_boundaries():
+    for key in ("token", "api_key"):
+        for value in ("abc,defghijklmn", "abc defghijklmn", "abc]defghijklmn", "abc'defghijklmn"):
+            field = json.dumps({key: value})
+            assert _contains_secret(field) and _contains_secret(json.dumps(field))
+    for key, value in (("password", ""), ("access_token", None), ("token", "CPU")):
+        field = json.dumps({key: value, "description": "a long harmless description"})
+        assert not _contains_secret(field) and not _contains_secret(json.dumps(field))
+    assert _contains_secret('{"password": "null"}')
+
+
 def test_quoted_credentials_never_reach_relevance_scoring(no_llm):
     prefix = "review this github change " * 50
     clean = 'review github code for {"token": "CPU", "token_count": 1000}'
