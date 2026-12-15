@@ -12,6 +12,11 @@ def _pair(required, baseline, candidate):
             or not all(isinstance(v, str) and v.strip() for v in runtime.values())
             or runtime != after.get("runtime")):
         raise ValueError("missing or mismatched runtime; recollect both reports on the same runner")
+    if "inputs_sha256" in before or "inputs_sha256" in after:
+        digest = before.get("inputs_sha256")
+        if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+                or digest != after.get("inputs_sha256")):
+            raise ValueError("missing, invalid or mismatched evidence inputs; freeze the same files on both sides")
     scopes = []
     for run in (baseline, candidate):
         report = run["report"]

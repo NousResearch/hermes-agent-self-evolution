@@ -256,6 +256,18 @@ cannot establish that the suite is adequate or that imported helpers,
 plugins, fixtures in other files or data are identical. Keep the test tree
 read-only and independent of the candidate.
 
+For checks that depend on files outside the test module, pass repeatable
+`--evidence-input` arguments to pytest on both sides, e.g.
+`--evidence-input plugins/platforms/telegram/plugin.yaml --evidence-input tests/conftest.py`.
+Use the same working directory layout, with relative paths to existing files.
+Freeze these inputs before collecting evidence; do not include the source being repaired.
+The observer binds sorted path names and file contents into one `inputs_sha256`
+digest, checks again at session finish, and does not export the paths or contents.
+`repair-outcome` and `fault-panel` reject mismatched or one-sided bindings.
+Two reports without bindings remain compatible; the observer cannot discover
+omissions on both sides or detect a temporary change reverted before session end.
+Use trusted read-only mounts and verify the reference behavior independently.
+
 Recollect legacy reports for this gate; do not infer their runtime from the
 machine doing the grading. Other gates such as `scope-evidence` can still
 read them. A matching tuple cannot establish dependency, image, or test
