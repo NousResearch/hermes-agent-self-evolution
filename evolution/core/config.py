@@ -24,8 +24,8 @@ class EvolutionConfig:
 
     # LLM configuration
     optimizer_model: str = ""  # Model for GEPA reflections
-    eval_model: str = ""  # Model for LLM-as-judge scoring
-    judge_model: str = ""  # Model for dataset generation
+    eval_model: str = ""  # Task execution and default judge
+    judge_model: str = ""  # Rubric scoring and synthetic dataset generation
 
     # Constraints
     max_skill_size: int = 15_000  # 15KB default

@@ -385,3 +385,14 @@ def test_cli_rejects_bad_model_settings_before_any_call(tmp_path, extra, msg, mo
     assert result.exit_code == evolve_skill.EXIT_ERROR
     assert msg in result.output.replace("\n", " ")
     assert not list((tmp_path / "out").glob("*/*/metrics.json"))
+
+def test_direct_judge_honors_role_then_task_without_overriding_injected_lm():
+    from evolution.core.config import EvolutionConfig
+    from evolution.core.fitness import LLMJudge
+
+    config = EvolutionConfig(eval_model="openai/gpt-6.3-astra", judge_model="anthropic/claude-opus-5.5")
+    assert LLMJudge(config).lm.model == config.judge_model
+    injected = dspy.LM(config.eval_model)
+    assert LLMJudge(config, lm=injected).lm is injected
+    config.judge_model = ""
+    assert LLMJudge(config).lm.model == config.eval_model

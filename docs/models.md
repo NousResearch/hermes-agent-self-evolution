@@ -10,6 +10,11 @@
 | `dataset` | judge model | synthetic generation |
 | `relevance` | eval model | session relevance scoring |
 
+Direct Python callers of `LLMJudge(config)` use `config.judge_model` when set,
+otherwise `config.eval_model`. Passing `lm=` overrides both. Older versions
+ignored `judge_model` in direct calls; check the selected provider before
+replaying a study. The skill CLI already injects the factory's judge.
+
 Live runs require explicit task and reflection IDs. Offline dry runs validate local configuration, not the availability of any model.
 
 ## Local / custom endpoints
