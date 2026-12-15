@@ -127,10 +127,11 @@ def main(argv=None) -> int:
 
             if a.cmd == "workload-mix":
                 from decimal import Decimal, InvalidOperation
+                from .answer import _unique as mix_keys
                 from .workload_mix import screen
                 try:
                     panel = json.loads(Path(a.panel).read_text(encoding="utf-8"),
-                                       object_pairs_hook=_unique, parse_float=Decimal)
+                                       object_pairs_hook=mix_keys, parse_float=Decimal)
                 except InvalidOperation as exc:
                     raise ValueError("invalid receipt decimal") from exc
                 result = screen(**panel)
