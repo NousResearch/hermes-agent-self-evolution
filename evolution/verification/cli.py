@@ -217,7 +217,10 @@ def main(argv=None) -> int:
         if a.cmd == "workload-preflight":
             from .answer import _unique
             from .workload_preflight import screen
-            panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=_unique)
+            try:
+                panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=_unique)
+            except RecursionError as exc:
+                raise ValueError("workload panel JSON is nested too deeply") from exc
             result = screen(**panel)
             print(json.dumps(result, sort_keys=True))
             return int(result["hold"])

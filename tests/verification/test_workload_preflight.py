@@ -30,6 +30,8 @@ def test_unobserved_shapes_and_large_counts(tmp_path, capsys):
     assert result["unobserved"] == ["single"]
     assert result["proposal"] == {"multi": 10**12}
     assert result["replacements"] == 10**12
+    path.write_text("[" * 100000 + "]" * 100000)
+    assert main(["workload-preflight", str(path)]) == 2
     for bad in [True, 0, -1, 1.2]:
         path.write_text(json.dumps(dict(data, target={"multi": bad})))
         assert main(["workload-preflight", str(path)]) == 2
