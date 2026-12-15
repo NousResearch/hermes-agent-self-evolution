@@ -1,4 +1,6 @@
 """Compare trusted, isolated pytest runs against a predeclared repair contract."""
+import re
+
 from .scope_evidence import check
 
 
@@ -18,6 +20,15 @@ def compare(*, required, targets, baseline, candidate):
         order = report["execution_order"]
         if not isinstance(order, list) or sorted(order) != sorted(report["nodes"]):
             raise ValueError("inconsistent execution order")
+        files = report.get("test_files")
+        if not isinstance(files, dict) or any(
+            not isinstance(files.get(node), str) or not re.fullmatch(r"[0-9a-f]{64}", files[node])
+            for node in order
+        ):
+            raise ValueError("missing or invalid test file digests; recollect both reports")
+    if any(before["test_files"][node] != after["test_files"][node]
+           for node in before["nodes"].keys() & after["nodes"].keys()):
+        raise ValueError("test file changed; compare both sources against the same frozen tests")
     inventory = set(required)
     if (not isinstance(targets, list) or not targets
             or not all(isinstance(n, str) and n in inventory for n in targets)

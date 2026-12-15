@@ -70,5 +70,12 @@ def test_positive(): assert subject.clamp(3) == 3
     same = dict(fixed, report=dict(fixed["report"], source_sha256=broken["report"]["source_sha256"]))
     assert grade(same)["same_source"]
     assert grade(dict(fixed, stages=[0, 1, 0]))["pipeline_failures"] == 1
+    missing = dict(fixed, report={k: v for k, v in fixed["report"].items() if k != "test_files"})
+    assert "test file" in grade(missing, 2)
+    tests = tmp_path / "test_subject.py"
+    tests.write_text(tests.read_text().replace("clamp(-2) == 0", "clamp(-2) <= 0"))
+    placebo = run("placebo", "x  # unchanged behavior")
+    assert placebo["shell_exit"] == 0
+    assert "test file" in grade(placebo, 2)
     broken = regression  # Wrong failure: passing the target was never a repair.
     assert "baseline must reproduce" in grade(fixed, 2)
