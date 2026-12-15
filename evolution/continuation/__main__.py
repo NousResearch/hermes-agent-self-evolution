@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import tasks
+from . import tasks, nous
 from .policies import POLICIES
 from evolution.core.local_probe import LOCAL_MODELS
 from .runner import NUM_PREDICT, CallBudget, OllamaLocal, run_grid, verify_episodes
@@ -19,16 +19,18 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("freeze", help="write manifest.json (refuses to overwrite a different one)")
     sub.add_parser("verify", help="check regenerated instances match the frozen manifest")
-    r = sub.add_parser("run", help="run the paired grid against local Ollama")
-    r.add_argument("--model", required=True, choices=LOCAL_MODELS)
+    r = sub.add_parser("run", help="run the paired grid with an explicit model")
+    r.add_argument("--provider", choices=("ollama", "nous"), default="ollama",
+                   help="nous explicitly enables paid remote requests (NOUS_API_KEY)")
+    r.add_argument("--model", required=True, choices=(*LOCAL_MODELS, *nous.MODELS))
     r.add_argument("--split", choices=("dev", "test", "replication"), default="dev")
     r.add_argument("--family", choices=tasks.FAMILIES)
     r.add_argument("--alternate", action="store_true", help="reverse arm order on odd-indexed instances")
     r.add_argument("--per-family", type=int, default=1)
     r.add_argument("--policies", default=",".join(p for p in POLICIES if p != "residual"))
     r.add_argument("--max-calls", type=int, required=True)
-    r.add_argument("--num-predict", type=int, default=NUM_PREDICT,
-                   help="requested generation limit per action (1–4096; default %(default)s for historical runs)")
+    r.add_argument("--num-predict", type=int,
+                   help="requested generation limit per action (1–4096; default 32 local, 1536 Nous)")
     r.add_argument("--out", type=Path, required=True)
     rep = sub.add_parser("report")
     rep.add_argument("results", type=Path)
@@ -60,11 +62,6 @@ def main(argv=None) -> int:
         if not specs:
             print("no instances for this family and split", file=sys.stderr)
             return 2
-        try:
-            model = OllamaLocal(a.model, num_predict=a.num_predict)
-        except ValueError as exc:
-            print(str(exc), file=sys.stderr)
-            return 2
         budget = CallBudget(a.max_calls)
         worst = sum(s["budget"] for s in specs) * len(pols)
         print(f"{len(specs)} instances x {len(pols)} policies; worst-case calls {worst}; cap {a.max_calls}")
@@ -77,6 +74,20 @@ def main(argv=None) -> int:
         if a.out in (report_path, plan_path) or report_path.exists() or a.out.exists() or plan_path.exists():
             print("choose a fresh output path", file=sys.stderr)
             return 2
+        remote = a.provider == "nous"
+        limit = a.num_predict if a.num_predict is not None else (1536 if remote else NUM_PREDICT)
+        receipts = a.out.with_suffix(".receipts.jsonl")
+        try:
+            if remote:
+                model = nous.Nous(a.model, limit, receipts)
+                if receipts == a.out or receipts.exists():
+                    raise ValueError("choose a fresh receipt path")
+                receipts.touch(exist_ok=False)
+            else:
+                model = OllamaLocal(a.model, num_predict=limit)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         plan = dict(split=a.split, per_family=a.per_family, policies=pols, model=model.name,
                     family=a.family, alternate=a.alternate, num_predict=model.num_predict)
         with plan_path.open("x") as f:
@@ -86,6 +97,9 @@ def main(argv=None) -> int:
         rows = [json.loads(line) for line in a.out.read_text().splitlines()]
         verify_episodes(rows, **plan)
         report = paired_report(rows)
+        if remote:
+            report["nous"] = nous.verify_meter(rows, receipts)
+            print("Nous reported cost:", report["nous"]["cost"])
         report.update({"model": a.model, "split": a.split, "calls_used": budget.used, "call_cap": a.max_calls,
                        "instances": len(specs), "policies": pols})
         with report_path.open("x") as f:
@@ -98,6 +112,9 @@ def main(argv=None) -> int:
             eps = [json.loads(ln) for ln in a.results.read_text().splitlines() if ln.strip()]
             plan = json.loads(a.results.with_suffix(".plan.json").read_text())
             verify_episodes(eps, **plan)
+            if plan["model"] in nous.MODELS:
+                meter = nous.verify_meter(eps, a.results.with_suffix(".receipts.jsonl"))
+                print("Nous reported cost:", meter["cost"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot verify results: {exc}", file=sys.stderr)
             return 2

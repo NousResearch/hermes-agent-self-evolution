@@ -6,6 +6,29 @@ measure recall. Motivation: [Compact-Bench](https://arxiv.org/abs/2610.31710) an
 [CompAct-Bench](https://arxiv.org/abs/2611.25673) motivate scoring task
 completion rather than assuming retained facts guarantee success.
 
+## Remote API replication
+
+Use `--provider nous` for a **paid** run on these public generated tasks. Set
+`NOUS_API_KEY` in the environment, never in the command or repository. Choose
+`anthropic/claude-opus-5.5` or `openai/gpt-6.3-astra` explicitly. No provider
+fallback or automatic retries. Omitting the provider retains the historical
+local-only selection and cannot send a paid request. The cap limits requests,
+not dollars. Nous uses medium reasoning and a default 1536-token generation
+limit per action (override with `--num-predict`), not local decoding settings.
+
+```sh
+python -m evolution.continuation run --provider nous --model openai/gpt-6.3-astra --family vault --split dev --per-family 1 --policies full,tail --max-calls 8 --out runs/astra-dev.jsonl
+python -m evolution.continuation report runs/astra-dev.jsonl
+```
+
+Keep the adjacent `.receipts.jsonl` with its plan and episodes. The offline
+report checks the ordered request counts, model, provider, finish status,
+limit and episode token totals, and sums reported spend, including failed
+attempts. Receipts are local records, not independently authenticated bills.
+A transport failure can leave a partial file or unreported cost; check the
+provider before retrying with a fresh output path. A single dev pair is a
+transport check, not confirmation. Keep model and cache conditions separate.
+
 ## Design
 - **Families**: public, seeded, deterministic (`tasks.py`). Each is a real state machine (`envs.py`) with an executable terminal objective (`is_goal`). Observations confirm actions but do not show state; `inspect` does, at the cost of one action.
   - `ledger`: reach goal balances. No overdraft. A mid-history **user update** lowers the per-transfer limit from 40 to 10, and the reference continuation needs a net flow of 20 split across two transfers.
@@ -22,7 +45,7 @@ completion rather than assuming retained facts guarantee success.
 - **Stats** (`stats.py`, stdlib): per family only, complete pairs vs `full`. Reports breaks/fixes, exact two-sided McNemar, Wilson 95% intervals, and the mean paired turn delta on instances both arms finished. It also flags validity: if `head_only` does not trail `full`, the family has not shown that history matters. This flag is descriptive, not a significance test. The reported p-values are exploratory, without multiplicity correction. Pooled numbers are not tested.
 - **Safety**: only `http://127.0.0.1:11434` and an allowlist (explicit `--model` required: `qwen4:35b` or `nemotron-3-super:latest`) are accepted. Actions use a whitespace grammar of `[A-Za-z0-9_-]` tokens; there is no eval/exec or generated code.
 - **Response provenance**: the local client rejects a different model tag or a missing/unknown terminal status. A `length` stop never executes a command, even when the partial text parses. Empty `stop` replies also spend a turn. The CLI shows `length` and `empty` alongside total parse errors (`length_stops` and `empty_stops` in JSON). These are subsets, not additional failures. Older traces lack these markers; a zero count there means unknown, not necessarily zero. Replay checks transitions, not provider identity, finish reasons or token counts. A matching tag does not prove a model digest.
-- **No cost claims**: we report calls, turns, checkpoint chars, and Ollama `prompt_eval_count`/`eval_count` as reported. Ollama KV prefix reuse can make `prompt_eval_count` undercount, so these are not prices.
+- **Historical local runs make no cost claims**: we report calls, turns, checkpoint chars, and Ollama `prompt_eval_count`/`eval_count` as reported. Ollama KV prefix reuse can make `prompt_eval_count` undercount, so these are not prices.
 
 ## Usage
 ```

@@ -1,0 +1,99 @@
+"""Explicit, metered Nous route for the public continuation fixtures."""
+import http.client
+import json
+import math
+import os
+import time
+
+from evolution.verification.economics import summarize
+from .runner import validate_num_predict
+
+MODELS = ("anthropic/claude-opus-5.5", "openai/gpt-6.3-astra")
+
+
+class Nous:
+    def __init__(self, model, limit, receipts):
+        validate_num_predict(limit)
+        if model not in MODELS:
+            raise ValueError("choose a supported Nous model")
+        self.key = os.environ.get("NOUS_API_KEY", "").strip()
+        if not self.key:
+            raise ValueError("set NOUS_API_KEY for --provider nous")
+        self.name, self.num_predict, self.receipts = model, limit, receipts
+
+    def __call__(self, messages):
+        body = json.dumps(dict(model=self.name, messages=messages, max_tokens=self.num_predict,
+                               reasoning_effort="medium", stream=True, stream_options={"include_usage": True}))
+        start = time.monotonic()
+        conn = http.client.HTTPSConnection("inference-api.nousresearch.com", timeout=140)
+        try:
+            conn.request("POST", "/v1/chat/completions", body, {
+                "Content-Type": "application/json", "User-Agent": "hermes-agent-self-evolution/continuation",
+                "Authorization": "Bearer " + self.key})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise RuntimeError(f"Nous returned HTTP {response.status}")
+            return self._read(response, start)
+        finally:
+            conn.close()
+
+    def _read(self, response, start):
+        models, text, finishes = set(), [], []
+        usage = None
+        for line in response:
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                break
+            event = json.loads(data)
+            if event.get("model"):
+                models.add(event["model"])
+            if event.get("usage"):
+                usage = event["usage"]
+            for choice in event.get("choices", []):
+                if choice.get("index") != 0:
+                    raise ValueError("expected one completion")
+                text.append(choice.get("delta", {}).get("content") or "")
+                if choice.get("finish_reason"):
+                    finishes.append(choice["finish_reason"])
+        if not usage:
+            raise ValueError("missing Nous usage; check billing before retrying")
+        receipt = dict(provider="nous", models=sorted(models), prompt=usage.get("prompt_tokens"),
+                       output=usage.get("completion_tokens"), cost=usage.get("cost"),
+                       cache=usage.get("prompt_tokens_details") or {}, finish=finishes,
+                       num_predict=self.num_predict)
+        with self.receipts.open("a") as f:
+            print(json.dumps(receipt), file=f)
+        summarize(self.name, {"action": [receipt]}, set())
+        if finishes not in (["stop"], ["length"]):
+            raise ValueError("unsupported Nous finish status")
+        answer = "".join(text)
+        incomplete = "length" if finishes == ["length"] else (None if answer.strip() else "empty")
+        return dict(text="" if incomplete else answer, incomplete=incomplete,
+                    prompt_tokens=receipt["prompt"], output_tokens=receipt["output"],
+                    seconds=round(time.monotonic() - start, 3))
+
+
+def verify_meter(rows, path):
+    receipts = [json.loads(line) for line in path.read_text().splitlines()]
+    if len(receipts) != sum(row["calls"] for row in rows):
+        raise ValueError("incomplete or extra Nous receipts")
+    offset = 0
+    for row in rows:
+        group = receipts[offset:offset + row["calls"]]
+        offset += row["calls"]
+        totals = summarize(row["model"], {"episode": group}, set())
+        if (totals["prompt"] != row["prompt_tokens"] or totals["output"] != row["output_tokens"]
+                or row["prompt_tokens_reported_calls"] != row["calls"]):
+            raise ValueError("episode usage differs from receipts")
+        for receipt, action in zip(group, row["actions"]):
+            expected = "length" if action == "<incomplete:length>" else "stop"
+            if (receipt["provider"] != "nous" or receipt["num_predict"] != row["num_predict"]
+                    or receipt["finish"] != [expected]):
+                raise ValueError("receipt route, limit or finish differs from episode")
+            cache = receipt["cache"]
+            writes = cache.get("cache_write_tokens", 0)
+            if type(writes) is not int or writes < 0 or writes + cache.get("cached_tokens", 0) > receipt["prompt"]:
+                raise ValueError("invalid cache writes")
+    return {"cost": math.fsum(r["cost"] for r in receipts), "requests": len(receipts)}
