@@ -104,6 +104,27 @@ the union of runs satisfies the listed scope, not that the tests exercised
 the intended behavior, the whole repository was unchanged, or the task is
 complete. The caller must verify checkout identity, inventory and provenance.
 
+## Does a child keep only its own Python state?
+
+In a **fresh disposable worker** with a trusted target Hermes checkout on
+`PYTHONPATH`, run `python scripts/probe_kernel_lifecycle.py` and capture its JSON.
+It starts real local Python kernels, changes session context and tears down all
+kernels in that interpreter. Use an isolated home, writable scratch, read-only
+root and no network. Never run in a serving process. No provider is needed.
+
+Run `python -m evolution.verification kernel-lifecycle receipt.json` offline for
+each revision. The fixed probe rotates a child's session, interleaves a sibling
+sharing its batch ID, re-enters the first child's context, closes it and checks
+the sibling before and after explicit reset. The parent must keep its own value.
+`live_children` counts the maximum excess observed processes at the two closes
+(one allowed after the first, none after the second); `tracked_children` counts
+remaining non-parent registry entries before global cleanup. Each discrepancy
+holds the result independently (exit 1); malformed receipts exit 2. Exit 0 is
+`probe_only`, not approval. Verify the checkout, loaded modules and worker
+identity externally. This staged test uses the target's owner helpers, real
+session rebinding and resource cleanup with minimal child records; it does not
+exercise spawning, model generation, actual summarization or remote kernels.
+
 ## Can the decision be made from the available evidence?
 
 Run `python -m evolution.verification decision-ceiling panel.json` before optimizing
