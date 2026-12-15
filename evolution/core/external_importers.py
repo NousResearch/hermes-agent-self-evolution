@@ -649,8 +649,12 @@ def _family_split(group: str) -> str:
     return ("train", "train", "val", "holdout")[bucket]
 
 
+def _saved_task(text: str) -> str:
+    return scrub_for_dataset(text[:2000])
+
+
 def _task_key(msg):
-    return normalize_prompt(scrub_for_dataset(msg["task_input"][:2000]))
+    return normalize_prompt(_saved_task(msg["task_input"]))
 
 
 def _partition_candidates(messages):
@@ -708,7 +712,7 @@ class RelevanceFilter:
         skill_name: str,
         skill_text: str,
         max_examples: int = 50,
-        *, partitioned: bool = False,
+        *, partitioned: bool = False, score_saved_task: bool = False,
     ) -> list[EvalExample]:
         """Filter messages by relevance and generate eval examples.
 
@@ -740,14 +744,14 @@ class RelevanceFilter:
             selected, provenance, candidates = [], {}, []
             for subset, quota in zip(partitions.values(), quotas):
                 if subset and quota:
-                    selected.extend(self._score_partition(subset, skill_name, skill_text, quota))
+                    selected.extend(self._score_partition(subset, skill_name, skill_text, quota, score_saved_task))
                     provenance.update(self.last_provenance)
                     candidates.extend(self.last_candidates)
             self.last_provenance, self.last_candidates = provenance, candidates
             return selected
-        return self._score_partition(messages, skill_name, skill_text, max_examples)
+        return self._score_partition(messages, skill_name, skill_text, max_examples, score_saved_task)
 
-    def _score_partition(self, messages, skill_name, skill_text, max_examples):
+    def _score_partition(self, messages, skill_name, skill_text, max_examples, score_saved_task):
         skill_desc = skill_text[:800]
         # Stage 1: heuristic pre-filter, RANKED before the cap so the LLM
         # budget goes to the strongest matches rather than the first ones.
@@ -797,13 +801,19 @@ class RelevanceFilter:
             task = progress.add_task("Scoring relevance...", total=len(candidates))
 
             for msg in candidates:
+                scrubbed = scrub_for_dataset(msg["task_input"])
+                view = _saved_task(msg["task_input"]) if score_saved_task else scrubbed[:1000]
+                # A raw cut through an email could expose a fragment the full scrub removed.
+                if not scrubbed.startswith(view):
+                    progress.update(task, advance=1)
+                    continue
                 scored += 1
                 try:
                     with dspy.context(lm=lm):
                         result = self.scorer(
                             skill_name=skill_name,
                             skill_description=skill_desc,
-                            user_message=scrub_for_dataset(msg["task_input"])[:1000],
+                            user_message=view,
                             assistant_response=scrub_for_dataset(str(msg.get("assistant_response") or ""))[:1000],
                         )
 
@@ -907,7 +917,7 @@ def build_dataset_from_external(
     max_examples: int = 50,
     claude_projects: bool = False,
     write_provenance: bool = True,
-    *, lm=None,
+    *, lm=None, score_saved_task: bool = False,
 ) -> EvalDataset:
     """Extract messages from external tools, filter for relevance, and save.
 
@@ -923,6 +933,7 @@ def build_dataset_from_external(
         max_examples: Maximum eval examples to generate.
         claude_projects: Opt in to Claude Code project transcripts
             (``~/.claude/projects``) in addition to ``history.jsonl``.
+        score_saved_task: Show the judge the saved task rather than a 1,000-character preview.
         write_provenance: Write ``provenance.jsonl`` beside the splits with
             source, opaque conversation group, extraction reason and heuristic
             score per example (no raw session IDs, paths or text).
@@ -960,6 +971,7 @@ def build_dataset_from_external(
     relevance_filter = RelevanceFilter(model=model, lm=lm) if lm is not None else RelevanceFilter(model=model)
     examples = relevance_filter.filter_and_score(
         all_messages, skill_name, skill_text, max_examples=max_examples, partitioned=True,
+        score_saved_task=score_saved_task,
     )
 
     console.print(f"\n[bold green]Found {len(examples)} relevant examples[/bold green]")
@@ -1105,9 +1117,10 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
 @click.option("--max-examples", type=click.IntRange(min=1), default=50, help="Max eval examples to generate")
 @click.option("--dry-run", is_flag=True, help="Show message counts without LLM scoring")
 @click.option("--allow-session-data", is_flag=True, help="Allow sending session content to the configured model")
+@click.option("--score-saved-task", is_flag=True, help="Send the saved task to the judge (up to 2,000 input characters instead of 1,000)")
 @click.option("--claude-projects", is_flag=True,
               help="Also read Claude Code transcripts in ~/.claude/projects (prompt + reply pairs)")
-def main(source, skill, output, model, max_examples, dry_run, allow_session_data, claude_projects=False):
+def main(source, skill, output, model, max_examples, dry_run, allow_session_data, claude_projects=False, score_saved_task=False):
     """Import external session data into golden eval datasets for self-evolution."""
     console.print(f"\n[bold cyan]External Session Importer[/bold cyan] — skill: [bold]{skill}[/bold]\n")
 
@@ -1150,6 +1163,7 @@ def main(source, skill, output, model, max_examples, dry_run, allow_session_data
         model=model,
         max_examples=max_examples,
         claude_projects=claude_projects,
+        score_saved_task=score_saved_task,
     )
 
 

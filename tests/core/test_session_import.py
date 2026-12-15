@@ -311,3 +311,21 @@ def test_cli_passes_claude_projects_opt_in(tmp_path, monkeypatch):
         r = CliRunner().invoke(ei.main, ["--skill", "fixture", "--allow-session-data", "--claude-projects", "--model", "openai/test",
                                          "--output", str(tmp_path / "o")])
     assert r.exit_code == 0 and build.call_args.kwargs["claude_projects"] is True
+
+def test_saved_task_scoring_is_opt_in_and_matches_dataset(no_llm):
+    rf, seen = _stub_filter()
+    prefix = "review this github change " * 50
+    msgs = [{"source": "hermes", "task_input": prefix + " /home/alice/project " + key,
+             "assistant_response": "reply" * 400} for key in ("first", "second")]
+    old = rf.filter_and_score(msgs, "github-code-review", SKILL)
+    assert len(old) == 2 and seen == [prefix[:1000]] * 2
+    seen.clear()
+    new = rf.filter_and_score(msgs, "github-code-review", SKILL, score_saved_task=True)
+    assert seen == [ex.task_input for ex in new] == [ex.task_input for ex in old]
+    assert len(set(seen)) == 2 and all("alice" not in s for s in seen)
+    assert all(len(s) <= 2000 for s in seen)
+    seen.clear()
+    cut = prefix.ljust(1994, ".") + " alice@example.org"
+    rf.filter_and_score([{"source": "hermes", "task_input": cut}], "github-code-review", SKILL,
+                        partitioned=True, score_saved_task=True)
+    assert not seen
