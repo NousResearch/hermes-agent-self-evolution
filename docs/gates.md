@@ -104,6 +104,26 @@ the union of runs satisfies the listed scope, not that the tests exercised
 the intended behavior, the whole repository was unchanged, or the task is
 complete. The caller must verify checkout identity, inventory and provenance.
 
+## Can the decision be made from the available evidence?
+
+Run `python -m evolution.verification decision-ceiling panel.json` before optimizing
+a one-shot router or evaluator. Supply `{"cases":[...]}`. Each row has a unique
+string `id`, `observation` (lowercase SHA-256 of exactly what the policy can see),
+and `accepts` (nonempty list of distinct accepted action strings). Use consistent
+labels, include all valid alternatives, and include abstention only if it is graded
+correct. Do not hash hidden case IDs, future observations or grading labels into
+policy inputs. Freeze the renderer and panel before looking at results.
+
+For each identical observation choose the action covering the most rows. For
+example, `{a,b}`, `{b,c}`, `{a,c}` overlap pairwise but no one choice satisfies all
+three. The best fixed policy gets two. Exit 1 holds contradictory panels; restore
+missing evidence, fix labels or allow a justified clarification. Exit 2 means
+malformed input. Exit 0 means only that no exact conflict was found. This is a
+uniform, in-sample ceiling for a deterministic mapping, not a prediction of model
+quality, a split audit, or a bound on agents that can gather more information.
+The caller verifies observations and labels. No prompts or action labels are
+needed in the output.
+
 ## Locate a changed tool decision
 
 `python -m evolution.verification shared-decision panel.json` reconciles forked
