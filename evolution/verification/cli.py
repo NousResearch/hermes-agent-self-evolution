@@ -178,7 +178,8 @@ def main(argv=None) -> int:
                 from .repair_resources import screen
                 result = compare(**panel)
                 if a.resource_contract is not None:
-                    contract = json.loads(Path(a.resource_contract).read_text(encoding="utf-8"), object_pairs_hook=unique)
+                    from .answer import _unique as contract_keys
+                    contract = json.loads(Path(a.resource_contract).read_text(encoding="utf-8"), object_pairs_hook=contract_keys)
                     checks = screen(baseline=panel["baseline"], candidate=panel["candidate"], **contract)
                     result["resources"] = checks
                     if not (checks["correct"] and checks["cpu_ok"] and checks["rss_ok"]):
