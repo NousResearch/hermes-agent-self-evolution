@@ -125,12 +125,18 @@ def main(argv=None) -> int:
         if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support", "workload-mix"):
             from .order_selection import payback, select
 
-            panel = _read(a.panel)
             if a.cmd == "workload-mix":
+                from decimal import Decimal, InvalidOperation
                 from .workload_mix import screen
+                try:
+                    panel = json.loads(Path(a.panel).read_text(encoding="utf-8"),
+                                       object_pairs_hook=_unique, parse_float=Decimal)
+                except InvalidOperation as exc:
+                    raise ValueError("invalid receipt decimal") from exc
                 result = screen(**panel)
                 print(json.dumps(result, sort_keys=True))
                 return int(result["hold"])
+            panel = _read(a.panel)
             if a.cmd == "decision-support":
                 from .decision_support import screen
                 result = screen(**panel)
