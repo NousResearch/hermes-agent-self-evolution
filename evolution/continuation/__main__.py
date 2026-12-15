@@ -20,8 +20,8 @@ def main(argv=None) -> int:
     sub.add_parser("freeze", help="write manifest.json (refuses to overwrite a different one)")
     sub.add_parser("verify", help="check regenerated instances match the frozen manifest")
     r = sub.add_parser("run", help="run the paired grid with an explicit model")
-    r.add_argument("--provider", choices=("ollama", "nous"), default="ollama",
-                   help="nous explicitly enables paid remote requests (NOUS_API_KEY)")
+    r.add_argument("--provider", choices=("nous", "ollama"), required=True,
+                   help="nous: paid remote API (NOUS_API_KEY); ollama: local inference")
     r.add_argument("--model", required=True, choices=(*LOCAL_MODELS, *nous.MODELS))
     r.add_argument("--split", choices=("dev", "test", "replication"), default="dev")
     r.add_argument("--family", choices=tasks.FAMILIES)
@@ -50,6 +50,9 @@ def main(argv=None) -> int:
         print(f"ok: {len(m['instances'])} instances match {m['generator']}")
         return 0
     if a.cmd == "run":
+        allowed = nous.MODELS if a.provider == "nous" else LOCAL_MODELS
+        if a.model not in allowed:
+            r.error(f"--provider {a.provider} requires --model from: {', '.join(allowed)}")
         pols = [p for p in a.policies.split(",") if p]
         unknown = set(pols) - set(POLICIES)
         if a.max_calls <= 0 or a.per_family <= 0 or len(pols) != len(set(pols)):

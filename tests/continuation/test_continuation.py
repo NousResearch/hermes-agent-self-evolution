@@ -311,7 +311,7 @@ def test_cli_records_limit_before_calls_and_rejects_changed_plan(tmp_path, monke
 
     dest = tmp_path / "run.jsonl"
     plan = dest.with_suffix(".plan.json")
-    args = ["run", "--model", "qwen4:35b", "--out", str(dest), "--max-calls", "4",
+    args = ["run", "--provider", "ollama", "--model", "qwen4:35b", "--out", str(dest), "--max-calls", "4",
             "--family", "vault", "--policies", "full", "--num-predict"]
     def inspect(self, messages):
         assert json.loads(plan.read_text())["num_predict"] == self.num_predict == 4096
@@ -330,7 +330,7 @@ def test_cli_refuses_incomplete_grid_and_existing_results(tmp_path):
     from evolution.continuation.__main__ import main
 
     dest = tmp_path / "runs" / "demo.jsonl"
-    args = ["run", "--model", "qwen4:35b", "--out", str(dest), "--max-calls"]
+    args = ["run", "--provider", "ollama", "--model", "qwen4:35b", "--out", str(dest), "--max-calls"]
     assert main(args + ["0"]) == 2
     assert main(args + ["1"]) == 5
     assert not dest.exists()
