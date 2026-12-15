@@ -205,6 +205,17 @@ class CallBudget:
             }
 
 
+class IncompleteGeneration(RuntimeError):
+    """The provider hit the output limit, even if the partial text parses."""
+
+
+def _check_generation(result):
+    # DSPy predictors return a normalized response; legacy string calls return lists.
+    if getattr(result, "finish_reason", None) == "length":
+        raise IncompleteGeneration("Model response stopped at the length limit")
+    return result
+
+
 class BudgetedLM(dspy.LM):
     """A ``dspy.LM`` that charges a shared :class:`CallBudget` per call."""
 
@@ -216,7 +227,7 @@ class BudgetedLM(dspy.LM):
     def __call__(self, *args, **kwargs):
         self.budget.charge(self.role)
         try:
-            return super().__call__(*args, **kwargs)
+            return _check_generation(super().__call__(*args, **kwargs))
         except BaseException as exc:
             self.budget.record_failure(self.role, exc)
             raise
@@ -224,7 +235,7 @@ class BudgetedLM(dspy.LM):
     async def acall(self, *args, **kwargs):
         self.budget.charge(self.role)
         try:
-            return await super().acall(*args, **kwargs)
+            return _check_generation(await super().acall(*args, **kwargs))
         except BaseException as exc:
             self.budget.record_failure(self.role, exc)
             raise
