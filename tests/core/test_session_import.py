@@ -314,10 +314,11 @@ def test_cli_passes_claude_projects_opt_in(tmp_path, monkeypatch):
 
 def test_quoted_field_boundaries():
     for key in ("token", "api_key"):
-        for value in ("abc,defghijklmn", "abc defghijklmn", "abc]defghijklmn", "abc'defghijklmn"):
+        for value in ("abc,defghijklmn", "abc defghijklmn", "abc]defghijklmn", "abc'defghijklmn",
+                      'abc"defghijklmn', 'abc\\defghi', 'abc\ndefghi'):
             field = json.dumps({key: value})
             assert _contains_secret(field) and _contains_secret(json.dumps(field))
-    for key, value in (("password", ""), ("access_token", None), ("token", "CPU")):
+    for key, value in (("password", ""), ("access_token", None), ("token", "CPU"), ("token", 'abc"defgh')):
         field = json.dumps({key: value, "description": "a long harmless description"})
         assert not _contains_secret(field) and not _contains_secret(json.dumps(field))
     assert _contains_secret('{"password": "null"}')
@@ -328,7 +329,7 @@ def test_quoted_credentials_never_reach_relevance_scoring(no_llm):
     clean = 'review github code for {"token": "CPU", "token_count": 1000}'
     rows = [dict(source="hermes", task_input=clean)]
     for key in ("password", "SECRET", "token", "access_token", "client_secret", "api_key"):
-        field = json.dumps({key: "synthetic-canary"})
+        field = json.dumps({key: 'syn"thetic-canary'})
         rows.append(dict(source="hermes", task_input=prefix + field))
         rows.append(dict(source="copilot", task_input=f"review github code for {key}",
                          assistant_response=json.dumps(field)))

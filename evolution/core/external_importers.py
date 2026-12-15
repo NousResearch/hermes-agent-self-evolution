@@ -88,7 +88,11 @@ SECRET_PATTERNS = re.compile(
     # Count inside the value: commas and spaces can be token characters,
     # but a closing delimiter and the next field never count toward ten.
     r"|\b(?:token|api[_-]?key)\\*[\"']\s*[=:]\s*"
-    r"(?:(?P<quote>\\*[\"'])(?:(?!(?P=quote)).){10}|[^\s\"'\\,}\]]{10})"
+    # A backslash at this encoding depth is the delimiter's slash prefix
+    # plus one slash. Consume its escaped character as a single unit.
+    r"(?:(?P<slashes>\\*)(?P<quote>[\"'])"
+    r"(?:(?P=slashes)\\(?:(?P=slashes)(?:(?P=quote)|\\)|u[0-9a-f]{4}|[^u\\\"'])"
+    r"|(?!(?P=quote))[^\\]){10}|[^\s\"'\\,}\]]{10})"
     r')',
     re.IGNORECASE,
 )
