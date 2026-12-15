@@ -62,6 +62,15 @@ splits) and the ingestion slice of issue #54.
 - **Provenance.** `provenance.jsonl` beside the splits: split, index, source,
   group, hashed project, extraction reason (`heuristic`/`sampled`), heuristic
   score, prompt hash, transcript kind. No raw IDs, paths or text.
+  For model-generated examples, `rubric_source` is `model_generated`, not
+  inferred from the conversation source. `judge_task_chars` and
+  `judge_input_matches_saved_task` describe the user-message field passed to
+  the relevance scorer, not provider delivery or completeness of the original
+  request. `saved_task_sha256` and `rubric_sha256` are full SHA-256 hex digests
+  of the saved task and expected behavior (UTF-8, `surrogatepass`); the old
+  `task_sha256` remains the short raw-input fingerprint. Missing provenance is
+  unknown, not verified. Hashes help detect stale pairings, not authenticate
+  authority. Keep the sidecar private. No scoring or prompt changes.
 - **Redaction.** Extra secret formats (JWT, `scheme://user:pass@`, any PEM
   private key, Google/GitLab/HF/Stripe/npm/Slack, `api_key=`). Judge output that
   echoes a secret is dropped. Home paths become `~`, e-mails `<email>` in saved

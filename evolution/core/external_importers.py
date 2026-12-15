@@ -844,7 +844,20 @@ class RelevanceFilter:
                                 **validated,
                             )
                             reason, hscore = reasons.get(id(msg), ("heuristic", 0.0))
-                            self.last_provenance[id(ex)] = provenance_record(msg, reason, hscore)
+                            # Bind the generated rubric to what we save, not the raw session.
+                            # Neither the transcript nor model output can assert authority.
+                            self.last_provenance[id(ex)] = {
+                                **provenance_record(msg, reason, hscore),
+                                "rubric_source": "model_generated",
+                                "judge_input_matches_saved_task": view == ex.task_input,
+                                "judge_task_chars": len(view),
+                                "saved_task_sha256": hashlib.sha256(
+                                    ex.task_input.encode("utf-8", "surrogatepass")
+                                ).hexdigest(),
+                                "rubric_sha256": hashlib.sha256(
+                                    ex.expected_behavior.encode("utf-8", "surrogatepass")
+                                ).hexdigest(),
+                            }
                             examples.append(ex)
 
                 except Exception as e:
