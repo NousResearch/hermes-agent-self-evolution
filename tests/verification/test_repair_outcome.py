@@ -1,0 +1,65 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from evolution.verification.cli import main
+
+
+@pytest.mark.skipif(not hasattr(sys, "monitoring"), reason="requires CPython 3.12+")
+def test_real_repair_panel(tmp_path, capsys):
+    plugin = Path(__file__).resolve().parents[2] / "evolution/verification"
+    (tmp_path / "test_subject.py").write_text("""import subject
+
+def test_negative(): assert subject.clamp(-2) == 0
+def test_zero(): assert subject.clamp(0) == 0
+def test_positive(): assert subject.clamp(3) == 3
+""")
+    ids = ["test_subject.py::test_" + name for name in ("negative", "zero", "positive")]
+
+    def run(name, expr, *nodes):
+        src = tmp_path / "subject.py"
+        src.write_text(f"def clamp(x): return {expr}\n")
+        out = tmp_path / (name + ".json")
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "pytest", "-p", "pytest_evidence", "-q",
+             "--evidence-source", str(src), "--evidence-out", str(out), *nodes],
+            env=dict(os.environ, PYTHONPATH=os.pathsep.join([str(plugin), str(Path(pytest.__file__).resolve().parents[1])]), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+                     PYTEST_ADDOPTS=""), cwd=tmp_path, capture_output=True, text=True, timeout=30)
+        assert proc.returncode in (0, 1), proc.stderr
+        return dict(report=json.loads(out.read_text()), stages=[proc.returncode], shell_exit=proc.returncode)
+
+    broken = run("broken", "x")
+    fixed = run("fixed", "max(x, 0)")
+    assert broken["shell_exit"] == 1 and fixed["shell_exit"] == 0
+
+    def grade(candidate, code=1):
+        path = tmp_path / "panel.json"
+        panel = dict(required=ids, targets=ids[:1], baseline=broken, candidate=candidate)
+        path.write_text(json.dumps(panel))
+        assert main(["repair-outcome", str(path)]) == code
+        captured = capsys.readouterr()
+        if code == 2:
+            return captured.err
+        return json.loads(captured.out)
+
+    assert grade(fixed, 0)["decision"] == "repair_only"
+    reordered = run("reordered", "max(x, 0)", *reversed(ids))
+    assert grade(reordered)["order_changed"]
+    partial = run("partial", "0", ids[0])
+    assert grade(partial)["missing"] == 2
+    regression = run("regression", "0")
+    masked = dict(regression, stages=[1, 0], shell_exit=0)
+    result = grade(masked)
+    assert result["regressions"] == result["masked"] == 1
+    assert grade(broken)["unresolved"] == 1
+    untouched = dict(fixed, report=dict(fixed["report"], covered=ids[1:]))
+    assert grade(untouched)["lost_coverage"] == 1
+    same = dict(fixed, report=dict(fixed["report"], source_sha256=broken["report"]["source_sha256"]))
+    assert grade(same)["same_source"]
+    assert grade(dict(fixed, stages=[0, 1, 0]))["pipeline_failures"] == 1
+    broken = regression  # Wrong failure: passing the target was never a repair.
+    assert "baseline must reproduce" in grade(fixed, 2)
