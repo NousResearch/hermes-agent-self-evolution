@@ -35,6 +35,32 @@ or count this offline exchange as model performance. This checks one read path,
 not all tools, provider health, sandbox integrity or defect reproduction. Keep
 historical red/green controls and candidate grading separate.
 
+## Collect edits after an isolated repair
+
+After stopping the writer, compare the frozen workspace against the trusted
+read-only source snapshot. This opt-in collector is for small, regular-file
+`agent/` snapshots (each file at most 1,000,000 bytes). It scans the final
+files, not Git history or ignore rules. Root `.git` and empty directories
+are not candidate files. Keep scratch output outside the tree.
+
+```python
+from evolution.verification.repair_edits import collect
+
+receipt = collect(work_path, snapshot_path)  # pathlib.Path roots
+if not receipt["eligible"]:
+    save_refusal(receipt)  # persist before teardown; retain usage separately
+else:
+    grade_in_fresh_tree(receipt["patches"])  # private, not a log record
+```
+
+Only changed UTF-8 Python files already in `agent/` can be exported. A
+refusal contains aggregate reason counts, never paths or partial sources.
+Count covers candidate and rejected files (zero for unchanged, null on
+inventory failure). Executable-bit changes count as mode failures. Never
+score a refusal as a behavioral failure or silently replace the attempt.
+This is not a sandbox or a live-tree race guard. Keep the collector and
+both trees isolated from new writes; grade in a separate environment.
+
 ## Preserve destination cache policy at a relay
 
 A worker talking to a local broker can send plain strings even when Hermes
