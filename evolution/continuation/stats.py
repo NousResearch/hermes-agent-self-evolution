@@ -101,8 +101,8 @@ def markdown(report: dict[str, Any]) -> str:
     for fam, rows in report["families"].items():
         lines.append(f"### {fam}")
         lines.append(f"| policy | n | success | rate [Wilson95] | breaks/fixes vs {report['reference']} | McNemar p | Δturns (both ok) | "
-                     "violations | parse err | calls | ckpt chars |")
-        lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
+                     "violations | parse err | length | empty | calls | ckpt chars |")
+        lines.append("|" + "---|" * 13)
         for pol, r in rows.items():
             if pol.startswith("_"):
                 continue
@@ -111,7 +111,10 @@ def markdown(report: dict[str, Any]) -> str:
             p = r.get("mcnemar_p", "")
             dt = r.get("mean_turn_delta_both_success", "")
             lines.append(f"| {pol} | {r['n']} | {r['success']} | {r['rate']} [{lo}, {hi}] | {bf} | {p} | {dt} | "
-                         f"{r['violations']} | {r['parse_errors']} | {r['calls']} | {r['checkpoint_chars_mean']} |")
+                         f"{r['violations']} | {r['parse_errors']} | {r.get('length_stops', '—')} | "
+                         f"{r.get('empty_stops', '—')} | {r['calls']} | {r['checkpoint_chars_mean']} |")
         if report["reference"] == "full":
             lines.append(f"history needed (head_only < full): {rows['_validity']['history_needed']}\n")
+    if report["families"]:
+        lines.append("Length and empty stops are included in parse errors; older traces may lack these markers.")
     return "\n".join(lines)
