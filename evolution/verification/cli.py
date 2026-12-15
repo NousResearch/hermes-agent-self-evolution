@@ -111,9 +111,11 @@ def main(argv=None) -> int:
     curve.add_argument("panel")
     support = sub.add_parser("decision-support", help="check training coverage for positive outcomes")
     support.add_argument("panel")
+    mix = sub.add_parser("workload-mix", help="stress paired costs under a target workload mix")
+    mix.add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support", "workload-mix"):
             from .order_selection import payback, select
 
             def unique(pairs):
@@ -123,6 +125,11 @@ def main(argv=None) -> int:
                 return obj
 
             panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
+            if a.cmd == "workload-mix":
+                from .workload_mix import screen
+                result = screen(**panel)
+                print(json.dumps(result, sort_keys=True))
+                return int(result["hold"])
             if a.cmd == "decision-support":
                 from .decision_support import screen
                 result = screen(**panel)

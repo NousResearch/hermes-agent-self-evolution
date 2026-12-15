@@ -386,6 +386,28 @@ Exit 1 (`hold`) retains misses and retrieval costs. Exit 2 rejects inconsistent
 panels. Use one token convention and one route. This does not measure money,
 additional model turns, or compliance. Confirm separately on held-out tasks.
 
+## Stress a savings claim against a different workload mix
+
+`python -m evolution.verification workload-mix panel.json` checks a single
+`model` and `provider`. Supply `weights` (positive integer counts by stratum,
+e.g. `{"visible":3,"hidden":47}`) and `pairs`. Each pair has a unique `id`,
+a `family` grouping related tasks, a `stratum` common to both arms, and
+`control` and `variant` objects. Each arm has an externally graded boolean
+`verified` and nonempty `receipts`: one per request including retries, e.g.
+`{"id":"r1","models":["m"],"provider":"p","prompt":50,"output":8,"cost":0.02}`.
+Use unique receipt IDs across the whole panel; shared calls are not supported.
+Use a single currency. Fix strata before observing outcomes. Include every
+measured stratum and no unsupported target strata.
+
+Savings are control minus variant cost per verified task. Reweight the mean
+spend and mean success rate within strata separately, then divide. Exit 1
+holds a claim on any lost success, missing denominator, nonpositive observed
+or target savings, or if dropping any one family makes target savings
+nonpositive or undefined. Hold the target mix fixed when dropping a family.
+Exit 2 means invalid data. Exit 0 means only that this sensitivity check
+passed: it neither validates the proposed weights nor measures uncertainty.
+Use measured exposure to make deployment claims, not a hypothetical mix.
+
 ## Isolate a tool-result representation change
 
 `python -m evolution.verification budget-frontier panel.json` compares two
