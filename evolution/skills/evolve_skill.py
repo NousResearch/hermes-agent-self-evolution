@@ -705,7 +705,7 @@ def evolve(
 @click.option("--apply", is_flag=True, help="Overwrite the source SKILL.md when the evolved skill significantly improves")
 @click.option("--dry-run", is_flag=True, help="Validate setup without running optimization")
 @click.option("--allow-session-data", is_flag=True, help="Allow sending session content to model providers")
-@click.option("--score-saved-task", is_flag=True, help="Send the saved task to the judge (up to 2,000 input characters instead of 1,000)")
+@click.option("--score-saved-task", is_flag=True, help="Send the saved task to --eval-model for relevance scoring (first 2,000 raw characters, then scrubbed)")
 @click.option("--claude-projects", is_flag=True, help="Include Claude project transcripts with session consent")
 @click.option("--no-lesson-probes", is_flag=True, help="Skip the SKILL.probes.jsonl behavioral gate")
 def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimizer_model, eval_model,

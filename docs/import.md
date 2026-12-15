@@ -14,7 +14,9 @@ splits) and the ingestion slice of issue #54.
   reply stays capped at 1,000 characters. Candidates where the saved cut
   would expose a fragment hidden by full-text redaction are skipped rather
   than transmitted in this mode. The saved task itself can still be incomplete.
-  Neither default scoring nor the dataset size limit changes.
+  Relevance scoring uses `--model` on import and `--eval-model` during skill
+  evolution, not the separate `--judge-model`. Neither default scoring nor
+  the dataset size limit changes.
 
 - **Pair Hermes prompts with answers, not tool progress.** In SQLite and legacy
   JSON sessions, skip assistant text attached to a tool call and take the first
@@ -74,7 +76,11 @@ splits) and the ingestion slice of issue #54.
 - **Redaction.** Extra secret formats (JWT, `scheme://user:pass@`, any PEM
   private key, Google/GitLab/HF/Stripe/npm/Slack, `api_key=`). Judge output that
   echoes a secret is dropped. Home paths become `~`, e-mails `<email>` in saved
-  fields.
+  fields. Both scoring modes screen the full prompt and reply before slicing.
+  Quoted assignments in pasted JSON and escaped JSON are checked, including
+  `password`, `secret`, `client_secret`, `access_token` and long `token` values.
+  This is heuristic: unlabeled secrets, short generic tokens and unusual
+  encodings may be missed. Review the source before opting in.
 - **Dry run** reports availability, messages, replies, conversations and
   heuristic candidates per source, with no model call.
 

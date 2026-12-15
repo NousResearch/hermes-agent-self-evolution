@@ -79,9 +79,12 @@ SECRET_PATTERNS = re.compile(
     r'|GITHUB_TOKEN'
     r'|AWS_SECRET_ACCESS_KEY'
     r'|DATABASE_URL'
-    r'|\bpassword\s*[=:]\s*\S+' # password assignments (password=xxx, password: xxx)
-    r'|\bsecret\s*[=:]\s*\S+'   # secret assignments (secret=xxx, secret: xxx)
-    r'|\btoken\s*[=:]\s*\S{10,}' # token assignments with 10+ char values
+    # Also match quoted keys in pasted JSON/dicts and JSON-encoded text.
+    r"|\b(?:password|secret|client[_-]?secret|(?:access|refresh|auth|id)[_-]?token)"
+    r"(?:\\*[\"'])?\s*[=:]\s*\S+"
+    r"|\btoken\s*[=:]\s*\S{10,}"  # retain the unquoted assignment policy
+    r"|\b(?:token|api[_-]?key)\\*[\"']\s*[=:]\s*(?:\\*[\"'])?"
+    r"[^\s\"'\\,}\]]{10,}"  # don't count closing quotes or the next field
     r')',
     re.IGNORECASE,
 )
@@ -1132,7 +1135,7 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
 @click.option("--max-examples", type=click.IntRange(min=1), default=50, help="Max eval examples to generate")
 @click.option("--dry-run", is_flag=True, help="Show message counts without LLM scoring")
 @click.option("--allow-session-data", is_flag=True, help="Allow sending session content to the configured model")
-@click.option("--score-saved-task", is_flag=True, help="Send the saved task to the judge (up to 2,000 input characters instead of 1,000)")
+@click.option("--score-saved-task", is_flag=True, help="Send the saved task to --model for relevance scoring (first 2,000 raw characters, then scrubbed)")
 @click.option("--claude-projects", is_flag=True,
               help="Also read Claude Code transcripts in ~/.claude/projects (prompt + reply pairs)")
 def main(source, skill, output, model, max_examples, dry_run, allow_session_data, claude_projects=False, score_saved_task=False):
