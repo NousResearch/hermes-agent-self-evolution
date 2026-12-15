@@ -6,6 +6,16 @@ splits) and the ingestion slice of issue #54.
 
 ## Behaviour
 
+- **Optional judge input alignment.** Add `--score-saved-task` alongside
+  `--allow-session-data` on the importer or on skill evolution with
+  `--eval-source sessiondb`. The relevance model receives the saved task
+  (first 2,000 raw characters, then scrubbed) instead of the first 1,000
+  scrubbed characters. This can send more private text and cost more. The
+  reply stays capped at 1,000 characters. Candidates where the saved cut
+  would expose a fragment hidden by full-text redaction are skipped rather
+  than transmitted in this mode. The saved task itself can still be incomplete.
+  Neither default scoring nor the dataset size limit changes.
+
 - **Pair Hermes prompts with answers, not tool progress.** In SQLite and legacy
   JSON sessions, skip assistant text attached to a tool call and take the first
   nonblank reply without calls. A new user turn ends the search; unfinished

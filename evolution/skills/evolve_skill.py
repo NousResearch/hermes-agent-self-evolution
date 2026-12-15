@@ -114,6 +114,7 @@ def _build_dataset(
     config: EvolutionConfig,
     claude_projects: bool = False,
     factory: Optional[ModelFactory] = None,
+    score_saved_task: bool = False,
 ) -> EvalDataset:
     console.print(f"\n[bold]Building evaluation dataset[/bold] (source: {eval_source})")
     default_save = Path("datasets") / "skills" / skill_slug
@@ -132,6 +133,7 @@ def _build_dataset(
             output_path=save_path,
             model=config.eval_model,
             claude_projects=claude_projects,
+            score_saved_task=score_saved_task,
             **_lm_hook(build_dataset_from_external, factory, "relevance"),
         )
         console.print(f"  Mined {len(dataset.all_examples)} examples from session history")
@@ -293,6 +295,7 @@ def evolve(
     max_lm_calls: Optional[int] = None,
     max_wall_seconds: Optional[float] = None,
     model_factory: Optional[ModelFactory] = None,
+    score_saved_task: bool = False,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
@@ -351,6 +354,8 @@ def evolve(
         raise EvolutionError("Invalid baseline skill; repair it before optimization")
     if iterations < 1:
         raise EvolutionError("Iterations must be positive")
+    if score_saved_task and (eval_source != "sessiondb" or not allow_session_data):
+        raise EvolutionError("--score-saved-task requires --eval-source sessiondb and --allow-session-data")
     if claude_projects and (eval_source != "sessiondb" or not allow_session_data):
         raise EvolutionError("--claude-projects requires --eval-source sessiondb and --allow-session-data")
     if not dry_run and eval_source == "sessiondb" and not allow_session_data:
@@ -420,7 +425,8 @@ def evolve(
     start_time = time.time()
     # ── 2. Build or load evaluation dataset ─────────────────────────────
     try:
-        dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config, claude_projects, factory)
+        dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config, claude_projects, factory,
+                                 score_saved_task=score_saved_task)
     except BudgetExhausted as exc:
         timestamp, run_dir = open_run()
         return early_stop("dataset", exc)
@@ -697,12 +703,14 @@ def evolve(
 @click.option("--apply", is_flag=True, help="Overwrite the source SKILL.md when the evolved skill significantly improves")
 @click.option("--dry-run", is_flag=True, help="Validate setup without running optimization")
 @click.option("--allow-session-data", is_flag=True, help="Allow sending session content to model providers")
+@click.option("--score-saved-task", is_flag=True, help="Send the saved task to the judge (up to 2,000 input characters instead of 1,000)")
 @click.option("--claude-projects", is_flag=True, help="Include Claude project transcripts with session consent")
 @click.option("--no-lesson-probes", is_flag=True, help="Skip the SKILL.probes.jsonl behavioral gate")
 def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimizer_model, eval_model,
          judge_model, api_base, api_key_env, reflection_api_base, reflection_api_key_env, allow_remote_endpoint,
          request_timeout, lm_retries, max_lm_calls, max_wall_seconds,
-         hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes, claude_projects):
+         hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes, claude_projects,
+         score_saved_task):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     try:
         result = evolve(
@@ -722,6 +730,7 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             allow_session_data=allow_session_data,
             lesson_probes=not no_lesson_probes,
             claude_projects=claude_projects,
+            score_saved_task=score_saved_task,
             judge_model=judge_model,
             api_base=api_base,
             api_key_env=api_key_env,
