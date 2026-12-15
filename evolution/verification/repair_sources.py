@@ -5,6 +5,7 @@ starting an agent. Read a trusted JSON array of path/parent/fix hashes on stdin.
 This is a source check, not proof of isolation. See docs/gates.md.
 """
 import hashlib
+from importlib.util import cache_from_source
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -14,6 +15,24 @@ import sys
 
 def _raise(error):
     raise error
+
+
+def _cached_source(filename):
+    # Strip the interpreter tag and optional optimization, not dots in the stem.
+    stem = re.sub(r'\.[^.]+(?:\.opt-[a-zA-Z0-9]+)?\.pyc$', '', filename)
+    return stem + '.py' if stem != filename else None
+
+
+def _redirected(root, name):
+    # Use the worker's absolute layout, including the interpreter's drive handling.
+    source = (root / name).absolute()
+    directory = Path(cache_from_source(str(source))).parent
+    try:
+        entries = os.listdir(directory)
+    except FileNotFoundError:
+        return []
+    return ['prefix:' + (Path(name).parent / f).as_posix() for f in entries
+            if _cached_source(f) == source.name]
 
 
 def audit(root, targets):
@@ -36,6 +55,8 @@ def audit(root, targets):
         if item['parent'] == item['fix']:
             raise ValueError('indistinguishable revisions')
 
+    if sys.pycache_prefix is not None and not Path(sys.pycache_prefix).is_dir():
+        raise ValueError('redirected bytecode cache root is not a directory')
     cached = {name: [] for name in paths}
     sources = {}
     copies = {item['fix']: [] for item in targets}
@@ -45,10 +66,9 @@ def audit(root, targets):
                 rel = (Path(directory) / filename).relative_to(root)
                 source = rel.with_suffix('.py')
                 if rel.parent.name == '__pycache__':
-                    # Strip the interpreter tag and optional optimization, not dots in the stem.
-                    stem = re.sub(r'\.[^.]+(?:\.opt-[a-zA-Z0-9]+)?\.pyc$', '', filename)
-                    if stem != filename:
-                        source = rel.parent.parent / (stem + '.py')
+                    original = _cached_source(filename)
+                    if original:
+                        source = rel.parent.parent / original
                 if source.as_posix() in paths:
                     cached[source.as_posix()].append(rel.as_posix())
             if not filename.endswith('.py'):
@@ -66,6 +86,8 @@ def audit(root, targets):
     rows = []
     for item in targets:
         name = item['path']
+        if sys.pycache_prefix is not None:
+            cached[name].extend(_redirected(root, name))
         states = {item['parent']: 'parent', item['fix']: 'fix', None: 'missing'}
         state = states.get(sources.get(name), 'other')
         rows.append(dict(path=name, state=state, bytecode=sorted(cached[name]), copies=sorted(copies[item['fix']])))
