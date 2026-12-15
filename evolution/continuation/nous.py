@@ -1,5 +1,7 @@
 """Explicit, metered Nous route for the public continuation fixtures."""
+import hashlib
 import http.client
+import re
 import json
 import math
 import os
@@ -9,6 +11,10 @@ from evolution.verification.economics import summarize
 from .runner import load_record, validate_num_predict
 
 MODELS = ("anthropic/claude-opus-5.5", "openai/gpt-6.3-astra")
+
+
+def _receipt_hash(receipt):
+    return hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()
 
 
 class Nous:
@@ -33,11 +39,11 @@ class Nous:
             response = conn.getresponse()
             if response.status != 200:
                 raise RuntimeError(f"Nous returned HTTP {response.status}")
-            return self._read(response, start)
+            return self._read(response, start, hashlib.sha256(body.encode()).hexdigest())
         finally:
             conn.close()
 
-    def _read(self, response, start):
+    def _read(self, response, start, request_hash):
         models, text, finishes = set(), [], []
         usage = None
         for line in response:
@@ -62,7 +68,7 @@ class Nous:
         receipt = dict(provider="nous", models=sorted(models), prompt=usage.get("prompt_tokens"),
                        output=usage.get("completion_tokens"), cost=usage.get("cost"),
                        cache=usage.get("prompt_tokens_details") or {}, finish=finishes,
-                       num_predict=self.num_predict)
+                       num_predict=self.num_predict, request_sha256=request_hash)
         with self.receipts.open("a") as f:
             print(json.dumps(receipt), file=f)
         summarize(self.name, {"action": [receipt]}, set())
@@ -70,7 +76,7 @@ class Nous:
             raise ValueError("unsupported Nous finish status")
         answer = "".join(text)
         incomplete = "length" if finishes == ["length"] else (None if answer.strip() else "empty")
-        return dict(text="" if incomplete else answer, incomplete=incomplete,
+        return dict(text="" if incomplete else answer, incomplete=incomplete, receipt_sha256=_receipt_hash(receipt),
                     prompt_tokens=receipt["prompt"], output_tokens=receipt["output"],
                     seconds=round(time.monotonic() - start, 3))
 
@@ -79,10 +85,17 @@ def verify_meter(rows, path):
     receipts = [load_record(line) for line in path.read_text().splitlines()]
     if len(receipts) != sum(row["calls"] for row in rows):
         raise ValueError("incomplete or extra Nous receipts")
+    bound = any("request_sha256" in r for r in receipts) or any("receipt_sha256" in row for row in rows)
     offset = 0
     for row in rows:
         group = receipts[offset:offset + row["calls"]]
         offset += row["calls"]
+        if bound:
+            if any(not isinstance(r.get("request_sha256"), str) or not re.fullmatch("[0-9a-f]{64}", r["request_sha256"])
+                   for r in group):
+                raise ValueError("missing or malformed continuation request hash")
+            if row.get("receipt_sha256") != [_receipt_hash(r) for r in group]:
+                raise ValueError("ordered receipts differ from episode")
         totals = summarize(row["model"], {"episode": group}, set())
         if (totals["prompt"] != row["prompt_tokens"] or totals["output"] != row["output_tokens"]
                 or row["prompt_tokens_reported_calls"] != row["calls"]):
@@ -97,4 +110,4 @@ def verify_meter(rows, path):
             writes = cache.get("cache_write_tokens", 0)
             if type(writes) is not int or writes < 0 or writes + cache.get("cached_tokens", 0) > receipt["prompt"]:
                 raise ValueError("invalid cache writes")
-    return {"cost": math.fsum(r["cost"] for r in receipts), "requests": len(receipts)}
+    return {"cost": math.fsum(r["cost"] for r in receipts), "requests": len(receipts), "bound": bound}

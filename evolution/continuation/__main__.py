@@ -94,7 +94,10 @@ def main(argv=None) -> int:
         plan = dict(split=a.split, per_family=a.per_family, policies=pols, model=model.name,
                     family=a.family, alternate=a.alternate, num_predict=model.num_predict)
         with plan_path.open("x") as f:
-            json.dump(dict(plan, provider=a.provider), f)
+            saved = dict(plan, provider=a.provider)
+            if remote:
+                saved["receipt_binding"] = "sha256-v1"
+            json.dump(saved, f)
         a.out.touch(exist_ok=False)
         run_grid(specs, pols, model, budget, a.out, alternate=a.alternate)
         rows = [load_record(line) for line in a.out.read_text().splitlines()]
@@ -102,6 +105,8 @@ def main(argv=None) -> int:
         report = paired_report(rows)
         if remote:
             report["nous"] = nous.verify_meter(rows, receipts)
+            if not report["nous"]["bound"]:
+                raise ValueError("missing ordered receipt binding")
             print("Nous reported cost:", report["nous"]["cost"])
         report.update({"model": a.model, "split": a.split, "calls_used": budget.used, "call_cap": a.max_calls,
                        "instances": len(specs), "policies": pols})
@@ -122,10 +127,17 @@ def main(argv=None) -> int:
                 raise ValueError("plan provider and model disagree")
             if not remote and receipts.exists():
                 raise ValueError("unexpected Nous receipts for non-Nous replay")
+            tagged = "receipt_binding" in plan
+            if tagged and (not remote or plan.pop("receipt_binding") != "sha256-v1"):
+                raise ValueError("unknown continuation receipt binding")
             eps = [load_record(ln) for ln in a.results.read_text().splitlines() if ln.strip()]
             verify_episodes(eps, **plan)
             if remote:
                 meter = nous.verify_meter(eps, receipts)
+                if tagged != meter["bound"]:
+                    raise ValueError("receipt binding differs from plan")
+                if not tagged:
+                    print("legacy unbound receipts: request order not verified", file=sys.stderr)
                 print("Nous reported cost:", meter["cost"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot verify results: {exc}", file=sys.stderr)

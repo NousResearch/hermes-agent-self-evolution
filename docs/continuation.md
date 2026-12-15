@@ -26,6 +26,14 @@ Keep the adjacent `.receipts.jsonl` with its plan and episodes. The offline
 report checks the ordered request counts, model, provider, finish status,
 limit and episode token totals, and sums reported spend, including failed
 attempts. Receipts are local records, not independently authenticated bills.
+New Nous plans require `receipt_binding: sha256-v1`. Each receipt includes a
+SHA-256 digest of the actual serialized request body (no headers). Each episode
+keeps the ordered SHA-256 digests of those receipts (sorted-key JSON). Moving
+or editing a receipt without updating its episode fails even if totals match.
+This checks consistency with the recorded digests, not that a request was sent
+or corresponds to the reconstructed actions: a parsed action does not preserve
+the exact assistant text. Historical runs without either digest still report
+with an explicit unbound warning. Do not use them as evidence of request order.
 New plans record `provider` alongside the model. For legacy plans without it,
 `report` infers the route only for listed models and the offline `reference` fixture.
 An adjacent receipts file is mandatory for Nous and invalid for other routes;
