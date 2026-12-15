@@ -636,6 +636,12 @@ no exact fix copy among regular Python files under the root and no adjacent targ
 (legacy or standard `__pycache__`). Exit 2 means reject or investigate, including missing
 or divergent sources and unreadable directories. `other` is not evidence that a fix is absent.
 
+If the worker redirects bytecode, also run the check at the same absolute source path
+with the worker's cache mounted and `-X pycache_prefix=/path/to/cache` **before** the
+script name. `-I` ignores `PYTHONPYCACHEPREFIX`, and `-B` suppresses writes, not reads.
+A `prefix:` entry means the redirected mirror contains target bytecode. A missing prefix directory fails the check;
+an unspecified prefix or empty mount point cannot prove what the worker sees. Do not share a grader cache with generation.
+
 Use a trusted, immutable tree. The scan does not traverse directory symlinks, inspect
 archives or prove semantic equivalence, interpreter provenance or isolation. Audit other
 visible roots, exclude hidden tests and history, smoke-test runtime startup and grade
