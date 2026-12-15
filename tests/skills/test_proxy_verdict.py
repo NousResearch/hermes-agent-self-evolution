@@ -95,3 +95,16 @@ def test_json_contract_compares_structure_not_serialization():
     for bad in ('json:[]', 'json:{"x":1,"x":2}', 'json:{"x":NaN}'):
         with pytest.raises(ValueError):
             metric(SimpleNamespace(expected_behavior=bad), SimpleNamespace(output='{}'))
+
+def test_conflicting_golden_contract_reports_line_before_inference(tmp_path):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("---\nname: sample\ndescription: Choose a label.\n---\nReturn one label.\n")
+    data = tmp_path / "cases.jsonl"
+    data.write_text('{"input":"choose","expected":"exact:yes","judge":"accept prose"}\n')
+    run = CliRunner().invoke(cli.main, [
+        "--skill", str(skill), "--eval-source", "golden", "--dataset-path", str(data),
+        "--optimizer-model", "openai/refl", "--eval-model", "openai/task",
+    ], catch_exceptions=False)
+    assert run.exit_code == cli.EXIT_ERROR
+    # Rich can wrap inside the absolute path or between words on narrow CI consoles.
+    assert "cases.jsonl:1:separateexact:orjson:answersfromjudgecriteria" in "".join(run.output.split())

@@ -345,6 +345,11 @@ def normalize_case(row, where: str = "row") -> EvalExample:
         if both:
             raise GoldenCaseError(f"{where}: must_include and must_avoid contradict: {both}")
 
+    # Rendering "Expected: ..." would hide the prefix from the metric gate.
+    if isinstance(expected, str) and expected.lstrip().startswith(("exact:", "json:")):
+        if _nonempty(judge):
+            raise GoldenCaseError(f"{where}: separate exact: or json: answers from judge criteria")
+        judge = None
     if isinstance(expected, str) and judge is None:
         rubric = expected.strip()
     else:
