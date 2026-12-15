@@ -145,6 +145,18 @@ def test_report_can_compare_against_truncation(tmp_path, capsys):
     text = capsys.readouterr().out
     assert "breaks/fixes vs tail" in text and "0/1" in text
     assert main(["report", str(data), "--reference", "clear"]) == 2
+    plan_path = data.with_suffix(".plan.json")
+    plan = json.loads(plan_path.read_text())
+    for name in ("unregistered", "qwen4:35b"):
+        plan_path.write_text(json.dumps(dict(plan, model=name)))
+        data.write_text("\n".join(json.dumps(dict(row, model=name)) for row in rows))
+        if name == "qwen4:35b":
+            assert main(["report", str(data)]) == 0  # historical offline replay
+            data.with_suffix(".receipts.jsonl").touch()
+        assert main(["report", str(data)]) == 2
+    data.with_suffix(".receipts.jsonl").unlink()
+    plan_path.write_text('{"model":"openai/gpt-6.3-astra",' + plan_path.read_text()[1:])
+    assert main(["report", str(data)]) == 2
 
 
 def test_parse_action_grammar():
@@ -334,9 +346,10 @@ def test_cli_records_limit_before_calls_and_rejects_changed_plan(tmp_path, monke
 
     dest = tmp_path / "run.jsonl"
     plan = dest.with_suffix(".plan.json")
-    args = ["run", "--model", "qwen4:35b", "--out", str(dest), "--max-calls", "4",
+    args = ["run", "--provider", "ollama", "--model", "qwen4:35b", "--out", str(dest), "--max-calls", "4",
             "--family", "vault", "--policies", "full", "--num-predict"]
     def inspect(self, messages):
+        assert json.loads(plan.read_text())["provider"] == "ollama"
         assert json.loads(plan.read_text())["num_predict"] == self.num_predict == 4096
         return {"text": "ACTION: inspect"}
     monkeypatch.setattr(OllamaLocal, "__call__", inspect)
@@ -345,7 +358,10 @@ def test_cli_records_limit_before_calls_and_rejects_changed_plan(tmp_path, monke
     assert main(args + ["4096"]) == 0
     assert json.loads(dest.with_suffix(".report.json").read_text())["num_predict"] == 4096
     assert main(["report", str(dest)]) == 0
-    plan.write_text(json.dumps(dict(json.loads(plan.read_text()), num_predict=32)))
+    saved = json.loads(plan.read_text())
+    plan.write_text(json.dumps(dict(saved, provider="nous")))
+    assert main(["report", str(dest)]) == 2
+    plan.write_text(json.dumps(dict(saved, num_predict=32)))
     assert main(["report", str(dest)]) == 2
 
 
@@ -353,7 +369,7 @@ def test_cli_refuses_incomplete_grid_and_existing_results(tmp_path):
     from evolution.continuation.__main__ import main
 
     dest = tmp_path / "runs" / "demo.jsonl"
-    args = ["run", "--model", "qwen4:35b", "--out", str(dest), "--max-calls"]
+    args = ["run", "--provider", "ollama", "--model", "qwen4:35b", "--out", str(dest), "--max-calls"]
     assert main(args + ["0"]) == 2
     assert main(args + ["1"]) == 5
     assert not dest.exists()

@@ -10,7 +10,7 @@ from pathlib import Path
 from . import tasks, nous
 from .policies import POLICIES
 from evolution.core.local_probe import LOCAL_MODELS
-from .runner import NUM_PREDICT, CallBudget, OllamaLocal, run_grid, verify_episodes
+from .runner import NUM_PREDICT, CallBudget, OllamaLocal, load_record, run_grid, verify_episodes
 from .stats import markdown, paired_report
 
 
@@ -20,8 +20,8 @@ def main(argv=None) -> int:
     sub.add_parser("freeze", help="write manifest.json (refuses to overwrite a different one)")
     sub.add_parser("verify", help="check regenerated instances match the frozen manifest")
     r = sub.add_parser("run", help="run the paired grid with an explicit model")
-    r.add_argument("--provider", choices=("ollama", "nous"), default="ollama",
-                   help="nous explicitly enables paid remote requests (NOUS_API_KEY)")
+    r.add_argument("--provider", choices=("nous", "ollama"), required=True,
+                   help="nous: paid remote API (NOUS_API_KEY); ollama: local inference")
     r.add_argument("--model", required=True, choices=(*LOCAL_MODELS, *nous.MODELS))
     r.add_argument("--split", choices=("dev", "test", "replication"), default="dev")
     r.add_argument("--family", choices=tasks.FAMILIES)
@@ -52,6 +52,9 @@ def main(argv=None) -> int:
         print(f"ok: {len(m['instances'])} instances match {m['generator']}")
         return 0
     if a.cmd == "run":
+        allowed = nous.MODELS if a.provider == "nous" else LOCAL_MODELS
+        if a.model not in allowed:
+            r.error(f"--provider {a.provider} requires --model from: {', '.join(allowed)}")
         pols = [p for p in a.policies.split(",") if p]
         if a.permute and len(pols) != 3:
             r.error("--permute requires exactly three policies")
@@ -82,10 +85,10 @@ def main(argv=None) -> int:
         limit = a.num_predict if a.num_predict is not None else (1536 if remote else NUM_PREDICT)
         receipts = a.out.with_suffix(".receipts.jsonl")
         try:
+            if receipts == a.out or receipts.exists():
+                raise ValueError("choose a fresh receipt path")
             if remote:
                 model = nous.Nous(a.model, limit, receipts)
-                if receipts == a.out or receipts.exists():
-                    raise ValueError("choose a fresh receipt path")
                 receipts.touch(exist_ok=False)
             else:
                 model = OllamaLocal(a.model, num_predict=limit)
@@ -97,10 +100,10 @@ def main(argv=None) -> int:
         if a.permute:
             plan["permute"] = True
         with plan_path.open("x") as f:
-            json.dump(plan, f)
+            json.dump(dict(plan, provider=a.provider), f)
         a.out.touch(exist_ok=False)
         run_grid(specs, pols, model, budget, a.out, alternate=a.alternate, permute=a.permute)
-        rows = [json.loads(line) for line in a.out.read_text().splitlines()]
+        rows = [load_record(line) for line in a.out.read_text().splitlines()]
         verify_episodes(rows, **plan)
         report = paired_report(rows)
         if remote:
@@ -115,11 +118,20 @@ def main(argv=None) -> int:
         return 0
     if a.cmd == "report":
         try:
-            eps = [json.loads(ln) for ln in a.results.read_text().splitlines() if ln.strip()]
-            plan = json.loads(a.results.with_suffix(".plan.json").read_text())
+            plan = load_record(a.results.with_suffix(".plan.json").read_text())
+            receipts = a.results.with_suffix(".receipts.jsonl")
+            remote = plan["model"] in nous.MODELS
+            expected = "nous" if remote else "ollama" if plan["model"] in LOCAL_MODELS else "reference"
+            if expected == "reference" and plan["model"] != "reference":
+                raise ValueError("unrecognized continuation model")
+            if plan.pop("provider", expected) != expected:
+                raise ValueError("plan provider and model disagree")
+            if not remote and receipts.exists():
+                raise ValueError("unexpected Nous receipts for non-Nous replay")
+            eps = [load_record(ln) for ln in a.results.read_text().splitlines() if ln.strip()]
             verify_episodes(eps, **plan)
-            if plan["model"] in nous.MODELS:
-                meter = nous.verify_meter(eps, a.results.with_suffix(".receipts.jsonl"))
+            if remote:
+                meter = nous.verify_meter(eps, receipts)
                 print("Nous reported cost:", meter["cost"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot verify results: {exc}", file=sys.stderr)
