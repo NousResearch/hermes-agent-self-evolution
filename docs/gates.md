@@ -859,3 +859,28 @@ fixture (seed 6087, hidden fraction .61), the prompt explaining YYMM scored
 Without year: 5/42 versus 1/42, three improved papers and eleven ties,
 one-sided paired p=.125. No promotion. This is a diagnostic, not a claim
 about a fresh private holdout or about the model in general.
+
+## Selecting test fixtures on development faults
+
+`evolution.verification.witness_selection` shortlists equal-cost test inputs,
+not agent responses. Supply one row per template and one Boolean per fixed
+(case, fault) column in the same order for every row. True means executing the
+fault changed an observable result relative to a verified reference. Reject
+missing results and broken positive controls upstream; never count a tool
+error as a detection. Keep column IDs with the matrix: the selector checks
+shape and types, not column identity.
+
+```python
+from evolution.verification.witness_selection import select, refine
+
+hits = {"plain": [True, False, False], "near": [False, True, True]}
+assert select(hits, 1) == ["near"]
+assert refine(hits, ["plain"]) == ["plain"]  # would lose the first check
+```
+
+`select` greedily adds the most uncovered columns until the budget is used or
+nothing helps. `refine` keeps the baseline size, taking only one-for-one swaps
+that add coverage without losing any current column. Neither finds a guaranteed
+global optimum. The union assumes independent detections: context windows,
+ordering and truncation can hide errors in combined fixtures. Rerun the actual
+combined set on fresh faults and compare individual losses before adoption.
