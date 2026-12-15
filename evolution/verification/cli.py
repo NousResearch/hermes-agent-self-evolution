@@ -105,9 +105,11 @@ def main(argv=None) -> int:
     ceiling.add_argument("panel")
     lifecycle = sub.add_parser("kernel-lifecycle", help="check child state, isolation and disposal")
     lifecycle.add_argument("panel")
+    stop = sub.add_parser("evidence-stop", help="count tool batches after sufficient evidence arrived")
+    stop.add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle", "evidence-stop"):
             from .order_selection import payback, select
 
             def unique(pairs):
@@ -117,6 +119,10 @@ def main(argv=None) -> int:
                 return obj
 
             panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
+            if a.cmd == "evidence-stop":
+                from .evidence_stop import report
+                print(json.dumps(report(**panel), sort_keys=True))
+                return 0
             if a.cmd == "kernel-lifecycle":
                 from .kernel_lifecycle import check
                 result = check(panel)
