@@ -22,6 +22,7 @@ from typing import Callable, Optional
 import dspy
 
 from evolution.core.config import EvolutionConfig
+from evolution.core.models import lm_kwargs
 
 
 @dataclass
@@ -80,7 +81,7 @@ class LLMJudge:
         self.judge = dspy.ChainOfThought(JudgeSignature)
         # Build the LM once; temperature 0 keeps repeat judgments of the same
         # output stable (DSPy's cache then makes them identical).
-        self.lm = lm or dspy.LM(config.eval_model, temperature=0.0)
+        self.lm = lm or dspy.LM(config.eval_model, **lm_kwargs(config.eval_model, temperature=0.0))
 
     def score(
         self,

@@ -83,6 +83,7 @@ def run(argv: list[str] | None = None) -> int:
             return INVALID
         import dspy
 
+        from evolution.core.models import lm_kwargs
         from evolution.targets.policy import DSPyPolicy, DirectPolicy, verify_model
 
         class CheckedLM(dspy.LM):
@@ -105,7 +106,7 @@ def run(argv: list[str] | None = None) -> int:
             lm = dspy.LM(args.task_model, timeout=60, num_retries=0, cache=False)
             policy = DirectPolicy(lm, max_tokens=args.direct_max_tokens or 24, served_model=args.served_task_model)
         else:
-            lm = CheckedLM(args.task_model, "task", args.served_task_model, temperature=0.0, timeout=60)
+            lm = CheckedLM(args.task_model, "task", args.served_task_model, **lm_kwargs(args.task_model, temperature=0.0, timeout=60))
             policy = DSPyPolicy(lm)
         reflection = CheckedLM(args.reflection_model, "reflection", args.served_reflection_model, timeout=120)
         reflection_limit = args.reflection_max_tokens or LMProposer.DEFAULT_MAX_TOKENS

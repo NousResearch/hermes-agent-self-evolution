@@ -86,9 +86,11 @@ class DirectPolicy:
         options = "\n".join(f"- {k}: {v}" for k, v in sorted(cards.items()))
         instruction = "Pick the single option that best handles the request. Answer with the option name only."
         from dspy.lm15 import Config, Message, Request
+
+        from evolution.core.models import effective_temperature
         query = Request(model=self.lm.model, system=instruction + "\n" + options,
                         messages=(Message.user(request),),
-                        config=Config(temperature=0.0, max_tokens=self.max_tokens))
+                        config=Config(temperature=effective_temperature(self.lm.model, 0.0), max_tokens=self.max_tokens))
         try:
             response = self.lm(query)
             result = response.text
