@@ -275,6 +275,27 @@ def test_call_budget_is_exact_and_grid_drops_partial_pairs(tmp_path):
     assert len((tmp_path / "r.jsonl").read_text().splitlines()) == 2  # only complete blocks persisted
 
 
+def test_report_distinguishes_incomplete_replies_from_other_parse_errors():
+    from evolution.continuation.stats import markdown
+
+    spec = tasks.generate("vault", 0)
+    reasons = iter(["empty", "length"])
+
+    class Offline:
+        name = "offline"
+
+        def __call__(self, _):
+            return {"text": "bad format", "incomplete": next(reasons, None)}
+
+    respond = Offline()
+    episode = run_episode(spec, "full", respond, CallBudget(spec["budget"]))
+    report = paired_report([asdict(episode)])
+    text = markdown(report)
+    assert "parse err | length | empty | calls" in text
+    assert f"| {episode.calls} | 1 | 1 | {episode.calls} |" in text
+    assert "included in parse errors" in text and "older" in text
+
+
 def test_report_requires_matched_controls_and_unique_rows():
     ep = asdict(run_episode(ALL[0], "full", reference_agent(ALL[0]), CallBudget(4)))
     partial = [ep, {**ep, "policy": "head_only"}, {**ep, "instance": "other"}]
