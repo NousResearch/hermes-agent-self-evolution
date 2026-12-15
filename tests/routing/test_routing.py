@@ -309,3 +309,47 @@ def test_shortlist_ceiling_counts_unreachable_targets_not_abstentions():
             shortlist.ceiling(sample, CAT, k)
     with pytest.raises(ValueError):
         shortlist.ceiling(RoutingDataset([ex(1, 'a query', 'absent')]), CAT, 1)
+
+
+def test_replay_keeps_repeated_requests_separate_by_id(tmp_path, capsys):
+    query = "tell me a joke"
+    ds = RoutingDataset([ex("a", query, None), ex("b", query, None)])
+    assert check_integrity(ds, CAT).ok
+    path = tmp_path / "pred.jsonl"
+    path.write_text('{"id":"a","output":"NONE"}\n')
+    selector = PredictionsSelector.load(path, ds.examples)
+    metrics = evaluate(ds, CAT, selector)
+    assert metrics.accuracy == metrics.unknown_rate == 0.5
+    assert selector(query, CAT).unknown is not None  # no ID to disambiguate
+
+    data = tmp_path / "requests.jsonl"
+    ds.save(data)
+    args = ["eval", "--skills-dir", str(_skills(tmp_path)), "--dataset", str(data),
+            "--predictions", str(path)]
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["accuracy"] == 0.5
+
+    path.write_text('{"id":"b","output":"maps"}\n{"id":"a","output":"NONE"}\n')
+    selector = PredictionsSelector.load(path, ds.examples)
+    assert evaluate(RoutingDataset(ds.examples[:1]), CAT, selector).accuracy == 1
+    assert evaluate(RoutingDataset(ds.examples[1:]), CAT, selector).accuracy == 0
+
+    path.write_text(json.dumps({"query": query, "output": "NONE"}))
+    assert main(args) == 2
+    with pytest.raises(ValueError, match="ambiguous"):
+        PredictionsSelector.load(path, ds.examples)
+    with pytest.raises(ValueError, match="ambiguous"):
+        evaluate(ds, CAT, PredictionsSelector.load(path))
+
+
+def test_replay_rejects_conflicting_keys_and_preserves_query_lookup(tmp_path):
+    path = tmp_path / "pred.jsonl"
+    row = json.dumps({"query": DS.examples[0].query, "output": "github"})
+    path.write_text(row)
+    assert evaluate(DS.split("test"), CAT, PredictionsSelector.load(path)).accuracy == 0.25
+    by_id = '{"id":"a","output":"github"}'
+    for invalid in (by_id + "\n" + by_id, row + "\n" + by_id, by_id + "\n" + row,
+                    '{"id":"a","query":"wrong","output":"github"}'):
+        path.write_text(invalid)
+        with pytest.raises(ValueError):
+            PredictionsSelector.load(path, DS.examples)
