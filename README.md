@@ -137,15 +137,29 @@ duplicate keys, non-integer numbers and surrounding prose. Invalid labels abort;
 nonblank malformed responses score zero. No tools are executed. This measures
 an explicit argument contract, not runtime equivalence under tool defaults.
 
-`python -m tests.skills.check_file_contract --demos --transfer` compares base
-vs four demonstrations on 12 synthetic read/search argument requests with local
-Qwen 2.5 3B. Frozen at `9a861b2`: 2/12 → 6/12 (4 fixes, 0 breaks; 2/4 each on
-sparse cases). The corresponding compact-string grader gave 0/12 → 2/12.
-Reported output tokens 453 → 265 but prompt tokens 1040 → 2684. No cost win
-claimed. Exploratory dev runs (16 cases) got 2 → 15 with demonstrations,
-2 → 0 with more prose, 2 → 0 with constrained decoding. The latter two used
-alternating order by row before switching to alternating by two-row block for
-the demo comparisons. These are prompt probes, not native tool dispatch.
+**Four demonstrations did not improve file argument accuracy on either modern
+route tested.** On the 12 existing `tests.skills.check_file_contract.transfer()`
+requests, the same `BASE` vs `DEMOS` comparison gave:
+
+| Nous API model | JSON matches (base → demos) | Prompt tokens | Output tokens | Billed USD |
+| --- | --- | --- | --- | --- |
+| `anthropic/claude-opus-5.5` | 11 → 11 | 1,356 → 3,744 | 480 → 346 | 0.015024 → 0.021896 |
+| `openai/gpt-6.3-astra` | 11 → 11 | 1,006 → 2,638 | 252 → 258 | 0.018128 → 0.031424 |
+
+At `e130f22`, send each prompt as system and the request as user, no tools,
+medium reasoning, 1,536 output cap, one draw per arm. Alternate the first arm
+in two-row blocks. All 48 responses stopped normally, with zero reported cache
+reads/writes. The only structural miss in every arm was explicit `offset: 1`
+for the first 17 lines. Keep this a miss under the omit-unspecified contract.
+Separately, replaying the arguments on a controlled fixture through Hermes
+`read_file` and `search_files` returned the requested lines or matches in all
+48 cases. Compact sorted string comparison alone scored Opus 0 → 3 and Astra
+3 → 3: it rewards serialization even when behavior does not change.
+
+The earlier 2 → 6 JSON result on Qwen 2.5 3B (`9a861b2`) is historical, not
+an estimate for current agents. The original script uses a different local
+transport and generation settings. This small replication compares prompts
+within each route, not vendors, native tool selection or end-to-end tasks.
 
 For `exact:` labels:
 The scorer strips surrounding whitespace only: `43.0` does not match `43`.
