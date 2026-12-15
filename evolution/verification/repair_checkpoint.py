@@ -1,0 +1,72 @@
+"""Host-side recovery of intermediate repair candidates, never completion claims.
+
+Call capture at a tool boundary with a frozen workspace (no subprocess writers),
+an immutable trusted source snapshot and a private store outside worker mounts.
+Keep the returned receipt on the host. On interruption, pass its digest to
+recover and grade the *whole* mapping in a fresh sandbox before considering it.
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+
+from .repair_edits import _files, collect
+
+
+def _base(snapshot: Path) -> str:
+    files = _files(snapshot)
+    manifest = []
+    for p, mode in sorted(files.items()):
+        if not stat.S_ISREG(mode):
+            raise ValueError("expected regular source files")
+        sha = hashlib.sha256((snapshot / p).read_bytes()).hexdigest()
+        manifest.append((p.as_posix(), mode & 0o111, sha))
+    return hashlib.sha256(json.dumps(manifest).encode()).hexdigest()
+
+
+def capture(work: Path, snapshot: Path, store: Path, *, step: int) -> dict:
+    """Return a content address, not private code. Repeated states share a blob."""
+    if type(step) is not int or step < 0:
+        raise ValueError("expected nonnegative decision index")
+    for root in (work, snapshot):
+        if store.resolve().is_relative_to(root.resolve()) or root.resolve().is_relative_to(store.resolve()):
+            raise ValueError("use a separate private store")
+    result = collect(work, snapshot)
+    if not result["eligible"]:
+        return {"step": step, **result}
+    payload = {"base": _base(snapshot), "patches": result.pop("patches")}
+    data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(data).hexdigest()
+    store.mkdir(mode=0o700, parents=True, exist_ok=True)
+    receipt = {"step": step, **result, "sha256": digest}
+    target = store / digest
+    if target.exists() and target.read_bytes() == data:
+        return receipt
+    tmp = tempfile.NamedTemporaryFile(dir=store, delete=False)
+    path = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        path.replace(target)
+    finally:
+        path.unlink(missing_ok=True)
+    return receipt
+
+
+def recover(snapshot: Path, store: Path, digest: str) -> dict[str, str]:
+    """Verify against a trusted capture receipt. Never apply or execute edits."""
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("invalid checkpoint address")
+    data = (store / digest).read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("checkpoint content changed")
+    payload = json.loads(data)
+    if payload["base"] != _base(snapshot):
+        raise ValueError("different source snapshot")
+    return payload["patches"]
