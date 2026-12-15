@@ -33,7 +33,9 @@ from rich.table import Table
 
 from evolution.core.config import EvolutionConfig, _discover_hermes_agent_path
 from evolution.core.constraints import ConstraintResult, ConstraintValidator
-from evolution.core.dataset_builder import EvalDataset, GoldenDatasetLoader, SyntheticDatasetBuilder, task_vote_key
+from evolution.core.dataset_builder import (
+    EvalDataset, GoldenCaseError, GoldenDatasetLoader, SyntheticDatasetBuilder, task_vote_key,
+)
 from evolution.core.external_importers import build_dataset_from_external
 from evolution.core.fitness import LLMJudge, exact_target, make_skill_metric
 from evolution.core.models import (
@@ -742,6 +744,9 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             max_lm_calls=max_lm_calls,
             max_wall_seconds=max_wall_seconds,
         )
+    except GoldenCaseError as e:
+        console.print(f"✗ {e}", style="red", markup=False)
+        sys.exit(EXIT_ERROR)
     except EvolutionError as e:
         console.print(f"[red]✗ {e}[/red]")
         sys.exit(EXIT_ERROR)

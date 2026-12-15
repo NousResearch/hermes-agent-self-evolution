@@ -129,7 +129,10 @@ case IDs alone cannot distinguish the inputs.
 For tasks with one canonical answer, use `--eval-source golden --metric exact`.
 The default judge rejects golden datasets containing `exact:` or `json:` labels
 in any split before inference. Separate prose rubrics from these contracts;
-do not remove the prefixes to bypass the check. Exact runs cannot `--apply`.
+do not remove the prefixes to bypass the check. An empty `judge` field does
+not change an exact label. Combining a nonempty `judge` with an `exact:` or
+`json:` answer in the same row is rejected at load time, with file and line.
+Exact runs cannot `--apply`.
 Every split must label `expected_behavior` as `exact:<answer>` (e.g. `exact:43`)
 or `json:<object>` (e.g. `json:{"path":"demo.txt","offset":1}`). JSON compares
 keys and typed values, not formatting or key order. Arrays remain ordered. Reject

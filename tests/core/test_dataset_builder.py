@@ -371,3 +371,11 @@ def test_cli_compare_sampling():
     assert out.returncode == 0, out.stderr
     data = json.loads(out.stdout)
     assert data["diverse"]["categories"] >= data["random"]["categories"]
+
+@pytest.mark.parametrize("key,label", [("expected", "exact:17"), ("expected_behavior", 'json:{"limit":17}')])
+def test_golden_contract_cannot_be_rendered_as_judge_prose(key, label):
+    row = {"input": "Read the first lines", key: f"  {label}  "}
+    for empty in (None, {}, [], "  "):
+        assert normalize_case(dict(row, judge=empty)).expected_behavior == label
+    with pytest.raises(GoldenCaseError, match="cases:7: .*judge"):
+        normalize_case(dict(row, judge={"criteria": ["Use prose"]}), "cases:7")
