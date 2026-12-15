@@ -371,6 +371,20 @@ additional model turns, or compliance. Confirm separately on held-out tasks.
 
 ## Isolate a tool-result representation change
 
+`python -m evolution.verification budget-frontier panel.json` compares two
+recorded arms. Supply `model`, `provider`, and `control` and `candidate`
+mappings in the `attempts` format below. Case IDs must match. Request IDs
+must be distinct except for an identical shared opening row in the same pair.
+For every control request cap, use its total recorded cost as a ceiling and
+select the deepest affordable **uniform** candidate cap, including zero if
+not even the first round fits. Shorter runs stay terminal. Count gained and
+lost verified case IDs separately, never credit unfinished requests, and
+charge shared openings to both standalone arms. Do not sum arms or points
+as billed spend. Exit 1 if any point loses a case, 2 for malformed input,
+0 otherwise (including ties). This retrospective screen does not predict
+future prices, estimate unobserved continuations or authorize promotion.
+A cap is a maximum per attempt, not a shared pool to reallocate by outcome.
+
 `python -m evolution.verification evidence-stop panel.json` reports one arm of
 an autonomous retrieval trial with no initial answer evidence. Supply `model`,
 `provider` and `attempts` mapping distinct case IDs to nonempty request lists.
