@@ -108,6 +108,28 @@ def _eval(r, **kw):
                             r["control"], r["candidate"], **kw)
 
 
+def test_sealed_task_guard_catches_a_loss_hidden_by_paper_gains(papers):
+    for strict in (False, True):
+        manifest, sealed = harness.seal(papers, seed=11, hidden_fraction=0.5,
+                                        preserve_primary=strict)
+        control = _arm(papers, sealed, CONTROL, {t["paper"] for t in sealed["tasks"]})
+        candidate = _arm(papers, sealed, CANDIDATE, set())
+        for kind in ("year", "title"):
+            task = next(t for t in sealed["tasks"] if t["kind"] == kind)
+            control["responses"][task["id"]] = task["answer"]
+            candidate["responses"][task["id"]] = "I am not sure."
+        args = (manifest, sealed, harness.freeze(manifest, CONTROL, CANDIDATE),
+                CONTROL, CANDIDATE, control, candidate)
+        v = harness.evaluate(*args)
+        assert v["regressed_papers"] == 0 and v["regressed_primary_tasks"] == 1
+        assert v["decision"] == ("reject" if strict else "accept")
+        assert harness.replay(v, *args) == v
+        if strict:
+            manifest["preserve_primary"] = False
+            with pytest.raises(VerificationError, match="different manifest"):
+                harness.evaluate(*args)
+
+
 def test_accepts_real_gain_and_replays(run):
     v = _eval(run)
     assert v["decision"] == "accept" and v["p_value"] < 0.05 and v["regressed_papers"] == 0

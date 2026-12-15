@@ -687,6 +687,11 @@ Exit codes: `0` accept or done, `1` rejected by policy, `2` integrity failure.
   with the sign-flip test in `evolution.core.stats`. Acceptance requires
   `p <= alpha`, mean gain `>= min_delta` and no regressed papers by default.
   Sets too small to ever reach `alpha` are rejected as underpowered.
+  Use `seal --preserve-primary` to reject even one lost primary answer, such as
+  a previously correct title offset by a newly correct author on the same paper.
+  This choice is bound to the manifest before questions are released. Both modes
+  report `regressed_primary_tasks`; year remains diagnostic only. The statistical
+  unit stays the paper. Re-seal for this grader; replay older sets at their pinned revision.
 - **Independent replay.** `replay` checks the verdict's self-hash, recomputes
   the verdict from raw inputs and requires byte-identical output. The
   verdict also carries a hash-chained trace of every grade.

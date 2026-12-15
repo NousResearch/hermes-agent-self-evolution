@@ -48,6 +48,8 @@ def main(argv=None) -> int:
     s.add_argument("--manifest", required=True, help="public manifest (visible tasks)")
     s.add_argument("--sealed", required=True, help="hidden answers; keep outside the candidate workspace")
     s.add_argument("--seed", type=int, required=True)
+    s.add_argument("--preserve-primary", action="store_true",
+                   help="reject any lost primary answer, even within an improved paper")
     s.add_argument("--hidden-fraction", type=float, default=1 / 3)
 
     q = sub.add_parser("questions", help="release hidden questions (no answers)")
@@ -189,7 +191,7 @@ def main(argv=None) -> int:
             return 0
         if a.cmd == "seal":
             manifest, sealed = harness.seal(load_papers(a.facts), seed=a.seed,
-                                            hidden_fraction=a.hidden_fraction)
+                                            hidden_fraction=a.hidden_fraction, preserve_primary=a.preserve_primary)
             if Path(a.sealed).resolve().parent == Path(a.manifest).resolve().parent:
                 raise VerificationError("store the sealed file apart from the manifest")
             _write(a.sealed, sealed, exclusive=True)
@@ -214,7 +216,8 @@ def main(argv=None) -> int:
             verdict = harness.replay(_read(a.verdict), *_eval_args(a))
         summary = {k: verdict[k] for k in ("decision", "reasons", "control_mean", "candidate_mean",
                                            "delta", "p_value", "improved_papers",
-                                           "regressed_papers", "verdict_sha256")}
+                                           "regressed_papers", "regressed_primary_tasks",
+                                           "preserve_primary", "verdict_sha256")}
         print(json.dumps(summary))
         return 0 if verdict["decision"] == "accept" else 1
     except (VerificationError, OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
