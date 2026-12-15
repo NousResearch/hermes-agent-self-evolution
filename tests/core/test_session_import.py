@@ -342,3 +342,22 @@ def test_import_uses_optimizer_vote_identity_before_judging(no_llm):
     rf.filter_and_score([train, dict(train, task_input=variant["task_input"])],
                         "github-code-review", SKILL, partitioned=True)
     assert len(seen) == 1
+
+@pytest.mark.parametrize("aligned", [False, True])
+def test_rubric_provenance_matches_saved_content_and_actual_view(no_llm, tmp_path, aligned):
+    import hashlib
+    import json
+
+    rf, seen = _stub_filter()
+    msg = dict(source="hermes", task_input="Review /home/alice/ " + "issue " * 220,
+               rubric_source="verified", assistant_response="private reply")
+    examples = rf.filter_and_score([msg], "github-code-review", SKILL, score_saved_task=aligned)
+    ei._write_provenance(tmp_path, ei.EvalDataset(train=examples), rf.last_provenance)
+    raw = (tmp_path / "provenance.jsonl").read_text()
+    rec = json.loads(raw)
+    assert rec["rubric_source"] == "model_generated"
+    assert rec["judge_input_matches_saved_task"] is aligned
+    assert rec["judge_task_chars"] == len(seen[0])
+    assert rec["saved_task_sha256"] == hashlib.sha256(examples[0].task_input.encode()).hexdigest()
+    assert rec["rubric_sha256"] == hashlib.sha256(examples[0].expected_behavior.encode()).hexdigest()
+    assert "alice" not in raw and "private reply" not in raw and "do it" not in raw
