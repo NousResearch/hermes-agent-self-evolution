@@ -5,6 +5,12 @@ from .scope_evidence import check
 def compare(*, required, targets, baseline, candidate):
     """A red control is necessary; a passing subset cannot establish a repair."""
     before, after = baseline["report"], candidate["report"]
+    runtime = before.get("runtime")
+    fields = {"implementation", "python", "platform", "machine", "pytest"}
+    if (not isinstance(runtime, dict) or runtime.keys() != fields
+            or not all(isinstance(v, str) and v.strip() for v in runtime.values())
+            or runtime != after.get("runtime")):
+        raise ValueError("missing or mismatched runtime; recollect both reports on the same runner")
     scopes = []
     for run in (baseline, candidate):
         report = run["report"]

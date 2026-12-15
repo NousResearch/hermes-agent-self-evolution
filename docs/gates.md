@@ -111,7 +111,19 @@ Run `python -m evolution.verification repair-outcome panel.json` with
 `baseline` and `candidate` (one full pipeline receipt each, as above).
 Freeze tests, runtime, selection, order and environment **outside** the
 candidate before collecting either receipt. Both reports must include
-`execution_order`. Use isolated, trusted workers; do not take receipts
+`execution_order` and matching `runtime` metadata from the pytest observer
+(Python implementation and version, OS platform, machine, pytest version).
+Recollect legacy reports for this gate; do not infer their runtime from the
+machine doing the grading. Other gates such as `scope-evidence` can still
+read them. A matching tuple cannot establish dependency, image, or test
+identity; freeze those separately.
+
+For multi-version repairs, compare each pair on its own runtime. If the
+old code already passes on a newer runtime, use `scope-evidence` there as
+a compatibility check, not as evidence that the patch fixed the bug.
+Never pair a failure on one runtime with a pass on another.
+
+Use isolated, trusted workers; do not take receipts
 from generated code or select a passing retry. This is a single-pair
 check, not authentication or a stability test.
 

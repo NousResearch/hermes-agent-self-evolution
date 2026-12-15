@@ -47,6 +47,15 @@ def test_positive(): assert subject.clamp(3) == 3
         return json.loads(captured.out)
 
     assert grade(fixed, 0)["decision"] == "repair_only"
+    foreign = dict(fixed, report=dict(fixed["report"], runtime={
+        "implementation": "cpython", "python": "3.11.9", "platform": sys.platform,
+        "machine": "other", "pytest": pytest.__version__,
+    }))
+    assert "runtime" in grade(foreign, 2)
+    assert fixed["report"]["runtime"]["python"] == sys.version.split()[0]
+    assert fixed["report"]["runtime"]["pytest"] == pytest.__version__
+    legacy = dict(fixed, report={k: v for k, v in fixed["report"].items() if k != "runtime"})
+    assert "runtime" in grade(legacy, 2)
     reordered = run("reordered", "max(x, 0)", *reversed(ids))
     assert grade(reordered)["order_changed"]
     partial = run("partial", "0", ids[0])
