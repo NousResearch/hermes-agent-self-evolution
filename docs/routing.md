@@ -174,7 +174,15 @@ with 43 distinct skills. Stable internal representations across permutations
 also do not guarantee identical decoded names. Here we test actual decisions.
 
 `python -m evolution.routing.order ../hermes-agent/skills trace.jsonl --collect`
-uses the pinned inputs and local model below. Omit `--collect` for replay.
+uses the pinned inputs and local model below. Omit `--collect` for offline replay.
+New `order` traces record `prompt_sha`, the lowercase SHA-256 of the exact
+UTF-8 selector prompt. Replay reconstructs it for each request, order and
+repeat. Mixed coverage, mismatched hashes and duplicate JSON keys fail.
+Use `--require-prompt` for comparisons: it also rejects legacy traces that
+omit every digest. Otherwise those remain readable with `prompt_verified:
+false`. Matching hashes check consistency with the current prompt template,
+not provider delivery, generation settings or the authenticity of an answer.
+Use the collecting revision when replaying a historical prompt template.
 
 For `order`, `shortlist`, and `formats`, replay reports the recorded `model`
 (per arm for `formats`). Every row must name the same nonblank model if any
