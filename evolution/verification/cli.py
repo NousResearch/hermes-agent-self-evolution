@@ -116,7 +116,7 @@ def main(argv=None) -> int:
     mix.add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support", "workload-preflight", "workload-mix"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support", "workload-mix"):
             from .order_selection import payback, select
 
             def unique(pairs):
@@ -126,11 +126,6 @@ def main(argv=None) -> int:
                 return obj
 
             panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
-            if a.cmd == "workload-preflight":
-                from .workload_preflight import screen
-                result = screen(**panel)
-                print(json.dumps(result, sort_keys=True))
-                return int(result["hold"])
             if a.cmd == "workload-mix":
                 from .workload_mix import screen
                 result = screen(**panel)
@@ -219,6 +214,13 @@ def main(argv=None) -> int:
                 result = select(**panel)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["selected"] is not None else 1
+        if a.cmd == "workload-preflight":
+            from .answer import _unique
+            from .workload_preflight import screen
+            panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=_unique)
+            result = screen(**panel)
+            print(json.dumps(result, sort_keys=True))
+            return int(result["hold"])
         if a.cmd == "facts":
             _write(a.out, papers_json(load_papers(a.atom)))
             return 0
