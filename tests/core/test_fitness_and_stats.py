@@ -68,3 +68,24 @@ def test_binary_gate_is_exact_at_the_decision_boundary():
         assert paired_permutation_pvalue(
             [0] * 56 + [1] * 39 + [0, 1], [1] * 56 + [0] * 39 + [0, 1], seed=seed
         ) == expected
+
+
+def test_paired_tail_matches_all_short_binary_outcomes():
+    from itertools import product
+
+    # Independent oracle: enumerate the null outcomes, including tied pairs.
+    for n in range(4):
+        for changes in product((-1, 0, 1), repeat=n):
+            baseline = [int(d < 0) for d in changes]
+            evolved = [int(d > 0) for d in changes]
+            hits = sum(sum(d * s for d, s in zip(changes, signs)) >= sum(changes)
+                       for signs in product((-1, 1), repeat=n))
+            assert paired_permutation_pvalue(baseline, evolved) == hits / 2**n, changes
+
+
+def test_paired_tail_rejects_unpaired_inputs_and_never_rounds_to_zero():
+    for left, right in (([0], []), ([], [0])):
+        with pytest.raises(ValueError):
+            paired_permutation_pvalue(left, right)
+    # 2**-1075 rounds to zero without the documented floor.
+    assert paired_permutation_pvalue([0] * 1075, [1] * 1075) == math.ulp(0.0)
