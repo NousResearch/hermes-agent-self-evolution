@@ -104,6 +104,7 @@ def test_conflicting_golden_contract_reports_line_before_inference(tmp_path):
     run = CliRunner().invoke(cli.main, [
         "--skill", str(skill), "--eval-source", "golden", "--dataset-path", str(data),
         "--optimizer-model", "openai/refl", "--eval-model", "openai/task",
-    ], catch_exceptions=False, terminal_width=240)
+    ], catch_exceptions=False)
     assert run.exit_code == cli.EXIT_ERROR
-    assert "cases.jsonl:1: separate" in run.output and "judge criteria" in run.output
+    # Rich can wrap inside the absolute path or between words on narrow CI consoles.
+    assert "cases.jsonl:1:separateexact:orjson:answersfromjudgecriteria" in "".join(run.output.split())
