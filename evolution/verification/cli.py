@@ -96,9 +96,11 @@ def main(argv=None) -> int:
     shared.add_argument("panel")
     ceiling = sub.add_parser("decision-ceiling", help="detect conflicting labels for identical observations")
     ceiling.add_argument("panel")
+    lifecycle = sub.add_parser("kernel-lifecycle", help="check child state, isolation and disposal")
+    lifecycle.add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "environment-parity", "shared-decision", "decision-ceiling"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle"):
             from .order_selection import payback, select
 
             def unique(pairs):
@@ -108,6 +110,11 @@ def main(argv=None) -> int:
                 return obj
 
             panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
+            if a.cmd == "kernel-lifecycle":
+                from .kernel_lifecycle import check
+                result = check(panel)
+                print(json.dumps(result, sort_keys=True))
+                return 1 if result["failed"] else 0
             if a.cmd == "decision-ceiling":
                 from .decision_ceiling import screen
                 result = screen(**panel)
