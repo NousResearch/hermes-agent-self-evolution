@@ -44,6 +44,41 @@ def test_budget_cut_charges_pending_request_but_not_its_results(tmp_path, capsys
                                     "requests": 1, "cost": 0.01}
 
 
+def test_frontier_compares_uniform_caps_without_trading_away_cases(tmp_path, capsys):
+    path = tmp_path / "paired.json"
+    def run(prefix, price):
+        return [turn(prefix + "1", "batch", True, 1), dict(turn(prefix + "2", "verified"), cost=price)]
+
+    left = {"a": run("a", 0.01), "b": [turn("b", "pending")]}
+    right = {"a": [turn("c", "pending")], "b": run("d", 0.01)}
+    panel = dict(model="m", provider="p", control=left, candidate=right)
+    path.write_text(json.dumps(panel))
+    assert main(["budget-frontier", str(path)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["points"][-1] == dict(control_cap=2, candidate_cap=2, control_cost=0.03,
+                                       candidate_cost=0.03, control_verified=1, candidate_verified=1,
+                                       gained=1, lost=1)
+    right["a"] = run("c", 0.01)
+    path.write_text(json.dumps(panel))
+    assert main(["budget-frontier", str(path)]) == 1
+    assert json.loads(capsys.readouterr().out)["points"][-1]["candidate_cap"] == 1
+
+
+def test_frontier_shared_opening_and_decimal_boundary(tmp_path, capsys):
+    path = tmp_path / "runs.json"
+    start = dict(turn("s", "batch", True, 1), cost=0.1)
+    control = {"a": [start, dict(turn("x", "verified"), cost=0.2)]}
+    candidate = {"a": [start, dict(turn("y", "batch", False, 1), cost=0.1),
+                       dict(turn("z", "verified"), cost=0.1)]}
+    panel = dict(model="m", provider="p", control=control, candidate=candidate)
+    path.write_text(json.dumps(panel))
+    assert main(["budget-frontier", str(path)]) == 0
+    assert json.loads(capsys.readouterr().out)["points"][-1]["candidate_cap"] == 3
+    candidate["a"][0] = dict(start, cost=0.2)
+    path.write_text(json.dumps(panel))
+    assert main(["budget-frontier", str(path)]) == 2
+
+
 def test_invalid_timelines_do_not_earn_credit(tmp_path):
     path = tmp_path / "runs.json"
     batch = turn("1", "batch", True, 1)

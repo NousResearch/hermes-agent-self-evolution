@@ -1,5 +1,6 @@
 """Report externally graded evidence timing without retaining tool or answer text."""
 from collections import Counter
+from fractions import Fraction
 from math import fsum
 
 from .economics import summarize
@@ -28,6 +29,50 @@ def report(*, model, provider, attempts, request_cap=None):
                   unobserved=cut["terminal"].get("pending", 0) - continued,
                   requests=len(suffix_costs), cost=fsum(suffix_costs))
     return dict(**full, request_cap=request_cap, at_cap=cut, beyond_cap=beyond)
+
+
+def _steps(attempts):
+    # A single cap applies to all attempts. Never pick cutoffs by case outcome.
+    costs = Counter()
+    wins = {}
+    for key, rows in attempts.items():
+        for depth, row in enumerate(rows, 1):
+            costs[depth] += Fraction(str(row["cost"]))
+            if row["kind"] == "verified":
+                wins.setdefault(depth, set()).add(key)
+    for depth in range(1, len(costs) + 1):
+        yield depth, costs[depth], wins.get(depth, set())
+
+
+def frontier(*, model, provider, control, candidate):
+    """Compare recorded prefixes under each control spend ceiling."""
+    for attempts in (control, candidate):
+        _summarize(model, provider, attempts)
+    if control.keys() != candidate.keys():
+        raise ValueError("expected the same cases in both arms")
+    receipts = {row["id"] for rows in control.values() for row in rows}
+    for key, rows in candidate.items():
+        for i, row in enumerate(rows):
+            if row["id"] in receipts and (i or row != control[key][0]):
+                raise ValueError("only identical first receipts may be shared within a pair")
+    steps = iter(_steps(candidate))
+    step = next(steps)
+    cap = 0
+    left_cost = right_cost = Fraction(0)
+    left, right = set(), set()
+    points = []
+    for depth, cost, wins in _steps(control):
+        left_cost += cost
+        left.update(wins)
+        while step and right_cost + step[1] <= left_cost:
+            cap, extra, added = step
+            right_cost += extra
+            right.update(added)
+            step = next(steps, None)
+        points.append(dict(control_cap=depth, candidate_cap=cap, control_cost=float(left_cost),
+                           candidate_cost=float(right_cost), control_verified=len(left),
+                           candidate_verified=len(right), gained=len(right - left), lost=len(left - right)))
+    return dict(points=points, hold=any(point["lost"] for point in points))
 
 
 def _summarize(model, provider, attempts):

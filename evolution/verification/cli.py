@@ -107,9 +107,11 @@ def main(argv=None) -> int:
     lifecycle.add_argument("panel")
     stop = sub.add_parser("evidence-stop", help="count tool batches after sufficient evidence arrived")
     stop.add_argument("panel")
+    curve = sub.add_parser("budget-frontier", help="compare verified cases at matched spend ceilings")
+    curve.add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle", "evidence-stop"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle", "evidence-stop", "budget-frontier"):
             from .order_selection import payback, select
 
             def unique(pairs):
@@ -119,6 +121,11 @@ def main(argv=None) -> int:
                 return obj
 
             panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
+            if a.cmd == "budget-frontier":
+                from .evidence_stop import frontier
+                result = frontier(**panel)
+                print(json.dumps(result, sort_keys=True))
+                return int(result["hold"])
             if a.cmd == "evidence-stop":
                 from .evidence_stop import report
                 print(json.dumps(report(**panel), sort_keys=True))
