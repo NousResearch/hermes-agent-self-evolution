@@ -23,6 +23,7 @@ from threading import Lock
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import mean
 from typing import Any
 
 from gepa.core.adapter import EvaluationBatch
@@ -59,7 +60,7 @@ class Scored:
 
     @property
     def mean(self) -> float:
-        return sum(self.scores) / len(self.scores) if self.scores else 0.0
+        return mean(self.scores) if self.scores else 0.0
 
 
 def score_text(policy: Policy, suite: Suite, text: str, examples: list[DecisionExample]) -> Scored:

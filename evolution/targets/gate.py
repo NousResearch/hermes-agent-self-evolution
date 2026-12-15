@@ -18,7 +18,9 @@ The evolved text ships only if every check passes:
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass, field
+from fractions import Fraction
 
 from evolution.core.stats import paired_permutation_pvalue
 from evolution.targets.contract import Splits, Suite, ContractError, assert_disjoint, normalize_request
@@ -48,20 +50,26 @@ class GateReport:
         return asdict(self)
 
 
+def _unit(e):
+    return ('group', e.group) if e.group else ('request', normalize_request(e.request))
+
+
 def group_scores(examples, scores):
     groups = {}
     for e, score in zip(examples, scores, strict=True):
-        key = ('group', e.group) if e.group else ('request', normalize_request(e.request))
+        key = _unit(e)
         groups.setdefault(key, []).append(score)
     return [mean(values) for values in groups.values()]
 
 
-def majority_score(splits: Splits, test_golds: list[str]) -> float:
-    """Accuracy of always answering the most common *train* label."""
-    counts: dict[str, int] = {}
+def majority_score(splits: Splits, test_golds: list[str], *, grouped: bool = False) -> float:
+    """Select a constant label on train only, weighting rows or independent groups."""
+    sizes = Counter(_unit(e) for e in splits.train) if grouped else None
+    counts: dict[str, Fraction] = {}
     for e in splits.train:
-        counts[e.gold] = counts.get(e.gold, 0) + 1
-    top = max(sorted(counts), key=counts.get)
+        weight = Fraction(1, sizes[_unit(e)] if sizes is not None else 1)
+        counts[e.gold] = counts.get(e.gold, Fraction()) + weight
+    top = min(counts, key=lambda label: (-counts[label], label))
     return mean(group_scores(splits.test, [int(g == top) for g in test_golds]))
 
 
@@ -106,6 +114,7 @@ def gate(
     rep.test = {k: round(v.mean, 4) for k, v in test.items()}
     golds = [e.gold for e in splits.test]
     rep.test["control:majority"] = majority_score(splits, golds)
+    rep.test["control:group_majority"] = majority_score(splits, golds, grouped=True)
     ev = test["evolved"]
     rep.p_vs_baseline = paired_permutation_pvalue(test["baseline"].scores, ev.scores)
     for name in contenders:
@@ -115,6 +124,8 @@ def gate(
                 rep.reasons.append(f"test: evolved {ev.mean:.3f} does not beat {name} {test[name].mean:.3f}")
     if ev.mean <= rep.test["control:majority"]:
         rep.reasons.append("test: evolved does not beat the majority-label control")
+    elif ev.mean <= rep.test["control:group_majority"]:
+        rep.reasons.append("test: evolved does not beat the group-weighted training majority")
     if ev.mean <= test["baseline"].mean:
         rep.reasons.append("test: evolved does not beat baseline")
     if 2.0 ** -len(ev.scores) >= alpha:
