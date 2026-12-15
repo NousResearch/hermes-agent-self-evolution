@@ -47,7 +47,9 @@ python -m evolution.skills.evolve_skill --skill my-skill --eval-source golden --
   the first refusal ends the run, not a failed skill constraint. No partial probe verdict is written.
 - For normalized DSPy responses, `finish_reason=length` records an `IncompleteGeneration`
   failure against the calling role, even if the partial text parses. This prevents a clipped
-  judge result from contributing to a holdout verdict. Legacy plain-string calls that
+  judge result from contributing to a holdout verdict. The GEPA skill editor also uses
+  normalized requests for string prompts with the budgeted reflection model, keeping
+  its configured generation settings and finish reason. Other legacy string calls that
   return only a list do not expose a finish reason to this check.
 - `metrics.json` gains `models` (roles, endpoints, limits; no keys) and `lm_budget` (calls per role, failures by
   error type, refused calls, elapsed time, exhaustion reason).

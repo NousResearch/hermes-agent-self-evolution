@@ -20,6 +20,7 @@ from gepa.strategies.instruction_proposal import InstructionProposalSignature
 from rich.console import Console
 
 from evolution.core.constraints import code_span_retention
+from evolution.core.models import BudgetedLM
 
 console = Console()
 
@@ -120,6 +121,12 @@ class SkillEditProposer:
             "dataset_with_feedback": dataset,
             "prompt_template": template,
         })
+        if isinstance(lm, BudgetedLM) and isinstance(prompt, str):
+            # The string shortcut discards finish_reason. Use DSPy's own builder
+            # to preserve the reflection model's generation settings.
+            from dspy.clients.requests import build_request
+
+            return _extract_skill(lm(build_request(lm, prompt)).text)
         response = lm(messages=prompt) if isinstance(prompt, list) else lm(prompt)
         return _extract_skill(_lm_text(response))
 

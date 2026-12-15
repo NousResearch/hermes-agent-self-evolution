@@ -137,6 +137,29 @@ def test_parseable_truncated_judgment_records_model_failure(monkeypatch):
         assert factory.budget.snapshot()["failures"] == {"judge": {"IncompleteGeneration": 1}}
 
 
+def test_clipped_skill_edit_does_not_survive_even_with_a_closing_tag(monkeypatch):
+    from tests.core import openai_fixture
+    from evolution.core.models import IncompleteGeneration
+    from evolution.skills.proposer import SkillEditProposer
+
+    original = openai_fixture.completion
+
+    def clipped(text, model):
+        payload = original(text, model)
+        payload["choices"][0]["finish_reason"] = "length"
+        return payload
+
+    monkeypatch.setattr(openai_fixture, "completion", clipped)
+    with OpenAIFixture(lambda body: "<skill>Incomplete edit</skill>") as fx:
+        factory = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url),
+                                    reflection_max_tokens=1536)
+        proposer = SkillEditProposer("Original", max_chars=200, min_retention=0.8)
+        with dspy.context(lm=factory.lm("reflection")), pytest.raises(IncompleteGeneration):
+            proposer({"p": "Original"}, {"p": [{"Feedback": "clarify"}]}, ["p"])
+    assert fx.requests[0]["body"]["max_completion_tokens"] == 1536
+    assert factory.budget.snapshot()["failures"] == {"reflection": {"IncompleteGeneration": 1}}
+
+
 def test_reflection_can_use_its_own_endpoint():
     with OpenAIFixture(_qa) as main_fx, OpenAIFixture(_qa) as refl_fx:
         f = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(main_fx.base_url),
