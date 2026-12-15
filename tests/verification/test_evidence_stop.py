@@ -24,6 +24,26 @@ def test_stopping_counts_only_subsequent_batches_and_keeps_failures(tmp_path, ca
     assert result["cache_writes"] == 120 and result["cached"] == 90
 
 
+def test_budget_cut_charges_pending_request_but_not_its_results(tmp_path, capsys):
+    path = tmp_path / "panel.json"
+    attempts = {"a": [turn("1", "batch", True, 3), turn("2", "verified")],
+                "b": [turn("3", "batch", False, 1), turn("4", "batch", True, 2), turn("5", "verified")],
+                "c": [turn("6", "pending")]}
+    path.write_text(json.dumps(dict(model="m", provider="p", attempts=attempts, request_cap=2)))
+    assert main(["evidence-stop", str(path)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    cut = result["at_cap"]
+    assert result["verified"] == 2 and result["calls"] == 6
+    for bad in (True, 0, -1, 1.5, "2"):
+        path.write_text(json.dumps(dict(model="m", provider="p", attempts=attempts, request_cap=bad)))
+        assert main(["evidence-stop", str(path)]) == 2
+    assert cut["verified"] == cut["with_evidence"] == 1 and cut["calls"] == 4
+    assert cut["requests"] == 5 and cut["cost"] == 0.05 and cut["cache_writes"] == 100
+    assert cut["terminal"] == {"pending": 2, "verified": 1}
+    assert result["beyond_cap"] == {"continued": 1, "verified": 1, "unobserved": 1,
+                                    "requests": 1, "cost": 0.01}
+
+
 def test_invalid_timelines_do_not_earn_credit(tmp_path):
     path = tmp_path / "runs.json"
     batch = turn("1", "batch", True, 1)
