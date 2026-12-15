@@ -371,6 +371,21 @@ additional model turns, or compliance. Confirm separately on held-out tasks.
 
 ## Isolate a tool-result representation change
 
+`python -m evolution.verification evidence-stop panel.json` reports one arm of
+an autonomous retrieval trial with no initial answer evidence. Supply `model`,
+`provider` and `attempts` mapping distinct case IDs to nonempty request lists.
+Each row needs a globally unique request `id`, `models: [model]`, `provider`,
+inclusive `prompt`, `output`, reported `cost`, disjoint `cache` counts
+(`cached_tokens`, `cache_write_tokens`), `kind`, `calls` and `evidence`.
+Use `kind: batch` for a completed tool batch, positive executed call count and
+a boolean marking whether its results supplied sufficient evidence under the
+frozen task rubric. Only later batches count as post-evidence; these may still
+be necessary verification. End with `verified`, `other`, `empty`, `length` or
+`pending` (unexecuted tool request), zero calls and false evidence. Only verified
+answers backed by an earlier batch count toward cost per success. Charge all
+requests, including unfinished cases. Labels come from the external grader;
+exit 0 means a valid report, not permission to stop or promote a policy.
+
 `python -m evolution.verification paired-requests panel.json` checks fixed
 single-response measurements, **not** autonomous repairs. Supply `model`,
 `provider` and a nonempty `pairs` list of `{control, variant}` receipt objects.
