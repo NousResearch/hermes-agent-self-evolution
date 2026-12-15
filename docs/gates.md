@@ -106,6 +106,20 @@ complete. The caller must verify checkout identity, inventory and provenance.
 
 ## Locate a changed tool decision
 
+`python -m evolution.verification shared-decision panel.json` reconciles forked
+rollouts. Supply `receipts` (one per charged inference, including retries) and
+`pairs` (each contains `control` and `candidate`, each with ordered `ids` and
+boolean `success`). Each receipt has a distinct string `id`, provider, model,
+`wire` (lowercase SHA-256 of the request), and the action-divergence turn fields
+below. Example IDs: `["start","retry","answer"]` vs `["start","reply"]`.
+Only the first receipt is shared. Identical requests billed twice need distinct
+IDs. `unique` counts actual submitted receipts once; each standalone total
+includes the shared decision. Do not add the two standalone costs as spend.
+A failed arm or cost increase holds the panel (exit 1); invalid accounting exits
+2. Exit 0 is diagnostic only. This checks internal consistency, not provider
+authenticity, unreported requests, independence or production savings. Use
+separate panels per workload and route when comparing effects.
+
 `python -m evolution.verification action-divergence pair.json` compares one
 completed `control` and `candidate`. Each arm has the following shape:
 
