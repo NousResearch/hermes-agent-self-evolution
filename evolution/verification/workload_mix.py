@@ -45,6 +45,13 @@ def screen(*, model, provider, pairs, weights):
         raise ValueError("expected positive integer workload counts")
     if not isinstance(pairs, list) or not pairs:
         raise ValueError("expected paired observations")
+    report = _evaluate(model, provider, pairs, weights)
+    if any("exposed" in r for pair in pairs for arm in ("control", "variant") for r in pair[arm]["receipts"]):
+        _check_exposure(report, pairs)
+    return report
+
+
+def _evaluate(model, provider, pairs, weights):
     seen, receipts, lost = set(), set(), []
     totals = defaultdict(lambda: [0] * 5)
     families = defaultdict(lambda: defaultdict(lambda: [0] * 5))
@@ -80,3 +87,35 @@ def screen(*, model, provider, pairs, weights):
                 lost=sorted(lost), unstable_families=sorted(unstable), unsupported_families=sorted(unsupported),
                 observed_saving=None if actual is None else float(actual),
                 weighted_saving=None if weighted is None else float(weighted))
+
+
+def _suffix(arm):
+    rows = arm["receipts"]
+    if any(type(r.get("exposed")) is not int or r["exposed"] < 0 for r in rows):
+        raise ValueError("expected a nonnegative exposed count on every receipt")
+    for i, row in enumerate(rows):
+        if row["exposed"]:
+            # Charge every later request, even after the change leaves context.
+            return dict(verified=arm["verified"], receipts=rows[i:])
+    return None
+
+
+def _check_exposure(report, pairs):
+    suffixes, unmatched, inactive = [], [], []
+    for pair in pairs:
+        left, right = _suffix(pair["control"]), _suffix(pair["variant"])
+        if left is None and right is None:
+            inactive.append(pair["id"])
+        elif left is None or right is None:
+            unmatched.append(pair["id"])
+        else:
+            suffixes.append(dict(pair, control=left, variant=right))
+    # Only compare a fully paired panel. Dropping unexposed trials could
+    # condition the verdict on behavior and change the target population.
+    report.update(unmatched_exposure=sorted(unmatched), unexposed=sorted(inactive), post_exposure=None)
+    if unmatched or inactive:
+        report["hold"] = True
+        return
+    post = _evaluate(report["model"], report["provider"], suffixes, report["weights"])
+    report["post_exposure"] = post
+    report["hold"] |= post["hold"]

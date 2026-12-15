@@ -408,6 +408,21 @@ Exit 2 means invalid data. Exit 0 means only that this sensitivity check
 passed: it neither validates the proposed weights nor measures uncertainty.
 Use measured exposure to make deployment claims, not a hypothetical mix.
 
+For a change that first affects a later request, include `"exposed": 0` on
+all earlier receipts and a positive integer on the first affected request.
+Record the actual count on every subsequent request, even if it falls back
+to zero. On control, run the same eligibility check without applying the
+change. Supply receipts in chronological order, with retries. The first
+positive count starts each arm's `post_exposure` comparison, including all
+later spend. Both the full and suffix comparisons must pass. Missing exposure
+on either side holds the panel rather than dropping pairs (`unmatched_exposure`
+for one side, `unexposed` for neither). Partial annotations are invalid.
+
+For example, costs `[10,5]` versus `[1,3,3]` save 8 overall but **lose 1**
+from the second request onward. The extra retry counts. This is a sensitivity
+check, not causal identification: trajectories and cache states may already
+differ. Without any exposure fields only the original whole-task check runs.
+
 ## Isolate a tool-result representation change
 
 `python -m evolution.verification budget-frontier panel.json` compares two
