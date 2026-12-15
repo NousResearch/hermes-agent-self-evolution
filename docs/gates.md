@@ -113,6 +113,14 @@ Freeze tests, runtime, selection, order and environment **outside** the
 candidate before collecting either receipt. Both reports must include
 `execution_order` and matching `runtime` metadata from the pytest observer
 (Python implementation and version, OS platform, machine, pytest version).
+The observer also records `test_files`, mapping each collected node ID to
+its test file’s SHA-256 at collection. The same test name with a changed
+assertion is not the same check. When migrating a fixture, freeze the
+reviewed new suite and rerun **both** sources against it. Matching bytes
+cannot establish that the suite is adequate or that imported helpers,
+plugins, fixtures in other files or data are identical. Keep the test tree
+read-only and independent of the candidate.
+
 Recollect legacy reports for this gate; do not infer their runtime from the
 machine doing the grading. Other gates such as `scope-evidence` can still
 read them. A matching tuple cannot establish dependency, image, or test

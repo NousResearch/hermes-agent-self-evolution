@@ -51,6 +51,7 @@ class Observer:
                             platform=sys.platform, machine=platform.machine(), pytest=pytest.__version__)
         self.covered = set()
         self.reports = {}
+        self.test_files = {}
         self.failure_sites = {}
         m = sys.monitoring
         self.slot = next((i for i in (3, 4) if m.get_tool(i) is None), None)
@@ -59,6 +60,14 @@ class Observer:
         m.use_tool_id(self.slot, 'pytest-evidence')
         m.register_callback(self.slot, m.events.PY_START, self.observe)
         m.set_events(self.slot, m.events.PY_START)
+
+    def pytest_collection_finish(self, session):
+        # Bind each node to its test module, without exporting checkout paths.
+        digests = {}
+        for item in session.items:
+            if item.path not in digests:
+                digests[item.path] = hashlib.sha256(item.path.read_bytes()).hexdigest()
+            self.test_files[item.nodeid] = digests[item.path]
 
     def observe(self, code, offset):
         if code.co_filename != str(self.src) or code.co_name == '<module>':
@@ -97,6 +106,6 @@ class Observer:
         failed = sorted(n for n in self.covered if self.reports.get(n) == [['call', 'failed']])
         with self.out.open('x', encoding='utf-8') as f:
             json.dump(dict(runtime=self.runtime, exit=int(exitstatus), source_sha256=self.digest, source_unchanged=unchanged,
-                           execution_order=list(self.reports), nodes=self.reports,
+                           test_files=self.test_files, execution_order=list(self.reports), nodes=self.reports,
                            failure_sites=self.failure_sites, covered=sorted(self.covered),
                            failed=failed if unchanged and exitstatus == 1 else []), f, sort_keys=True)
