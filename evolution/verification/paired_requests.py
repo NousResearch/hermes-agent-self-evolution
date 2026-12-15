@@ -26,11 +26,9 @@ def compare(*, model, provider, pairs):
                     or type(row["tools_requested"]) is not bool
                     or not isinstance(row["finish"], list) or not row["finish"]):
                 raise ValueError("expected one recorded choice")
-            cache = row["cache"]
-            writes = cache["cache_write_tokens"]
-            if type(writes) is not int or writes < 0 or not 0 < row["prompt"] or (
-                writes + cache["cached_tokens"] > row["prompt"]
-            ):
+            cache = row.get("cache")
+            if (row["prompt"] <= 0 or not isinstance(cache, dict)
+                    or not {"cached_tokens", "cache_write_tokens"} <= cache.keys()):
                 raise ValueError("invalid cache accounting")
         for key in ("masked", "body", "gold_hash"):
             if pair["control"][key] != pair["variant"][key]:
@@ -43,7 +41,6 @@ def compare(*, model, provider, pairs):
                     if row["answer_hash"] == row["gold_hash"]
                     and set(row["finish"]) == {"stop"} and not row["tools_requested"]}
         arms[arm] = summarize(model, rows, verified)
-        arms[arm]["cache_writes"] = sum(row["cache"]["cache_write_tokens"] for row, in rows.values())
     saved = [p["control"]["prompt"] - p["variant"]["prompt"] for p in pairs]
     delta = sum(Fraction(str(p["variant"]["cost"])) - Fraction(str(p["control"]["cost"]))
                 for p in pairs)

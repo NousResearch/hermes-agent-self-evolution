@@ -143,9 +143,12 @@ attempt roster, request counts and provider identity upstream: this helper canno
 detect omitted receipts. Never fill a missing price with zero.
 
 `cost_per_verified` divides **all** spend by verified completions; it is null
-when none passed. Cache reads must be included in the prompt counter. Missing
-cache detail on any request suppresses both cache totals, not cost. The remainder
-is not a price class: cache writes may be included. Avoid attributing savings to
+when none passed. Normalize cache reads and writes to disjoint subsets of the
+prompt. Per request, their sum cannot exceed the prompt. `cache_reports` and
+`cache_write_reports` count requests reporting each field; `cached` and
+`cache_writes` are independently null unless all requests report that field.
+Never add writes to prompt tokens. `prompt_minus_cached` subtracts only reads
+and is not a price class: it may include writes. Avoid attributing savings to
 cache behavior from counts alone. Compare quality and elapsed time separately.
 
 ## Check scratch capabilities before blaming an agent
