@@ -891,6 +891,32 @@ inputs. Exit 0 means sufficient opportunity without observed loss, not proof
 of benefit. A tool description can affect selection itself; evaluate that as
 a whole-policy intervention rather than claiming a within-tool effect.
 
+### Audit representative tests against a complete run
+
+`python -m evolution.verification trace-audit panel.json` checks one suite
+on one pinned revision. Collect every case after the same warmup. Freeze
+selection before seeing test outcomes and independently replay the selected
+cases to check that the traces still match. Example:
+
+```json
+{"profiles":[["A"],["B"],["A","B"]],"events":[0,0,1,1,2],"failed":[1,3],"selected":[4]}
+```
+
+Profiles are distinct nonempty sets of call target IDs (include path,
+qualified name and line). Each event is a profile index for one case;
+`failed` and `selected` index cases, all zero-based. Do not encode an
+unobserved outcome as a pass. Here the selected case reaches both targets
+but misses two failures. `missing_profiles` counts unrepresented target
+sets. `profile_error_floor` sums minority outcomes per profile: the fewest
+mistakes possible if predicting pass/fail from the profile alone.
+`random_miss` is a **different** comparator: exact [numerator, denominator]
+for missing every observed failure when choosing one independent uniform
+case from each profile; null if none failed. It is not a future risk bound.
+Exit 1 holds incomplete target coverage, omitted failures or mixed outcomes;
+2 rejects invalid input. Exit 0 permits dependency screening only, never
+omitting correctness tests. The caller owns roster completeness, independent
+replay and data provenance.
+
 ### Mine argument probes from proposal edits
 
 In a disposable, network-disabled, read-only candidate worker with Hermes
