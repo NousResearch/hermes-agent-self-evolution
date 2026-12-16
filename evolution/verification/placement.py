@@ -3,7 +3,7 @@
 from itertools import combinations
 
 
-def separate(rows, *, required=()):
+def separate(rows, *, required=(), coverage=None, stratify=False):
     """Return probe IDs and all full-panel equivalence classes, not a patch winner.
 
     Each row maps the same probe IDs to canonical strings. Collapse identical
@@ -35,16 +35,38 @@ def separate(rows, *, required=()):
     pinned = tuple(sorted(set(required)))
     indices = [probes.index(k) for k in pinned]
     pairs = [(a, b) for a, b in combinations(groups, 2) if all(a[i] == b[i] for i in indices)]
-    if not pairs:
+    # Give each observed consumer an obligation bit alongside the pair bits.
+    extra = dict.fromkeys(probes, 0)
+    if stratify and coverage is None:
+        raise ValueError("stratification requires coverage")
+    if coverage is not None:
+        if not isinstance(coverage, dict) or coverage.keys() != first.keys():
+            raise ValueError("unaligned coverage")
+        for features in coverage.values():
+            if not isinstance(features, (set, frozenset)) or not all(
+                isinstance(f, str) and f for f in features
+            ):
+                raise ValueError("expected sets of nonempty context IDs")
+        if stratify:
+            varying = {p: len({row[p] for row in rows.values()}) > 1 for p in probes}
+            coverage = {p: {(f, varying[p]) for f in coverage[p]} for p in probes}
+        uncovered = set().union(*coverage.values()).difference(*(coverage[p] for p in pinned))
+        if len(uncovered) > 512:
+            raise ValueError("too many uncovered contexts")
+        bits = {f: 1 << i for i, f in enumerate(sorted(uncovered), len(pairs))}
+        extra = {p: sum(bits[f] for f in coverage[p] & uncovered) for p in probes}
+    if not pairs and not any(extra.values()):
         return pinned, classes
     splits = {}
     for i, probe in enumerate(probes):
-        mask = sum(1 << j for j, (a, b) in enumerate(pairs) if a[i] != b[i])
+        mask = extra[probe] | sum(1 << j for j, (a, b) in enumerate(pairs) if a[i] != b[i])
         if mask:
             splits.setdefault(mask, probe)
     if len(splits) > 16:
         raise ValueError("more than 16 distinct splits")
     full = (1 << len(pairs)) - 1
+    for mask in extra.values():
+        full |= mask
     for count in range(1, len(splits) + 1):
         for subset in combinations(splits, count):
             covered = 0
