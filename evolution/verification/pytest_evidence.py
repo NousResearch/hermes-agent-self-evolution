@@ -11,19 +11,28 @@ import pytest
 
 def pytest_addoption(parser):
     parser.addoption('--evidence-source', type=Path, help='Python source to observe')
+    parser.addoption('--evidence-input', action='append', default=[], type=Path,
+                     help='Frozen file relative to invocation directory (repeatable)')
     parser.addoption('--evidence-out', type=Path, help='Fresh local JSON report path')
 
 
 def pytest_configure(config):
     src = config.getoption('evidence_source')
     out = config.getoption('evidence_out')
-    if src is None and out is None:
+    inputs = config.getoption('evidence_input')
+    if src is None and out is None and not inputs:
         return
     if not (src and out and src.is_file() and not out.exists()):
         raise pytest.UsageError('provide an existing --evidence-source and fresh --evidence-out')
     if not hasattr(sys, 'monitoring') or getattr(config.option, 'numprocesses', None):
         raise pytest.UsageError('evidence requires single-process CPython 3.12+')
-    observer = Observer(src.resolve(), out.resolve())
+    root = Path.cwd().resolve()
+    files = {}
+    for path in inputs:
+        if path.is_absolute() or '..' in path.parts or not path.is_file() or not path.resolve().is_relative_to(root):
+            raise pytest.UsageError('expected existing relative evidence input inside working directory')
+        files[path.as_posix()] = root / path
+    observer = Observer(src.resolve(), out.resolve(), files)
     config.pluginmanager.register(observer)
     config.add_cleanup(observer.close)
 
@@ -40,10 +49,17 @@ def _failure_site(excinfo):
     return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
 
+def _inputs_digest(files):
+    pairs = [(name, hashlib.sha256(path.read_bytes()).hexdigest()) for name, path in sorted(files.items())]
+    return hashlib.sha256(json.dumps(pairs).encode()).hexdigest()
+
+
 class Observer:
     active = None
 
-    def __init__(self, src, out):
+    def __init__(self, src, out, files):
+        self.files = files
+        self.inputs_digest = _inputs_digest(files) if files else None
         self.src, self.out = src, out
         self.digest = hashlib.sha256(src.read_bytes()).hexdigest()
         # Capture before collection: tests may temporarily patch platform attributes.
@@ -104,8 +120,13 @@ class Observer:
     def pytest_sessionfinish(self, session, exitstatus):
         unchanged = self.src.is_file() and hashlib.sha256(self.src.read_bytes()).hexdigest() == self.digest
         failed = sorted(n for n in self.covered if self.reports.get(n) == [['call', 'failed']])
+        extra = {}
+        if self.files:
+            if not all(p.is_file() for p in self.files.values()) or _inputs_digest(self.files) != self.inputs_digest:
+                raise pytest.UsageError('evidence input changed during run')
+            extra['inputs_sha256'] = self.inputs_digest
         with self.out.open('x', encoding='utf-8') as f:
-            json.dump(dict(runtime=self.runtime, exit=int(exitstatus), source_sha256=self.digest, source_unchanged=unchanged,
+            json.dump(dict(**extra, runtime=self.runtime, exit=int(exitstatus), source_sha256=self.digest, source_unchanged=unchanged,
                            test_files=self.test_files, execution_order=list(self.reports), nodes=self.reports,
                            failure_sites=self.failure_sites, covered=sorted(self.covered),
                            failed=failed if unchanged and exitstatus == 1 else []), f, sort_keys=True)

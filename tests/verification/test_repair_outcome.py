@@ -14,11 +14,16 @@ def test_real_repair_panel(tmp_path, capsys):
     plugin = Path(__file__).resolve().parents[2] / "evolution/verification"
     (tmp_path / "test_subject.py").write_text("""import subject
 
-def test_negative(): assert subject.clamp(-2) == 0
+def test_negative():
+    from pathlib import Path
+    assert subject.clamp(-2) == (0 if Path('policy.txt').read_text() == 'strict' else -2)
 def test_zero(): assert subject.clamp(0) == 0
 def test_positive(): assert subject.clamp(3) == 3
 """)
     ids = ["test_subject.py::test_" + name for name in ("negative", "zero", "positive")]
+
+    policy = tmp_path / "policy.txt"
+    policy.write_text("strict")
 
     def run(name, expr, *nodes):
         src = tmp_path / "subject.py"
@@ -26,7 +31,7 @@ def test_positive(): assert subject.clamp(3) == 3
         out = tmp_path / (name + ".json")
         proc = subprocess.run(
             [sys.executable, "-B", "-m", "pytest", "-p", "pytest_evidence", "-q",
-             "--evidence-source", str(src), "--evidence-out", str(out), *nodes],
+             "--evidence-input", "policy.txt", "--evidence-source", str(src), "--evidence-out", str(out), *nodes],
             env=dict(os.environ, PYTHONPATH=os.pathsep.join([str(plugin), str(Path(pytest.__file__).resolve().parents[1])]), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
                      PYTEST_ADDOPTS=""), cwd=tmp_path, capture_output=True, text=True, timeout=30)
         assert proc.returncode in (0, 1), proc.stderr
@@ -130,10 +135,18 @@ def test_positive(): assert subject.clamp(3) == 3
     assert json.loads(screen(broken, 0))["detected"] == 1
     assert json.loads(screen(dict(fixed, report=dict(fixed["report"], source_sha256=digest)), 1))["missed"] == 1
     screen(fixed, 2)  # substituted source
+    policy.write_text("relaxed")
+    drift = run("drift", "x  # behavior unchanged")
+    assert drift["shell_exit"] == 0
+    assert "input" in grade(drift, 2)
+    assert "input" in grade(dict(fixed, report={k: v for k, v in fixed["report"].items()
+                                               if k != "inputs_sha256"}), 2)
+    screen(dict(broken, report=dict(broken["report"], inputs_sha256=drift["report"]["inputs_sha256"])), 2)
+    policy.write_text("strict")
     manifest.write_text(json.dumps(dict(contract, faults={digest: ids[1:2]})))
     assert json.loads(screen(broken, 1))["off_target"] == 1
     tests = tmp_path / "test_subject.py"
-    tests.write_text(tests.read_text().replace("clamp(-2) == 0", "clamp(-2) <= 0"))
+    tests.write_text(tests.read_text().replace("clamp(-2) ==", "clamp(-2) <="))
     placebo = run("placebo", "x  # unchanged behavior")
     assert placebo["shell_exit"] == 0
     assert "test file" in grade(placebo, 2)
