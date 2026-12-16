@@ -141,6 +141,7 @@ def main(argv=None) -> int:
     support = sub.add_parser("decision-support", help="check training coverage for positive outcomes")
     support.add_argument("panel")
     sub.add_parser("workload-preflight", help="check planned case counts against target traffic").add_argument("panel")
+    sub.add_parser("selector-ceiling", help="test joint hindsight cost and time feasibility").add_argument("panel")
     mix = sub.add_parser("workload-mix", help="stress paired costs under a target workload mix")
     mix.add_argument("panel")
     a = p.parse_args(argv)
@@ -194,13 +195,16 @@ def main(argv=None) -> int:
                 raise ValueError("invalid receipt decimal") from exc
             print(json.dumps(result, sort_keys=True))
             return int(result["decision"].startswith("stop_"))
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "patch-union", "outcome-collisions", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support", "workload-mix"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "patch-union", "outcome-collisions", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support", "workload-mix", "selector-ceiling"):
             from .order_selection import payback, select
 
-            if a.cmd == "workload-mix":
+            if a.cmd in ("workload-mix", "selector-ceiling"):
                 from decimal import Decimal, InvalidOperation
                 from .answer import _unique as mix_keys
-                from .workload_mix import screen
+                if a.cmd == "selector-ceiling":
+                    from .selector_ceiling import screen
+                else:
+                    from .workload_mix import screen
                 try:
                     panel = json.loads(Path(a.panel).read_text(encoding="utf-8"),
                                        object_pairs_hook=mix_keys, parse_float=Decimal)
@@ -208,6 +212,8 @@ def main(argv=None) -> int:
                     raise ValueError("invalid receipt decimal") from exc
                 result = screen(**panel)
                 print(json.dumps(result, sort_keys=True))
+                if a.cmd == "selector-ceiling":
+                    return int(result["decision"] != "possible")
                 return int(result["hold"])
             panel = _read(a.panel)
             if a.cmd == "patch-union":

@@ -1,0 +1,44 @@
+import json
+
+from evolution.verification.cli import main
+
+
+def test_cannot_combine_two_different_hindsight_winners(tmp_path, capsys):
+    def arm(key, cost, ns, verified=True):
+        return dict(verified=verified, elapsed_ns=ns, receipts=[dict(
+            id=key, provider="nous", models=["m"], prompt=40, output=7, cost=cost)])
+
+    pairs = [dict(id="a", control=arm("1", 10, 10), variant=arm("2", 4, 13)),
+             dict(id="b", control=arm("3", 10, 10), variant=arm("4", 13, 4))]
+    panel = dict(provider="nous", model="m", min_saving_pct=20, pairs=pairs)
+    path = tmp_path / "test.json"
+
+    def run(code):
+        path.write_text(json.dumps(panel))
+        assert main(["selector-ceiling", str(path)]) == code
+        if code != 2:
+            return json.loads(capsys.readouterr().out)
+
+    result = run(1)
+    assert result["cost_possible"] and result["time_possible"]
+    assert result["decision"] == "impossible"
+    pairs[1]["variant"] = arm("4", 12, 3)
+    assert run(0)["decision"] == "possible"
+    pairs[1]["variant"]["verified"] = False
+    assert run(1)["decision"] == "impossible"
+    pairs[1]["variant"]["receipts"][0]["id"] = "1"
+    run(2)
+
+
+    pairs[1]["variant"] = arm("4", 10, 10)
+    pairs[1]["control"]["verified"] = False
+    pairs[0]["variant"] = arm("2", 100, 100)
+    assert run(0)["decision"] == "possible"  # unchanged spend, twice as many successes
+
+
+def test_overflow_abstains(monkeypatch):
+    from evolution.verification import selector_ceiling as gate
+
+    assert gate._classify([[(0, 0), (-1, 4)], [(-1, -1), (2, -3)]]) == "possible"
+    monkeypatch.setattr(gate, "_LIMIT", 1)
+    assert gate._classify([[(0, 0), (-1, 4)], [(-1, -1), (2, -3)]]) == "unresolved"
