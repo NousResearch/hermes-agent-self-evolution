@@ -979,6 +979,21 @@ ignores globals and helper changes; it is not a behavior fingerprint. One
 output vector means this panel did not distinguish any versions, even if
 all passed. Do not infer power to catch real defects from that result.
 
+### Check filename boundaries separately from prose
+
+`text_roundtrip.filename_boundaries()` generates synthetic POSIX names with
+paired quote delimiters or terminal punctuation. Send `("file", name, EPOCH)`
+rows to the same probe and compare each output to
+`[["file", name, True, True, True]]`. Keep this separate from `grade`, which
+checks only the original frozen roster. Do not infer correctness from
+agreement between formatters: a shared consumer can strip literal punctuation.
+
+For a shared formatter change, persist `@image:` text with the **old**
+formatter and verify the new history reader still projects the original
+caption and directive with matching synthetic file and image bytes. Testing
+only newly serialized rows conceals compatibility losses. Keep ordinary
+handwritten sentence punctuation distinct from machine-generated filenames.
+
 ### Challenge a deadline repair with matched prose
 
 For a reviewed seed such as `SCHEDULED_UNTIL={STAMP} then resume`, call

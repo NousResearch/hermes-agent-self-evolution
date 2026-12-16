@@ -2,10 +2,20 @@
 
 import ast
 import json
+import string
+from itertools import permutations
 
 from .prose_contrast import contrasts
 
 EPOCH = 1835395402
+
+
+def filename_boundaries():
+    """Separate POSIX spelling challenge; do not silently enlarge the frozen panel."""
+    mixed = [f"/board/é ({a} notes {b}).txt" for a, b in permutations("`\"'", 2)]
+    endings = [f"/board/{stem}{mark}" for stem in ("é notes", "notes")
+               for mark in string.punctuation if mark != "/"]
+    return tuple(mixed + endings)
 
 
 def roster():
