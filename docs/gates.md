@@ -940,6 +940,15 @@ correctness: shared breakage produces no contrast, and legitimate special
 fields can be unusual. Independently verify the proposed key with fresh
 values, closed schemas and ordinary controls. Never auto-promote a repair.
 
+For a trusted repair loop, add `--evidence`. Instead of an index it prints
+`{"candidate_count": n, "evidence": null | {...}}`: the selected namespace,
+the probe arguments, the handler calls and error flag observed for that field,
+and the same observation for the namespace's peer majority, with the field
+name restored. This exports one source literal and the candidate's observed
+behavior. Use it only inside the worker or a loop that already sees the
+candidate source. The peer majority is a contrast, not an oracle; confirm the
+expectation with the controls above before sending it as repair feedback.
+
 ### Gateway repair transfer: prose between tables
 
 Inside a network-disabled disposable worker, mount the candidate Hermes Agent
