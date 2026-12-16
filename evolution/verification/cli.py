@@ -111,6 +111,7 @@ def main(argv=None) -> int:
     shared.add_argument("panel")
     ceiling = sub.add_parser("decision-ceiling", help="detect conflicting labels for identical observations")
     ceiling.add_argument("panel")
+    sub.add_parser("nested-dispatch", help="verify named nested calls per session cell").add_argument("panel")
     sub.add_parser("intent-invariance", help="check runtime reminders against human intent").add_argument("panel")
     joint = sub.add_parser("all-routes", help="screen a candidate required to pass on every model")
     joint.add_argument("plan")
@@ -196,7 +197,7 @@ def main(argv=None) -> int:
                 raise ValueError("invalid receipt decimal") from exc
             print(json.dumps(result, sort_keys=True))
             return int(result["decision"].startswith("stop_"))
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "patch-union", "outcome-collisions", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support", "workload-mix", "selector-ceiling"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "patch-union", "outcome-collisions", "kernel-lifecycle", "nested-dispatch", "evidence-stop", "budget-frontier", "decision-support", "workload-mix", "selector-ceiling"):
             from .order_selection import payback, select
 
             if a.cmd in ("workload-mix", "selector-ceiling"):
@@ -236,8 +237,11 @@ def main(argv=None) -> int:
                 from .evidence_stop import report
                 print(json.dumps(report(**panel), sort_keys=True))
                 return 0
-            if a.cmd == "kernel-lifecycle":
-                from .kernel_lifecycle import check
+            if a.cmd in ("kernel-lifecycle", "nested-dispatch"):
+                if a.cmd == "nested-dispatch":
+                    from .nested_dispatch import check
+                else:
+                    from .kernel_lifecycle import check
                 result = check(panel)
                 print(json.dumps(result, sort_keys=True))
                 return 1 if result["failed"] else 0

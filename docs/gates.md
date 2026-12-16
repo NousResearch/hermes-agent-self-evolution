@@ -835,6 +835,27 @@ The result contains counts only. No code is executed or arguments inspected.
   excludes ordinary Python operations. Dispatch does not prove successful
   execution or persistence. Compare against separately verified outcomes.
 
+### Calibrate nested tool attribution
+
+For a trusted Hermes checkout in a fresh, disposable offline worker, use a
+writable scratch cwd and isolated HOME, HERMES_HOME and TMPDIR. Enable the
+local session kernel, make the checkout importable and run
+`python scripts/probe_nested_dispatch.py` (use an absolute script path from
+scratch). Capture its stdout to a JSON file outside the worker. Then run
+`python -m evolution.verification nested-dispatch panel.json` in the evaluator.
+
+Each row contains step, cell status, kernel reuse, reported count and the
+ordered names from the host RPC log since the cell boundary. No arguments,
+output, paths or error text are exported. Exit 1 holds a disagreement; 2 means
+malformed observations. Exit 0 covers these fixtures only. A function definition
+can mention a tool without running it, a later call can invoke it twice, and a
+failed cell can already have performed work. A successful cell with one dispatch
+can also have called a different tool than its source suggests.
+
+Use only on an otherwise idle local worker with no outstanding calls. This uses
+private kernel fields, not a general logger. Neither counts nor names prove
+success or persistence. Do not infer names for older count-only receipts.
+
 ## Recombining rejected Python repairs (experimental)
 
 `evolution.verification.recombine.proposals(base, current, donor, limit=8)`
