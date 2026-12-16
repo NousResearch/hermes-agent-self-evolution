@@ -275,6 +275,32 @@ thread, only after final capture. The result is evidence, not a success
 flag: apply the same outcome gate below. Account for discarded checks and
 snapshot cost; a late edit can make this slower than serial execution.
 
+## Recover a candidate after a failed attempt (opt-in)
+
+After the worker stops, retain its original failure and all costs. For a
+trusted host ledger from **one** attempt, try a bounded number of distinct
+snapshots, latest first. The private store must be outside worker mounts.
+
+```python
+from evolution.verification.repair_checkpoint import recover_verified, recover
+
+found = recover_verified(snapshot, store, receipts, contract_sha, verify, max_checks=2)
+if found is not None:
+    edits = recover(snapshot, store, found["sha256"])  # separate review, not submission
+```
+
+`receipts` are ordered host capture records, including ineligible steps.
+The trusted `verify(edits, contract_sha)` adapter must enforce the current
+scope and frozen inputs, grade **all** files together in a fresh bounded
+sandbox, and return a boolean, not a report. It must raise on infrastructure
+or evidence errors. The helper skips ineligible steps, ignores old scores,
+and stops at the first fresh pass. It returns `candidate_only` plus the
+address, step, contract and check count, or `None` if none passed within
+budget. Invalid ordering, failed integrity checks and verifier errors abort
+recovery. A contract change requires a new check. Do not use recovery after
+an isolation breach or contaminated inputs. Never restore the live worker,
+mark the task complete or treat regrading as an independent holdout.
+
 ## Did a candidate repair the intended failure?
 
 Run `python -m evolution.verification repair-outcome panel.json` with

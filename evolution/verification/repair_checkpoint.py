@@ -84,6 +84,45 @@ def _identity(receipt, contract):
     return digest, contract
 
 
+def recover_verified(snapshot, store, receipts, contract, verify, *, max_checks):
+    """Regrade distinct prior edits newest first. Never accept a submission.
+
+    Pass one stopped attempt's trusted capture history, not a worker-provided
+    list. The host verifier must run the whole edit in a fresh isolated sandbox
+    against the supplied current contract. No historical verdicts are reused.
+    """
+    if type(max_checks) is not int or max_checks < 1:
+        raise ValueError("expected a positive recovery budget")
+    previous = -1
+    candidates = []
+    for row in receipts:
+        step = row.get("step")
+        if type(step) is not int or step <= previous or type(row.get("eligible")) is not bool:
+            raise ValueError("expected ordered capture receipts")
+        previous = step
+        if row["eligible"]:
+            digest, _ = _identity(row, contract)
+            candidates.append((step, digest))
+
+    seen = set()
+    for step, digest in reversed(candidates):
+        if digest in seen:
+            continue
+        seen.add(digest)
+        edits = recover(snapshot, store, digest)
+        passed = verify(edits, contract)
+        if type(passed) is not bool:
+            raise ValueError("expected explicit verification verdict")
+        if passed:
+            if recover(snapshot, store, digest) != edits:
+                raise ValueError("verifier modified the candidate")
+            return dict(decision="candidate_only", sha256=digest, step=step,
+                        contract=contract, checks=len(seen))
+        if len(seen) == max_checks:
+            break
+    return None
+
+
 @contextmanager
 def speculative_grade(snapshot, store, first, contract, grade):
     """Start one isolated grade during generation; join against a trusted final capture.

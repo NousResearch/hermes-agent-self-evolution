@@ -6,6 +6,65 @@ import pytest
 from evolution.verification.repair_checkpoint import capture, recover, speculative_grade
 
 
+def test_recovery_budget_counts_distinct_candidates_not_repeated_captures(tmp_path):
+    from evolution.verification.repair_checkpoint import recover_verified
+
+    base, work, store = (tmp_path / p for p in ("base", "work", "private"))
+    (base / "agent").mkdir(parents=True)
+    path = "agent/a.py"
+    (base / path).write_text("original")
+    shutil.copytree(base, work)
+    rows = []
+    for step, value in enumerate(("old", "working", "bad", "bad")):
+        (work / path).write_text(value)
+        rows.append(capture(work, base, store, step=step))
+    (work / "unexpected").touch()
+    rows.append(capture(work, base, store, step=4))
+    shutil.rmtree(work)
+    calls = []
+
+    def verify(edits, digest):
+        calls.append((edits[path], digest))
+        return edits[path] == "working" and digest == "a" * 64
+
+    def run(budget, contract="a" * 64):
+        return recover_verified(base, store, rows, contract, verify, max_checks=budget)
+
+    assert run(1) is None
+    found = run(2)
+    assert found == {"decision": "candidate_only", "sha256": rows[1]["sha256"],
+                     "step": 1, "contract": "a" * 64, "checks": 2}
+    assert [x for x, _ in calls] == ["bad", "bad", "working"]
+    assert run(3, "b" * 64) is None
+    rows.reverse()
+    with pytest.raises(ValueError):
+        run(2)
+
+
+def test_recovery_requires_explicit_pass_and_rechecks_the_blob(tmp_path):
+    from evolution.verification.repair_checkpoint import recover_verified
+
+    base, work, store = (tmp_path / p for p in ("base", "work", "private"))
+    (base / "agent").mkdir(parents=True)
+    (base / "agent/a.py").write_text("original")
+    shutil.copytree(base, work)
+    (work / "agent/a.py").write_text("changed")
+    row = capture(work, base, store, step=1)
+
+    def run(verify):
+        return recover_verified(base, store, [row], "a" * 64, verify, max_checks=1)
+
+    with pytest.raises(ValueError):
+        run(lambda *_: {"decision": "hold"})
+
+    def damaged(*_):
+        (store / row["sha256"]).write_bytes(b"tampered")
+        return True
+
+    with pytest.raises(ValueError, match="content changed"):
+        run(damaged)
+
+
 def test_recover_whole_edit_after_worker_exit(tmp_path):
     base, work, store = (tmp_path / p for p in ("base", "work", "private"))
     (base / "agent").mkdir(parents=True)
