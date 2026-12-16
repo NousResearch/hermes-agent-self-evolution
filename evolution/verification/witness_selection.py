@@ -14,7 +14,8 @@ def _coverage(rows):
         if width is not None and len(hits) != width:
             raise ValueError("inconsistent fault count")
         width = len(hits)
-        remaining[name] = {i for i, hit in enumerate(hits) if hit}
+        # Every validated bool contributes one independent low bit per byte.
+        remaining[name] = int.from_bytes(bytes(hits), "little")
     return remaining
 
 
@@ -29,14 +30,15 @@ def select(rows: dict[str, list[bool]], budget: int) -> list[str]:
         raise ValueError("expected a positive budget")
     remaining = _coverage(rows)
     chosen = []
-    covered = set()
+    covered = 0
     while remaining and len(chosen) < budget:
-        best = min(remaining, key=lambda name: (-len(remaining[name] - covered), name))
-        if remaining[best] <= covered:
+        best = min(remaining, key=lambda name: (-(remaining[name] & ~covered).bit_count(), name))
+        if not remaining[best] & ~covered:
             break
-        covered.update(remaining.pop(best))
+        covered |= remaining.pop(best)
         chosen.append(best)
     return chosen
+
 
 def refine(rows: dict[str, list[bool]], baseline: list[str]) -> list[str]:
     """Swap one template at a time, keeping all hits and gaining at least one.
@@ -50,16 +52,23 @@ def refine(rows: dict[str, list[bool]], baseline: list[str]) -> list[str]:
         raise ValueError("expected distinct baseline names from the panel")
     chosen = baseline.copy()
     while True:
-        covered = set().union(*(hits[k] for k in chosen))
-        swaps = []
-        for old in chosen:
-            keep = set().union(*(hits[k] for k in chosen if k != old))
-            required = covered - keep
-            for new in hits.keys() - set(chosen):
-                gain = len(hits[new] - covered)
-                if gain and required <= hits[new]:
-                    swaps.append((-gain, new, old))
-        if not swaps:
+        # A replacement must retain the outgoing row's exclusive hits. Its
+        # gain over the current union is independent of which row it replaces.
+        covered = shared = 0
+        for name in chosen:
+            shared |= covered & hits[name]
+            covered |= hits[name]
+        best = None
+        for new in hits.keys() - set(chosen):
+            gain = (hits[new] & ~covered).bit_count()
+            if not gain:
+                continue
+            for old in chosen:
+                if not hits[old] & ~shared & ~hits[new]:
+                    swap = (-gain, new, old)
+                    if best is None or swap < best:
+                        best = swap
+        if best is None:
             return chosen
-        _, new, old = min(swaps)
+        _, new, old = best
         chosen[chosen.index(old)] = new

@@ -22,6 +22,12 @@ def test_refine_preserves_every_observed_detection_not_just_the_count():
             "more": [False, True, True]}
     assert refine(rows, ["old"]) == ["old"]
     assert refine(rows, ["old", "copy"]) == ["old", "more"]
+    # The first swap turns a shared hit into an exclusive one. The second
+    # candidate must not be allowed to discard it, even for a larger total.
+    wide = {name: [i in indexes for i in range(129)] for name, indexes in {
+        "a": {0, 65}, "b": {0, 127}, "c": {65, 128, 90}, "d": {127, 80},
+    }.items()}
+    assert refine(wide, ["a", "b"]) == ["c", "b"]
     for bad in ([], ["old", "old"], ["unknown"]):
         with pytest.raises(ValueError):
             refine(rows, bad)
