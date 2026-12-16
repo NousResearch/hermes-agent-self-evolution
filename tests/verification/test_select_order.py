@@ -68,6 +68,29 @@ def test_mismatched_controls_and_timed_metadata_are_not_evidence(tmp_path):
         row[key] = original
 
 
+def test_declared_inputs_must_match_across_full_and_timed_runs(tmp_path):
+    panel = timed_panel()
+    path = tmp_path / "panel.json"
+    rows = panel["control"]["one"] + panel["candidates"]["early"]["one"] + panel["timings"]["one"]
+
+    def check():
+        path.write_text(json.dumps(panel))
+        return main(["order-payback", str(path), "--sweeps", "100"])
+
+    for row in rows:
+        row["inputs_sha256"] = "a" * 64
+    assert check() == 0
+    for row in rows:
+        row["inputs_sha256"] = "b" * 64
+        assert check() == 2
+        del row["inputs_sha256"]
+        assert check() == 2
+        row["inputs_sha256"] = "a" * 64
+    for row in rows:
+        row["inputs_sha256"] = "not a digest"
+    assert check() == 2
+
+
 def timed_panel():
     a, b = pair("abc"), pair("cab")
     for row in a + b:

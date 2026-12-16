@@ -39,8 +39,13 @@ def _validate(row):
 
 
 def _check_inventory(full, *others):
-    # Legacy panels predate both fields. Never mix them with modern reports.
     rows = (full, *others)
+    if any("inputs_sha256" in row for row in rows):
+        digest = full.get("inputs_sha256")
+        if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+                or any(row.get("inputs_sha256") != digest for row in others)):
+            raise ValueError("missing, invalid or mismatched evidence inputs")
+    # Legacy panels predate runtime/test_files. Never mix them with modern reports.
     if not any("runtime" in r or "test_files" in r for r in rows):
         return
     runtime, files = full.get("runtime"), full.get("test_files")
