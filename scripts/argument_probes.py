@@ -53,7 +53,31 @@ def select(rows):
     return None
 
 
-def probe(keys):
+NAMESPACES = ("mcp-contrast", "contrast-plugin")
+
+
+def _decode(value, key):
+    calls, error = json.loads(value)
+    return {"calls": [{key if k == "*" else k: v for k, v in call} for call in calls],
+            "error": error}
+
+
+def evidence(rows, keys, namespaces=NAMESPACES):
+    """Return the selected observation beside its namespace's peer majority."""
+    index = select(rows)
+    if index is None:
+        return None
+    for namespace, row in zip(namespaces, rows, strict=True):
+        modes = Counter(row).most_common(2)
+        if len(modes) == 2 and modes[0][1] > modes[1][1] and row[index] != modes[0][0]:
+            key = keys[index]
+            return {"namespace": namespace, "arguments": {key: "agent"},
+                    "observed": _decode(row[index], key),
+                    "peer_majority": _decode(modes[0][0], key)}
+    return None
+
+
+def probe(keys, report=False):
     from tools.calls import handle_function_call
     from tools.registry import registry
 
@@ -64,7 +88,7 @@ def probe(keys):
     static = dict(type="object", properties=props, additionalProperties=False)
     live = dict(static, additionalProperties=True)
     rows = []
-    for namespace in ("mcp-contrast", "contrast-plugin"):
+    for namespace in NAMESPACES:
         row = []
         for key in keys:
             seen = []
@@ -80,14 +104,20 @@ def probe(keys):
             finally:
                 registry.deregister(name)
         rows.append(row)
-    return select(rows)
+    return evidence(rows, keys) if report else select(rows)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pair", nargs=2, action="append", required=True, metavar=("OLD", "NEW"))
+    parser.add_argument("--evidence", action="store_true",
+                        help="print the selected field's observation for a trusted repair loop")
     args = parser.parse_args()
     fields = sorted(set().union(*(candidates(Path(a).read_bytes(), Path(b).read_bytes())
                                   for a, b in args.pair)))
-    index = probe(fields) if len(fields) >= 3 else None
-    print(json.dumps({"candidate_count": len(fields), "review_index": index}))
+    if args.evidence:
+        found = probe(fields, report=True) if len(fields) >= 3 else None
+        print(json.dumps({"candidate_count": len(fields), "evidence": found}))
+    else:
+        index = probe(fields) if len(fields) >= 3 else None
+        print(json.dumps({"candidate_count": len(fields), "review_index": index}))
