@@ -979,6 +979,28 @@ ignores globals and helper changes; it is not a behavior fingerprint. One
 output vector means this panel did not distinguish any versions, even if
 all passed. Do not infer power to catch real defects from that result.
 
+### Separate patch placements before grading them
+
+`placement.separate(rows)` accepts 2–64 variant IDs, each mapped to the
+same 1–512 probe IDs and canonical observation strings. Serialize typed
+observations consistently; include both target and reference kind, not
+only a Boolean. Keep expected answers and submission labels outside the
+selector. Preserve the full roster; absent observations are not passing
+checks. Remove volatile fields only under an explicit comparison contract.
+
+The result is a minimum-cardinality set of probes preserving every observed
+pairwise difference, plus groups the full panel could not distinguish.
+An empty selection means no evidence of separation. The exact search
+refuses more than 16 distinct nonempty split patterns. No check here
+establishes which variant is right. Review absolute invariants, including
+shared failures, then recheck on new inputs and all required consumers.
+Collecting the entire panel up front is a diagnostic cost, not a saving.
+Pass `required={...}` to retain specific consumer controls even if the
+calibration patches show identical behavior. For example, when file and
+folder handling always change together, one can disappear from a minimum
+panel and leave a folder-only defect invisible. Pin at least one real
+case for each independently required contract before reducing the panel.
+
 ### Trace a shared formatter before changing its output
 
 Call `consumer_roles.sites(source, module, symbol)` on each Python source
