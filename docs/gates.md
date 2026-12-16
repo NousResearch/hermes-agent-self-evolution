@@ -1001,6 +1001,20 @@ folder handling always change together, one can disappear from a minimum
 panel and leave a folder-only defect invisible. Pin at least one real
 case for each independently required contract before reducing the panel.
 
+### Check both sides of ordered transitions
+
+For a reviewed discrete sweep, call `placement.transition_pairs(axis, baseline)`
+with `{probe: (domain, integer_coordinate)}` and matching `{probe: string}`
+observations on the intact build. Pass the returned set as `required` to
+`separate`. Different types or units should have different domains. Adjacent
+means one coordinate step; missing values never imply a measured edge.
+
+When every value changes, a reviewed projection such as replacing digit runs
+with `#` can expose unit or layout changes. Use it only for selecting probes,
+not for grading them. Keep full-value checks and independent controls: a
+wrong numeric value inside a stable format can evade all transition probes.
+A threshold calibrated in one direction need not catch the opposite shift.
+
 ### Preserve consumer coverage while separating placements
 
 Pass `coverage={probe_id: set_of_context_ids}` to `placement.separate`.

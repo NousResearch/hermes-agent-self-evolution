@@ -3,6 +3,27 @@
 from itertools import combinations
 
 
+def transition_pairs(axis, baseline):
+    """Pin adjacent integer inputs with distinct baseline observations per domain."""
+    if not isinstance(axis, dict) or not isinstance(baseline, dict) or not axis or axis.keys() != baseline.keys():
+        raise ValueError("unaligned transition panel")
+    lookup = {}
+    for probe, point in axis.items():
+        if (not isinstance(probe, str) or not probe or not isinstance(baseline[probe], str)
+                or not isinstance(point, tuple) or len(point) != 2
+                or not isinstance(point[0], str) or not point[0] or type(point[1]) is not int):
+            raise ValueError("expected probe ID, (domain, integer), and canonical observation")
+        if point in lookup:
+            raise ValueError("duplicate coordinate")
+        lookup[point] = probe
+    required = set()
+    for (domain, x), left in lookup.items():
+        right = lookup.get((domain, x + 1))
+        if right is not None and baseline[left] != baseline[right]:
+            required.update((left, right))
+    return required
+
+
 def separate(rows, *, required=(), coverage=None, stratify=False):
     """Return probe IDs and all full-panel equivalence classes, not a patch winner.
 
