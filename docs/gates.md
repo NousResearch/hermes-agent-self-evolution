@@ -949,6 +949,28 @@ behavior. Use it only inside the worker or a loop that already sees the
 candidate source. The peer majority is a contrast, not an oracle; confirm the
 expectation with the controls above before sending it as repair feedback.
 
+### Bounded repair controller
+
+`evolution.verification.repair_controller.run` coordinates trusted adapters,
+not model execution or deployment. Give it a host-owned immutable source ID,
+a nonempty set of required case IDs and three callbacks:
+
+- `verify(id)` returns `(tested_id, {case_id: passed_bool})` for a complete
+  isolated run on a frozen contract, or `None` on infrastructure failure.
+- `evidence(id)` returns a confirmed public counterexample (e.g. replayed
+  `--evidence` from the argument or table probe) or `None` to abstain.
+- `propose(id, example)` returns `(candidate_id_or_None, cost)` even for
+  malformed edits. Persist private checkpoints and receipts before returning.
+
+Use positive integers for `attempts`, `budget` and per-call `reserve`, with
+costs in the same integer units as the budget. The adapter must bound the
+request; the controller checks remaining funds before dispatch and records
+an overrun after billing. Adapter exceptions abort; reconcile before restarting.
+Every retry uses the last verified checkpoint, never a regression. A strict
+subset of failures advances it. Only `stop == "passed"` clears the contract.
+Keep final independent evaluation separate: repeated screening is selection,
+not an unseen test. No default provider, filesystem writes or automatic merges.
+
 ### Gateway repair transfer: prose between tables
 
 Inside a network-disabled disposable worker, mount the candidate Hermes Agent
