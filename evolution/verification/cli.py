@@ -141,6 +141,7 @@ def main(argv=None) -> int:
     curve.add_argument("panel")
     support = sub.add_parser("decision-support", help="check training coverage for positive outcomes")
     support.add_argument("panel")
+    sub.add_parser("choice-transfer", help="audit autonomous control exposure per route").add_argument("panel")
     sub.add_parser("route-support", help="bound exact route versus family coverage").add_argument("panel")
     sub.add_parser("workload-preflight", help="check planned case counts against target traffic").add_argument("panel")
     sub.add_parser("selector-ceiling", help="test joint hindsight cost and time feasibility").add_argument("panel")
@@ -330,9 +331,11 @@ def main(argv=None) -> int:
                 result = select(**panel)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["selected"] is not None else 1
-        if a.cmd in ("workload-preflight", "route-support"):
+        if a.cmd in ("workload-preflight", "route-support", "choice-transfer"):
             from .answer import _unique as panel_keys
-            if a.cmd == "route-support":
+            if a.cmd == "choice-transfer":
+                from .choice_transfer import screen
+            elif a.cmd == "route-support":
                 from .route_support import screen
             else:
                 from .workload_preflight import screen
