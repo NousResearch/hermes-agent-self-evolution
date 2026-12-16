@@ -2,7 +2,7 @@
 from fractions import Fraction
 
 
-def bounds(plan, observed):
+def bounds(plan, observed, *, suggest=False):
     if not isinstance(plan, dict) or not plan or not isinstance(observed, dict):
         raise ValueError("expected a nonempty roster and an outcome map")
     weights = {}
@@ -23,5 +23,13 @@ def bounds(plan, observed):
     missing = [v for k, v in weights.items() if k not in observed]
     lower = known + sum(v for v in missing if v < 0)
     upper = known + sum(v for v in missing if v > 0)
-    return {"decisions": len(plan), "proposals": len(weights), "unknown": len(missing),
-            "lower": str(lower), "upper": str(upper), "hold": lower <= 0}
+    result = {"decisions": len(plan), "proposals": len(weights), "unknown": len(missing),
+              "lower": str(lower), "upper": str(upper), "hold": lower <= 0}
+    if suggest:
+        # Resolving a grade removes its entire interval, regardless of the answer.
+        key = None
+        if lower <= 0 < upper:
+            key = min(weights.keys() - observed.keys(), key=lambda k: (-abs(weights[k]), k))
+        result["next"] = key
+        result["width_drop"] = str(abs(weights[key])) if key is not None else "0"
+    return result

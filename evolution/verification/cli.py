@@ -115,6 +115,7 @@ def main(argv=None) -> int:
     bounds_parser.add_argument("plan")
     bounds_parser.add_argument("observed")
     bounds_parser.add_argument("--sha256", required=True)
+    bounds_parser.add_argument("--next", action="store_true", help="suggest a grade to narrow undecided bounds")
     sub.add_parser("patch-union", help="screen a joint repair against both parents and base").add_argument("panel")
     collisions = sub.add_parser("outcome-collisions", help="compare lost outcome distinctions on paired cases")
     collisions.add_argument("panel")
@@ -139,7 +140,8 @@ def main(argv=None) -> int:
             raw = Path(a.plan).read_bytes()
             if sha256(raw).hexdigest() != a.sha256:
                 raise ValueError("selection plan digest mismatch")
-            result = bounds(json.loads(raw.decode("utf-8"), object_pairs_hook=plan_keys), _read(a.observed))
+            result = bounds(json.loads(raw.decode("utf-8"), object_pairs_hook=plan_keys), _read(a.observed),
+                            suggest=a.next)
             print(json.dumps(result, sort_keys=True))
             return int(result["hold"])
         if a.cmd == "futility":
