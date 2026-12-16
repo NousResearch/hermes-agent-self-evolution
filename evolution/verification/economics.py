@@ -8,7 +8,7 @@ def summarize(model: str, attempts: dict[str, list[dict]], verified: set[str]) -
     """Charge every metered attempt; verification comes from an external grader.
 
     Each attempt contains one normalized row per request, including retries.
-    Use only counters where prompt includes cache reads. No rate-card inference.
+    Use inclusive prompts with disjoint cache reads/writes. No rate-card inference.
     """
     if not isinstance(model, str) or not model.strip():
         raise ValueError("expected one model")
@@ -16,7 +16,7 @@ def summarize(model: str, attempts: dict[str, list[dict]], verified: set[str]) -
         raise ValueError("expected metered attempts")
     if not isinstance(verified, (set, frozenset)) or not verified.issubset(attempts):
         raise ValueError("verified IDs must be a subset of attempt IDs")
-    prompt = output = cached = reports = 0
+    prompt = output = cached = reports = writes = write_reports = 0
     costs = []
     for key, rows in attempts.items():
         if not isinstance(key, str) or not key.strip() or not isinstance(rows, list) or not rows:
@@ -42,6 +42,13 @@ def summarize(model: str, attempts: dict[str, list[dict]], verified: set[str]) -
                     raise ValueError("invalid cached prompt count")
                 reports += 1
                 cached += count
+            if "cache_write_tokens" in cache:
+                written = cache["cache_write_tokens"]
+                if (type(written) is not int or written < 0
+                        or written + cache.get("cached_tokens", 0) > row["prompt"]):
+                    raise ValueError("invalid cache writes")
+                write_reports += 1
+                writes += written
     cost = math.fsum(costs)
     complete = reports == len(costs)
     return {
@@ -50,6 +57,8 @@ def summarize(model: str, attempts: dict[str, list[dict]], verified: set[str]) -
         "cost_per_verified": cost / len(verified) if verified else None,
         "cache_reports": reports, "cached": cached if complete else None,
         "prompt_minus_cached": prompt - cached if complete else None,
+        "cache_write_reports": write_reports,
+        "cache_writes": writes if write_reports == len(costs) else None,
     }
 
 def generation_budget(*, model, provider, attempts, verified, objective, uses,
