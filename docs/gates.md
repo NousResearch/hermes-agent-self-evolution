@@ -1144,3 +1144,23 @@ that add coverage without losing any current column. Neither finds a guaranteed
 global optimum. The union assumes independent detections: context windows,
 ordering and truncation can hide errors in combined fixtures. Rerun the actual
 combined set on fresh faults and compare individual losses before adoption.
+
+## Does runtime context replace the user's request?
+
+In a fresh offline sandbox for each trusted Hermes revision, with a disposable
+profile, no credentials, no network and only that revision on `PYTHONPATH`, run
+`python scripts/probe_intent_invariance.py` from this repo. Capture stdout as JSON.
+Outside the target, run `python -m evolution.verification intent-invariance receipt.json`.
+The probe executes target code; the checker reads only data. This is a behavioral
+regression screen, not attestation or a measurement of model behavior.
+
+The real Kanban stop gate and todo injector each supply three paired controls:
+the internal row must leave the task intact, a human quotation must survive,
+and a subsequent user correction must win. Each pair checks exact restored
+anchor then previous-message memory input. Exit 1 names failed checks, 2 rejects
+incomplete or malformed evidence. No message text is recorded.
+
+`bare_todo_retained` is mandatory but diagnostic: a person pasting the bare
+snapshot and a legacy snapshot stripped of its flags can be identical. The
+blocking todo quotation adds explicit human wording; Kanban uses identical
+text with the runtime flag removed. Do not infer authorship from text alone.
