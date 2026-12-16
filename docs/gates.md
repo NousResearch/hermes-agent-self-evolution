@@ -1217,3 +1217,22 @@ This assumes independent replayable whole cases with unchanged prices, timing
 and cache state. It does not bound new behavior, overlapping jobs, live savings,
 or a workload with different frequencies. Do not train on this result and then
 claim the same cases as held out.
+
+### Restrict the selector to available information
+
+Optional `observations` maps **every** case ID to the lowercase SHA-256 of
+what a deterministic selector may see at decision time, e.g. a canonical JSON
+encoding of the task class and repository language. Freeze that projection
+before the comparison. Cases with the same digest must take the same arm. One
+lost baseline success disallows the variant for that entire group. Savings are
+still summed per case, not averaged over groups. Omission keeps the unrestricted
+hindsight calculation. An empty, null, missing-key or extra-key map is invalid.
+
+Optional `selector_cost` (decimal in the receipts' currency) and `selector_ns`
+(integer nanoseconds) each default to zero. Both must be nonnegative. Charge
+these fixed overheads **once on every selected case**, including fallback to
+control and failed attempts, not on the unmodified reference. Do not include
+charges already present in the receipts. Use measured overhead or label the
+result as sensitivity only. Neither the hashes nor a feasible result establish
+that a signal was available, affordable, or predictive on unseen inputs. Avoid
+including opaque task IDs, answer labels or future request counts in the view.
