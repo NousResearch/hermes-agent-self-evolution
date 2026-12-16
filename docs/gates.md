@@ -549,6 +549,18 @@ later spend. Both the full and suffix comparisons must pass. Missing exposure
 on either side holds the panel rather than dropping pairs (`unmatched_exposure`
 for one side, `unexposed` for neither). Partial annotations are invalid.
 
+For a matched intervention, freeze `"require_matched_decisions": true` and
+supply `decision_sha256` (64 lowercase hex digits) on the first exposed
+receipt of each arm. Commit to the same canonical pre-change state on both
+sides: the full ordered request history, current unmodified request, tool
+schemas, candidate snapshot and verification contract. Compute this before
+inserting any variant notice; the actual outbound wire hash is a different
+commitment. A mismatch lists the pair in `decision_drift` and holds the
+whole panel without removing its spend. Missing or malformed commitments
+on exposed arms are invalid. The screen compares caller commitments; it
+cannot authenticate them, reconstruct missing messages, or equate cache
+residency. Leave this off for unmatched descriptive comparisons.
+
 For example, costs `[10,5]` versus `[1,3,3]` save 8 overall but **lose 1**
 from the second request onward. The extra retry counts. This is a sensitivity
 check, not causal identification: trajectories and cache states may already

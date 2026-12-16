@@ -66,6 +66,37 @@ def test_effect_floor_survives_each_family_removal(tmp_path, capsys):
         run(2)
 
 
+def test_requested_matched_decisions_hold_drift_without_dropping_pairs(tmp_path, capsys):
+    def arm(key, cost):
+        return dict(verified=True, receipts=[dict(id=key, models=["m"], provider="p", cost=cost,
+                                                prompt=9, output=4, exposed=1, decision_sha256="a" * 64)])
+
+    pairs = [dict(id=str(i), family=str(i), stratum="all", control=arm(f"c{i}", 5),
+                  variant=arm(f"v{i}", 2)) for i in range(2)]
+    panel = dict(model="m", provider="p", weights={"all": 1}, pairs=pairs, require_matched_decisions=True)
+    path = tmp_path / "panel.json"
+
+    def run(code):
+        path.write_text(json.dumps(panel), encoding="utf-8")
+        assert main(["workload-mix", str(path)]) == code
+        return capsys.readouterr().out
+
+    assert not json.loads(run(0))["decision_drift"]
+    receipt = pairs[0]["variant"]["receipts"][0]
+    receipt["decision_sha256"] = "b" * 64
+    result = json.loads(run(1))
+    assert result["decision_drift"] == ["0"] and result["post_exposure"]["observed_saving"] == 3
+    receipt["decision_sha256"] = "invalid"
+    run(2)
+    del receipt["decision_sha256"]
+    run(2)
+    receipt["decision_sha256"] = "a" * 64
+    receipt["exposed"] = 0
+    assert json.loads(run(1))["unmatched_exposure"] == ["0"]
+    del receipt["exposed"]
+    run(2)
+
+
 def test_savings_before_exposure_do_not_rescue_a_regression():
     import itertools
     import pytest

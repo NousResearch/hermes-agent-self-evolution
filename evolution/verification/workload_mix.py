@@ -1,4 +1,5 @@
 """Scenario sensitivity, not a deployment authorization or an estimate of prevalence."""
+import re
 from collections import Counter, defaultdict
 from decimal import Decimal
 from fractions import Fraction
@@ -52,7 +53,9 @@ def _misses(result, floor):
     return result is None or result[0] <= 0 or result[0] * 100 < floor * result[1]
 
 
-def screen(*, model, provider, pairs, weights, min_saving_pct=0):
+def screen(*, model, provider, pairs, weights, min_saving_pct=0, require_matched_decisions=False):
+    if type(require_matched_decisions) is not bool:
+        raise ValueError("require_matched_decisions must be a boolean")
     if type(min_saving_pct) is not int or not 0 <= min_saving_pct <= 100:
         raise ValueError("expected integer saving percentage from 0 to 100")
     if not isinstance(provider, str) or not provider.strip():
@@ -62,8 +65,10 @@ def screen(*, model, provider, pairs, weights, min_saving_pct=0):
     if not isinstance(pairs, list) or not pairs:
         raise ValueError("expected paired observations")
     report = _evaluate(model, provider, pairs, weights, min_saving_pct)
-    if any("exposed" in r for pair in pairs for arm in ("control", "variant") for r in pair[arm]["receipts"]):
-        _check_exposure(report, pairs)
+    if require_matched_decisions or any(
+        "exposed" in r for pair in pairs for arm in ("control", "variant") for r in pair[arm]["receipts"]
+    ):
+        _check_exposure(report, pairs, require_matched_decisions)
     return report
 
 
@@ -116,10 +121,22 @@ def _suffix(arm):
     return None
 
 
-def _check_exposure(report, pairs):
+def _decision(suffix):
+    digest = suffix["receipts"][0].get("decision_sha256")
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("expected decision_sha256 on the first exposed receipt")
+    return digest
+
+
+def _check_exposure(report, pairs, require_match):
+    drift = []
     suffixes, unmatched, inactive = [], [], []
     for pair in pairs:
         left, right = _suffix(pair["control"]), _suffix(pair["variant"])
+        if require_match:
+            a, b = (_decision(side) if side else None for side in (left, right))
+            if a and b and a != b:
+                drift.append(pair["id"])
         if left is None and right is None:
             inactive.append(pair["id"])
         elif left is None or right is None:
@@ -129,6 +146,9 @@ def _check_exposure(report, pairs):
     # Only compare a fully paired panel. Dropping unexposed trials could
     # condition the verdict on behavior and change the target population.
     report.update(unmatched_exposure=sorted(unmatched), unexposed=sorted(inactive), post_exposure=None)
+    if require_match:
+        report["decision_drift"] = sorted(drift)
+        report["hold"] |= bool(drift)
     if unmatched or inactive:
         report["hold"] = True
         return
