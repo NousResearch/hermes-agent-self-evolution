@@ -22,6 +22,29 @@ def test_bounds_match_every_completion(tmp_path, capsys):
         assert report["unknown"] == 1 + values.count(None)
 
 
+def test_next_reports_largest_certain_width_drop_and_stops(tmp_path, capsys):
+    plan = tmp_path / "plan.json"
+    observed = tmp_path / "grades.json"
+    plan.write_text('{"A":{"a":true,"b":true,"c":true,"z":false}}')
+    args = ["selection-bounds", str(plan), str(observed), "--sha256", hashlib.sha256(plan.read_bytes()).hexdigest()]
+    observed.write_text('{}')
+    assert main(args) == 1
+    assert "next" not in json.loads(capsys.readouterr().out)
+    for known, expected, rc in [({}, "z", 1), ({"z": True}, None, 1),
+                                ({"z": False}, "a", 1), ({"z": False, "a": True}, None, 0)]:
+        observed.write_text(json.dumps(known))
+        assert main(args + ["--next"]) == rc
+        result = json.loads(capsys.readouterr().out)
+        assert result["next"] == expected
+        if expected:
+            width = Fraction(result["upper"]) - Fraction(result["lower"])
+            for grade in (True, False):
+                observed.write_text(json.dumps({**known, expected: grade}))
+                main(args)
+                after = json.loads(capsys.readouterr().out)
+                assert width - (Fraction(after["upper"]) - Fraction(after["lower"])) == Fraction(result["width_drop"])
+
+
 def test_refuse_changed_roster_or_bad_receipts(tmp_path):
     plan = tmp_path / "plan.json"
     results = tmp_path / "observed.json"

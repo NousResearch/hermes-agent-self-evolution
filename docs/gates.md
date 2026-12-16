@@ -371,6 +371,15 @@ two selection probabilities. Bounds are exact fractions for unrestricted
 binary completions, not confidence intervals. Exit 0 requires a strictly
 positive lower bound; 1 holds, 2 rejects a changed plan or invalid data.
 
+Add `--next` to return the ungraded ID with the largest absolute difference
+in selection probability after weighting decisions equally. Ties use lexical
+ID order. Either binary result narrows the interval by exactly `width_drop`.
+Grade that proposal, add its result to the observed map and reuse the pinned
+plan. `next` is null once the lower bound is positive **or** the upper bound
+is nonpositive; the latter still exits 1. This minimizes remaining interval
+width per equal-cost observation, not elapsed time or expected time to a
+verdict. Do not skip safety or final regression checks on a selected repair.
+
 The digest cannot prove the original roster was complete, selection was blind,
 or that results transfer to other tasks. Repeated builds under different IDs
 may have linked outcomes; ignoring that link gives conservative bounds.
