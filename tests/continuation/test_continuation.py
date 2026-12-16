@@ -445,6 +445,18 @@ def test_replay_refuses_forged_success_and_missing_arm():
         verify_episodes([{**rows[0], "success": False}, *rows[1:]])
 
 
+def test_rare_discordance_tail_survives_json_and_markdown():
+    from evolution.continuation.stats import markdown
+
+    rows = [dict(family="vault", instance=str(i), policy=policy, success=policy == "full",
+                 violation=False, parse_errors=0, calls=1, turns=1, checkpoint_chars=10,
+                 prompt_tokens=0, output_tokens=0)
+            for i in range(16) for policy in ("full", "tail")]
+    report = json.loads(json.dumps(paired_report(rows)))
+    assert report["families"]["vault"]["tail"]["mcnemar_p"] == 2 / 2**16
+    assert "| 16/0 | 3.052e-05 |" in markdown(report)
+
+
 def test_stats():
     assert mcnemar_exact(0, 0) == 1.0
     assert mcnemar_exact(5, 0) == pytest.approx(2 / 32)

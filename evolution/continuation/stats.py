@@ -81,7 +81,7 @@ def paired_report(episodes: Iterable[dict[str, Any]], reference: str = "full") -
                 c = sum(arm[i]["success"] and not ref[i]["success"] for i in ids)
                 both = [i for i in ids if ref[i]["success"] and arm[i]["success"]]
                 row.update({
-                    "breaks_vs_ref": b, "fixes_vs_ref": c, "mcnemar_p": round(mcnemar_exact(b, c), 4),
+                    "breaks_vs_ref": b, "fixes_vs_ref": c, "mcnemar_p": mcnemar_exact(b, c),
                     "delta_rate": round((c - b) / len(ids), 3) if ids else None,
                     "mean_turn_delta_both_success": round(
                         sum(arm[i]["turns"] - ref[i]["turns"] for i in both) / len(both), 3) if both else None,
@@ -109,6 +109,8 @@ def markdown(report: dict[str, Any]) -> str:
             lo, hi = r["wilson95"]
             bf = f"{r['breaks_vs_ref']}/{r['fixes_vs_ref']}" if "breaks_vs_ref" in r else "ref"
             p = r.get("mcnemar_p", "")
+            if isinstance(p, float) and 0 < p < 0.0001:
+                p = f"{p:.4g}"
             dt = r.get("mean_turn_delta_both_success", "")
             lines.append(f"| {pol} | {r['n']} | {r['success']} | {r['rate']} [{lo}, {hi}] | {bf} | {p} | {dt} | "
                          f"{r['violations']} | {r['parse_errors']} | {r.get('length_stops', '—')} | "
