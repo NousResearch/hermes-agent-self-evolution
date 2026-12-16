@@ -949,6 +949,25 @@ behavior. Use it only inside the worker or a loop that already sees the
 candidate source. The peer majority is a contrast, not an oracle; confirm the
 expectation with the controls above before sending it as repair feedback.
 
+### Derive proposed refusal checks from a changed test fixture
+
+`effort_contrasts.mine(before, after)` reads two Python test sources as ASTs,
+not executable modules. It considers added module-level literal strings with
+one quoted `supported` list of recognized effort levels. For a full list and
+its singletons it proposes uppercase positives, denial prose, an unsupported
+key and compound names. A dictionary maps messages to ordered expected levels.
+A missing panel is abstention, never a passing check.
+
+Use only synthetic fixtures. Inspect the proposed expectations against the
+request, then freeze once outside the candidate workspace. Do not let the
+candidate supply the roster for its own grade. The list grammar and reversal
+rules are hand-written, not a general interpretation of error text. The
+original string can include arbitrary fixture content: keep it local and use
+opaque indices for external reports. With the ordered worker below, use
+`grade_panel(panel, dict(zip(panel, outputs, strict=True)))` on the host,
+sending `list(panel)` as the messages. A sole `none` is parsed but does not
+turn an enabled max request off. Keep the fixed controls as independent tests.
+
 ### Pair requested behavior with neighboring refusals
 
 For changes to Hermes reasoning-level rejection handling, freeze
