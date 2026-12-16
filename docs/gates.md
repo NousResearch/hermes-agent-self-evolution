@@ -949,6 +949,24 @@ behavior. Use it only inside the worker or a loop that already sees the
 candidate source. The peer majority is a contrast, not an oracle; confirm the
 expectation with the controls above before sending it as repair feedback.
 
+### Expand a V4A deletion before freezing the repair contract
+
+Use `evolution.verification.deletion_boundary.expand(text, hunk)` on a
+synthetic reproduction such as `("prefixFLAG\nnext", "-FLAG")`. It varies
+indentation, adjacent text, trailing whitespace, LF, CRLF and an unterminated
+last line. The expected behavior is exact substring removal, except that a
+terminated whole row takes its indentation and ending with it. This is a
+narrow compatibility rule, not a general fuzzy match or patch oracle.
+
+Deduplicate triples across seeds and existing cases **before** assigning IDs.
+Keep the expected strings on the host. Send only `(input, hunk)` pairs in
+order to a disposable isolated worker running the actual V4A parser and
+matcher. Return the resulting text or `None` for a refused edit. Call
+`grade(cases, outputs)` for the controller's indexed pass map. A worker
+crash, wrong source, reordered or incomplete batch is an infrastructure
+failure, not a repair verdict; the adapter owns order and source binding.
+Calibrate on intact revisions and reserve separate inputs for acceptance.
+
 ### Bounded repair controller
 
 `evolution.verification.repair_controller.run` coordinates trusted adapters,
