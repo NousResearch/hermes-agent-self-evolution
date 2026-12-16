@@ -474,6 +474,40 @@ from the second request onward. The extra retry counts. This is a sensitivity
 check, not causal identification: trajectories and cache states may already
 differ. Without any exposure fields only the original whole-task check runs.
 
+## Stop only when a fixed efficiency target is unreachable
+
+Run `python -m evolution.verification futility panel.json` between completed
+cases of an exploratory screen, with a **complete**, positive-cost control and
+any subset of final candidate cases. Freeze the control IDs, grader, route and
+integer `min_saving_pct` (0–100) first. For example, this candidate can still
+meet the target if its last success costs zero:
+
+```json
+{
+  "model": "openai/gpt-6.3-astra", "provider": "nous", "min_saving_pct": 20,
+  "control": {
+    "a": {"verified": true, "receipts": [{"id":"1","models":["openai/gpt-6.3-astra"],"provider":"nous","prompt":100,"output":10,"cost":0.1}]},
+    "b": {"verified": true, "receipts": [{"id":"2","models":["openai/gpt-6.3-astra"],"provider":"nous","prompt":100,"output":10,"cost":0.1}]}
+  },
+  "candidate": {
+    "b": {"verified": true, "receipts": [{"id":"3","models":["openai/gpt-6.3-astra"],"provider":"nous","prompt":120,"output":20,"cost":0.16}]}
+  }
+}
+```
+
+Supply every charge including retries and failed cases, in one currency,
+with distinct request IDs across both arms. Decimal costs are compared exactly
+(adjusted exponent from −1000 to 1000); token counters must be nonnegative
+JSON integers, with reads plus writes no greater than the inclusive prompt.
+The caller owns receipt completeness,
+case identity, and final grading. Do not omit failures or revise settled costs.
+`stop_regression` means a control pass was lost. `stop_cost` means even granting
+every remaining case a free success would miss the required reduction in total
+cost per verified case. Both exit 1. Exit 0 means `continue` (incomplete) or
+`met` (complete); inspect the decision, not just the exit code. Invalid inputs
+exit 2. This offline command neither schedules calls nor authorizes promotion.
+Do not shorten a fixed-sample study or report a partial panel as an effect estimate.
+
 ## Isolate a tool-result representation change
 
 `python -m evolution.verification budget-frontier panel.json` compares two

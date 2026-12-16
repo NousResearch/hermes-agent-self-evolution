@@ -115,6 +115,7 @@ def main(argv=None) -> int:
     lifecycle.add_argument("panel")
     stop = sub.add_parser("evidence-stop", help="count tool batches after sufficient evidence arrived")
     stop.add_argument("panel")
+    sub.add_parser("futility", help="check if a partial candidate can still meet its cost target").add_argument("panel")
     curve = sub.add_parser("budget-frontier", help="compare verified cases at matched spend ceilings")
     curve.add_argument("panel")
     support = sub.add_parser("decision-support", help="check training coverage for positive outcomes")
@@ -123,6 +124,17 @@ def main(argv=None) -> int:
     mix.add_argument("panel")
     a = p.parse_args(argv)
     try:
+        if a.cmd == "futility":
+            from decimal import Decimal, InvalidOperation
+            from .answer import _unique as unique_pairs
+            from .futility import screen
+            data = Path(a.panel).read_text(encoding="utf-8")
+            try:
+                result = screen(**json.loads(data, object_pairs_hook=unique_pairs, parse_float=Decimal))
+            except InvalidOperation as exc:
+                raise ValueError("invalid receipt decimal") from exc
+            print(json.dumps(result, sort_keys=True))
+            return int(result["decision"].startswith("stop_"))
         if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support", "workload-mix"):
             from .order_selection import payback, select
 
