@@ -112,6 +112,10 @@ def main(argv=None) -> int:
     ceiling = sub.add_parser("decision-ceiling", help="detect conflicting labels for identical observations")
     ceiling.add_argument("panel")
     sub.add_parser("intent-invariance", help="check runtime reminders against human intent").add_argument("panel")
+    joint = sub.add_parser("all-routes", help="screen a candidate required to pass on every model")
+    joint.add_argument("plan")
+    joint.add_argument("evidence")
+    joint.add_argument("--sha256", required=True)
     contract = sub.add_parser("dispatch-contract", help="check handler effects against pinned expectations")
     contract.add_argument("plan")
     contract.add_argument("evidence")
@@ -170,13 +174,22 @@ def main(argv=None) -> int:
                             suggest=a.next)
             print(json.dumps(result, sort_keys=True))
             return int(result["hold"])
-        if a.cmd == "futility":
+        if a.cmd in ("futility", "all-routes"):
             from decimal import Decimal, InvalidOperation
             from .answer import _unique as unique_pairs
             from .futility import screen
-            data = Path(a.panel).read_text(encoding="utf-8")
             try:
-                result = screen(**json.loads(data, object_pairs_hook=unique_pairs, parse_float=Decimal))
+                if a.cmd == "all-routes":
+                    from hashlib import sha256
+                    from .futility import all_routes
+                    raw = Path(a.plan).read_bytes()
+                    if sha256(raw).hexdigest() != a.sha256:
+                        raise ValueError("route plan digest mismatch")
+                    evidence = json.loads(Path(a.evidence).read_bytes(), object_pairs_hook=_unique, parse_float=Decimal)
+                    result = all_routes(json.loads(raw, object_pairs_hook=_unique), evidence, a.sha256)
+                else:
+                    data = Path(a.panel).read_text(encoding="utf-8")
+                    result = screen(**json.loads(data, object_pairs_hook=unique_pairs, parse_float=Decimal))
             except InvalidOperation as exc:
                 raise ValueError("invalid receipt decimal") from exc
             print(json.dumps(result, sort_keys=True))
