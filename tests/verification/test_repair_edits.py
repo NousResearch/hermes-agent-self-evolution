@@ -3,6 +3,31 @@ import shutil
 from evolution.verification import repair_edits
 
 
+def test_explicit_compile_cache_is_distinguished_but_still_refused(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    base, work = tmp_path / "base", tmp_path / "work"
+    (base / "agent").mkdir(parents=True)
+    (base / "agent/a.py").write_text("old = True")
+    shutil.copytree(base, work)
+    (work / "agent/a.py").write_text("new = True")
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    env.pop("PYTHONPYCACHEPREFIX", None)
+    cmd = [sys.executable, "-m", "py_compile", "agent/a.py"]
+    subprocess.run(cmd, env=env, cwd=work, check=True)
+    (work / "note.pyc").touch()
+    assert repair_edits.collect(work, base) == {
+        "eligible": False, "count": 3, "rejected": {"cache_path": 1, "outside": 1},
+    }
+    shutil.rmtree(work / "agent/__pycache__")
+    (work / "note.pyc").unlink()
+    env["PYTHONPYCACHEPREFIX"] = str(tmp_path / "cache")
+    subprocess.run(cmd, env=env, cwd=work, check=True)
+    assert repair_edits.collect(work, base)["eligible"]
+
+
 def test_partial_repair_never_leaves_a_refused_workspace(tmp_path):
     base = tmp_path / "base"
     work = tmp_path / "work"

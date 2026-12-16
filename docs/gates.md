@@ -43,6 +43,14 @@ read-only source snapshot. This opt-in collector is for small, regular-file
 files, not Git history or ignore rules. Root `.git` and empty directories
 are not candidate files. Keep scratch output outside the tree.
 
+For Python workers, set `PYTHONPYCACHEPREFIX` to an absolute, disposable
+writable directory outside both trees before launch. `PYTHONDONTWRITEBYTECODE=1`
+alone does not prevent explicit `python -m py_compile` from writing bytecode.
+The collector still rejects new regular `__pycache__/*.pyc` files, counting
+these as `cache_path` rather than `outside`. This describes the path, not
+who created it or whether it is harmless. Do not filter it out or retry
+silently. Record the worker environment consistently across comparison arms.
+
 ```python
 from evolution.verification.repair_edits import collect
 
