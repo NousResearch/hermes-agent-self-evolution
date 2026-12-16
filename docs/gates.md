@@ -289,6 +289,13 @@ if found is not None:
     edits = recover(snapshot, store, found["sha256"])  # separate review, not submission
 ```
 
+`capture(work, snapshot, store, step=i, allowed_files={"tools/args.py", "tools/device/dispatch.py"})`
+restricts edits to those exact existing Python files **instead of** the default
+`agent/` Python scope. Freeze the set on the host before starting the worker;
+never derive it from the returned edits. One out-of-scope edit rejects the
+whole capture. The address identifies bytes, not permission: bind the file
+set to the grading contract and recheck it in the verifier before execution.
+
 `receipts` are ordered host capture records, including ineligible steps.
 The trusted `verify(edits, contract_sha)` adapter must enforce the current
 scope and frozen inputs, grade **all** files together in a fresh bounded

@@ -30,14 +30,14 @@ def _base(snapshot: Path) -> str:
     return hashlib.sha256(json.dumps(manifest).encode()).hexdigest()
 
 
-def capture(work: Path, snapshot: Path, store: Path, *, step: int) -> dict:
+def capture(work: Path, snapshot: Path, store: Path, *, step: int, allowed_files=None) -> dict:
     """Return a content address, not private code. Repeated states share a blob."""
     if type(step) is not int or step < 0:
         raise ValueError("expected nonnegative decision index")
     for root in (work, snapshot):
         if store.resolve().is_relative_to(root.resolve()) or root.resolve().is_relative_to(store.resolve()):
             raise ValueError("use a separate private store")
-    result = collect(work, snapshot)
+    result = collect(work, snapshot, allowed_files=allowed_files)
     if not result["eligible"]:
         return {"step": step, **result}
     payload = {"base": _base(snapshot), "patches": result.pop("patches")}

@@ -6,6 +6,26 @@ import pytest
 from evolution.verification.repair_checkpoint import capture, recover, speculative_grade
 
 
+def test_host_file_scope_replaces_default_and_rejects_whole_outside_edit(tmp_path):
+    base, work, store = (tmp_path / p for p in ("base", "work", "private"))
+    files = {"tools/args.py", "tools/device/dispatch.py"}
+    for name in files | {"agent/other.py", "tools/config.txt"}:
+        (base / name).parent.mkdir(parents=True, exist_ok=True)
+        (base / name).write_text("original")
+    shutil.copytree(base, work)
+    for name in files:
+        (work / name).write_text("fixed")
+    assert not capture(work, base, store, step=0)["eligible"]
+    receipt = capture(work, base, store, step=1, allowed_files=files)
+    assert recover(base, store, receipt["sha256"]) == dict.fromkeys(files, "fixed")
+    (work / "agent/other.py").write_text("extra")
+    rejected = capture(work, base, store, step=2, allowed_files=files)
+    assert rejected["rejected"] == {"outside": 1} and "sha256" not in rejected
+    for invalid in [set(), {"tools/missing.py"}, {"tools/config.txt"}, {"../args.py"}]:
+        with pytest.raises(ValueError, match="allowed_files"):
+            capture(work, base, store, step=3, allowed_files=invalid)
+
+
 def test_recovery_budget_counts_distinct_candidates_not_repeated_captures(tmp_path):
     from evolution.verification.repair_checkpoint import recover_verified
 
