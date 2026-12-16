@@ -1236,3 +1236,31 @@ charges already present in the receipts. Use measured overhead or label the
 result as sensitivity only. Neither the hashes nor a feasible result establish
 that a signal was available, affordable, or predictive on unseen inputs. Avoid
 including opaque task IDs, answer labels or future request counts in the view.
+
+## Does the comparison cover the routes actually in use?
+
+Run `python -m evolution.verification route-support panel.json` with disjoint
+aggregate counts from a frozen population. Row order: provider, exact model ID,
+explicit family label, minimum target calls, maximum target calls, panel calls.
+
+```json
+{"min_coverage_pct":80,"routes":[["a","m","f",20,25,10],["b","m","f",75,80,0]]}
+```
+
+Here the family is fully covered but the measured provider/model supports
+only 20–25% of traffic. Use equal bounds for known counts. For cumulative
+usage buckets overlapping a window, a conservative recording-time interval
+is zero to the entire bucket unless fully contained. Do not interpret bucket
+updates as individual request times. Include unmatched traffic and panel-only
+routes. Aggregate duplicate provider/model pairs first and freeze aliases
+before grading. Check primary, auxiliary and distinct workloads separately.
+
+For each view divide minimum supported calls by that plus maximum unsupported
+calls; reverse the extrema for the upper bound. Results are exact numerator,
+denominator pairs. Empty possible populations are uncertain. Exit 0 only if
+exact-route lower coverage meets the floor and the target cannot be empty;
+1 for uncertain or shortfall, 2 for malformed data. `panel_calls_without_target_support`
+counts panel calls on routes with zero target upper count. A single panel call
+marks a route present. Presence is **not** balanced sampling, sufficient power,
+identical inference settings or evidence of performance. Use `workload-preflight`
+for composition. This command never invokes a model or changes routing.
