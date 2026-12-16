@@ -263,17 +263,20 @@ class PredictionsSelector:
         return parse_selection(self.rows[query], catalog)
 
 
+def selection_prompt(query: str, catalog: SkillCatalog) -> str:
+    return (
+        "Pick the single skill whose description best matches the request, or answer NONE "
+        "if no skill applies. Reply with the exact skill name only.\n\n"
+        f"Skills:\n{catalog.listing()}\n\nRequest: {query}\nSkill:"
+    )
+
+
 def text_selector(complete: Callable[[str], str]) -> Selector:
     """Wrap any text-completion function (e.g. a DSPy/LiteLLM call made by the
     caller) into a strictly-parsed selector. No model is called here."""
 
     def select(query: str, catalog: SkillCatalog) -> Decision:
-        prompt = (
-            "Pick the single skill whose description best matches the request, or answer NONE "
-            "if no skill applies. Reply with the exact skill name only.\n\n"
-            f"Skills:\n{catalog.listing()}\n\nRequest: {query}\nSkill:"
-        )
-        return parse_selection(complete(prompt), catalog)
+        return parse_selection(complete(selection_prompt(query, catalog)), catalog)
 
     return select
 
