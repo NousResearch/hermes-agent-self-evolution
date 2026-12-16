@@ -312,6 +312,34 @@ def test_cli_passes_claude_projects_opt_in(tmp_path, monkeypatch):
                                          "--output", str(tmp_path / "o")])
     assert r.exit_code == 0 and build.call_args.kwargs["claude_projects"] is True
 
+def test_quoted_field_boundaries():
+    for key in ("token", "api_key"):
+        for value in ("abc,defghijklmn", "abc defghijklmn", "abc]defghijklmn", "abc'defghijklmn",
+                      'abc"defghijklmn', 'abc\\defghi', 'abc\ndefghi'):
+            field = json.dumps({key: value})
+            assert _contains_secret(field) and _contains_secret(json.dumps(field))
+    for key, value in (("password", ""), ("access_token", None), ("token", "CPU"), ("token", 'abc"defgh')):
+        field = json.dumps({key: value, "description": "a long harmless description"})
+        assert not _contains_secret(field) and not _contains_secret(json.dumps(field))
+    assert _contains_secret('{"password": "null"}')
+
+
+def test_quoted_credentials_never_reach_relevance_scoring(no_llm):
+    prefix = "review this github change " * 50
+    clean = 'review github code for {"token": "CPU", "token_count": 1000}'
+    rows = [dict(source="hermes", task_input=clean)]
+    for key in ("password", "SECRET", "token", "access_token", "client_secret", "api_key"):
+        field = json.dumps({key: 'syn"thetic-canary'})
+        rows.append(dict(source="hermes", task_input=prefix + field))
+        rows.append(dict(source="copilot", task_input=f"review github code for {key}",
+                         assistant_response=json.dumps(field)))
+    for aligned in (False, True):
+        rf, seen = _stub_filter()
+        examples = rf.filter_and_score(rows, "github-code-review", SKILL, score_saved_task=aligned)
+        assert seen == [clean]
+        assert [ex.task_input for ex in examples] == [clean]
+
+
 def test_saved_task_scoring_is_opt_in_and_matches_dataset(no_llm):
     rf, seen = _stub_filter()
     prefix = "review this github change " * 50
