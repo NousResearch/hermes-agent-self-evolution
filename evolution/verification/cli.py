@@ -111,6 +111,7 @@ def main(argv=None) -> int:
     shared.add_argument("panel")
     ceiling = sub.add_parser("decision-ceiling", help="detect conflicting labels for identical observations")
     ceiling.add_argument("panel")
+    sub.add_parser("patch-union", help="screen a joint repair against both parents and base").add_argument("panel")
     collisions = sub.add_parser("outcome-collisions", help="compare lost outcome distinctions on paired cases")
     collisions.add_argument("panel")
     lifecycle = sub.add_parser("kernel-lifecycle", help="check child state, isolation and disposal")
@@ -138,7 +139,7 @@ def main(argv=None) -> int:
                 raise ValueError("invalid receipt decimal") from exc
             print(json.dumps(result, sort_keys=True))
             return int(result["decision"].startswith("stop_"))
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "outcome-collisions", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support", "workload-mix"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "patch-union", "outcome-collisions", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support", "workload-mix"):
             from .order_selection import payback, select
 
             if a.cmd == "workload-mix":
@@ -154,6 +155,11 @@ def main(argv=None) -> int:
                 print(json.dumps(result, sort_keys=True))
                 return int(result["hold"])
             panel = _read(a.panel)
+            if a.cmd == "patch-union":
+                from .patch_union import screen
+                result = screen(**panel)
+                print(json.dumps(result, sort_keys=True))
+                return int(result["hold"])
             if a.cmd == "decision-support":
                 from .decision_support import screen
                 result = screen(**panel)
