@@ -891,6 +891,29 @@ inputs. Exit 0 means sufficient opportunity without observed loss, not proof
 of benefit. A tool description can affect selection itself; evaluate that as
 a whole-policy intervention rather than claiming a within-tool effect.
 
+### Mine argument probes from proposal edits
+
+In a disposable, network-disabled, read-only candidate worker with Hermes
+Agent on `PYTHONPATH`, run `python -B scripts/argument_probes.py --pair
+/parent/tools/arg_validation.py /candidate/tools/arg_validation.py` and
+repeat `--pair OLD NEW` for each modified module. Bind the new paths to the
+actual imported candidate upstream. The script imports candidate code and
+changes the worker registry temporarily; it is not a sandbox.
+
+`review_index` is a zero-based index into the sorted union of `candidates`
+from all pairs. Resolve locally rather than exporting potential source
+literals. For example, `sorted(candidates(old_bytes, new_bytes))[index]`
+for one file. Null means abstain, not pass. The extractor considers public
+identifier strings in comparisons, subscripts, get/pop in new or changed
+top-level functions, excluding `tag` reserved for follow-up controls. It
+can include values and miss computed names. With at least three fields,
+probe an echo handler under two namespaces using an open dynamic schema.
+Each nonmodal normalized result gets one vote per namespace with a unique
+mode. Review only a unique positive leader. This detects asymmetry, not
+correctness: shared breakage produces no contrast, and legitimate special
+fields can be unusual. Independently verify the proposed key with fresh
+values, closed schemas and ordinary controls. Never auto-promote a repair.
+
 ### Gateway repair transfer: prose between tables
 
 Inside a network-disabled disposable worker, mount the candidate Hermes Agent
