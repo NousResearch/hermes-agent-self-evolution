@@ -1001,6 +1001,24 @@ folder handling always change together, one can disappear from a minimum
 panel and leave a folder-only defect invisible. Pin at least one real
 case for each independently required contract before reducing the panel.
 
+### Preserve consumer coverage while separating placements
+
+Pass `coverage={probe_id: set_of_context_ids}` to `placement.separate`.
+Record the intact consumer on the same inputs, check instrumented and
+unmodified outputs agree, then use frozen IDs such as caller location plus
+argument kind. Pass an explicit empty set for observed non-use; reject a
+missing trace upstream. Pin non-calling controls separately via `required`.
+The exact search jointly covers observed contexts and distinguishes outputs.
+The 16-pattern limit applies to the combined masks, not consumer count.
+
+A shared caller can process files and folders. A single caller hit does not
+prove both were checked. Conversely, argument kinds do not guarantee edge
+cases: a plain path and a punctuation-ending path can reach the same call.
+Use `stratify=True` to cover both varying and constant examples for each
+context where observed. This uses output diversity, not pass labels.
+Perturb probe tie order and test new edits before trusting a smaller panel.
+Never treat missing consumers, unobserved inputs, or stale traces as covered.
+
 ### Trace a shared formatter before changing its output
 
 Call `consumer_roles.sites(source, module, symbol)` on each Python source
