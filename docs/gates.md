@@ -949,6 +949,23 @@ behavior. Use it only inside the worker or a loop that already sees the
 candidate source. The peer majority is a contrast, not an oracle; confirm the
 expectation with the controls above before sending it as repair feedback.
 
+### Suggest whitespace cases across Python modules
+
+`evolution.verification.string_neighbors.neighbors(before, after, seed, limit=24)`
+compares syntax trees of two Python sources. A change to recognized whitespace
+comparisons, string methods or literal patterns enables a fixed menu of whitespace
+variants on **synthetic** seed text. It never imports either source. Replacements
+across all runs come first, followed by single-run replacements and insertions
+at word edges. The limit counts distinct generated strings, not valid inputs.
+
+This is a screening aid. It cannot infer what should stay unchanged, and may
+miss changes to helpers or report irrelevant changes like a variable rename.
+Always run the seed and independent controls even on abstention. Reject inputs
+outside the consumer's domain (e.g. newlines in a single Markdown row) and
+confirm expected behavior separately before adding a case to a frozen roster.
+Use the same ordered inputs for every candidate, never a candidate-specific
+pass threshold. Do not use user files as seeds or send raw outputs to models.
+
 ### Expand a V4A deletion before freezing the repair contract
 
 Use `evolution.verification.deletion_boundary.expand(text, hunk)` on a
