@@ -3,7 +3,7 @@ import shutil
 
 import pytest
 
-from evolution.verification.repair_checkpoint import capture, recover
+from evolution.verification.repair_checkpoint import capture, recover, speculative_grade
 
 
 def test_recover_whole_edit_after_worker_exit(tmp_path):
@@ -48,3 +48,67 @@ def test_no_candidate_on_unchanged_or_overlapping_paths(tmp_path):
         capture(work, base, work / "store", step=1)
     with pytest.raises(ValueError):
         recover(base, tmp_path, "../a")
+
+
+@pytest.mark.parametrize("change", ["none", "patch", "contract", "refused", "corrupt"])
+def test_only_matching_final_checkpoint_can_reuse_grade(tmp_path, change):
+    from threading import Event
+
+    base, work, store = (tmp_path / p for p in ("base", "work", "private"))
+    (base / "agent").mkdir(parents=True)
+    path = "agent/answer.py"
+    (base / path).write_text("before")
+    shutil.copytree(base, work)
+    (work / path).write_text("first")
+    first = capture(work, base, store, step=1)
+    started, release = Event(), Event()
+    calls = []
+
+    def grade(edits, contract):
+        calls.append((edits[path], contract))
+        started.set()
+        assert release.wait(5)
+        return calls[-1]
+
+    contract = "a" * 64
+    with speculative_grade(base, store, first, contract, grade) as finish:
+        try:
+            assert started.wait(5)
+            if change == "patch":
+                (work / path).write_text("second")
+            if change == "refused":
+                (work / "stray").touch()
+            final = capture(work, base, store, step=2)
+            if change == "contract":
+                contract = "b" * 64
+            if change == "corrupt":
+                (store / first["sha256"]).write_bytes(b"changed")
+        finally:
+            release.set()
+        if change in ("corrupt", "refused"):
+            with pytest.raises(ValueError):
+                finish(final, contract)
+        else:
+            result = finish(final, contract)
+            assert result == ((work / path).read_text(), contract)
+            assert len(calls) == (1 if change == "none" else 2)
+
+
+def test_stale_grader_failure_is_not_the_final_outcome(tmp_path):
+    base, work, store = (tmp_path / p for p in ("base", "work", "private"))
+    (base / "agent").mkdir(parents=True)
+    (base / "agent/a.py").write_text("before")
+    shutil.copytree(base, work)
+    (work / "agent/a.py").write_text("after")
+    row = capture(work, base, store, step=1)
+
+    def grade(edits, contract):
+        if contract == "a" * 64:
+            raise RuntimeError("grader failed")
+        return edits
+
+    with speculative_grade(base, store, row, "a" * 64, grade) as finish:
+        assert finish(row, "b" * 64) == {"agent/a.py": "after"}
+    with speculative_grade(base, store, row, "a" * 64, grade) as finish:
+        with pytest.raises(RuntimeError, match="grader failed"):
+            finish(row, "a" * 64)
