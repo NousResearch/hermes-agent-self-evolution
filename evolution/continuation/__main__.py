@@ -26,7 +26,9 @@ def main(argv=None) -> int:
     r.add_argument("--model", required=True, choices=(*LOCAL_MODELS, *nous.MODELS))
     r.add_argument("--split", choices=("dev", "test", "replication"), default="dev")
     r.add_argument("--family", choices=tasks.FAMILIES)
-    r.add_argument("--alternate", action="store_true", help="reverse arm order on odd-indexed instances")
+    order = r.add_mutually_exclusive_group()
+    order.add_argument("--alternate", action="store_true", help="reverse arm order on odd-indexed instances")
+    order.add_argument("--permute", action="store_true", help="cycle all six three-arm orders per family")
     r.add_argument("--per-family", type=int, default=1)
     r.add_argument("--policies", default=",".join(p for p in POLICIES if p != "residual"))
     r.add_argument("--max-calls", type=int, required=True)
@@ -60,6 +62,8 @@ def main(argv=None) -> int:
         if a.model not in allowed:
             r.error(f"--provider {a.provider} requires --model from: {', '.join(allowed)}")
         pols = [p for p in a.policies.split(",") if p]
+        if a.permute and len(pols) != 3:
+            r.error("--permute requires exactly three policies")
         unknown = set(pols) - set(POLICIES)
         if a.max_calls <= 0 or a.per_family <= 0 or len(pols) != len(set(pols)):
             print("use positive counts and unique policies", file=sys.stderr)
@@ -106,13 +110,15 @@ def main(argv=None) -> int:
             return 2
         plan = dict(split=a.split, per_family=a.per_family, policies=pols, model=model.name,
                     family=a.family, alternate=a.alternate, num_predict=model.num_predict)
+        if a.permute:
+            plan["permute"] = True
         with plan_path.open("x") as f:
             saved = dict(plan, provider=a.provider)
             if remote:
                 saved["receipt_binding"] = "sha256-v1"
             json.dump(saved, f)
         a.out.touch(exist_ok=False)
-        run_grid(specs, pols, model, budget, a.out, alternate=a.alternate)
+        run_grid(specs, pols, model, budget, a.out, alternate=a.alternate, permute=a.permute)
         rows = [load_record(line) for line in a.out.read_text().splitlines()]
         verify_episodes(rows, **plan)
         report = paired_report(rows)
