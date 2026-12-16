@@ -949,6 +949,27 @@ behavior. Use it only inside the worker or a loop that already sees the
 candidate source. The peer majority is a contrast, not an oracle; confirm the
 expectation with the controls above before sending it as repair feedback.
 
+### Hold out a whole operation when learning alias comparisons
+
+Use `observed_relations.transfer(panels, target="compaction")` when the
+operation under review might itself corrupt calibration. Supply at least two
+peer panels, each a `discover` input with the same context and variant keys.
+Include `"compaction": {}` as a placeholder. Only relationships supported by
+every peer survive. Freeze them before collecting target observations, then
+use `inspect_row` on each target row. A missing variant is unknown.
+
+For example, compare `base`, `suffix` and `trim` model spellings for each
+model ID. The wire identity and supported effort vocabulary can agree *within*
+each operation without returning the same data type across operations.
+Use canonical serialized strings, including `"null"` for a real null result;
+reserve Python `None` for unavailable evidence.
+
+Choose and record the peer operations before inspecting target results. Two
+keys do not establish independence: peers can share a normalizer or a defect.
+Check a deliberate exception such as an extended-window cap, which is supposed
+to differ. Do not transfer to such a target as a requirement. Report contrasts,
+abstentions and missed cases separately; no inferred group is a pass criterion.
+
 ### Discover observed equivalences across operations
 
 `evolution.verification.observed_relations.discover(rows)` takes a mapping
