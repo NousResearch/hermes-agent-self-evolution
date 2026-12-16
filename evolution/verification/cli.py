@@ -101,6 +101,7 @@ def main(argv=None) -> int:
     scope.add_argument("panel")
     repair = sub.add_parser("repair-outcome", help="check a covered red control and its proposed fix")
     repair.add_argument("panel")
+    repair.add_argument("--resource-contract", help="frozen shared-work cases and CPU/RSS limits")
     faults = sub.add_parser("fault-panel", help="screen a suite against frozen fault sources")
     faults.add_argument("manifest")
     faults.add_argument("panel")
@@ -175,7 +176,17 @@ def main(argv=None) -> int:
                 return 1 if result["decision"] == "hold" else 0
             if a.cmd == "repair-outcome":
                 from .repair_outcome import compare
+                from .repair_resources import screen
                 result = compare(**panel)
+                if a.resource_contract is not None:
+                    from .answer import _unique as contract_keys
+                    contract = json.loads(Path(a.resource_contract).read_text(encoding="utf-8"), object_pairs_hook=contract_keys)
+                    checks = screen(baseline=panel["baseline"], candidate=panel["candidate"], **contract)
+                    result["resources"] = checks
+                    if not (checks["correct"] and checks["cpu_ok"] and checks["rss_ok"]):
+                        result["decision"] = "hold"
+                elif any("resources" in panel[key] for key in ("baseline", "candidate")):
+                    raise ValueError("resource evidence requires --resource-contract")
                 print(json.dumps(result, sort_keys=True))
                 return 0 if result["decision"] == "repair_only" else 1
             if a.cmd == "scope-evidence":
