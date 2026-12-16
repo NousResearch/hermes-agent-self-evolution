@@ -949,6 +949,34 @@ behavior. Use it only inside the worker or a loop that already sees the
 candidate source. The peer majority is a contrast, not an oracle; confirm the
 expectation with the controls above before sending it as repair feedback.
 
+### Screen for lost behavior without a fixed implementation
+
+For synthetic, unique single-line V4A deletion hunks, run this **before**
+selecting a repair. `run_isolated` below represents your ordered worker
+adapter, not a built-in executor. Pin the source and roster; abort the batch
+on worker failure or order changes. Return a string per edit or `None` for a
+refusal, never a textual error in place of the result.
+
+```python
+from evolution.verification.sibling_screen import probes, calibrate
+
+rows = [("prefixFLAG\nnext", "-FLAG")]
+baseline = run_isolated(parent, probes(rows))
+keep = calibrate(rows, baseline)
+outputs = run_isolated(candidate, rows)
+if len(outputs) != len(rows):
+    raise ValueError("wrong candidate batch size")
+inspect = [i for i, value in keep.items() if outputs[i] != value]
+```
+
+The baseline batch costs three edits per input. It compares each deletion
+with two replacements after removing their distinct inserted markers. If
+the baseline disagrees with either projection, abstain: whole-line deletion
+can legitimately remove a newline that replacement keeps. Never calibrate on
+the candidate. Keep all rows in independent acceptance testing. A shared bug
+can survive every projection; flags suggest review, not automatic rejection,
+and no flags do not prove the original bug was fixed.
+
 ### Suggest whitespace cases across Python modules
 
 `evolution.verification.string_neighbors.neighbors(before, after, seed, limit=24)`
