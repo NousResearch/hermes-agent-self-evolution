@@ -3,6 +3,25 @@ import json
 from evolution.verification.cli import main
 
 
+def test_workload_mix_does_not_report_a_nonzero_saving_as_zero(tmp_path, capsys):
+    def arm(key, cost):
+        return dict(verified=True, receipts=[dict(id=key, provider="p", models=["m"],
+                                                  prompt=10, output=2, cost=cost)])
+
+    rows = [dict(id=k, family=k, stratum="all", control=arm("c" + k, "price"),
+                 variant=arm(k, 1)) for k in ("a", "b")]
+    path = tmp_path / "panel.json"
+    panel = json.dumps(dict(model="m", provider="p", weights={"all": 1}, pairs=rows))
+    for price, expected in [("1.00000000000000001", 0), ("1." + "0" * 399 + "1", 2)]:
+        path.write_text(panel.replace('"price"', price))
+        status = main(["workload-mix", str(path)])
+        report = capsys.readouterr()
+        if expected == 0:
+            assert status == 0 and json.loads(report.out)["weighted_saving"] == 1e-17
+        else:
+            assert status == 2 and not report.out and "underflow" in report.err
+
+
 def test_mix_and_family_reversal(tmp_path, capsys):
     import itertools
     ids = itertools.count()

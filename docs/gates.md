@@ -539,6 +539,11 @@ saving 90%, 10%, and 10% clear 20% overall, but removing the first leaves
 only 10%, so `unstable_families` flags it. This floor applies again after
 exposure. The reported saving amounts remain in currency units, not percent.
 
+Even without a floor, the CLI compares JSON decimal costs exactly. For example,
+`1.00000000000000001` versus `1` saves `1e-17` rather than tying as it did
+with float parsing. If a nonzero saving would round to zero in the numeric
+report, the CLI rejects the panel (exit 2) instead of printing a misleading zero.
+
 For a change that first affects a later request, include `"exposed": 0` on
 all earlier receipts and a positive integer on the first affected request.
 Record the actual count on every subsequent request, even if it falls back
