@@ -891,6 +891,34 @@ inputs. Exit 0 means sufficient opportunity without observed loss, not proof
 of benefit. A tool description can affect selection itself; evaluate that as
 a whole-policy intervention rather than claiming a within-tool effect.
 
+### Select component probes without correctness labels
+
+`python -m evolution.verification blind-witness panel.json` selects two
+inputs for independent review, **not** a winning implementation. Freeze two
+components, two donors X and Y, a common parent, environment, input generator
+and output normalization before observing results. Run the parent, each donor
+intact, and each of its two single-component transplants onto the parent.
+Supply a JSON array with one row per input, all lowercase SHA-256 digests:
+
+```
+[input, parent_result, X_result, X_left_only, X_right_only,
+                       Y_result, Y_left_only, Y_right_only]
+```
+
+Hash canonical inputs and observed semantic results, never pass/fail labels.
+Do not encode infrastructure failures as comparable outputs. For a left probe,
+the intact donors must disagree; each left-only result must equal its intact
+donor and each right-only result must match the parent. Reverse for right.
+Choose the smallest eligible input digest per side, independent of order.
+Repeated identical inputs count once. Inconsistent repeats or malformed rows
+exit 2. Missing either side holds the pair (exit 1). Exit 0 is `review_only`:
+use an independent requirement to determine the expected result of each
+selected input. Neither consensus nor changing the parent establishes which
+answer is right. This is a local contrast on these donors, not a guarantee
+about interactions in other combinations. Grade any proposed assembly intact
+on held-out requirements and charge calibration and review before claiming
+savings. Keep source bindings and the full input map with the trusted caller.
+
 ### Read-only page coverage
 
 `python -m evolution.verification page-coverage panel.json` checks which
