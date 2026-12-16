@@ -242,6 +242,32 @@ invalid evidence, including an unusable reference. This cannot prove why
 an assertion fired, prevent overfitting, or detect unrepresented faults.
 Keep independent holdouts and full verification.
 
+## Separate request limits from repair completion
+
+```python
+from evolution.verification.repair_curve import curve
+
+points = curve(rows, completed=normal_stop, limits=[8, 16, 24, 32, 48])
+```
+
+Use one trusted host ledger per attempt, including unsuccessful runs. Supply
+`request` (consecutive from 1), `usd_nano` (that request’s nonnegative integer
+charge in billionths of a dollar), and `state` **after** that request. A snapshot
+before request 9 belongs to request 8. Use `pass` or `fail` for an eligible
+candidate independently graded under the same frozen contract, `ineligible`
+for an observed noncandidate, and `unknown` only for a missing final observation
+on interruption. Validate provider, cache counters, costs and grade bindings
+upstream. Set `completed=True` only for a reconciled normal submission with
+an observed final state; a passing snapshot alone is not a submission.
+
+`prefix` means the run continued; `interrupted` marks the observed cutoff and
+`censored` means a requested horizon exceeds that cutoff. Censored rows retain
+only the last observed evidence and spend, never hypothetical later success.
+`first_loss` includes loss of eligibility after a pass. `verified_submission`
+is null until normal completion. Do not sum cumulative spend across limits,
+interpret first-pass spend as attainable savings, or use this replay to infer
+what an agent told about a different budget would do.
+
 ## Overlap a checkpoint grade with the rest of a repair (opt-in)
 
 After an eligible `capture`, start **one** bounded check on the host while
