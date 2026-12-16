@@ -907,6 +907,10 @@ and Unicode content. Change one prose character between them (`:` vs `|`)
 without changing either length metric. Include a roomy limit as a control.
 Check exact nonblank rows and prose in order, header placement on each chunk,
 and character or UTF-16 limits. Ignore blank lines and terminal page counters.
+Allow a message boundary to replace one space inside a prose line, never
+inside a table row. `--wrap-controls` adds unmatched `[` and backtick cases
+that can cause an early message break. Require 4608 checks in that mode;
+it is a regression panel, not an independent confirmation set.
 This synthetic stress panel does not grade arbitrary Markdown, delivery or
 whether the agent independently found the repair. Once used for selection,
 keep it as a regression suite, not unseen transfer evidence.

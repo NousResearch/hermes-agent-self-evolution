@@ -1,4 +1,5 @@
 """Paired gateway repair benchmark. Run only inside an isolated candidate worker."""
+import argparse
 import json
 import random
 import re
@@ -47,7 +48,15 @@ def assess(chunks, limit, measure, headers, groups, expected):
         text = re.sub(r" \(\d+/\d+\)$", "", chunk)
         raw = [line for line in text.splitlines() if line]
         body = [line for line in raw if line not in headers[0] + headers[1]]
-        seen.extend(body)
+        # The gateway may break a prose line at a space between messages.
+        # Never normalize rows or whitespace inside an individual message.
+        if (seen and body and len(seen) <= len(expected) and raw[0] == body[0]
+                and expected[len(seen) - 1] not in groups
+                and expected[len(seen) - 1].startswith(seen[-1] + " ")):
+            seen[-1] += " " + body[0]
+            seen.extend(body[1:])
+        else:
+            seen.extend(body)
         ideal, previous = [], None
         for line in body:
             current = groups.get(line)
@@ -62,13 +71,13 @@ def assess(chunks, limit, measure, headers, groups, expected):
     return sorted(issues)
 
 
-def run(split):
+def run(split, delimiters=("|", ":")):
     failures = {}
     count = 0
     for seed in range(96):
         for cap in (300, 500, 2000):
             for measure in (len, units):
-                for delimiter in ("|", ":"):
+                for delimiter in delimiters:
                     text, *oracle = specimen(seed, cap, measure, delimiter)
                     for limit in (cap, measure(text) + 200):
                         count += 1
@@ -83,6 +92,11 @@ def run(split):
 if __name__ == "__main__":
     from gateway.platforms.base import BasePlatformAdapter
 
-    report = run(BasePlatformAdapter.truncate_message)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wrap-controls", action="store_true",
+                        help="Include unmatched bracket and backtick in prose")
+    args = parser.parse_args()
+    delimiters = ("|", ":", "[", "`") if args.wrap_controls else ("|", ":")
+    report = run(BasePlatformAdapter.truncate_message, delimiters)
     print(json.dumps(report, sort_keys=True))
     raise SystemExit(int(bool(report["failures"])))
