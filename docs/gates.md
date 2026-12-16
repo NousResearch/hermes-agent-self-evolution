@@ -966,6 +966,19 @@ a failure, even when both peers agree. Do not feed `@image` directives to
 this parser: the image history consumer has a different contract. This
 panel does not test actual file expansion, media rendering or model behavior.
 
+For historical transfer, use `history_support(kind, rows)` on one fixed
+ordered panel per consumer. Supply each exact decoded module source and
+its full list of JSON observations, not pass bits. Verify source digests,
+input order and dependency identity separately. The worker omits the
+`plugins` keyword for parsers predating it; use an isolated checkout with
+no registered providers. Count incompatible imports separately.
+
+Report unique module texts, distinct pairs of direct function ASTs (without
+docstrings), and distinct serialized output vectors. The middle count
+ignores globals and helper changes; it is not a behavior fingerprint. One
+output vector means this panel did not distinguish any versions, even if
+all passed. Do not infer power to catch real defects from that result.
+
 ### Challenge a deadline repair with matched prose
 
 For a reviewed seed such as `SCHEDULED_UNTIL={STAMP} then resume`, call
