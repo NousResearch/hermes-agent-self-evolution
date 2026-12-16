@@ -561,6 +561,18 @@ on exposed arms are invalid. The screen compares caller commitments; it
 cannot authenticate them, reconstruct missing messages, or equate cache
 residency. Leave this off for unmatched descriptive comparisons.
 
+When cache reuse is a nuisance variable, predeclare `"max_cache_delta_tokens": 0`
+for exact balance or a nonnegative integer tolerance in tokens. This option
+requires exposure labels and both `cache.cached_tokens` and
+`cache.cache_write_tokens` on the first exposed request of each exposed arm.
+It holds the full panel if either absolute difference exceeds the tolerance
+in any pair (`cache_drift`). Read and write differences never cancel. Billed
+costs and later retries stay intact. Combine with `require_matched_decisions`
+for matched interventions; neither check implies the other. Equal counters
+do not prove identical cache residency. Balance the initial warm-up protocol
+before collection. Do not use this filter to estimate the benefit of a change
+whose purpose is to alter cache behavior, or select a tolerance after the run.
+
 For example, costs `[10,5]` versus `[1,3,3]` save 8 overall but **lose 1**
 from the second request onward. The extra retry counts. This is a sensitivity
 check, not causal identification: trajectories and cache states may already
