@@ -979,6 +979,18 @@ ignores globals and helper changes; it is not a behavior fingerprint. One
 output vector means this panel did not distinguish any versions, even if
 all passed. Do not infer power to catch real defects from that result.
 
+### Trace a shared formatter before changing its output
+
+Call `consumer_roles.sites(source, module, symbol)` on each Python source
+that mentions the symbol. Review `(line, owner, role)` results, especially
+comparisons: a reader may reserialize an old value and require an exact
+match. Replay old rows through the proposed reader, not just fresh output.
+Interpolation and comparison are immediate syntax contexts, not inferred
+semantics. This only follows direct absolute `from` imports, including
+aliases. Shadowing may yield false matches; wrappers, attributes, and
+non-Python mirrors require separate inspection. Never prune verification
+based on an empty result. Confirm the actual consumer observes the edit.
+
 ### Check filename boundaries separately from prose
 
 `text_roundtrip.filename_boundaries()` generates synthetic POSIX names with
