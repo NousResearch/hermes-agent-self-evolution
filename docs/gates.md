@@ -242,6 +242,28 @@ invalid evidence, including an unusable reference. This cannot prove why
 an assertion fired, prevent overfitting, or detect unrepresented faults.
 Keep independent holdouts and full verification.
 
+## Measure workspace changes independently of tool choice
+
+```python
+from evolution.verification.repair_transitions import transitions
+
+report = transitions(snapshot, store, receipts)
+```
+
+Use trusted host `capture` receipts from one attempt, frozen at consecutive
+request boundaries, with one immutable base, private store and fixed scope.
+`initial` is the first observed state. Against an adjacent observation,
+`repeat` means identical bytes, `restore` a return to the original snapshot,
+`new` a candidate not seen earlier in this stream and `return` a previously
+observed candidate. Counts include files restored to their original bytes.
+An unsafe or unreadable workspace is `unobserved`, not a clean checkout;
+the next valid observation or a gap in step numbers yields `unknown`.
+Unavailable counts are `None`. The report emits no paths, code or digests.
+
+This reopens candidate blobs; use it offline. It cannot see writes undone
+between observations, assign authorship, establish quality or imply completion.
+Verify the intact submission separately.
+
 ## Overlap a checkpoint grade with the rest of a repair (opt-in)
 
 After an eligible `capture`, start **one** bounded check on the host while
