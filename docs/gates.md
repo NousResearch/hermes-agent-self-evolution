@@ -812,7 +812,10 @@ values; inspect traces separately. Mixed old/new reports are rejected. Omitting
 
 When present, execution order must match within each broken/fixed pair.
 Modern reports must agree on runtime and every collected test-module digest,
-including tests collected but never reached by a timed `-x` run. Do not mix
+including tests collected but never reached by a timed `-x` run. If any report
+for a case declares `--evidence-input` files, all four full reports and every
+`-x` timing must carry the same `inputs_sha256` for that case. Wholly unbound
+reports remain readable but cannot establish fixture parity. Do not mix
 these with legacy panels lacking both fields. Legacy panels cannot prove parity.
 
 Only use trusted runs. Pin the full test roster, source hashes, test bytes,
