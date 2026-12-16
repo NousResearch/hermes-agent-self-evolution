@@ -1,5 +1,6 @@
 """Read the host roster on stdin in a disposable Hermes checkout. No path expansion."""
 
+import inspect
 import json
 import sys
 from datetime import timezone
@@ -11,6 +12,10 @@ from gateway.message_timestamps import (
 )
 
 
+# Older Hermes revisions predate the plugin keyword. Never retry a parser error.
+_OPTIONS = {"plugins": False} if "plugins" in inspect.signature(parse_context_references).parameters else {}
+
+
 def probe(kind, text, epoch):
     if kind == "timestamp":
         line = render(text, epoch, timezone.utc)
@@ -19,7 +24,7 @@ def probe(kind, text, epoch):
         raise ValueError("only @file is routed through the built-in context parser here")
     prefix = "Please inspect "
     token = "@file:" + format_reference_value(text)
-    refs = parse_context_references(prefix + token, plugins=False)
+    refs = parse_context_references(prefix + token, **_OPTIONS)
     return [[r.kind, r.target, r.raw == token, r.start == len(prefix),
              r.end == len(prefix + token)] for r in refs]
 
