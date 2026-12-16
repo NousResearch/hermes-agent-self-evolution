@@ -11,8 +11,9 @@ completion rather than assuming retained facts guarantee success.
 Use `--provider nous` for a **paid** run on these public generated tasks. Set
 `NOUS_API_KEY` in the environment, never in the command or repository. Choose
 `anthropic/claude-opus-5.5` or `openai/gpt-6.3-astra` explicitly. No provider
-fallback or automatic retries. Omitting the provider retains the historical
-local-only selection and cannot send a paid request. The cap limits requests,
+fallback or automatic retries. Both `--provider` and `--model` are required for new runs.
+Omitting the provider or mixing routes fails before any request or output
+creation. Existing plans and offline `report` commands need no changes. The cap limits requests,
 not dollars. Nous uses medium reasoning and a default 1536-token generation
 limit per action (override with `--num-predict`), not local decoding settings.
 
@@ -25,6 +26,20 @@ Keep the adjacent `.receipts.jsonl` with its plan and episodes. The offline
 report checks the ordered request counts, model, provider, finish status,
 limit and episode token totals, and sums reported spend, including failed
 attempts. Receipts are local records, not independently authenticated bills.
+New Nous plans require `receipt_binding: sha256-v1`. Each receipt includes a
+SHA-256 digest of the actual serialized request body (no headers). Each episode
+keeps the ordered SHA-256 digests of those receipts (sorted-key JSON). Moving
+or editing a receipt without updating its episode fails even if totals match.
+This checks consistency with the recorded digests, not that a request was sent
+or corresponds to the reconstructed actions: a parsed action does not preserve
+the exact assistant text. Historical runs without either digest still report
+with an explicit unbound warning. Do not use them as evidence of request order.
+New plans record `provider` alongside the model. For legacy plans without it,
+`report` infers the route only for listed models and the offline `reference` fixture.
+An adjacent receipts file is mandatory for Nous and invalid for other routes;
+reserve its path even for local runs. Plans, episodes and receipts must have
+unique JSON keys. Keep originals independently: coordinated changes to the plan,
+rows and receipt files cannot be authenticated by replay.
 A transport failure can leave a partial file or unreported cost; check the
 provider before retrying with a fresh output path. A single dev pair is a
 transport check, not confirmation. Keep model and cache conditions separate.
@@ -35,7 +50,7 @@ transport check, not confirmation. Keep model and cache conditions separate.
   - `blocks`: blocks world. A mid-history **user update replaces the goal**; reaching the stale goal is not success.
   - `vault`: set keys to goal values. A locked key needs an **unlock token that appeared only in an earlier tool output**. A wrong token or a write to a locked key is a violation. `tokens` re-reads tokens and costs one action.
 - **Checkpoints**: the scripted history (8 events, including 2 verbose `audit` outputs) is executed through the env. Every arm starts from the same env state and the same transcript.
-- **Generation budget**: use `--num-predict` (1–4096) to calibrate on dev before freezing a grid. The 32-token default preserves the historical protocol; do not assume that it accommodates reasoning. Check length stops and empty replies separately from action errors. A larger cap may increase runtime or trigger request timeouts. The cap is requested, not independently attested by the server. New plans, episode rows and reports record it. Report each cap separately; a legacy untagged grid can still be replayed, but not mixed with tagged rows. Changing this cap never grants extra actions.
+- **Generation budget**: use `--num-predict` (1–4096) to calibrate on dev before freezing a grid. The local 32-token default preserves the historical protocol; do not assume that it accommodates reasoning. Check length stops and empty replies separately from action errors. A larger cap may increase runtime or trigger request timeouts. The cap is requested, not independently attested by the server. New plans, episode rows and reports record it. Report each cap separately; a legacy untagged grid can still be replayed, but not mixed with tagged rows. Changing this cap never grants extra actions.
 - **Budget (exact)**: `budget = len(reference) + 1` actions, which is 4 for every instance. One action is one model call. `num_predict=32` (historical control), `num_ctx=8192`, temperature 0, `top_k=1`, seed 0. There is also a hard global `CallBudget` cap, checked before each call. The CLI requires enough calls for the worst case (exit 5 otherwise) and a fresh output path. Rule violations end the episode as a failure. Unparseable replies cost an action.
 - **Policies** (`policies.py`), applied once at the checkpoint; later turns are appended verbatim:
   - Controls: `full` (reference arm), `head_only` (lower bound / history-dependence check), `oracle` (PRIVILEGED: exact state, active rule and token taken from the env).
@@ -43,14 +58,17 @@ transport check, not confirmation. Keep model and cache conditions separate.
   - All arms are mechanical, with no summarizer calls, so calls and turns are directly comparable.
 - **Frozen splits**: 24 seeds per family (72 instances), split dev/test 36/36 by sha256 of the id. Specs are hashed into `manifest.json`. `verify` and `run` fail closed on drift; `freeze` refuses to overwrite a different manifest.
 - **Stats** (`stats.py`, stdlib): per family only, complete pairs vs `full`. Reports breaks/fixes, exact two-sided McNemar, Wilson 95% intervals, and the mean paired turn delta on instances both arms finished. It also flags validity: if `head_only` does not trail `full`, the family has not shown that history matters. This flag is descriptive, not a significance test. The reported p-values are exploratory, without multiplicity correction. Pooled numbers are not tested.
-- **Safety**: only `http://127.0.0.1:11434` and an allowlist (explicit `--model` required: `qwen4:35b` or `nemotron-3-super:latest`) are accepted. Actions use a whitespace grammar of `[A-Za-z0-9_-]` tokens; there is no eval/exec or generated code.
+- **Local diagnostic safety**: only `http://127.0.0.1:11434` and an allowlist (explicit `--model` required: `qwen4:35b` or `nemotron-3-super:latest`) are accepted. Actions use a whitespace grammar of `[A-Za-z0-9_-]` tokens; there is no eval/exec or generated code.
 - **Response provenance**: the local client rejects a different model tag or a missing/unknown terminal status. A `length` stop never executes a command, even when the partial text parses. Empty `stop` replies also spend a turn. The CLI shows `length` and `empty` alongside total parse errors (`length_stops` and `empty_stops` in JSON). These are subsets, not additional failures. Older traces lack these markers; a zero count there means unknown, not necessarily zero. Replay checks transitions, not provider identity, finish reasons or token counts. A matching tag does not prove a model digest.
 - **Historical local runs make no cost claims**: we report calls, turns, checkpoint chars, and Ollama `prompt_eval_count`/`eval_count` as reported. Ollama KV prefix reuse can make `prompt_eval_count` undercount, so these are not prices.
 
-## Usage
+## Historical local reproduction only
+
+Older local commands now require `--provider ollama`. This can load local
+weights; use the remote recipe above for API-only environments.
 ```
 python -m evolution.continuation verify
-python -m evolution.continuation run --model qwen4:35b --num-predict 1536 --split dev --per-family 4 --max-calls 288 --out runs/pilot.jsonl
+python -m evolution.continuation run --provider ollama --model qwen4:35b --num-predict 1536 --split dev --per-family 4 --max-calls 288 --out runs/pilot.jsonl
 python -m evolution.continuation report runs/pilot.jsonl
 ```
 
@@ -73,7 +91,7 @@ Ollama digest `95acc78b3ffdf21e34b4182a08e1b06c49b5966b6821ccabd359f0ece770aa8d`
 Only vault cleared the descriptive capability check. Based on dev, specified **one** comparison before opening test results: all 12 frozen vault test instances, full vs tail, alternating order, no early stopping, two-sided exact McNemar at .05. Ran via `run_grid` per instance, then independently replayed from the saved action log using the plan reconstructed from the invocation. Equivalent CLI:
 
 ```sh
-python -m evolution.continuation run --model nemotron-3-super:latest --split test --family vault --per-family 12 --policies full,tail --alternate --max-calls 96 --out runs/vault.jsonl
+python -m evolution.continuation run --provider ollama --model nemotron-3-super:latest --split test --family vault --per-family 12 --policies full,tail --alternate --max-calls 96 --out runs/vault.jsonl
 python -m evolution.continuation report runs/vault.jsonl
 ```
 
@@ -84,7 +102,7 @@ python -m evolution.continuation report runs/vault.jsonl
 `residual` is opt-in. It preserves message roles and order, and replaces the interior of runs of eight or more adjacent observation lines with the same digit-normalized shape by an omission notice. No task identifiers, environment state, or answer lookups. This is **lossy**: distinct numeric readings can disappear. A pilot on vault-000 completed in three calls. Before new inference, commit `04f5b86` fixed the policy, a separate digest over vault seeds 100–115, and the decision rule. One look; one primary contrast (residual vs tail, exact two-sided McNemar at .05), requiring at least 25 percentage points more successes than tail and at least 40% fewer checkpoint characters than full. Full accuracy is descriptive, not a noninferiority test. Same local model as above. Order reverses every other instance; tail stays in the middle. New seeds, not new task templates.
 
 ```sh
-python -m evolution.continuation run --split replication --per-family 16 --policies full,tail,residual --alternate --model nemotron-3-super:latest --max-calls 192 --out runs/replicate16.jsonl
+python -m evolution.continuation run --provider ollama --split replication --per-family 16 --policies full,tail,residual --alternate --model nemotron-3-super:latest --max-calls 192 --out runs/replicate16.jsonl
 python -m evolution.continuation report runs/replicate16.jsonl --reference tail
 ```
 

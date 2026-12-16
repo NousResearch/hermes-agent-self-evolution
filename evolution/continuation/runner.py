@@ -27,6 +27,20 @@ NUM_PREDICT = 32
 NUM_CTX = 8192
 
 
+def load_record(raw):
+    """A duplicate field can silently replace a recorded model, action or charge."""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate continuation field")
+        return obj
+
+    obj = json.loads(raw, object_pairs_hook=unique)
+    if not isinstance(obj, dict):
+        raise ValueError("expected a continuation record")
+    return obj
+
+
 def validate_num_predict(value):
     if type(value) is not int or not 1 <= value <= NUM_CTX // 2:
         raise ValueError("num_predict must be an integer from 1 to 4096")
@@ -127,6 +141,7 @@ class Episode:
     status: str = "ran"
     actions: list[str] = field(default_factory=list)
     num_predict: int | None = None
+    receipt_sha256: list[str] = field(default_factory=list)
 
 
 def resume_message(budget: int) -> dict[str, str]:
@@ -145,6 +160,8 @@ def run_episode(spec: dict[str, Any], policy: str, model: Model, budget: CallBud
     for left in range(spec["budget"], 0, -1):
         budget.take()
         out = model(msgs)
+        if "receipt_sha256" in out:
+            ep.receipt_sha256.append(out["receipt_sha256"])
         ep.calls += 1
         ep.turns += 1
         for field in ("prompt_tokens", "output_tokens"):
@@ -220,7 +237,7 @@ def verify_episodes(rows, *, split, per_family, policies, model, family=None, al
                 or (row["prompt_tokens"] and not row["prompt_tokens_reported_calls"])):
             raise ValueError("invalid replay token usage")
         for key, value in asdict(replay).items():
-            if key in {"prompt_tokens", "output_tokens", "prompt_tokens_reported_calls"}:
+            if key in {"prompt_tokens", "output_tokens", "prompt_tokens_reported_calls", "receipt_sha256"}:
                 continue  # not recoverable from actions
             if key == "actions":
                 value = [a if not a.startswith("<unparsed:") else actions[i]
@@ -253,5 +270,8 @@ def run_grid(specs, policies, model: Model, budget: CallBudget, out_path: Path |
         if out_path is not None:
             with open(out_path, "a") as f:
                 for e in block:
-                    f.write(json.dumps(asdict(e)) + "\n")
+                    row = asdict(e)
+                    if not e.receipt_sha256:
+                        del row["receipt_sha256"]
+                    f.write(json.dumps(row) + "\n")
     return episodes
