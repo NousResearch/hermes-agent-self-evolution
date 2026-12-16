@@ -93,13 +93,47 @@ def test_codex_oauth_lm_strips_prefix_and_returns_dspy_output(monkeypatch):
 
     monkeypatch.setattr(dspy_lm, "build_codex_auxiliary_client", fake_build)
 
-    lm = dspy_lm.CodexOAuthLM("openai-codex/gpt-5.4-mini", num_retries=1, timeout=120)
+    lm = dspy_lm.CodexOAuthLM("openai-codex/gpt-5.4-mini", num_retries=1, timeout=120, cache=False)
     assert lm(prompt="say hi") == ["hello from codex"]
 
     assert calls[0]["model"] == "gpt-5.4-mini"
     assert calls[0]["messages"] == [{"role": "user", "content": "say hi"}]
     assert calls[0]["timeout"] == 120
     assert closed == ["gpt-5.4-mini"]
+
+
+def test_codex_oauth_lm_drives_a_predictor_and_survives_copy(monkeypatch):
+    """GEPA copies LMs per rollout; DSPy 3.5 calls them through an engine."""
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise ConnectionError("dropped")
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="[[ ## answer ## ]]\nfour\n\n[[ ## completed ## ]]"),
+                    finish_reason="stop",
+                )
+            ],
+            model=kwargs["model"],
+            usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+        )
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(dspy_lm, "build_codex_auxiliary_client", lambda *a, **k: client)
+    monkeypatch.setattr(dspy_lm.time, "sleep", lambda s: None)
+
+    lm = dspy_lm.make_dspy_lm("openai-codex/gpt-5.4-mini", timeout=7, api_key="x", cache=False)
+    lm = lm.copy(num_retries=2, temperature=1.0)
+    with dspy_lm.dspy.context(lm=lm, adapter=dspy_lm.dspy.ChatAdapter()):
+        assert dspy_lm.dspy.Predict("question -> answer")(question="2+2?").answer == "four"
+
+    assert len(calls) == 2
+    assert calls[1]["model"] == "gpt-5.4-mini"
+    assert calls[1]["timeout"] == 7
+    assert [m["role"] for m in calls[1]["messages"]] == ["system", "user"]
 
 
 def test_make_dspy_lm_uses_standard_dspy_for_non_codex(monkeypatch):

@@ -215,3 +215,27 @@ class TestArmBuilders:
         payload = ArmStats(label="x", scores=[0.5, 0.7]).as_dict()
         assert payload["n"] == 2
         assert payload["mean_score"] == pytest.approx(0.6)
+
+
+class TestErrorsAndDeterministicScores:
+    def _report(self, base, evolved, errors=(0, 0), **kw):
+        return ABReport(
+            subject="s",
+            baseline=arm_from_scores("baseline", base, 100, errors[0]),
+            evolved=arm_from_scores("evolved", evolved, 100, errors[1]),
+            **kw,
+        )
+
+    @pytest.mark.parametrize("errors", [(1, 0), (0, 1)])
+    def test_an_error_on_either_arm_holds(self, errors):
+        verdict, reason = self._report([0.1, 0.1], [0.9, 0.9], errors).verdict()
+        assert verdict == "HOLD" and "errored" in reason
+
+    @pytest.mark.parametrize(
+        "evolved,verdict", [(0.96, "SHIP"), (0.95, "HOLD"), (0.94, "HOLD")]
+    )
+    def test_deterministic_scores_have_no_noise_band(self, evolved, verdict):
+        report = self._report([0.95], [evolved], deterministic=True)
+        assert report.verdict()[0] == verdict
+        assert not any("Single repetition" in c for c in report.auto_caveats())
+        assert self._report([0.95], [evolved]).verdict()[0] == "HOLD"

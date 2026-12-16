@@ -160,12 +160,14 @@ def deploy_canary(
     write, because once the file changes there is no way to measure what it
     was.
     """
-    target_path = Path(target_path)
+    # Both paths go into a ledger that is read back later, from whatever
+    # directory the operator or cron happens to be in.
+    target_path = Path(target_path).absolute()
     baseline_text = target_path.read_text() if target_path.is_file() else ""
 
     cron_baseline = CronOutcomeSignal(install).for_skill(skill_name)
 
-    backup_dir = Path(backup_dir)
+    backup_dir = Path(backup_dir).absolute()
     backup_dir.mkdir(parents=True, exist_ok=True)
     backup_path = backup_dir / f"{skill_name}.baseline.md"
     if baseline_text:

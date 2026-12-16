@@ -1,51 +1,54 @@
-"""Tests for module-level setup in evolve_skill.
+"""Tests for the per-request timeout applied to every LLM call.
 
-Currently covers the litellm request-timeout configuration installed at import
-time. Without the timeout, any silent upstream drop hangs every LLM call in the
-optimization loop forever.
+Without a timeout, any silent upstream drop hangs the optimization loop forever.
+It used to be set on the ``litellm`` module, which DSPy 3.5 made an optional
+dependency, so importing evolve_skill failed on a clean install.
 """
 
-import importlib
-import os
-from unittest.mock import patch
+import subprocess
+import sys
 
-import litellm
 import pytest
+
+from evolution.core import dspy_lm
 
 
 @pytest.fixture
-def reload_evolve_skill():
-    """Reload the module so the env-var-driven timeout is re-read."""
-
-    def _reload():
-        import evolution.skills.evolve_skill as mod
-
-        return importlib.reload(mod)
-
-    return _reload
+def created(monkeypatch):
+    calls = []
+    monkeypatch.setattr(dspy_lm.dspy, "LM", lambda model, **kwargs: calls.append(kwargs))
+    monkeypatch.delenv("LITELLM_REQUEST_TIMEOUT", raising=False)
+    return calls
 
 
-class TestLitellmRequestTimeout:
-    """The module sets litellm.request_timeout at import time."""
+class TestRequestTimeout:
+    def test_default_timeout_is_90s(self, created):
+        dspy_lm.make_dspy_lm("openai/gpt-4.1-mini")
+        assert created[0]["timeout"] == 90.0
 
-    def test_default_timeout_is_90s(self, reload_evolve_skill):
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("LITELLM_REQUEST_TIMEOUT", None)
-            reload_evolve_skill()
-            assert litellm.request_timeout == 90.0
+    @pytest.mark.parametrize("value,expected", [("30", 30.0), ("12.5", 12.5)])
+    def test_env_var_overrides_default(self, created, monkeypatch, value, expected):
+        monkeypatch.setenv("LITELLM_REQUEST_TIMEOUT", value)
+        dspy_lm.make_dspy_lm("openai/gpt-4.1-mini")
+        assert created[0]["timeout"] == expected
 
-    def test_env_var_overrides_default(self, reload_evolve_skill):
-        with patch.dict(os.environ, {"LITELLM_REQUEST_TIMEOUT": "30"}):
-            reload_evolve_skill()
-            assert litellm.request_timeout == 30.0
+    def test_an_explicit_timeout_wins(self, created):
+        dspy_lm.make_dspy_lm("openai/gpt-4.1-mini", timeout=3)
+        assert created[0]["timeout"] == 3
 
-    def test_env_var_accepts_float(self, reload_evolve_skill):
-        with patch.dict(os.environ, {"LITELLM_REQUEST_TIMEOUT": "12.5"}):
-            reload_evolve_skill()
-            assert litellm.request_timeout == 12.5
-
-    def test_invalid_env_var_raises_at_import(self, reload_evolve_skill):
+    def test_invalid_env_var_raises(self, created, monkeypatch):
         """Bad values fail fast rather than silently disable the timeout."""
-        with patch.dict(os.environ, {"LITELLM_REQUEST_TIMEOUT": "not-a-number"}):
-            with pytest.raises(ValueError):
-                reload_evolve_skill()
+        monkeypatch.setenv("LITELLM_REQUEST_TIMEOUT", "not-a-number")
+        with pytest.raises(ValueError):
+            dspy_lm.make_dspy_lm("openai/gpt-4.1-mini")
+
+
+def test_evolve_skill_does_not_import_litellm_itself():
+    """DSPy may import litellm; this package must not depend on it being there."""
+    code = (
+        "import sys, dspy\n"
+        "sys.modules['litellm'] = None\n"
+        "import evolution.skills.evolve_skill\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr

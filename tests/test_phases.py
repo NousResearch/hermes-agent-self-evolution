@@ -8,6 +8,7 @@ from source.
 
 from __future__ import annotations
 
+import dspy
 import pytest
 
 from evolution.prompts.prompt_sections import (
@@ -23,6 +24,7 @@ from evolution.tools.evolve_tool import (
     _clean_name,
     _instructions_for,
     _parse_catalog_block,
+    _score_catalogs,
     build_selection_examples,
     make_selection_metric,
 )
@@ -205,6 +207,79 @@ class TestSelectionMetric:
             )
 
         assert metric(Gold(), Bloated()).score < metric(Gold(), Tight()).score
+
+
+class _NamesTheDescribedTool(dspy.Module):
+    """Stands in for the LM: records each prompt, answers from a callback."""
+
+    def __init__(self, answer):
+        super().__init__()
+        self.answer = answer
+        self.seen = []
+
+    def __call__(self, **kwargs):
+        self.seen.append(kwargs)
+        return dspy.Prediction(tool_name=self.answer(kwargs))
+
+
+class TestCatalogScoring:
+    def _example(self, catalog):
+        return build_selection_examples(
+            [ToolChoiceExample("run the tests", "terminal")], catalog, distractors=2
+        )[0]
+
+    def test_examples_can_be_passed_straight_to_the_module(self, catalog):
+        """DSPy calls module(**example.inputs()); a missing field fails every rollout."""
+        module = ToolSelectionModule(catalog)
+        module.predictor = _NamesTheDescribedTool(lambda kw: "terminal")
+        module.current_instructions = lambda: _instructions_for(catalog)
+        assert module(**self._example(catalog).inputs()).tool_name == "terminal"
+
+    def test_the_shortlist_shows_the_descriptions_under_test(self, catalog):
+        module = ToolSelectionModule(catalog)
+        rewritten = _instructions_for(catalog.with_descriptions({"terminal": "REWRITTEN"}))
+        module.predictor = _NamesTheDescribedTool(lambda kw: "terminal")
+        module.current_instructions = lambda: rewritten
+        module(**self._example(catalog).inputs())
+        shown = module.predictor.seen[0]["catalog"]
+        assert "REWRITTEN" in shown and "Run a shell command." not in shown
+
+    def test_both_arms_use_the_same_instructions_around_their_own_catalog(
+        self, catalog, monkeypatch
+    ):
+        evolved = catalog.with_descriptions({"terminal": "REWRITTEN"})
+        prompts = []
+
+        def forward(self, task, candidates):
+            prompts.append(self.current_instructions())
+            return dspy.Prediction(tool_name="terminal", catalog_text=prompts[-1])
+
+        monkeypatch.setattr(ToolSelectionModule, "forward", forward)
+        metric = make_selection_metric(catalog, size_budget=10_000)
+        base, evo, *errors = _score_catalogs(
+            [self._example(catalog)], catalog, evolved, metric, lm=None
+        )
+
+        assert base == evo == [1.0] and errors == [0, 0]
+        assert prompts[0].replace("Run a shell command.", "REWRITTEN") == prompts[1]
+
+    def test_an_error_is_counted_rather_than_scored(self, catalog, monkeypatch):
+        def forward(self, task, candidates):
+            raise TimeoutError("timed out")
+
+        monkeypatch.setattr(ToolSelectionModule, "forward", forward)
+        metric = make_selection_metric(catalog, size_budget=10_000)
+        result = _score_catalogs([self._example(catalog)], catalog, catalog, metric, lm=None)
+        assert result == ([], [], 1, 1)
+
+    def test_leaving_tools_out_earns_no_size_credit(self, catalog):
+        """Omitted tools are exported with their original description."""
+        vectors = []
+        metric = make_selection_metric(catalog, size_budget=10_000, on_vector=vectors.append)
+        gold = dspy.Example(expected_tool="terminal", task="t")
+        text = "TOOL CATALOG\n- terminal: Run a shell command.\n"
+        metric(gold, dspy.Prediction(tool_name="terminal", catalog_text=text))
+        assert vectors[0].size_chars == catalog.total_chars()
 
 
 class TestMiningToolChoices:

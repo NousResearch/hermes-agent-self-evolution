@@ -163,7 +163,7 @@ A bad skill edit produces a worse answer; a bad code edit ships a defect into ev
 - **Held-out checks.** Visible failures go back to the mutator, because that is how it improves. The full suite and replayed real commands are sealed — they gate admission but their names and output never reach the mutator, so it cannot learn to satisfy the specific checks it can see.
 - **Ground truth.** Commands recorded in `verification_evidence.db` are replayed with their real exit codes. Unsafe ones are never replayed.
 - **Tests are not evolvable.** `tests/`, `setup.py`, `__init__.py` and migrations are refused as targets — a mutator that can edit the tests can pass any gate it likes.
-- **No automatic deployment, ever.** Skill evolution can canary into a live install and roll back. Code cannot: a bad tool implementation is already executing inside the agent before any outcome signal exists. Phase 4 ends at a draft pull request.
+- **No automatic deployment, ever.** Skill evolution can canary into a live install and roll back. Code cannot: a bad tool implementation is already executing inside the agent before any outcome signal exists. Phase 4 ends at a draft pull request, and only opens one when the admitted winner is smaller than the baseline: behaviour is gated, not scored, so size is the only improvement it can measure.
 
 
 ## Engines

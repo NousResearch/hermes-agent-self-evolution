@@ -19,7 +19,6 @@ measured, and the thing being reported are all the same thing:
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -28,7 +27,6 @@ from typing import Optional
 
 import click
 import dspy
-import litellm
 from rich.console import Console
 from rich.table import Table
 
@@ -72,14 +70,6 @@ from evolution.skills.skill_module import (
 )
 
 console = Console()
-
-
-# Default per-request timeout for every LLM call DSPy makes. Without an explicit
-# value, litellm waits forever on silent connection drops (some providers /
-# corporate gateways drop long-poll requests without sending a TCP RST), and the
-# whole optimization loop hangs. 90s is generous for sonnet/opus reasoning calls
-# while still cutting a hung connection. Override with LITELLM_REQUEST_TIMEOUT.
-litellm.request_timeout = float(os.environ.get("LITELLM_REQUEST_TIMEOUT", "90"))
 
 
 class EvolutionError(RuntimeError):
@@ -343,6 +333,7 @@ def evolve(
     baseline_arm = evolved_arm = None
     baseline_scores: list[float] = []
     evolved_scores: list[float] = []
+    baseline_errors = evolved_errors = 0
 
     if config.agent_eval:
         # Run the real agent with each skill loaded, rather than scoring a bare
@@ -358,7 +349,7 @@ def evolve(
         baseline_scores = baseline_arm.scores
         evolved_scores = evolved_arm.scores
     else:
-        baseline_scores, evolved_scores = _score_arms(
+        baseline_scores, evolved_scores, baseline_errors, evolved_errors = _score_arms(
             holdout, baseline_module, optimized_module, metric, lm
         )
 
@@ -400,8 +391,10 @@ def evolve(
     # ── 10. Report against a noise band ─────────────────────────────────
     report = ABReport(
         subject=skill_name,
-        baseline=baseline_arm or arm_from_scores("baseline", baseline_scores, len(skill["raw"])),
-        evolved=evolved_arm or arm_from_scores("evolved", evolved_scores, len(evolved_full)),
+        baseline=baseline_arm
+        or arm_from_scores("baseline", baseline_scores, len(skill["raw"]), baseline_errors),
+        evolved=evolved_arm
+        or arm_from_scores("evolved", evolved_scores, len(evolved_full), evolved_errors),
         metric_name=(
             "graded agent runs (real AIAgent, real toolsets)"
             if config.agent_eval
@@ -500,15 +493,8 @@ def evolve(
         console.print(f"  [dim]Variant kept for review at {evolved_path}[/dim]")
         return result
 
-    if canary:
-        result["canary"] = _deploy_canary(
-            install=install,
-            skill_name=skill_name,
-            skill_path=skill_path,
-            evolved_full=evolved_full,
-            output_dir=output_dir,
-        )
-
+    # The PR goes first. It refuses a dirty working tree, and a canary writes
+    # to the skill file, which usually lives in that same repository.
     if create_pr:
         result["pr"] = _open_pr(
             config=config,
@@ -520,7 +506,17 @@ def evolve(
             timestamp=timestamp,
             push=push,
         )
-    elif not canary:
+
+    if canary:
+        result["canary"] = _deploy_canary(
+            install=install,
+            skill_name=skill_name,
+            skill_path=skill_path,
+            evolved_full=evolved_full,
+            output_dir=output_dir,
+        )
+
+    if not create_pr and not canary:
         console.print(
             "  [dim]Review the diff: "
             f"diff {output_dir}/baseline_skill.md {evolved_path}[/dim]"
@@ -628,25 +624,40 @@ def _score_arms_with_agent(config, holdout, baseline_text: str, evolved_text: st
 
 
 def _score_arms(holdout, baseline_module, evolved_module, metric, lm):
-    """Score both arms with the same metric, same examples, same order."""
+    """Score both arms with the same metric, same examples, same order.
+
+    Returns ``(baseline_scores, evolved_scores, baseline_errors,
+    evolved_errors)``. Scores stay paired: an example that fails on either arm
+    is dropped from both. The error counts go into the report, which holds any
+    run that has them — otherwise an arm that fails on the hard examples is
+    averaged over the easy ones and looks better for it.
+    """
     baseline_scores: list[float] = []
     evolved_scores: list[float] = []
+    baseline_errors = evolved_errors = 0
 
     for ex in holdout:
+        baseline_score = evolved_score = None
         with dspy.context(lm=lm):
             try:
                 baseline_pred = baseline_module(task_input=ex.task_input)
-                baseline_scores.append(_metric_score(metric(ex, baseline_pred)))
+                baseline_score = _metric_score(metric(ex, baseline_pred))
             except Exception as exc:  # noqa: BLE001
+                baseline_errors += 1
                 console.print(f"  [yellow]baseline example failed: {exc}[/yellow]")
 
             try:
                 evolved_pred = evolved_module(task_input=ex.task_input)
-                evolved_scores.append(_metric_score(metric(ex, evolved_pred)))
+                evolved_score = _metric_score(metric(ex, evolved_pred))
             except Exception as exc:  # noqa: BLE001
+                evolved_errors += 1
                 console.print(f"  [yellow]evolved example failed: {exc}[/yellow]")
 
-    return baseline_scores, evolved_scores
+        if baseline_score is not None and evolved_score is not None:
+            baseline_scores.append(baseline_score)
+            evolved_scores.append(evolved_score)
+
+    return baseline_scores, evolved_scores, baseline_errors, evolved_errors
 
 
 def _metric_score(value) -> float:

@@ -243,6 +243,10 @@ class AgentBackend(Protocol):
     ) -> TurnLog: ...
 
 
+# Constructor arguments that can carry the skill, newest Hermes name first.
+SYSTEM_PROMPT_PARAMS = ("ephemeral_system_prompt", "system_prompt")
+
+
 class HermesAgentBackend:
     """Drives the real ``AIAgent`` from a hermes-agent checkout.
 
@@ -295,6 +299,10 @@ class HermesAgentBackend:
         cls = self._load_agent_cls()
         if cls is None:
             return False, self._load_error or "AIAgent unavailable"
+        try:
+            self._system_prompt_param(cls)
+        except TypeError as exc:
+            return False, str(exc)
         return True, f"AIAgent from {self.hermes_repo}"
 
     # -- running --
@@ -311,13 +319,17 @@ class HermesAgentBackend:
         if cls is None:
             return TurnLog(error=self._load_error or "AIAgent unavailable")
 
+        # Resolved outside the filter on purpose: every other argument may be
+        # dropped, but without this one the agent runs with no skill at all.
+        prompt_param = self._system_prompt_param(cls)
+
         kwargs = self._filter_kwargs(
             cls,
             {
                 "enabled_toolsets": list(toolsets),
                 "model": self.model,
                 "provider": self.provider,
-                "system_prompt": system or None,
+                prompt_param: system or None,
                 "working_directory": str(workdir) if workdir else None,
                 "cwd": str(workdir) if workdir else None,
                 "headless": True,
@@ -339,6 +351,25 @@ class HermesAgentBackend:
                 os.chdir(prev_cwd)
             except OSError:
                 pass
+
+    @staticmethod
+    def _system_prompt_param(cls: Any) -> str:
+        """Name of the constructor argument that carries the skill text.
+
+        A bare ``**kwargs`` does not count: it accepts any name, including one
+        the agent then ignores, and both arms would silently run skill-free.
+        """
+        try:
+            params = inspect.signature(cls.__init__).parameters
+        except (TypeError, ValueError):
+            params = {}
+        for name in SYSTEM_PROMPT_PARAMS:
+            if name in params:
+                return name
+        raise TypeError(
+            "AIAgent accepts no known system prompt argument "
+            f"({', '.join(SYSTEM_PROMPT_PARAMS)}), so a skill cannot be loaded into it"
+        )
 
     @staticmethod
     def _filter_kwargs(cls: Any, desired: dict) -> dict:

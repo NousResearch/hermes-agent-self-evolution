@@ -12,12 +12,15 @@ These exercise the real functions.
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from evolution.core.config import EvolutionConfig, skill_search_roots
 from evolution.core.constraints import ConstraintValidator
+from evolution.core.report import ABReport, arm_from_scores
 from evolution.core.skill_bundle import load_bundle
 from evolution.skills.evolve_skill import (
     EvolutionError,
@@ -203,15 +206,16 @@ class TestScoreArms:
             seen.append(pred.output)
             return 0.5 if pred.output == "baseline" else 0.9
 
-        baseline, evolved = _score_arms(
+        baseline, evolved, *errors = _score_arms(
             [Example()], Module("baseline"), Module("evolved"), metric, lm=None
         )
 
         assert baseline == [0.5]
         assert evolved == [0.9]
         assert seen == ["baseline", "evolved"]
+        assert errors == [0, 0]
 
-    def test_a_failing_example_does_not_abort_the_arm(self):
+    def test_a_failing_example_is_counted_and_dropped_from_both_arms(self):
         class Example:
             task_input = "x"
 
@@ -226,12 +230,42 @@ class TestScoreArms:
 
                 return Pred()
 
-        baseline, evolved = _score_arms(
+        result = _score_arms(
             [Example()], Boom(), Fine(), lambda *a, **k: 1.0, lm=None
         )
 
-        assert baseline == []
-        assert evolved == [1.0]
+        assert result == ([], [], 1, 0)
+
+    def test_failing_on_the_hard_examples_cannot_earn_a_ship(self):
+        """Equal quality per example, but the evolved arm dies on the hard ones."""
+
+        class Example:
+            def __init__(self, score):
+                self.task_input = score
+
+        class Arm:
+            def __init__(self, fails_below):
+                self.fails_below = fails_below
+
+            def __call__(self, task_input):
+                if task_input < self.fails_below:
+                    raise TimeoutError("timed out")
+                return task_input
+
+        holdout = [Example(0.2)] * 6 + [Example(0.9)] * 4
+        base, evo, base_err, evo_err = _score_arms(
+            holdout, Arm(0.0), Arm(0.5), lambda ex, pred: pred, lm=None
+        )
+        report = ABReport(
+            subject="s",
+            baseline=arm_from_scores("baseline", base, 100, base_err),
+            evolved=arm_from_scores("evolved", evo, 100, evo_err),
+        )
+
+        assert base == evo
+        assert (base_err, evo_err) == (0, 6)
+        verdict, reason = report.verdict()
+        assert verdict == "HOLD" and "errored" in reason
 
 
 class TestEvolveFailsLoudly:
@@ -279,3 +313,62 @@ class TestGitRoot:
 
     def test_returns_none_outside_a_repo(self, tmp_path):
         assert _git_root(tmp_path / "nowhere") is None
+
+
+class TestDeployment:
+    def test_a_canary_does_not_block_the_pr_from_the_same_run(self, tmp_path, monkeypatch):
+        """The PR step refuses a dirty tree, and the canary is what dirties it."""
+        from evolution.skills import evolve_skill as mod
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                cwd=repo, check=True, capture_output=True, text=True,
+            ).stdout
+
+        for role in ("AUTHOR", "COMMITTER"):
+            monkeypatch.setenv(f"GIT_{role}_NAME", "t")
+            monkeypatch.setenv(f"GIT_{role}_EMAIL", "t@example.com")
+
+        repo = tmp_path / "hermes-agent"
+        skill_file = repo / "skills" / "demo-skill" / "SKILL.md"
+        skill_file.parent.mkdir(parents=True)
+        skill_file.write_text(SKILL_TEXT)
+        git("init", "-b", "main")
+        git("add", ".")
+        git("commit", "-m", "init")
+
+        data_dir = tmp_path / "hermes-data"
+        data_dir.mkdir()
+        (data_dir / "config.yaml").write_text("{}\n")
+
+        example = SimpleNamespace(task_input="t")
+        dataset = SimpleNamespace(
+            train=[1], val=[1], holdout=[1], to_dspy_examples=lambda split: [example]
+        )
+        body = load_skill(skill_file)["body"]
+        evolved = SimpleNamespace(get_evolved_text=lambda: body + "\nOne more rule.\n")
+        monkeypatch.setattr(mod, "_build_dataset", lambda **kw: dataset)
+        monkeypatch.setattr(
+            mod.dspy, "GEPA", lambda **kw: SimpleNamespace(compile=lambda *a, **k: evolved)
+        )
+        monkeypatch.setattr(mod.dspy, "configure", lambda **kw: None)
+        monkeypatch.setattr(mod, "_score_arms", lambda *a: ([0.5, 0.5], [0.9, 0.9], 0, 0))
+        monkeypatch.chdir(tmp_path)
+
+        result = evolve(
+            "demo-skill",
+            hermes_repo=str(repo),
+            hermes_data_dir=str(data_dir),
+            canary=True,
+            create_pr=True,
+            push=False,
+            output_root="out",
+        )
+
+        assert result["verdict"] == "SHIP"
+        assert "committed locally" in result["pr"]["detail"]
+        assert "One more rule." in git("show", f"{result['pr']['branch']}:skills/demo-skill/SKILL.md")
+        assert result["canary"]["deployed"] is True
+        assert "One more rule." in skill_file.read_text()
+        assert Path(result["canary"]["backup"]).is_absolute()

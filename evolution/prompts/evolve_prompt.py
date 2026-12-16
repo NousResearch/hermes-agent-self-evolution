@@ -229,7 +229,7 @@ def evolve_prompt_section(
 
     # Holdout — same metric, same examples, both arms
     holdout = dataset.to_dspy_examples("holdout") or dataset.to_dspy_examples("val")
-    baseline_scores, evolved_scores = _score_arms(
+    baseline_scores, evolved_scores, baseline_errors, evolved_errors = _score_arms(
         holdout, baseline_module, evolved_module, metric, lm
     )
 
@@ -240,8 +240,8 @@ def evolve_prompt_section(
 
     report = ABReport(
         subject=f"system prompt — {section.title}",
-        baseline=arm_from_scores("baseline", baseline_scores, section.size),
-        evolved=arm_from_scores("evolved", evolved_scores, len(evolved_body)),
+        baseline=arm_from_scores("baseline", baseline_scores, section.size, baseline_errors),
+        evolved=arm_from_scores("evolved", evolved_scores, len(evolved_body), evolved_errors),
         metric_name="judge composite × prompt-size objective",
         extra={
             "prompt variant": prompt.prompt_hash[:12] or "(file)",

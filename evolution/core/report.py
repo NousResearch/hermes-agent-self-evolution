@@ -84,6 +84,10 @@ class ABReport:
     constraint_failures: list[str] = field(default_factory=list)
     caveats: list[str] = field(default_factory=list)
     extra: dict = field(default_factory=dict)
+    # Set when both scores are computed rather than sampled. Re-running such a
+    # comparison gives the same numbers, so there is no noise to clear and
+    # assuming some would only hide real differences.
+    deterministic: bool = False
     created_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
     )
@@ -97,6 +101,8 @@ class ABReport:
     @property
     def noise_band(self) -> float:
         """Pooled run-to-run spread the delta has to clear to mean anything."""
+        if self.deterministic:
+            return 0.0
         stdevs = [s for s in (self.baseline.stdev, self.evolved.stdev) if s > 0]
         if stdevs:
             return statistics.fmean(stdevs)
@@ -111,10 +117,15 @@ class ABReport:
 
     @property
     def _band_basis(self) -> str:
+        if self.deterministic:
+            return "deterministic scores"
         return "measured" if self.noise_is_measured else "n=1 per arm, assumed"
 
     @property
     def within_noise(self) -> bool:
+        if self.deterministic:
+            # No band, but an identical score is still not an improvement.
+            return abs(self.delta) < 1e-9
         return abs(self.delta) < self.noise_band * NOISE_MULTIPLE
 
     @property
@@ -131,14 +142,24 @@ class ABReport:
     def verdict(self) -> tuple[str, str]:
         """Return (verdict, one-line reason).
 
-        SHIP requires: constraints pass, and an improvement larger than the
-        noise band. Everything else is HOLD — including a positive delta that
-        is not distinguishable from noise, which is the case the old
-        single-run report reported as a win.
+        SHIP requires: constraints pass, no errored runs on either arm, and an
+        improvement larger than the noise band. Everything else is HOLD —
+        including a positive delta that is not distinguishable from noise,
+        which is the case the old single-run report reported as a win.
         """
         if not self.constraints_passed:
             failed = ", ".join(self.constraint_failures) or "unspecified"
             return "HOLD", f"constraint failure: {failed}"
+
+        # Failures are not random: the examples an arm errors on tend to be the
+        # hard ones, so scoring only the survivors flatters whichever arm
+        # failed more.
+        if self.baseline.errors or self.evolved.errors:
+            return (
+                "HOLD",
+                f"errored runs (baseline {self.baseline.errors}, evolved "
+                f"{self.evolved.errors}) make the arms incomparable",
+            )
 
         if self.baseline.n == 0 or self.evolved.n == 0:
             return "HOLD", "no evaluation data on one or both arms"
@@ -166,7 +187,7 @@ class ABReport:
         """Caveats the data implies, so they are never left off by accident."""
         found = list(self.caveats)
 
-        if self.baseline.n <= 1 or self.evolved.n <= 1:
+        if not self.deterministic and (self.baseline.n <= 1 or self.evolved.n <= 1):
             found.append(
                 "Single repetition per arm — the noise band is assumed, not "
                 "measured. Re-run with --agent-eval-reps 3 before trusting a "
@@ -306,9 +327,12 @@ def arm_from_scores(
     label: str,
     scores: Sequence[float],
     size_chars: int = 0,
+    errors: int = 0,
 ) -> ArmStats:
     """Build an arm from bare quality scores (completion-level evaluation)."""
-    return ArmStats(label=label, scores=list(scores), size_chars=size_chars)
+    return ArmStats(
+        label=label, scores=list(scores), size_chars=size_chars, errors=errors
+    )
 
 
 def arm_from_eval_run(label: str, run, size_chars: int = 0) -> ArmStats:

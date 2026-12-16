@@ -23,7 +23,9 @@ Usage:
 from __future__ import annotations
 
 import json
+import re
 import sys
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -211,9 +213,11 @@ def evolve_code(
     # ── gate every candidate ─────────────────────────────────────────────
     console.print("\n[bold]Admission[/bold]")
     admitted: list[tuple[CodeCandidate, AdmissionVerdict]] = []
-    rejected: list[tuple[CodeCandidate, AdmissionVerdict]] = []
+    eligible, rejected = _screen_candidates(result.candidates, baseline_files)
+    for candidate, verdict in rejected:
+        console.print(f"  [yellow]{candidate.id}[/yellow] {verdict.reason}")
 
-    for candidate in result.candidates:
+    for candidate in eligible:
         verdict = _gate_in(sandbox, gate, candidate.files)
         (admitted if verdict.admitted else rejected).append((candidate, verdict))
         style = "green" if verdict.admitted else "yellow"
@@ -270,6 +274,8 @@ def evolve_code(
         evolved=arm_from_scores("evolved", [evolved_score], winner.total_chars()),
         metric_name="admission (pass/fail) x size, identical on both arms",
         constraints_passed=True,
+        # Both scores are arithmetic on character counts, not samples.
+        deterministic=True,
         extra={
             "target files": ", ".join(target.paths),
             "candidates": f"{len(admitted)} admitted / {len(rejected)} rejected",
@@ -284,17 +290,20 @@ def evolve_code(
         "worse, not that it is better. Read the diff."
     )
 
+    verdict, reason = report.verdict()
+
     console.print(f"\n[bold]Winner:[/bold] {winner.id} (score {winner.score:.3f})")
     console.print(f"  changed: {', '.join(winner.changed_paths(baseline_files)) or '(none)'}")
 
     _write_outputs(output_dir, target, baseline_files, result, admitted, rejected, winner)
     report.write(output_dir)
+    console.print(f"\n[bold]Verdict: {verdict}[/bold] — {reason}")
     console.print(f"\n  Output saved to {output_dir}/")
 
     outcome = {
         "target": target.label,
-        "verdict": "SHIP",
-        "verdict_reason": f"{winner.id} admitted with score {winner.score:.3f}",
+        "verdict": verdict,
+        "verdict_reason": reason,
         "winner": winner.id,
         "score": winner.score,
         "admitted": len(admitted),
@@ -304,7 +313,10 @@ def evolve_code(
     }
 
     # ── deploy: pull request only ────────────────────────────────────────
-    if create_pr:
+    if verdict != "SHIP":
+        console.print(f"[yellow]⚠ Verdict is {verdict} — not opening a PR[/yellow]")
+        console.print("  [dim]The winner is kept in the output directory for review.[/dim]")
+    elif create_pr:
         outcome["pr"] = _open_pr(
             repo=repo,
             target=target,
@@ -322,6 +334,55 @@ def evolve_code(
 
 
 # ── helpers ─────────────────────────────────────────────────────────────
+
+
+_UNSAFE_ID_CHARS = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _screen_candidates(
+    candidates: list[CodeCandidate],
+    baseline: dict[str, str],
+) -> tuple[list[CodeCandidate], list[tuple[CodeCandidate, AdmissionVerdict]]]:
+    """Reject candidates that touch anything but the target files.
+
+    This runs before gating and before anything is written. The gate cannot
+    make this call: a candidate allowed to rewrite the tests it is judged by
+    passes them, and a path that climbs out of the tree is already harmful by
+    the time it is saved.
+
+    Candidate ids become directory names, so they are reduced to a safe slug
+    and made unique. Files a candidate omitted are filled in from the baseline,
+    which is what the sandbox runs, so leaving one out earns no size credit.
+    """
+    eligible: list[CodeCandidate] = []
+    rejected: list[tuple[CodeCandidate, AdmissionVerdict]] = []
+    seen: set[str] = set()
+
+    for index, candidate in enumerate(candidates):
+        slug = _UNSAFE_ID_CHARS.sub("-", candidate.id).strip("-")[:80] or "candidate"
+        # Compared case-insensitively: macOS would merge "A" and "a" on disk.
+        if slug.lower() in seen:
+            slug = f"{slug}-{index}"
+        while slug.lower() in seen:
+            slug += "x"
+        seen.add(slug.lower())
+
+        outside = sorted(set(candidate.files) - set(baseline))
+        if outside:
+            rejected.append(
+                (
+                    replace(candidate, id=slug),
+                    AdmissionVerdict(
+                        admitted=False,
+                        reason=f"changes files outside the target: {', '.join(outside)}",
+                    ),
+                )
+            )
+            continue
+        eligible.append(
+            replace(candidate, id=slug, files={**baseline, **candidate.files})
+        )
+    return eligible, rejected
 
 
 def _gate_in(
@@ -366,6 +427,10 @@ def _write_outputs(
             cand_dir = output_dir / bucket / candidate.id
             cand_dir.mkdir(parents=True, exist_ok=True)
             for rel, content in candidate.files.items():
+                # Never write a path the target does not own, whatever the
+                # candidate was rejected for.
+                if rel not in baseline:
+                    continue
                 path = cand_dir / rel
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content)

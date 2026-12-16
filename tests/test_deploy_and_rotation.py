@@ -226,6 +226,20 @@ class TestCanaryDeployment:
         assert rollback_canary(record) is False
 
 
+class TestCanaryRollbackFromAnotherDirectory:
+    def test_relative_paths_are_recorded_absolute(self, install, tmp_path, monkeypatch):
+        """Rollback usually runs later, from cron, in a different directory."""
+        (tmp_path / "elsewhere").mkdir()
+        monkeypatch.chdir(tmp_path)
+        Path("SKILL.md").write_text("BASELINE")
+        ledger = CanaryLedger(tmp_path / "ledger.json")
+        deploy_canary(install, ledger, "demo", Path("SKILL.md"), "VARIANT", Path("output/b"))
+
+        monkeypatch.chdir(tmp_path / "elsewhere")
+        assert rollback_canary(ledger.active()[0], ledger) is True
+        assert (tmp_path / "SKILL.md").read_text() == "BASELINE"
+
+
 class TestCanaryEvaluation:
     def test_too_little_evidence_waits(self, install):
         record = CanaryRecord(

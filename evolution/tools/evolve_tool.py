@@ -68,6 +68,11 @@ class ToolSelectionModule(dspy.Module):
 
     The catalog text is embedded in the signature instructions, which is what
     DSPy optimizers mutate — so GEPA rewrites the descriptions themselves.
+
+    The shortlist shown with each task is rendered from those same
+    instructions. Rendering it from the original catalog would put two
+    conflicting descriptions of every tool in the prompt, with the one under
+    test competing against the one it is meant to replace.
     """
 
     def __init__(self, catalog: ToolCatalog, distractors: int = DEFAULT_DISTRACTORS):
@@ -90,8 +95,9 @@ class ToolSelectionModule(dspy.Module):
         parsed = _parse_catalog_block(self.current_instructions())
         return self.catalog.with_descriptions(parsed)
 
-    def forward(self, catalog: str, task: str) -> dspy.Prediction:
-        result = self.predictor(catalog=catalog, task=task)
+    def forward(self, task: str, candidates: list[str]) -> dspy.Prediction:
+        shortlist = self.evolved_catalog().restricted_to(candidates)
+        result = self.predictor(catalog=shortlist.render(), task=task)
         return dspy.Prediction(
             tool_name=_clean_name(result.tool_name, self.catalog.names()),
             catalog_text=self.current_instructions(),
@@ -192,7 +198,7 @@ def build_selection_examples(
                 candidates=candidates,
                 expected_tool=choice.chosen_tool,
                 discovery_calls=choice.discovery_calls,
-            ).with_inputs("task", "catalog")
+            ).with_inputs("task", "candidates")
         )
     return examples
 
@@ -218,8 +224,11 @@ def make_selection_metric(
         correct = bool(expected) and actual == expected
 
         catalog_text = getattr(pred, "catalog_text", "") or ""
-        parsed = _parse_catalog_block(catalog_text)
-        size_chars = sum(len(v) for v in parsed.values()) or baseline_chars
+        # Size of the catalog that would be exported. Tools the rewrite left out
+        # keep their original description, so omitting them saves nothing.
+        size_chars = catalog.with_descriptions(
+            _parse_catalog_block(catalog_text)
+        ).total_chars()
 
         vector = ObjectiveVector(
             quality=1.0 if correct else 0.0,
@@ -357,20 +366,17 @@ def evolve_tools(
     evolved_module = optimizer.compile(baseline_module, trainset=trainset, valset=valset)
     elapsed = time.time() - start
 
-    # Holdout: same examples, same prompts, both arms.
-    baseline_scores, evolved_scores = [], []
-    for ex in holdout:
-        catalog_text = _catalog_for(baseline_module.catalog, ex)
-        with dspy.context(lm=lm):
-            baseline_scores.append(_accuracy(metric, ex, baseline_module, catalog_text))
-            evolved_scores.append(_accuracy(metric, ex, evolved_module, catalog_text))
-
     evolved_catalog = evolved_module.evolved_catalog()
+    baseline_scores, evolved_scores, baseline_errors, evolved_errors = _score_catalogs(
+        holdout, catalog, evolved_catalog, metric, lm
+    )
 
     report = ABReport(
         subject="tool descriptions",
-        baseline=arm_from_scores("baseline", baseline_scores, baseline_chars),
-        evolved=arm_from_scores("evolved", evolved_scores, evolved_catalog.total_chars()),
+        baseline=arm_from_scores("baseline", baseline_scores, baseline_chars, baseline_errors),
+        evolved=arm_from_scores(
+            "evolved", evolved_scores, evolved_catalog.total_chars(), evolved_errors
+        ),
         metric_name="tool-selection accuracy × catalog size",
         extra={
             "tools": len(catalog),
@@ -410,18 +416,37 @@ def evolve_tools(
     )
 
 
-def _catalog_for(catalog: ToolCatalog, example) -> str:
-    return catalog.restricted_to(getattr(example, "candidates", catalog.names())).render()
+def _score_catalogs(holdout, baseline: ToolCatalog, evolved: ToolCatalog, metric, lm):
+    """Score two exported catalogs under identical, fixed instructions.
 
+    Only descriptions are deployed. The optimizer is free to rewrite the
+    instructions around them, so each arm is rebuilt from its catalog: a gain
+    that lives in the surrounding instructions must not be credited to
+    descriptions that cannot reproduce it.
 
-def _accuracy(metric, example, module, catalog_text: str) -> float:
-    try:
-        pred = module(catalog=catalog_text, task=example.task)
-    except Exception as exc:  # noqa: BLE001
-        console.print(f"  [yellow]example failed: {exc}[/yellow]")
-        return 0.0
-    result = metric(example, pred)
-    return float(getattr(result, "score", result) or 0.0)
+    Returns ``(baseline_scores, evolved_scores, baseline_errors,
+    evolved_errors)`` with scores paired by example.
+    """
+    modules = [ToolSelectionModule(baseline), ToolSelectionModule(evolved)]
+    scores: list[list[float]] = [[], []]
+    errors = [0, 0]
+
+    for ex in holdout:
+        pair: list[float] = []
+        for arm, module in enumerate(modules):
+            try:
+                with dspy.context(lm=lm):
+                    pred = module(**ex.inputs())
+                result = metric(ex, pred)
+                pair.append(float(getattr(result, "score", result) or 0.0))
+            except Exception as exc:  # noqa: BLE001
+                errors[arm] += 1
+                console.print(f"  [yellow]example failed: {exc}[/yellow]")
+        if len(pair) == len(modules):
+            for arm, score in enumerate(pair):
+                scores[arm].append(score)
+
+    return scores[0], scores[1], errors[0], errors[1]
 
 
 @click.command()

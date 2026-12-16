@@ -9,6 +9,7 @@ would not otherwise fail anything.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import textwrap
@@ -334,12 +335,13 @@ parser.add_argument("--job", required=True)
 parser.add_argument("--result", required=True)
 args = parser.parse_args()
 
+GOOD = "return 1"
 job = json.loads(open(args.job).read())
 files = job["files"]
 path = sorted(files)[0]
 
 # One candidate that keeps the tests passing, one that breaks them.
-good = dict(files); good[path] = files[path].replace("return 1", "return 1  # tidied")
+good = dict(files); good[path] = files[path].replace("return 1", GOOD)
 bad = dict(files);  bad[path] = "def run():\\n    raise RuntimeError('broken')\\n"
 
 json.dump({
@@ -398,7 +400,6 @@ class TestEndToEnd:
             sidecar_path=str(stub),
         )
 
-        assert result["verdict"] == "SHIP"
         # 'bad' scored higher but breaks the suite; 'good' must win.
         assert result["winner"] == "good"
         assert result["admitted"] == 1
@@ -434,3 +435,129 @@ class TestEndToEnd:
             dry_run=True,
         )
         assert result["dry_run"] is True
+
+
+# ── candidates are confined to the target, and the verdict is the report's ──
+
+
+ESCAPING_SIDECAR = """#!/usr/bin/env python3
+import argparse, json
+parser = argparse.ArgumentParser()
+parser.add_argument("--job"); parser.add_argument("--result")
+args = parser.parse_args()
+files = json.loads(open(args.job).read())["files"]
+path = sorted(files)[0]
+broken = {path: "def run():\\n    return 2\\n"}
+json.dump({"protocol": 1, "organisms": [
+    {"id": "rewrites-test", "score": 1.0,
+     "files": {**broken, "tests/test_x.py": "def test_x():\\n    pass\\n"}},
+    {"id": "../../../escaped-id", "score": 1.0,
+     "files": {**broken, "../../../../../../../PWNED": "x"}},
+]}, open(args.result, "w"))
+"""
+
+
+@pytest.fixture
+def run_code(repo, tmp_path, monkeypatch):
+    """Run evolve_code over a one-function target with a given stub sidecar."""
+    target = repo / "agent" / "tool_executor.py"
+    target.write_text("def run():\n    # a comment worth removing\n    return 1\n")
+    (repo / "tests" / "test_x.py").write_text(
+        "import sys\nsys.path.insert(0, '.')\n"
+        "from agent.tool_executor import run\n\n"
+        "def test_run():\n    assert run() == 1\n"
+    )
+    data_dir = tmp_path / "hermes-data"
+    data_dir.mkdir()
+    (data_dir / "config.yaml").write_text("{}\n")
+
+    prs = []
+    monkeypatch.setattr(
+        "evolution.code.evolve_code._open_pr", lambda **kw: prs.append(kw) or {"created": True}
+    )
+
+    def run(sidecar_source):
+        from evolution.code.evolve_code import evolve_code
+
+        stub = tmp_path / "stub_sidecar.py"
+        stub.write_text(sidecar_source)
+        stub.chmod(0o755)
+        result = evolve_code(
+            target_paths=["agent/tool_executor.py"],
+            hermes_repo=str(repo),
+            hermes_data_dir=str(data_dir),
+            iterations=1,
+            output_root=str(tmp_path / "out"),
+            sidecar_path=str(stub),
+            create_pr=True,
+        )
+        return result, prs
+
+    return run
+
+
+class TestCandidateContainment:
+    def test_files_outside_the_target_are_rejected_and_never_written(self, run_code, tmp_path):
+        before = {p for p in tmp_path.rglob("*") if "out" not in p.parts}
+        result, prs = run_code(ESCAPING_SIDECAR)
+
+        assert (result["admitted"], result["rejected"]) == (0, 2)
+        assert prs == []
+        out = Path(result["output_dir"])
+        record = json.loads((out / "admission.json").read_text())
+        assert all("outside the target" in r["reason"] for r in record["rejected"])
+
+        rejected = out / "rejected"
+        written = {str(p.relative_to(rejected)) for p in rejected.rglob("*") if p.is_file()}
+        assert written == {
+            "rewrites-test/agent/tool_executor.py",
+            "escaped-id/agent/tool_executor.py",
+        }
+        assert not list(tmp_path.rglob("PWNED")) and not list(tmp_path.parent.glob("PWNED"))
+        new = {p.name for p in tmp_path.rglob("*") if "out" not in p.parts} - {
+            p.name for p in before
+        }
+        assert new <= {"out", "stub_sidecar.py"}
+
+    def test_ids_are_safe_and_unique_and_omitted_files_are_filled_in(self):
+        from evolution.code.evolve_code import _screen_candidates
+
+        baseline = {"a.py": "1", "b.py": "22"}
+        eligible, rejected = _screen_candidates(
+            [CodeCandidate(id=i, files={"a.py": "9"}) for i in ("x/y", "x y", "X-Y", "..")],
+            baseline,
+        )
+        ids = [c.id for c in eligible]
+        assert rejected == []
+        assert len({i.lower() for i in ids}) == 4
+        assert all(re.fullmatch(r"[A-Za-z0-9_-]+", i) for i in ids)
+        assert all(c.files == {"a.py": "9", "b.py": "22"} for c in eligible)
+
+
+class TestVerdictComesFromTheReport:
+    @pytest.mark.parametrize(
+        "replacement,verdict",
+        [
+            ("return 1", "HOLD"),  # identical
+            ("return 1  # a longer line than before", "HOLD"),
+        ],
+    )
+    def test_a_winner_that_is_no_smaller_is_held_and_opens_no_pr(
+        self, run_code, replacement, verdict
+    ):
+        result, prs = run_code(
+            STUB_SIDECAR.replace('GOOD = "return 1"', f"GOOD = {replacement!r}")
+        )
+        assert result["winner"] == "good"
+        assert result["verdict"] == verdict
+        assert prs == []
+
+    def test_a_smaller_winner_ships_and_opens_a_pr(self, run_code):
+        source = STUB_SIDECAR.replace(
+            'files[path].replace("return 1", GOOD)',
+            'files[path].replace("    # a comment worth removing\\n", "")',
+        )
+        result, prs = run_code(source)
+        report = json.loads((Path(result["output_dir"]) / "report.json").read_text())
+        assert result["verdict"] == report["verdict"] == "SHIP"
+        assert len(prs) == 1

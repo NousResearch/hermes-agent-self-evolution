@@ -8,6 +8,7 @@ steady state was: fail every skill, tell no one.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -295,6 +296,41 @@ class TestHermesAgentBackend:
 
         filtered = HermesAgentBackend._filter_kwargs(NewAgent, {"model": "m", "anything": 1})
         assert filtered == {"model": "m", "anything": 1}
+
+
+class TestSkillReachesTheAgent:
+    """Dropping the prompt argument runs both arms without the skill."""
+
+    @staticmethod
+    def _repo(tmp_path, monkeypatch, params, body):
+        (tmp_path / "run_agent.py").write_text(
+            f"class AIAgent:\n    def __init__(self, {params}):\n        {body}\n"
+            "    def chat(self, message):\n        return self.prompt\n"
+        )
+        monkeypatch.delitem(sys.modules, "run_agent", raising=False)
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        return HermesAgentBackend(tmp_path)
+
+    @pytest.mark.parametrize("name", ["ephemeral_system_prompt", "system_prompt"])
+    def test_the_skill_is_passed_under_the_name_the_agent_uses(
+        self, tmp_path, monkeypatch, name
+    ):
+        backend = self._repo(
+            tmp_path, monkeypatch, f"model='', {name}=None", f"self.prompt = {name}"
+        )
+        assert backend.available()[0] is True
+        assert backend.run("p", "MY SKILL", ["file"], None, 10).output == "MY SKILL"
+
+    @pytest.mark.parametrize("params", ["model=''", "**kwargs"])
+    def test_an_agent_that_cannot_take_a_skill_is_refused(
+        self, tmp_path, monkeypatch, params
+    ):
+        backend = self._repo(tmp_path, monkeypatch, params, "self.prompt = ''")
+        ok, detail = backend.available()
+        assert ok is False and "system prompt" in detail
+        with pytest.raises(TypeError, match="system prompt"):
+            backend.run("p", "MY SKILL", ["file"], None, 10)
+        monkeypatch.delitem(sys.modules, "run_agent", raising=False)
 
 
 class TestTasksFromExamples:
