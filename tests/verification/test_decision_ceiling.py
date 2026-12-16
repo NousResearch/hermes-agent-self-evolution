@@ -77,3 +77,20 @@ def test_discover_shape_without_values_or_field_allowlist(tmp_path, capsys):
     assert screen(cases=cases, records=records)["min_errors"] == 1
     with pytest.raises(ValueError):
         screen(cases=cases, records=records, context={})
+
+def test_recheck_is_not_a_free_direct_decision(tmp_path, capsys):
+    cases = [case(0, ["edit", "read"]), case(1, ["leave", "read"]), case(2, ["edit", "read"])]
+    context = {str(i): {"changed": str(i > 0), "setting": str(i == 1)} for i in range(3)}
+    path = tmp_path / "panel.json"
+    path.write_text(json.dumps(dict(cases=cases, context=context, recheck="read")))
+    assert main(["decision-ceiling", str(path)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["minimum_sets"] == [["setting"]]
+    assert report["base_min_rechecks"] == 3 and report["min_rechecks"] == 0
+    assert report["min_errors"] == 0
+    from evolution.verification.decision_ceiling import screen
+    changed = {k: {"changed": v["changed"]} for k, v in context.items()}
+    assert screen(cases=cases, context=changed, recheck="read")["min_rechecks"] == 2
+    cases[0]["accepts"].remove("read")
+    with pytest.raises(ValueError, match="recheck"):
+        screen(cases=cases, recheck="read")

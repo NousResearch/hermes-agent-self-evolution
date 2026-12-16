@@ -46,3 +46,19 @@ Use only trusted schema keys: names can appear in the output. For sensitive
 payloads run discovery locally and supply the resulting nonempty `context` only.
 Screening labels still select the best subsets. Recheck selected names against
 other inputs: an optional completion hint is not a reliable success indicator.
+## When a reread is always allowed
+
+Add `"recheck": "read"` to the panel if every case accepts `read` as an
+alternative to a direct decision. A group with alternatives `edit/read`,
+`edit/read`, `leave/read` has zero errors but **three** required rereads:
+no direct action is common to all three and a policy cannot identify the
+minority from the shared input. A singleton that only accepts `read` also
+requires a reread. A missing fallback in any case rejects the panel.
+
+In this mode `min_rechecks` counts cases, not groups. With extra fields,
+`base_min_rechecks` is the floor before adding them and `minimum_sets`
+minimizes field count at the full panel’s reread floor. Error metrics and
+CLI exit status still describe accepted decisions, including the fallback.
+The bound uses hindsight on the supplied panel: it does not infer the rule,
+prove that rereading resolves a task, measure actual savings, or justify
+skipping verification on new data. Use only fields available before acting.
