@@ -242,6 +242,39 @@ invalid evidence, including an unusable reference. This cannot prove why
 an assertion fired, prevent overfitting, or detect unrepresented faults.
 Keep independent holdouts and full verification.
 
+## Overlap a checkpoint grade with the rest of a repair (opt-in)
+
+After an eligible `capture`, start **one** bounded check on the host while
+an isolated worker finishes. Never use a live working directory as the
+checker input. `grade` is the caller's trusted adapter: reconstruct the
+whole edit on a fresh copy of the immutable baseline, check the supplied
+contract digest against the actual frozen inputs and run the existing
+isolated grader with a timeout. Never import candidate code on the host.
+
+```python
+from evolution.verification.repair_checkpoint import capture, speculative_grade
+
+with speculative_grade(snapshot, store, first, contract_sha, grade) as finish:
+    # The host stops all worker writers and verifies normal submission.
+    step = await_submission()
+    final = capture(work, snapshot, store, step=step)
+    report = finish(final, freeze_grading_contract())
+```
+
+Use trusted capture receipts, not worker-supplied addresses. The contract
+is a host-computed SHA-256 over the test bytes, ordered selection, fixture
+inputs, environment, runtime, grader and limits. If these cannot be pinned,
+or if timing or side effects make reuse unsafe, grade after submission only.
+The scheduler compares identities; it cannot discover undeclared inputs or
+prove the callback used them. No reuse across attempts. A different edit
+or contract queues a fresh grade behind any running check, even if the
+first check passed. A stale exception cannot replace the final verdict.
+An ineligible final capture or corrupt blob raises. Exiting waits for any
+running check, including on interruption. Call `finish` once, on the host
+thread, only after final capture. The result is evidence, not a success
+flag: apply the same outcome gate below. Account for discarded checks and
+snapshot cost; a late edit can make this slower than serial execution.
+
 ## Did a candidate repair the intended failure?
 
 Run `python -m evolution.verification repair-outcome panel.json` with

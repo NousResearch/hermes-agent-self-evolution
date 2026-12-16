@@ -6,6 +6,8 @@ Keep the returned receipt on the host. On interruption, pass its digest to
 recover and grade the *whole* mapping in a fresh sandbox before considering it.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -70,3 +72,49 @@ def recover(snapshot: Path, store: Path, digest: str) -> dict[str, str]:
     if payload["base"] != _base(snapshot):
         raise ValueError("different source snapshot")
     return payload["patches"]
+
+
+def _identity(receipt, contract):
+    digest = receipt.get("sha256")
+    if receipt.get("eligible") is not True or not all(
+        isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+        for value in (digest, contract)
+    ):
+        raise ValueError("expected eligible checkpoint and frozen grading contract")
+    return digest, contract
+
+
+@contextmanager
+def speculative_grade(snapshot, store, first, contract, grade):
+    """Start one isolated grade during generation; join against a trusted final capture.
+
+    The host callback grade(edits, contract_sha256) must enforce the pinned
+    contract in its own bounded sandbox. This schedules work, not execution
+    of the edits in this process. Use one scope per attempt, not a global cache.
+    """
+    initial = _identity(first, contract)
+    edits = recover(snapshot, store, initial[0])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(grade, edits, contract)
+        closed = False
+
+        def finish(final, final_contract):
+            nonlocal closed
+            if closed:
+                raise RuntimeError("checkpoint grade already closed")
+            closed = True
+            key = _identity(final, final_contract)
+            job = pending
+            if key != initial:
+                pending.cancel()
+                job = pool.submit(grade, recover(snapshot, store, key[0]), final_contract)
+            result = job.result()
+            # Recheck the trusted blob and source even on a cache hit.
+            recover(snapshot, store, key[0])
+            return result
+
+        try:
+            yield finish
+        finally:
+            closed = True
+            pending.cancel()
