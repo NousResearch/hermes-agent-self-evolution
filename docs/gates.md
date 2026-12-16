@@ -1164,3 +1164,29 @@ incomplete or malformed evidence. No message text is recorded.
 snapshot and a legacy snapshot stripped of its flags can be identical. The
 blocking todo quotation adds explicit human wording; Kanban uses identical
 text with the runtime flag removed. Do not infer authorship from text alone.
+
+## Require a win on every model
+
+For a **single shared change** that must pass on every planned route, pin the
+exact bytes of a plan before looking at results. Example (choose your own IDs):
+
+```json
+{"provider":"nous","models":["model-a","model-b"],"tasks":["a","b"],"min_saving_pct":20}
+```
+
+Run `python -m evolution.verification all-routes plan.json evidence.json --sha256 PIN`.
+Evidence is `{"commitment":"PIN","observed":{"model-a":{"control":{},"candidate":{}},"model-b":{"control":{},"candidate":{}}}}`.
+Fill either arm with final task records in the `futility` format. Use every
+planned model key, even for unrun routes. Task IDs name identical inputs across
+models; receipt IDs must be unique across the whole experiment. Use one provider,
+fixed graders and immutable verdicts. The checker validates submitted data, not
+provider authenticity, cache parity or independence of model families.
+
+One lost paired control pass makes the joint target impossible immediately.
+Cost elimination waits for a complete positive control on that model and uses
+the same optimistic bound as `futility`. A complete control with no successes or
+zero spend is invalid. All submitted evidence is checked even after a stop.
+Exit 1 means `stop_joint`, 2 invalid, **0 includes `continue` and `met`**; inspect
+`decision`. Only `met` passes, never before every case on every model finishes.
+No calls are dispatched or cancelled. Use only when individual wins cannot be
+shipped separately: stopping early can hide a successful model-specific change.
