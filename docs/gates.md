@@ -949,6 +949,29 @@ behavior. Use it only inside the worker or a loop that already sees the
 candidate source. The peer majority is a contrast, not an oracle; confirm the
 expectation with the controls above before sending it as repair feedback.
 
+### Expand Kanban deadline proposals as data
+
+Use `deadline_templates.expand(templates, dates)` on synthetic inputs only.
+Each proposal has one literal `{STAMP}` slot and an `expect` value of
+`deadline`, `absent` or `reject`. For example:
+
+```python
+panel = expand([{"pattern": "SCHEDULED_UNTIL={STAMP} then retry", "expect": "deadline"}],
+               ["2028-02-29T00:03:22", "2027-07-01T23:59:59"])
+```
+
+The host supplies timezone-free dates. Each expands across UTC and two signed
+offsets, with whole seconds and dot/comma fractions. Identical strings are
+collapsed; contradictory expectations raise. No template expression is executed.
+Review the resulting proposals before freezing a contract. In particular,
+multiple markers and marker substrings inside other identifiers may have
+unspecified semantics. Preserve disagreements for review rather than silently
+changing the expected result. Pass only strings to the isolated worker. Call
+`resolve_deadline(reason, None)` without scheduling anything: map `None` to
+`absent` and `ValueError` to `reject`, otherwise compare exact epoch seconds.
+Record host-supplied formatting separately from model discoveries, and keep a
+bare-marker control. This checks parsing, not dispatcher wake-ups.
+
 ### Pair literal and structural pipes in table rows
 
 `evolution.verification.pipe_variants.expand(cells)` accepts an existing
