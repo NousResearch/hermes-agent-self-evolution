@@ -206,19 +206,56 @@ class PredictionsSelector:
 
     def __init__(self, rows: dict[str, str]):
         self.rows = rows
+        self._id_outputs: dict[str, dict[str, str]] = {}
 
     @classmethod
     def load(cls, path: Path, examples=()) -> "PredictionsSelector":
         by_id = {e.id: e.query for e in examples}
-        rows = {}
+        counts = Counter(by_id.values())
+        replay = cls({})
         for line in Path(path).read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                d = json.loads(line)
-                query = d.get('query') or by_id[d['id']]
-                if query in rows or ('id' in d and by_id.get(d['id']) != query):
-                    raise ValueError('duplicate or inconsistent prediction')
-                rows[query] = d['output']
-        return cls(rows)
+            if not line.strip():
+                continue
+            d = json.loads(line)
+            if "id" in d:
+                query = by_id[d["id"]]
+                outputs = replay._id_outputs.setdefault(query, {})
+                if d.get("query", query) != query or d["id"] in outputs:
+                    raise ValueError("duplicate or inconsistent prediction")
+                outputs[d["id"]] = d["output"]
+                if counts[query] > 1:
+                    continue
+            else:
+                query = d["query"]
+                if counts[query] > 1:
+                    raise ValueError("ambiguous prediction for repeated query: supply an id")
+            # Keep direct selector(query, catalog) calls working for unique queries.
+            if query in replay.rows:
+                raise ValueError("duplicate or inconsistent prediction")
+            replay.rows[query] = d["output"]
+        return replay
+
+    def replay(self, examples, catalog: SkillCatalog) -> list[Decision]:
+        """Match saved outputs to requests even when the same text occurs twice."""
+        # load(path) can receive query-only predictions before seeing the dataset.
+        seen = set()
+        decisions = []
+        for example in examples:
+            query = example.query
+            if query in self.rows and query not in self._id_outputs:
+                if query in seen:
+                    raise ValueError("ambiguous prediction for repeated query: supply an id")
+                seen.add(query)
+            decisions.append(self._for_example(example, catalog))
+        return decisions
+
+    def _for_example(self, example, catalog: SkillCatalog) -> Decision:
+        outputs = self._id_outputs.get(example.query)
+        if outputs is None:
+            return self(example.query, catalog)
+        if example.id not in outputs:
+            return Decision(None, unknown="<missing prediction>")
+        return parse_selection(outputs[example.id], catalog)
 
     def __call__(self, query: str, catalog: SkillCatalog) -> Decision:
         if query not in self.rows:

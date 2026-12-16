@@ -89,7 +89,10 @@ res.accepted, res.reasons, res.checks                         # bool, [str], dic
 ```
 
 Use `text_selector(complete_fn)` to plug in an LLM call you make yourself, or
-`PredictionsSelector.load(path)` to score recorded outputs. Never tune
+`PredictionsSelector.load(path, ds.examples)` to score recorded outputs.
+For repeated query text, supply one JSONL row per observed ID, for example
+`{"id":"a","output":"NONE"}`. Missing IDs score as unknown. Query-only
+rows are ambiguous for repeated requests and raise an error. Never tune
 descriptions against `test`; use `train`/`dev` and pin the test digest.
 
 ## Replay pins

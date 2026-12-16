@@ -9,7 +9,7 @@ from typing import Iterable, Optional
 
 from evolution.routing.catalog import SkillCatalog, validate_candidate
 from evolution.routing.dataset import RoutingDataset, RoutingExample, check_integrity
-from evolution.routing.selectors import Decision, LexicalSelector, Selector
+from evolution.routing.selectors import Decision, LexicalSelector, PredictionsSelector, Selector
 
 
 def is_correct(ex: RoutingExample, d: Decision) -> bool:
@@ -57,6 +57,8 @@ class RoutingMetrics:
 
 
 def run(dataset: RoutingDataset, catalog: SkillCatalog, selector: Selector) -> list[Decision]:
+    if isinstance(selector, PredictionsSelector):
+        return selector.replay(dataset.examples, catalog)
     return [selector(ex.query, catalog) for ex in dataset.examples]
 
 
