@@ -950,6 +950,14 @@ connection or model is needed. Require normal completion, a JSON report with
 `count` 2304 and no `failures` (exit 0). Exit 1 with a complete report means
 behavioral failures. Do not count crashes or incomplete reports as passes.
 
+For rejection-only screening, add `--fail-fast` to either roster. It runs
+in the same order and exits 1 at the first behavioral failure, returning
+`incomplete: true`, the number actually run, and that case with its reasons.
+Never treat this report as a full failure inventory. Passing candidates must
+still complete the full roster; their report is unchanged. Use the default
+mode to compare failure sets and diagnose regressions. Missing or malformed
+reports are infrastructure errors, not behavioral rejections.
+
 Each `seed/cap/measure/delimiter/limit` identifies one check. Compare failed
 keys between repairs, not just totals. Two tables vary in width, outer pipes
 and Unicode content. Change one prose character between them (`:` vs `|`)
