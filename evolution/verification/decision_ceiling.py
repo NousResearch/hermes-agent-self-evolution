@@ -4,7 +4,38 @@ from itertools import combinations
 import re
 
 
-def screen(*, cases, context=None):
+def _shape(value):
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, (list, dict, str)):
+        return type(value).__name__ + (":filled" if value else ":empty")
+    if value is None or isinstance(value, (int, float)):
+        return type(value).__name__
+    raise ValueError("expected JSON field values")
+
+
+def discover(records):
+    """Project varying top-level JSON shapes without consulting labels."""
+    if not isinstance(records, dict) or not 1 <= len(records) <= 512:
+        raise ValueError("expected 1–512 records")
+    fields = set()
+    for row in records.values():
+        if not isinstance(row, dict) or not all(isinstance(k, str) and k.strip() for k in row):
+            raise ValueError("expected objects with nonblank field names")
+        fields.update(row)
+        if len(fields) > 128:
+            raise ValueError("too many input fields")
+    context = {key: {} for key in records}
+    for field in sorted(fields):
+        column = {key: _shape(row[field]) if field in row else "absent"
+                  for key, row in records.items()}
+        if len(set(column.values())) > 1:
+            for key, value in column.items():
+                context[key][field] = value
+    return context
+
+
+def screen(*, cases, context=None, records=None):
     if not isinstance(cases, list) or not cases:
         raise ValueError("expected nonempty case list")
     seen = set()
@@ -20,6 +51,15 @@ def screen(*, cases, context=None):
                 or any(not isinstance(a, str) or not a.strip() for a in actions)
                 or len(set(actions)) != len(actions)):
             raise ValueError("expected distinct nonempty accepted actions")
+    if records is not None:
+        if context is not None:
+            raise ValueError("supply context or records, not both")
+        context = discover(records)
+        if context.keys() != seen:
+            raise ValueError("expected records keyed by every case ID")
+        if not any(context.values()):
+            base = _bound(cases)
+            return dict(base, base_min_errors=base["min_errors"], minimum_sets=[[]])
     if context is None:
         return _bound(cases)
     if not isinstance(context, dict) or context.keys() != seen:

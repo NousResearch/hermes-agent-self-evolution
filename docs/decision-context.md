@@ -31,3 +31,18 @@ Exit 1 holds when conflicts remain; 2 rejects malformed panels. Exit 0 only
 permits screening. A unique field per case could memorize all answers. Freeze
 field selection, test new cases, and verify consumer behavior before proposing
 a change. Ties are not evidence of interchangeable semantics.
+
+## Discover fields from structural differences
+
+Instead of `context`, pass `records` keyed by case ID, each value a JSON object
+observed before the decision. `discover(records)` derives columns without reading
+labels. It distinguishes absent fields from null, true from false, integers from
+floats, and empty from populated strings, objects and arrays. Numeric magnitudes,
+string contents and nested keys are ignored. Constant columns are discarded.
+At most 128 distinct input names and 10 varying columns are supported. Identical
+shapes need no additional field; the original error bound still applies.
+
+Use only trusted schema keys: names can appear in the output. For sensitive
+payloads run discovery locally and supply the resulting nonempty `context` only.
+Screening labels still select the best subsets. Recheck selected names against
+other inputs: an optional completion hint is not a reliable success indicator.
