@@ -1,6 +1,35 @@
 """Select equal-cost fixture transformations on development faults only."""
 
 
+def insertions(seeds: list[tuple[str, ...]], *, limit: int) -> list[tuple[str, ...]]:
+    """Insert one observed event at every gap, including repeats and both ends.
+
+    Use short, trusted fixture sequences. The limit bounds distinct new cases,
+    not seed size or CPU. Never return a partial panel on overflow.
+    """
+    if type(limit) is not int or limit < 1:
+        raise ValueError("expected a positive case limit")
+    if not isinstance(seeds, list) or not seeds:
+        raise ValueError("expected a nonempty list of fixtures")
+    for seed in seeds:
+        if not isinstance(seed, tuple) or not seed or not all(isinstance(e, str) and e.strip() for e in seed):
+            raise ValueError("expected nonempty tuples of event names")
+    original = set(seeds)
+    events = {event for seed in original for event in seed}
+    panel = set()
+    for seed in original:
+        for event in events:
+            for i in range(len(seed) + 1):
+                if i and seed[i - 1] == event:  # same insertion as before this event
+                    continue
+                case = seed[:i] + (event,) + seed[i:]
+                if case not in original:
+                    panel.add(case)
+                    if len(panel) > limit:
+                        raise ValueError("insertion panel exceeds case limit")
+    return sorted(panel)
+
+
 def _coverage(rows):
     if not isinstance(rows, dict) or not rows:
         raise ValueError("expected a nonempty panel")
