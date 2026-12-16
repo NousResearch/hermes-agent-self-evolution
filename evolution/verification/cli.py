@@ -147,9 +147,15 @@ def main(argv=None) -> int:
     sub.add_parser("selector-ceiling", help="test joint hindsight cost and time feasibility").add_argument("panel")
     mix = sub.add_parser("workload-mix", help="stress paired costs under a target workload mix")
     mix.add_argument("panel")
+    sub.add_parser("blind-witness", help="select unlabeled component probes for review").add_argument("panel")
     sub.add_parser("page-coverage", help="reconcile read-only page receipts").add_argument("panel")
     a = p.parse_args(argv)
     try:
+        if a.cmd == "blind-witness":
+            from .blind_witness import select as select_witnesses
+            result = select_witnesses(_read(a.panel))
+            print(json.dumps(result, sort_keys=True))
+            return int(result["selected"] is None)
         if a.cmd == "page-coverage":
             from .page_coverage import check
             result = check(**_read(a.panel))
