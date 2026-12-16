@@ -3,8 +3,16 @@
 import itertools
 import math
 import random
+from bisect import bisect_right
 from numbers import Integral
 from typing import Sequence
+
+
+def _subset_sums(weights: list[int]) -> list[int]:
+    sums = [0]
+    for weight in weights:
+        sums += [s + weight for s in sums]
+    return sums
 
 
 def paired_permutation_pvalue(
@@ -62,6 +70,15 @@ def paired_permutation_pvalue(
     abs_diffs = [abs(w) for w in weights]
 
     if n <= exact_max_n:
+        # Flipping a subset from all-positive subtracts twice its weight.
+        # Count every subset (including ties) without enumerating its Cartesian
+        # product. Bound the lists even if a caller raises the exact cutoff.
+        if n <= 24:
+            limit = (sum(abs_diffs) - observed) // 2
+            mid = n // 2
+            right = sorted(_subset_sums(abs_diffs[mid:]))
+            hits = sum(bisect_right(right, limit - s) for s in _subset_sums(abs_diffs[:mid]))
+            return hits / 2**n
         hits = 0
         for signs in itertools.product((1, -1), repeat=n):
             if sum(s * d for s, d in zip(signs, abs_diffs)) >= observed:

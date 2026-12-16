@@ -83,6 +83,21 @@ def test_paired_tail_matches_all_short_binary_outcomes():
             assert paired_permutation_pvalue(baseline, evolved) == hits / 2**n, changes
 
 
+def test_unequal_sign_tail_counts_repeated_sums_and_boundary_ties():
+    from itertools import product
+
+    # The two near-cancelling integers must not become a tie through float rounding.
+    for weights in ((1, 1, 2, 3, 3), (2**54, 1, 2**54, 2), (2, 3, 5, 7, 11, 13)):
+        outcomes = list(product(*[(w, -w) for w in weights]))
+        totals = list(map(sum, outcomes))
+        for changes in outcomes:
+            expected = sum(t >= sum(changes) for t in totals) / len(totals)
+            assert paired_permutation_pvalue([0] * len(changes), changes) == expected
+
+    # One change outweighs the other 23 combined. The boundary includes ties.
+    assert paired_permutation_pvalue([0] * 24, [24] + [-1] * 23, exact_max_n=24) == 0.5
+
+
 def test_paired_tail_rejects_unpaired_inputs_and_never_rounds_to_zero():
     for left, right in (([0], []), ([], [0])):
         with pytest.raises(ValueError):
