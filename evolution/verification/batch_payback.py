@@ -7,7 +7,10 @@ import re
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
-def screen(*, control, variant, setup_ns, calibration_ns, audit_ns, target_bps):
+_ALL = object()
+
+
+def screen(*, control, variant, setup_ns, calibration_ns, audit_ns, target_bps, eligible=_ALL):
     for value in (setup_ns, calibration_ns, audit_ns, target_bps):
         if type(value) is not int or value < 0:
             raise ValueError("expected nonnegative integer costs and basis points")
@@ -27,6 +30,13 @@ def screen(*, control, variant, setup_ns, calibration_ns, audit_ns, target_bps):
         if left["verdict"] != variant[key]["verdict"]:
             raise ValueError("grade changed for a matched source")
 
+    measured = len(control)
+    if eligible is not _ALL:
+        if (not isinstance(eligible, list) or not eligible or len(set(eligible)) != len(eligible)
+                or not set(eligible) <= control.keys()):
+            raise ValueError("expected distinct eligible sources from the measured roster")
+        control = {key: control[key] for key in eligible}
+        variant = {key: variant[key] for key in eligible}
     fixed = setup_ns + calibration_ns + audit_ns
     count = len(control)
     elapsed = sum(row["ns"] for row in control.values())
@@ -35,7 +45,7 @@ def screen(*, control, variant, setup_ns, calibration_ns, audit_ns, target_bps):
     margins = [(10000 - target_bps) * row["ns"] - 10000 * variant[key]["ns"]
                for key, row in control.items()]
     total = sum(margins)
-    return dict(pairs=count, control_ns=elapsed, variant_ns=warm + fixed,
+    return dict(pairs=count, excluded=measured - count, control_ns=elapsed, variant_ns=warm + fixed,
                 net_ns=elapsed - warm - fixed,
                 target_uses=(fixed * 10000 * count // total + 1 if total > 0 else None),
                 meets_target=total > fixed * 10000,

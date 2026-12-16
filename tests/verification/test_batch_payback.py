@@ -31,3 +31,17 @@ def test_mismatch_and_invalid_timings_are_not_savings(tmp_path, capsys):
         path.write_text(json.dumps(data))
         assert main(["batch-payback", str(path)]) == 2
         assert not capsys.readouterr().out
+
+def test_charge_fixed_cost_but_never_credit_ineligible_measurements(tmp_path, capsys):
+    path = tmp_path / "panel.json"
+    data = panel()
+    data["eligible"] = list(data["control"])[:2]
+    path.write_text(json.dumps(data))
+    assert main(["batch-payback", str(path)]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["pairs"] == 2 and report["excluded"] == 1
+    assert report["net_ns"] == 21 and report["meets_target"]
+    for roster in [[], ["0" * 64] * 2, ["f" * 64], None]:
+        data["eligible"] = roster
+        path.write_text(json.dumps(data))
+        assert main(["batch-payback", str(path)]) == 2
