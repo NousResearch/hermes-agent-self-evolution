@@ -44,8 +44,25 @@ files, not Git history or ignore rules. Root `.git` and empty directories
 are not candidate files. Keep scratch output outside the tree.
 
 For Python workers, set `PYTHONPYCACHEPREFIX` to an absolute, disposable
-writable directory outside both trees before launch. `PYTHONDONTWRITEBYTECODE=1`
-alone does not prevent explicit `python -m py_compile` from writing bytecode.
+writable directory outside both trees before launch. Use a fresh directory
+per worker, never shared with the grader. `PYTHONDONTWRITEBYTECODE=1` alone
+does not prevent explicit `python -m py_compile` from writing bytecode.
+
+For local Hermes `execute_code`, a worker-level environment variable alone
+can be stripped. In the disposable worker profile, explicitly allow the
+non-secret variable in `terminal.env_passthrough` before the kernel starts:
+
+```yaml
+terminal:
+  env_passthrough: [PYTHONPYCACHEPREFIX]
+```
+
+Before paying for a run, compile an existing module in a disposable copy
+through `terminal`, `execute_code` and its Python subprocess. Check where
+the bytecode actually landed, not just the exit code. A deliberately added
+unrelated file must still cause refusal. Never mount that cache in a later
+trial or use the candidate's interpreter environment to grade the result.
+
 The collector still rejects new regular `__pycache__/*.pyc` files, counting
 these as `cache_path` rather than `outside`. This describes the path, not
 who created it or whether it is harmless. Do not filter it out or retry
