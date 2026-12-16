@@ -71,8 +71,42 @@ def assess(chunks, limit, measure, headers, groups, expected):
     return sorted(issues)
 
 
-def run(split, delimiters=("|", ":"), *, fail_fast=False):
+def _orphan(chunks, headers, groups, marker):
+    for chunk in chunks:
+        lines = re.sub(r" \(\d+/\d+\)$", "", chunk).splitlines()
+        if (marker in lines and headers[0][0] in lines
+                and lines.index(headers[0][0]) < lines.index(marker)
+                and not any(groups.get(line) == 0 for line in lines)):
+            return True
+    return False
+
+
+def _reduce(split, text, limit, measure, oracle, key):
+    headers, groups, expected = oracle
+    marker = next(line for line in expected if line.startswith("Read "))
+    rows = text.splitlines()
+    counts = [list(groups.values()).count(i) for i in (0, 1)]
+    for i in reversed(range(len(rows))):
+        group = groups.get(rows[i])
+        if group is None or counts[group] == 1:
+            continue
+        trial = rows[:i] + rows[i + 1:]
+        chunks = list(split("\n".join(trial), limit, len_fn=measure))
+        if not _orphan(chunks, headers, groups, marker):
+            continue
+        wanted = [line for line in expected if line != rows[i]]
+        if assess(chunks, limit, measure, headers, groups, wanted) == ["header"]:
+            rows, expected = trial, wanted
+            counts[group] -= 1
+    return {"case": key, "limit": limit, "measure": measure.__name__,
+            "text": "\n".join(rows), "row_counts": counts}
+
+
+def run(split, delimiters=("|", ":"), *, fail_fast=False, evidence=False):
+    if evidence and fail_fast:
+        raise ValueError("evidence requires full screening")
     failures = {}
+    witness = None
     count = 0
     for seed in range(96):
         for cap in (300, 500, 2000):
@@ -82,13 +116,22 @@ def run(split, delimiters=("|", ":"), *, fail_fast=False):
                     for limit in (cap, measure(text) + 200):
                         count += 1
                         chunks = split(text, limit, len_fn=measure)
+                        if evidence and witness is None:
+                            chunks = list(chunks)
                         errors = assess(chunks, limit, measure, *oracle)
                         if errors:
                             key = f"{seed}/{cap}/{measure.__name__}/{delimiter}/{limit}"
                             failures[key] = errors
-                            if fail_fast:
+                            if (evidence and witness is None and errors == ["header"]
+                                    and _orphan(chunks, oracle[0], oracle[1],
+                                                f"Read {delimiter} compare before deciding.")):
+                                witness = (text, limit, measure, oracle, key)
+                            if fail_fast and not evidence:
                                 return {"count": count, "failures": failures, "incomplete": True}
-    return {"count": count, "failures": failures}
+    report = {"count": count, "failures": failures}
+    if evidence:
+        report["evidence"] = _reduce(split, *witness) if witness else None
+    return report
 
 
 if __name__ == "__main__":
@@ -97,10 +140,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wrap-controls", action="store_true",
                         help="Include unmatched bracket and backtick in prose")
-    parser.add_argument("--fail-fast", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--evidence", action="store_true",
+                      help="Reduce the first orphan header after full screening")
+    mode.add_argument("--fail-fast", action="store_true",
                         help="Reject at the first failed check; never shortcut a pass")
     args = parser.parse_args()
     delimiters = ("|", ":", "[", "`") if args.wrap_controls else ("|", ":")
-    report = run(BasePlatformAdapter.truncate_message, delimiters, fail_fast=args.fail_fast)
+    report = run(BasePlatformAdapter.truncate_message, delimiters, fail_fast=args.fail_fast,
+                 evidence=args.evidence)
     print(json.dumps(report, sort_keys=True))
     raise SystemExit(int(bool(report["failures"])))

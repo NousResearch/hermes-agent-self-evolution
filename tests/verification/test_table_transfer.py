@@ -47,3 +47,22 @@ def test_fail_fast_cannot_shortcut_a_pass_or_hide_a_first_failure():
     assert early["failures"] == dict(list(full["failures"].items())[:1])
     assert early["incomplete"] is True
     assert "incomplete" not in full
+
+def test_evidence_shrinks_orphan_header_without_dropping_either_table():
+    from scripts.table_transfer import run
+
+    def orphan(text, limit, len_fn):
+        if len_fn(text) > limit:
+            return []
+        first, tail = text.split("Read |", 1)
+        header = first.splitlines()[2:4]
+        return [first, "\n".join(header) + "\nRead |" + tail]
+
+    report = run(orphan, ("|",), evidence=True)
+    example = report.pop("evidence")
+    assert report == run(orphan, ("|",))
+    assert example["measure"] == "len" and example["limit"] > 300
+    assert example["row_counts"] == [1, 1]
+    assert len(example["text"]) < len(specimen(0, 300, len, "|")[0])
+    assert all(s in example["text"] for s in ("k0_0", "k1_0", "Read |"))
+    assert run(lambda text, limit, len_fn: [text], evidence=True)["evidence"] is None
