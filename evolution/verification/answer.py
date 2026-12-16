@@ -15,6 +15,28 @@ def _reject_constant(_):
     raise ValueError("non-JSON number")
 
 
+def grade_tokens(output: str | None, expected: str) -> str:
+    """Diagnose a short space-delimited answer before dropping private text.
+
+    Only ``exact`` passes (outer whitespace ignored). Case and spacing are
+    diagnostic for ASCII labels, not semantic equivalence. Never extract a
+    substring from prose or return model-supplied tokens.
+    """
+    if not isinstance(expected, str) or not expected or " ".join(expected.split()) != expected:
+        raise ValueError("expected nonempty tokens separated by single spaces")
+    if output is None or not output.strip():
+        return "missing"
+    if output.strip() == expected:
+        return "exact"
+    tokens = output.split()
+    if len(tokens) != len(expected.split()):
+        return "wrong_count"
+    normalized = " ".join(tokens)
+    if normalized == expected or (normalized.isascii() and expected.isascii() and normalized.lower() == expected.lower()):
+        return "format_only"
+    return "wrong_value"
+
+
 def grade_record(output: str | None, expected: dict) -> str:
     """Only 'exact' passes. A lone Markdown fence is diagnostic, never credit.
 
