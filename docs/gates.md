@@ -856,6 +856,41 @@ Use only on an otherwise idle local worker with no outstanding calls. This uses
 private kernel fields, not a general logger. Neither counts nor names prove
 success or persistence. Do not infer names for older count-only receipts.
 
+### Does a forced-tool result transfer to autonomous choices?
+
+`python -m evolution.verification choice-transfer panel.json` is a reach
+screen for a specific mechanism, **not** a causal estimate or promotion rule.
+Freeze the routes, cases, independent families, dispatch criterion and positive
+`min_families` before collecting. Supply trusted, paired observations:
+
+```json
+{"routes":[["provider","model"]],"min_families":1,
+ "cases":[["a","family","choice"]],
+ "pairs":[["a","provider","model",[true,false,true,true,3000],[true,true,true,true,2000]]]}
+```
+
+A case is `[id, family, mode]` with mode `forced` (diagnostic) or `choice`
+(tool selection free within the tested menu). Each route needs every case
+exactly once. Each arm, control then candidate, is `[visible, dispatched,
+compliant, verified, cost_nusd]`: the relevant tool was visible before the
+decision, its target operation actually ran, method constraints were respected,
+the task independently passed, and all requests including retries were metered
+in integer nanodollars. For a nested reader, invoking Python alone is not a
+dispatch. Unknown evidence is not false or free: withhold the panel. Validate
+receipts, route, paired inputs and tool availability upstream.
+
+Only visible, dispatched, compliant **control** choices supply family support,
+even if their answer failed. Never select controls by candidate behavior.
+`both`, `control_only`, `candidate_only` and `neither` partition choice pairs
+by this same eligibility on each side. Per-arm `invisible`, `bypass` (visible
+without dispatch) and `violations` can overlap. Costs retain every attempt,
+separately by mode. Losses compare compliant verified outcomes across **all**
+choice cases including bypasses. A gain cannot cancel a loss. Exit 1 holds
+any route with a loss or insufficient control families; 2 rejects invalid
+inputs. Exit 0 means sufficient opportunity without observed loss, not proof
+of benefit. A tool description can affect selection itself; evaluate that as
+a whole-policy intervention rather than claiming a within-tool effect.
+
 ### Read-only page coverage
 
 `python -m evolution.verification page-coverage panel.json` checks which
