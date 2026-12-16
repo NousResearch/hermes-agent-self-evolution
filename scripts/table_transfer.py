@@ -71,7 +71,7 @@ def assess(chunks, limit, measure, headers, groups, expected):
     return sorted(issues)
 
 
-def run(split, delimiters=("|", ":")):
+def run(split, delimiters=("|", ":"), *, fail_fast=False):
     failures = {}
     count = 0
     for seed in range(96):
@@ -86,6 +86,8 @@ def run(split, delimiters=("|", ":")):
                         if errors:
                             key = f"{seed}/{cap}/{measure.__name__}/{delimiter}/{limit}"
                             failures[key] = errors
+                            if fail_fast:
+                                return {"count": count, "failures": failures, "incomplete": True}
     return {"count": count, "failures": failures}
 
 
@@ -95,8 +97,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wrap-controls", action="store_true",
                         help="Include unmatched bracket and backtick in prose")
+    parser.add_argument("--fail-fast", action="store_true",
+                        help="Reject at the first failed check; never shortcut a pass")
     args = parser.parse_args()
     delimiters = ("|", ":", "[", "`") if args.wrap_controls else ("|", ":")
-    report = run(BasePlatformAdapter.truncate_message, delimiters)
+    report = run(BasePlatformAdapter.truncate_message, delimiters, fail_fast=args.fail_fast)
     print(json.dumps(report, sort_keys=True))
     raise SystemExit(int(bool(report["failures"])))

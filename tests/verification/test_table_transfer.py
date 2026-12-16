@@ -28,3 +28,22 @@ def test_wrap_only_at_real_message_boundary_and_never_inside_a_row():
     before, after = text.split(row, 1)
     a, b = row.split(" ", 1)
     assert "content" in assess([before + a, b + after], 10000, len, *oracle)
+
+
+def test_fail_fast_cannot_shortcut_a_pass_or_hide_a_first_failure():
+    from scripts.table_transfer import run
+
+    calls = []
+
+    def split(text, limit, len_fn):
+        calls.append(limit)
+        return [text]
+
+    full = run(split)
+    assert full["count"] == len(calls) == 2304
+    calls.clear()
+    early = run(split, fail_fast=True)
+    assert early["count"] == len(calls) == 1
+    assert early["failures"] == dict(list(full["failures"].items())[:1])
+    assert early["incomplete"] is True
+    assert "incomplete" not in full
