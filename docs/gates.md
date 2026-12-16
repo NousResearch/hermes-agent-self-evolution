@@ -1190,3 +1190,30 @@ Exit 1 means `stop_joint`, 2 invalid, **0 includes `continue` and `met`**; inspe
 `decision`. Only `met` passes, never before every case on every model finishes.
 No calls are dispatched or cancelled. Use only when individual wins cannot be
 shipped separately: stopping early can hide a successful model-specific change.
+
+## Can any case selector clear both targets?
+
+`python -m evolution.verification selector-ceiling panel.json` is an offline
+rejection check before paying to learn when to apply a change. Supply `model`,
+`provider`, integer `min_saving_pct` (1–100), and nonempty `pairs`. Each pair
+has a unique `id` and two arms, `control` and `variant`, each with `verified`,
+`receipts` as in `futility`, and positive integer `elapsed_ns` covering the full
+attempt. Use one currency, unique receipt IDs, comparable timing boundaries and
+fixed grading. Include every failure. Require positive control spend and at
+least one verified control success.
+
+Allow a free, omniscient choice of one whole arm per case. Forbid losing any
+control success. Both spend and summed elapsed per verified case must fall by
+at least the target on the **same** choices. For resource R, total baseline B,
+baseline successes S and saving target p, each choice contributes
+`(100-p) * B * verified - 100 * S * R`. Both sums must be nonnegative. Remove
+partial choices dominated on both sums; the remaining cases offer identical
+continuations. Independent `cost_possible` and `time_possible` do not prove
+joint feasibility. Exit 1: `impossible` for these observations or `unresolved`
+if more than 4096 nondominated states survive a step. Exit 2: invalid input.
+Exit 0: `possible` **in hindsight only**. No selector is learned or returned.
+
+This assumes independent replayable whole cases with unchanged prices, timing
+and cache state. It does not bound new behavior, overlapping jobs, live savings,
+or a workload with different frequencies. Do not train on this result and then
+claim the same cases as held out.
