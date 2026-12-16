@@ -203,6 +203,14 @@ separately. An empty list is **not** a passing verdict. Use a fixed feedback
 schedule independent of hidden outcomes and keep the final acceptance gate
 separate. This helper does not itself send a message or change any default.
 
+For a behavioral label, pass `expected_sites` mapping every visible node to
+its failure-site digest from a trusted reproducer with the same tests and
+runtime. Freeze it before evaluating candidates. A lazy import error can
+fail a row-conservation test without reaching the assertion; a different
+failure site produces no label. Missing site evidence raises in this mode.
+Site matching is deliberately conservative: a changed call chain may hide
+a legitimate failure. Omit this option only for generic case-failed labels.
+
 ## Check focused and expanded pytest evidence
 
 `python -m evolution.verification scope-evidence panel.json` reads a trusted

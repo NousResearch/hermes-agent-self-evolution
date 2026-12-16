@@ -29,6 +29,24 @@ def test_retry_feedback_rejects_invalid_policy_and_stale_evidence():
         retry_feedback(source_sha256="b" * 64, run=run, visible={"focused": "routing"})
 
 
+def test_only_calibrated_public_failure_sites_get_behavioral_labels():
+    import pytest
+    from evolution.verification.scope_evidence import retry_feedback
+
+    run = receipt(True, True)
+    kwargs = dict(source_sha256="a" * 64, run=run, visible={"related": "rows"},
+                  expected_sites={"related": "b" * 64})
+    with pytest.raises(ValueError):
+        retry_feedback(**kwargs)
+    run["report"]["failure_sites"] = {"related": "c" * 64}
+    assert retry_feedback(**kwargs) == []
+    run["report"]["failure_sites"]["related"] = "b" * 64
+    assert retry_feedback(**kwargs) == ["rows"]
+    for invalid in ({}, {"related": ""}, {"related": "b" * 64, "hidden": "c" * 64}):
+        with pytest.raises(ValueError):
+            retry_feedback(**{**kwargs, "expected_sites": invalid})
+
+
 def receipt(failed=False, broad=False):
     nodes = {"focused": [["call", "passed"]]}
     if broad:
