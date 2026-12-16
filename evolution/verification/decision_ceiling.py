@@ -35,7 +35,7 @@ def discover(records):
     return context
 
 
-def screen(*, cases, context=None, records=None):
+def screen(*, cases, context=None, records=None, recheck=None):
     if not isinstance(cases, list) or not cases:
         raise ValueError("expected nonempty case list")
     seen = set()
@@ -51,6 +51,13 @@ def screen(*, cases, context=None, records=None):
                 or any(not isinstance(a, str) or not a.strip() for a in actions)
                 or len(set(actions)) != len(actions)):
             raise ValueError("expected distinct nonempty accepted actions")
+        if recheck is not None and recheck not in actions:
+            raise ValueError("recheck must be an accepted action for every case")
+
+    def bound(keys=()):
+        return _bound(cases, context, keys, recheck)
+
+    metric = "min_errors" if recheck is None else "min_rechecks"
     if records is not None:
         if context is not None:
             raise ValueError("supply context or records, not both")
@@ -58,10 +65,10 @@ def screen(*, cases, context=None, records=None):
         if context.keys() != seen:
             raise ValueError("expected records keyed by every case ID")
         if not any(context.values()):
-            base = _bound(cases)
-            return dict(base, base_min_errors=base["min_errors"], minimum_sets=[[]])
+            base = bound()
+            return _comparison(base, base, [[]])
     if context is None:
-        return _bound(cases)
+        return bound()
     if not isinstance(context, dict) or context.keys() != seen:
         raise ValueError("expected context keyed by every case ID")
     first = context[cases[0]["id"]]
@@ -73,18 +80,25 @@ def screen(*, cases, context=None, records=None):
             raise ValueError("expected aligned nonempty string context names and values")
 
     names = sorted(first)
-    base = _bound(cases)
-    full = _bound(cases, context, names)
-    # Refining a group cannot increase its minimum error. The full panel
-    # therefore gives the target even when no field set resolves every conflict.
+    base = bound()
+    full = bound(names)
+    # Refinement cannot increase either floor: each subgroup can reuse
+    # its parent’s action, including a shared fallback.
     for size in range(len(names) + 1):
         ties = [list(keys) for keys in combinations(names, size)
-                if _bound(cases, context, keys)["min_errors"] == full["min_errors"]]
+                if bound(keys)[metric] == full[metric]]
         if ties:
-            return dict(full, base_min_errors=base["min_errors"], minimum_sets=ties)
+            return _comparison(base, full, ties)
 
 
-def _bound(cases, context=None, keys=()):
+def _comparison(base, full, ties):
+    result = dict(full, base_min_errors=base["min_errors"], minimum_sets=ties)
+    if "min_rechecks" in base:
+        result["base_min_rechecks"] = base["min_rechecks"]
+    return result
+
+
+def _bound(cases, context, keys, recheck):
     votes = defaultdict(Counter)
     sizes = Counter()
     for row in cases:
@@ -98,6 +112,14 @@ def _bound(cases, context=None, keys=()):
             conflicts += 1
             affected += size
             errors += missed
+    extra = {}
+    if recheck is not None:
+        # If no direct action works for every member, the entire group must
+        # recheck. Counting only the minority would assume access to labels.
+        extra["min_rechecks"] = sum(
+            size for group, size in sizes.items()
+            if not any(a != recheck and count == size for a, count in votes[group].items())
+        )
     return dict(decision="hold" if errors else "screen_only", cases=len(cases),
                 observations=len(sizes), conflict_groups=conflicts, affected_cases=affected,
-                max_correct=len(cases) - errors, min_errors=errors)
+                max_correct=len(cases) - errors, min_errors=errors, **extra)
