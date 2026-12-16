@@ -949,6 +949,22 @@ behavior. Use it only inside the worker or a loop that already sees the
 candidate source. The peer majority is a contrast, not an oracle; confirm the
 expectation with the controls above before sending it as repair feedback.
 
+### Challenge a deadline repair with matched prose
+
+For a reviewed seed such as `SCHEDULED_UNTIL={STAMP} then resume`, call
+`evolution.verification.prose_contrast.contrasts(seed)`. It returns pairs
+of templates differing only in the initial after the timestamp. Replace
+`{STAMP}` in both with the same complete zoned timestamp. Cover both past
+and future deadlines. Compare the stored deadline, scheduling event, state
+and wake events after two readiness passes on fresh tasks. A mismatch
+flags inconsistent handling for review. Check both sides independently
+against the expected instant as well: identical refusals are not a pass.
+
+The ASCII punctuation sweep includes synthetically awkward prose. Use
+only where wording cannot change intent. An empty tuple is abstention;
+exclude multiple markers and ambiguous time continuations during review.
+Group failures by punctuation and seed before counting distinct defects.
+
 ### Expand Kanban deadline proposals as data
 
 Use `deadline_templates.expand(templates, dates)` on synthetic inputs only.
