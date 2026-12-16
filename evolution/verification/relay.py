@@ -44,7 +44,7 @@ def _plain(messages, disabled):
 
 
 def prepare(request: dict, *, planner, provider: str, base_url: str, model: str,
-            cache_disabled: bool, cache_ttl: str = "5m") -> Packet:
+            cache_disabled: bool, cache_ttl: str = "5m", user_prefixes: dict[int, str] | None = None) -> Packet:
     """Plan on a copy with Hermes' plan_cache_sections_for_destination."""
     url = urlsplit(base_url)
     host = (url.hostname or "").rstrip(".")
@@ -60,7 +60,17 @@ def prepare(request: dict, *, planner, provider: str, base_url: str, model: str,
     messages, tools = planner(body["messages"], body.get("tools"), provider=provider,
                               base_url=base_url, model=model, api_mode="chat_completions",
                               cache_disabled=cache_disabled, cache_ttl=cache_ttl)
-    if _plain(messages, cache_disabled) != _plain(request["messages"], False):
+    expected = deepcopy(request["messages"])
+    for index, prefix in (user_prefixes or {}).items():
+        if cache_disabled or type(index) is not int or not 0 <= index < len(expected):
+            raise ValueError("expected an enabled user scaffold at a valid message index")
+        message = expected[index]
+        text = message.get("content")
+        if (message.get("role") != "user" or not isinstance(text, str) or not isinstance(prefix, str)
+                or not prefix or not text.startswith(prefix) or not text[len(prefix):].strip()):
+            raise ValueError("expected a declared proper prefix of a user string")
+        message["content"] = [{"type": "text", "text": prefix}, {"type": "text", "text": text[len(prefix):]}]
+    if _plain(messages, cache_disabled) != _plain(expected, False):
         raise ValueError("cache planning changed message content or left disabled markers")
     if _json(tools) != _json(request.get("tools", [])) and not ("tools" not in request and tools is None):
         raise ValueError("cache planning changed tool definitions")
