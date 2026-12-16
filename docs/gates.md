@@ -856,6 +856,33 @@ Use only on an otherwise idle local worker with no outstanding calls. This uses
 private kernel fields, not a general logger. Neither counts nor names prove
 success or persistence. Do not infer names for older count-only receipts.
 
+### Read-only page coverage
+
+`python -m evolution.verification page-coverage panel.json` checks which
+pages were returned by the host, not whether a program used or saved them.
+Freeze a trusted inventory before execution. Supply `snapshot` (lowercase
+SHA-256 of the fixed source snapshot), `required` (nonempty unique pages),
+and `cells` in the panel. Each cell carries the same `snapshot`, `dispatched`
+(number of dispatched reads, not refusals), and `reads`. Pages in both lists
+are `[source_id, one_based_offset, sha256_of_utf8_text]`. Fix one page size
+and decoding convention per inventory. Use opaque nonempty source IDs and
+`null` for a failed read only in `reads`. A failed attempt does not erase a
+verified page. A conflicting digest holds even after a later match.
+
+Exit 1 lists missing or conflicting coordinates; 2 rejects malformed or
+out-of-scope evidence. Exit 0 is `coverage_only`, never approval to skip a
+read or repeat a write. The caller must establish source stability and own
+both inputs; this does not authenticate a candidate-supplied panel. Never
+use truncated argument previews to infer page identity.
+
+For a calibration run, use `scripts/probe_page_coverage.py` like the nested
+probe above in a non-root Linux worker with read-only root and no network.
+Only run the supplied trusted synthetic fixture. A temporary thread profiler
+observes actual dispatch returns, not predicted tool calls. The first cell
+reads four pages but misses `a` at offset 3. The second returns that page
+then raises. Feed the full panel and then the first cell alone to the CLI;
+expect coverage and a hold respectively. This tests the local kernel only.
+
 ## Recombining rejected Python repairs (experimental)
 
 `evolution.verification.recombine.proposals(base, current, donor, limit=8)`
