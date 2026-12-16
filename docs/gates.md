@@ -352,6 +352,27 @@ mismatched evidence, or supplying resource data without limits is an integrity
 error (exit 2). Without either, the original behavior-only check is unchanged.
 A pass cannot override a behavioral hold or establish an agent speedup.
 
+## Does combining two repairs beat either alone?
+
+Run `python -m evolution.verification patch-union panel.json` on four builds
+from one base. Freeze the same atomic checks and environment before grading;
+use opaque case IDs, not prompts. For example:
+
+```json
+{"base":{"a":false,"b":false,"c":false},
+ "left":{"a":true,"b":false,"c":false},
+ "right":{"a":false,"b":true,"c":false},
+ "joint":{"a":true,"b":true,"c":true}}
+```
+
+Here `c` passes only in the combination. Without `c`, the complementary
+fixes still qualify. Exit 0 requires a strict superset of each individual
+pass set, including the base. Exit 1 holds ties and any lost check, even
+when total passes increase. `lost_from` attributes losses to each comparator.
+Exit 2 rejects missing cases or non-boolean outcomes; never encode a failed
+build or missing observation as false. The screen does not verify build
+identity, independent tasks, statistical significance or deployment safety.
+
 ## Does a child keep only its own Python state?
 
 In a **fresh disposable worker** with a trusted target Hermes checkout on
