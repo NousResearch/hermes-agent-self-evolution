@@ -967,6 +967,17 @@ still complete the full roster; their report is unchanged. Use the default
 mode to compare failure sets and diagnose regressions. Missing or malformed
 reports are infrastructure errors, not behavioral rejections.
 
+For repair feedback, use `--evidence` instead of `--fail-fast`. After the full
+roster it reduces the first header-only failure where the first table's header
+appears before inter-table prose with no first-table row in that chunk. A
+reverse deletion pass removes data rows only when both tables retain a row,
+the same symptom persists, and the shortened input has no other errors.
+`evidence` includes the synthetic `text`, `limit`, `measure` (`len` or UTF-16
+`units`), retained `row_counts` and original `case`. Null means no eligible
+example, not a pass. Reduction calls aren't roster checks; replay the example
+in a fresh worker before using it. This assumes deterministic splitting and
+doesn't guarantee a minimal example. Never send raw candidate output.
+
 Each `seed/cap/measure/delimiter/limit` identifies one check. Compare failed
 keys between repairs, not just totals. Two tables vary in width, outer pipes
 and Unicode content. Change one prose character between them (`:` vs `|`)
