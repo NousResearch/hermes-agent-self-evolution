@@ -58,3 +58,22 @@ def test_joint_context_and_missing_evidence():
     del ctx["1"]["b"]
     with pytest.raises(ValueError):
         screen(cases=rows, context=ctx)
+
+def test_discover_shape_without_values_or_field_allowlist(tmp_path, capsys):
+    path = tmp_path / "discover.json"
+    cases = [case(0, ["retry"]), case(1, ["done"]), case(2, ["done"])]
+    records = {"0": {"error": "private", "count": 0},
+               "1": {"count": 0, "results": []},
+               "2": {"count": 0, "results": ["private"]}}
+    path.write_text(json.dumps(dict(cases=cases, records=records)))
+    assert main(["decision-ceiling", str(path)]) == 0
+    text = capsys.readouterr().out
+    assert "private" not in text
+    assert json.loads(text)["minimum_sets"] == [["error"], ["results"]]
+    records["0"] = {"count": False, "results": []}
+    from evolution.verification.decision_ceiling import screen
+    assert screen(cases=cases, records=records)["minimum_sets"] == [["count"]]
+    records["0"]["count"] = 0
+    assert screen(cases=cases, records=records)["min_errors"] == 1
+    with pytest.raises(ValueError):
+        screen(cases=cases, records=records, context={})
