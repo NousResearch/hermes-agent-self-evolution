@@ -26,6 +26,27 @@ def discover(rows):
     return tuple(tuple(group) for group in groups.values() if len(group) > 1)
 
 
+def transfer(panels, *, target):
+    """Intersect peer equivalences without reading the named target's observations."""
+    if target not in panels or len(panels) < 3:
+        raise ValueError("name the target and supply at least two peer panels")
+    peers = [panels[key] for key in panels if key != target]
+    groups = discover(peers[0])
+    names = next(iter(peers[0].values())).keys()
+    for peer in peers[1:]:
+        other = discover(peer)
+        if peer.keys() != peers[0].keys() or next(iter(peer.values())).keys() != names:
+            raise ValueError("peers must share context and operation IDs")
+        membership = {name: i for i, group in enumerate(other) for name in group}
+        pieces = defaultdict(list)
+        for i, group in enumerate(groups):
+            for name in group:
+                if name in membership:
+                    pieces[i, membership[name]].append(name)
+        groups = tuple(tuple(part) for part in pieces.values() if len(part) > 1)
+    return tuple(sorted(groups))
+
+
 def inspect_row(groups, row):
     """Report observed contrasts without assigning blame or returning a grade."""
     result = {}
