@@ -3,6 +3,32 @@ import json
 from evolution.verification.cli import main
 
 
+def test_retry_feedback_is_invariant_to_hidden_outcomes():
+    from evolution.verification.scope_evidence import retry_feedback
+
+    def render(run):
+        return retry_feedback(source_sha256="a" * 64, run=run, visible={"focused": "routing"})
+
+    assert render(receipt(True, True)) == render(receipt()) == []
+    run = receipt(True, True)
+    run["report"]["nodes"]["focused"] = [["call", "failed"]]
+    run["report"]["failed"] = ["focused"]
+    run["report"]["traceback"] = "FAILED related[private-value]"
+    assert render(run) == ["routing"]
+
+
+def test_retry_feedback_rejects_invalid_policy_and_stale_evidence():
+    import pytest
+    from evolution.verification.scope_evidence import retry_feedback
+
+    run = receipt(True, True)
+    for policy in ({"focused": "raw\ntext"}, {"absent": "routing"}, {"focused": "x" * 65}):
+        with pytest.raises(ValueError):
+            retry_feedback(source_sha256="a" * 64, run=run, visible=policy)
+    with pytest.raises(ValueError):
+        retry_feedback(source_sha256="b" * 64, run=run, visible={"focused": "routing"})
+
+
 def receipt(failed=False, broad=False):
     nodes = {"focused": [["call", "passed"]]}
     if broad:
