@@ -56,6 +56,16 @@ transport check, not confirmation. Keep model and cache conditions separate.
   - Controls: `full` (reference arm), `head_only` (lower bound / history-dependence check), `oracle` (PRIVILEGED: exact state, active rule and token taken from the env).
   - Candidates: `tail` (head + last 3 events), `clear` (tool outputs older than the tail stubbed), `anchor` (tail + mechanical anchor index: completed actions, user updates, exact `TOKEN`/`VIOLATION`/`ERROR` lines).
   - All arms are mechanical, with no summarizer calls, so calls and turns are directly comparable.
+- **Vault visibility**: `verify` also checks all 24 base and 16 replication vault
+  seeds. `run` checks selected policies against all 40 seeds for any vault grid,
+  even a one-seed pilot, before creating output or
+  contacting a service. Each seed has four legal histories with the same visible tail
+  but different unfinished edits. The first message list including the resume request
+  must be identical for `tail` and `head_only`, and distinct across all four histories
+  for `full`, `clear`, `anchor`, `residual` and `oracle`. Declare the expectation for
+  new vault policies in `visibility.py`. Do not encode hidden command lengths in
+  omission markers. This detects presentation drift, not whether a model can recover
+  within budget. It does not check other families or provider-side transformations.
 - **Frozen splits**: 24 seeds per family (72 instances), split dev/test 36/36 by sha256 of the id. Specs are hashed into `manifest.json`. `verify` and `run` fail closed on drift; `freeze` refuses to overwrite a different manifest.
 - **Stats** (`stats.py`, stdlib): per family only, complete pairs vs `full`. Reports breaks/fixes, exact two-sided McNemar, Wilson 95% intervals, and the mean paired turn delta on instances both arms finished. It also flags validity: if `head_only` does not trail `full`, the family has not shown that history matters. This flag is descriptive, not a significance test. The reported p-values are exploratory, without multiplicity correction. Pooled numbers are not tested.
 - **Local diagnostic safety**: only `http://127.0.0.1:11434` and an allowlist (explicit `--model` required: `qwen4:35b` or `nemotron-3-super:latest`) are accepted. Actions use a whitespace grammar of `[A-Za-z0-9_-]` tokens; there is no eval/exec or generated code.
