@@ -949,6 +949,30 @@ behavior. Use it only inside the worker or a loop that already sees the
 candidate source. The peer majority is a contrast, not an oracle; confirm the
 expectation with the controls above before sending it as repair feedback.
 
+### Discover observed equivalences across operations
+
+`evolution.verification.observed_relations.discover(rows)` takes a mapping
+from calibration context IDs to aligned `{operation: observation}` dictionaries.
+Use at least four distinct synthetic contexts. Serialize values consistently
+(e.g. canonical JSON strings retaining types). Use `None` for missing data.
+Operations are grouped only when their output columns match exactly, vary
+across contexts, and contain no missing observations. A constant gate cannot
+supply evidence of equivalence, even if every answer happens to be correct.
+
+Freeze the groups before inspecting any new context or candidate. Call
+`inspect_row(groups, row)` to report `equal`, `different`, or `unknown` per
+group. For example, compare a model capability decision on a bare ID, a
+picker alias and a case variant. Do not apply that expectation to the context
+budget: the alias intentionally changes it. Operations and projections are
+specified by the caller, not learned. No candidate execution or inference
+is performed by these functions.
+
+Inspect sensitivity to calibration choice, including alternative partitions:
+a single inconsistent training row can remove a useful relation. Small binary
+output spaces can also create accidental matches. A difference is a review
+lead, not a failure; no groups or no differences never constitute a pass.
+Keep independent checks for shared errors and namespace each task separately.
+
 ### Screen for lost behavior without a fixed implementation
 
 For synthetic, unique single-line V4A deletion hunks, run this **before**
