@@ -111,6 +111,9 @@ def main(argv=None) -> int:
     shared.add_argument("panel")
     ceiling = sub.add_parser("decision-ceiling", help="detect conflicting labels for identical observations")
     ceiling.add_argument("panel")
+    union = sub.add_parser("union-grades", help="derive proposal grades from shared build checks")
+    union.add_argument("plan")
+    union.add_argument("builds")
     bounds_parser = sub.add_parser("selection-bounds", help="bound shortlist gains with incomplete grading")
     bounds_parser.add_argument("plan")
     bounds_parser.add_argument("observed")
@@ -133,6 +136,10 @@ def main(argv=None) -> int:
     mix.add_argument("panel")
     a = p.parse_args(argv)
     try:
+        if a.cmd == "union-grades":
+            from .patch_union import grades
+            print(json.dumps(grades(_read(a.plan), _read(a.builds)), sort_keys=True))
+            return 0
         if a.cmd == "selection-bounds":
             from hashlib import sha256
             from .answer import _unique as plan_keys

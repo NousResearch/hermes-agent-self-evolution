@@ -4,6 +4,25 @@ import json
 from evolution.verification.cli import main
 
 
+def test_shared_build_can_win_and_lose_and_missing_is_unknown(tmp_path, capsys):
+    plan = tmp_path / "plan.json"
+    grades = tmp_path / "grades.json"
+    plan.write_text(json.dumps({"wins": ["a", "b", "c", "d"], "ties": ["b", "c", "d", "d"],
+                                "pending": ["a", "b", "c", "e"]}))
+    grades.write_text(json.dumps({k: {"test": k == "d"} for k in "abcd"}))
+    assert main(["union-grades", str(plan), str(grades)]) == 0
+    assert json.loads(capsys.readouterr().out) == {"wins": True, "ties": False}
+
+
+def test_union_grades_rejects_incomparable_evidence(tmp_path):
+    plan = tmp_path / "plan.json"
+    grades = tmp_path / "grades.json"
+    plan.write_text('{"p":["a","b","c","d"]}')
+    for extra in ['"a":{"x":false}', '"b":{"x":1}', '"b":{"y":false}', '"e":{"x":true}']:
+        grades.write_text('{"a":{"x":true},' + extra + '}')
+        assert main(["union-grades", str(plan), str(grades)]) == 2
+
+
 def test_union_requires_every_previous_pass_and_beats_each_arm(tmp_path, capsys):
     path = tmp_path / "panel.json"
     arms = ("base", "left", "right", "joint")

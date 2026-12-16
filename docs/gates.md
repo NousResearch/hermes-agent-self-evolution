@@ -384,6 +384,27 @@ The digest cannot prove the original roster was complete, selection was blind,
 or that results transfer to other tasks. Repeated builds under different IDs
 may have linked outcomes; ignoring that link gives conservative bounds.
 
+## Can several comparisons reuse one build evaluation?
+
+Use `python -m evolution.verification union-grades comparisons.json builds.json`
+to produce an observed proposal map for `selection-bounds`. Freeze both the
+selection roster and the comparison mapping before grading. For example:
+
+```json
+{"p":["a","b","c","d"],"q":["a","b","d","d"],"r":["a","b","c","e"]}
+```
+
+Arrays are in base, left, right, joint order. Use opaque build IDs bound to
+the complete source tree, environment, grader and ordered input manifest.
+Only reuse deterministic checks within one such experiment. With builds
+`{"a":{"t":false},"b":{"t":false},"c":{"t":false},"d":{"t":true}}`
+the output is `{"p":true,"q":false}`: the same joint build improves on
+one set of parents but ties another. Proposal `r` remains unknown until `e`
+is graded. Do not remove `r` from the selection roster. Exit 0 means the
+translation succeeded, even for zero completed comparisons; exit 2 rejects
+malformed panels or mismatched check IDs. The command cannot authenticate
+build keys. Count shared builds once for cost, not as independent trials.
+
 ## Does combining two repairs beat either alone?
 
 Run `python -m evolution.verification patch-union panel.json` on four builds
