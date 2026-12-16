@@ -352,6 +352,29 @@ mismatched evidence, or supplying resource data without limits is an integrity
 error (exit 2). Without either, the original behavior-only check is unchanged.
 A pass cannot override a behavioral hold or establish an agent speedup.
 
+## Would a shortlist still beat uniform selection if missing grades went against it?
+
+Freeze the **entire** eligible roster and selection before grading, including
+proposals you do not expect to run. Store its `sha256sum` externally. For
+example, `plan.json` = `{"task":{"a":true,"b":false,"c":false}}` selects
+`a`. Use opaque, globally unique proposal IDs. `observed.json` = `{"a":true}`
+records one verified success; omit unknowns, never label them false. For
+composition, success can mean `patch-union` exit 0, failure exit 1; an invalid
+or missing evaluation is unknown, not failure.
+
+Run `python -m evolution.verification selection-bounds plan.json observed.json --sha256 "$PIN"`.
+The example yields `[0, 2/3]`: if both missing candidates pass, selection only
+ties. Observing `b` fail narrows it to `[1/3, 2/3]`. Each decision gets equal
+weight; compare a uniform draw from its shortlist with one from its whole
+roster. Each unknown outcome contributes either zero or the difference in its
+two selection probabilities. Bounds are exact fractions for unrestricted
+binary completions, not confidence intervals. Exit 0 requires a strictly
+positive lower bound; 1 holds, 2 rejects a changed plan or invalid data.
+
+The digest cannot prove the original roster was complete, selection was blind,
+or that results transfer to other tasks. Repeated builds under different IDs
+may have linked outcomes; ignoring that link gives conservative bounds.
+
 ## Does combining two repairs beat either alone?
 
 Run `python -m evolution.verification patch-union panel.json` on four builds

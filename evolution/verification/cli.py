@@ -111,6 +111,10 @@ def main(argv=None) -> int:
     shared.add_argument("panel")
     ceiling = sub.add_parser("decision-ceiling", help="detect conflicting labels for identical observations")
     ceiling.add_argument("panel")
+    bounds_parser = sub.add_parser("selection-bounds", help="bound shortlist gains with incomplete grading")
+    bounds_parser.add_argument("plan")
+    bounds_parser.add_argument("observed")
+    bounds_parser.add_argument("--sha256", required=True)
     sub.add_parser("patch-union", help="screen a joint repair against both parents and base").add_argument("panel")
     collisions = sub.add_parser("outcome-collisions", help="compare lost outcome distinctions on paired cases")
     collisions.add_argument("panel")
@@ -128,6 +132,16 @@ def main(argv=None) -> int:
     mix.add_argument("panel")
     a = p.parse_args(argv)
     try:
+        if a.cmd == "selection-bounds":
+            from hashlib import sha256
+            from .answer import _unique as plan_keys
+            from .selection_bounds import bounds
+            raw = Path(a.plan).read_bytes()
+            if sha256(raw).hexdigest() != a.sha256:
+                raise ValueError("selection plan digest mismatch")
+            result = bounds(json.loads(raw.decode("utf-8"), object_pairs_hook=plan_keys), _read(a.observed))
+            print(json.dumps(result, sort_keys=True))
+            return int(result["hold"])
         if a.cmd == "futility":
             from decimal import Decimal, InvalidOperation
             from .answer import _unique as unique_pairs
