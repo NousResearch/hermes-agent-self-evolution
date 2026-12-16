@@ -1,6 +1,7 @@
 """Mine candidate equivalences from synthetic, aligned observations only."""
 
 from collections import defaultdict
+from itertools import combinations
 
 
 def _value(value):
@@ -56,4 +57,20 @@ def inspect_row(groups, row):
             result[group] = "unknown"
         else:
             result[group] = "equal" if len(values) == 1 else "different"
+    return result
+
+
+def changes(groups, before, after):
+    """Compare frozen pairs across revisions. Labels describe equality, not correctness."""
+    transitions = {
+        (True, True): "stable", (True, False): "split",
+        (False, True): "joined", (False, False): "persistent",
+    }
+    result = {}
+    for group in groups:
+        for a, b in combinations(group, 2):
+            x, y = _value(before.get(a)), _value(before.get(b))
+            u, v = _value(after.get(a)), _value(after.get(b))
+            result[a, b] = ("unknown" if None in (x, y, u, v)
+                            else transitions[x == y, u == v])
     return result

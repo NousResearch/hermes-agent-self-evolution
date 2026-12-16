@@ -949,6 +949,22 @@ behavior. Use it only inside the worker or a loop that already sees the
 candidate source. The peer majority is a contrast, not an oracle; confirm the
 expectation with the controls above before sending it as repair feedback.
 
+### Compare a frozen relation across revisions
+
+Use `observed_relations.changes(groups, before, after)` on the **same**
+synthetic context, normalization and operation at both revisions. Freeze the
+variant groups once before scoring. Each pair is `split` if equal values now
+differ, `joined` for the reverse, `persistent` if unequal both times, or
+`stable` if equal both times. A missing observation on either side is
+`unknown`. Inspect pairs, not just whole groups: one old discrepancy can
+hide a new one. Cost is quadratic in the number of variants per group.
+
+Prioritize new splits during review, but retain persistent differences for
+separate audit. Neither a split nor a join establishes intent: enabling a
+larger context budget can legitimately separate an alias from its base.
+Stable means the pair agrees, not that either individual output is unchanged.
+Record exact revisions, scope changes, and independent acceptance evidence.
+
 ### Hold out a whole operation when learning alias comparisons
 
 Use `observed_relations.transfer(panels, target="compaction")` when the
