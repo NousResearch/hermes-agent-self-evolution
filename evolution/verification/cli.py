@@ -111,6 +111,7 @@ def main(argv=None) -> int:
     shared.add_argument("panel")
     ceiling = sub.add_parser("decision-ceiling", help="detect conflicting labels for identical observations")
     ceiling.add_argument("panel")
+    sub.add_parser("intent-invariance", help="check runtime reminders against human intent").add_argument("panel")
     contract = sub.add_parser("dispatch-contract", help="check handler effects against pinned expectations")
     contract.add_argument("plan")
     contract.add_argument("evidence")
@@ -140,6 +141,11 @@ def main(argv=None) -> int:
     mix.add_argument("panel")
     a = p.parse_args(argv)
     try:
+        if a.cmd == "intent-invariance":
+            from .intent_invariance import check
+            result = check(_read(a.panel))
+            print(json.dumps(result, sort_keys=True))
+            return int(bool(result["failed"]))
         if a.cmd == "dispatch-contract":
             from hashlib import sha256
             from .dispatch_contract import compare
