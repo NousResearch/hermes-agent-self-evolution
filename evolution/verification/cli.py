@@ -120,6 +120,7 @@ def main(argv=None) -> int:
     curve.add_argument("panel")
     support = sub.add_parser("decision-support", help="check training coverage for positive outcomes")
     support.add_argument("panel")
+    sub.add_parser("workload-preflight", help="check planned case counts against target traffic").add_argument("panel")
     mix = sub.add_parser("workload-mix", help="stress paired costs under a target workload mix")
     mix.add_argument("panel")
     a = p.parse_args(argv)
@@ -237,6 +238,16 @@ def main(argv=None) -> int:
                 result = select(**panel)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["selected"] is not None else 1
+        if a.cmd == "workload-preflight":
+            from .answer import _unique
+            from .workload_preflight import screen
+            try:
+                panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=_unique)
+            except RecursionError as exc:
+                raise ValueError("workload panel JSON is nested too deeply") from exc
+            result = screen(**panel)
+            print(json.dumps(result, sort_keys=True))
+            return int(result["hold"])
         if a.cmd == "facts":
             _write(a.out, papers_json(load_papers(a.atom)))
             return 0

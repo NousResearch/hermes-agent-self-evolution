@@ -437,6 +437,33 @@ Exit 1 (`hold`) retains misses and retrieval costs. Exit 2 rejects inconsistent
 panels. Use one token convention and one route. This does not measure money,
 additional model turns, or compliance. Confirm separately on held-out tasks.
 
+## Check workload coverage before collecting outcomes
+
+Run `python -m evolution.verification workload-preflight panel.json` before
+funding a representative panel. Use **the same unit and classifier** on
+both sides (e.g. individual terminal payloads, not tasks versus calls).
+Freeze the target population, route, mutually exclusive strata and integer
+percentage tolerance in advance. Supply positive integer counts, omitting
+zeros. Keep unseen shapes visible rather than filtering them out.
+
+```json
+{"target":{"single":5,"compound":311},"planned":{"single":12},"max_distance_pct":10}
+```
+
+Exit 1 (`hold`) if the sets differ or total variation (half the sum of
+absolute differences in proportions) exceeds the tolerance. Here 11 of
+12 slots must change to hit 10%; at 5% no allocation this small can both
+include every target shape and meet the distance limit. Exit 0 for a match,
+2 for malformed input. `distance` is a fraction; decisions use exact counts.
+`missing` lists absent target strata; `unobserved` lists planned strata not
+seen in this sample, **not** impossible behavior. The proposal replaces the
+fewest slots at fixed size, with both `proposal` and `replacements` null if
+infeasible. Rerun after redesign. No input is rewritten or inference launched.
+
+This measures composition, not independent task coverage or model quality.
+Keep rare stress tests separate; an intentionally balanced experiment can
+still be useful. Use `workload-mix` below for reweighting actual paired costs.
+
 ## Stress a savings claim against a different workload mix
 
 `python -m evolution.verification workload-mix panel.json` checks a single
