@@ -111,6 +111,10 @@ def main(argv=None) -> int:
     shared.add_argument("panel")
     ceiling = sub.add_parser("decision-ceiling", help="detect conflicting labels for identical observations")
     ceiling.add_argument("panel")
+    contract = sub.add_parser("dispatch-contract", help="check handler effects against pinned expectations")
+    contract.add_argument("plan")
+    contract.add_argument("evidence")
+    contract.add_argument("--sha256", required=True)
     union = sub.add_parser("union-grades", help="derive proposal grades from shared build checks")
     union.add_argument("plan")
     union.add_argument("builds")
@@ -136,6 +140,15 @@ def main(argv=None) -> int:
     mix.add_argument("panel")
     a = p.parse_args(argv)
     try:
+        if a.cmd == "dispatch-contract":
+            from hashlib import sha256
+            from .dispatch_contract import compare
+            raw = Path(a.plan).read_bytes()
+            if sha256(raw).hexdigest() != a.sha256:
+                raise ValueError("dispatch plan digest mismatch")
+            result = compare(json.loads(raw, object_pairs_hook=_unique), _read(a.evidence), a.sha256)
+            print(json.dumps(result, sort_keys=True))
+            return int(result["hold"])
         if a.cmd == "union-grades":
             from .patch_union import grades
             print(json.dumps(grades(_read(a.plan), _read(a.builds)), sort_keys=True))
@@ -282,10 +295,10 @@ def main(argv=None) -> int:
             print(json.dumps(result, sort_keys=True))
             return 0 if result["selected"] is not None else 1
         if a.cmd == "workload-preflight":
-            from .answer import _unique
+            from .answer import _unique as panel_keys
             from .workload_preflight import screen
             try:
-                panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=_unique)
+                panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=panel_keys)
             except RecursionError as exc:
                 raise ValueError("workload panel JSON is nested too deeply") from exc
             result = screen(**panel)

@@ -384,6 +384,29 @@ The digest cannot prove the original roster was complete, selection was blind,
 or that results transfer to other tasks. Repeated builds under different IDs
 may have linked outcomes; ignoring that link gives conservative bounds.
 
+## Did a repair dispatch a tool it should have refused?
+
+For fixtures requiring exactly one unchanged delivery or an explicit refusal,
+run `python -m evolution.verification dispatch-contract plan.json evidence.json --sha256 PIN`.
+Pin the exact plan bytes before testing candidates. Use trusted handler spies
+in an isolated environment, not tool replies or candidate-reported counters.
+Record each observation as `[call_count, error_present, exactly_one_unchanged_delivery]`.
+The last field compares the entire ordered handler log with the expected
+single invocation. Use opaque case IDs bound to inputs and grader version.
+
+Plan (case ID to `[allow, baseline_observation]`):
+`{"ok":[true,[0,true,false]],"blocked":[false,[0,false,false]]}`.
+Candidate evidence (replace PIN with the same lowercase SHA-256):
+`{"commitment":"PIN","observed":{"ok":[1,false,true],"blocked":[1,true,false]}}`.
+
+Here `ok` improves and `blocked` fails both times, but now the handler ran.
+`new_forbidden` separates newly affected cases from all `forbidden` cases.
+Exit 1 holds any forbidden call, duplicate or altered delivery, loss of a
+passing case, or absence of gains. Exit 2 means invalid evidence. Exit 0 is
+relative improvement, not acceptance: check `remaining` and run independent
+acceptance tests. The runner owns evidence provenance and build identity.
+Do not apply to tools that intentionally transform arguments or retry.
+
 ## Can several comparisons reuse one build evaluation?
 
 Use `python -m evolution.verification union-grades comparisons.json builds.json`
