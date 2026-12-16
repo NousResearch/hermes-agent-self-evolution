@@ -949,6 +949,31 @@ behavior. Use it only inside the worker or a loop that already sees the
 candidate source. The peer majority is a contrast, not an oracle; confirm the
 expectation with the controls above before sending it as repair feedback.
 
+### Pair requested behavior with neighboring refusals
+
+For changes to Hermes reasoning-level rejection handling, freeze
+`evolution.verification.effort_contrasts.cases()` before evaluating either
+revision. The same ordered labels appear as a supported field, supported
+prose, refused values, unsupported prose and compound names. Send only the
+message strings to a read-only worker using the pinned agent source:
+
+```python
+from agent.reasoning_effort import rejection_listed_efforts, clamp_effort
+
+outputs = []
+for message in messages:
+    parsed = rejection_listed_efforts(message)
+    outputs.append((parsed, clamp_effort("max", parsed)))
+```
+
+On the host, bind the reply to its source and original order. Pass
+`grade(dict(zip(panel, outputs, strict=True)))` to the repair controller as
+the per-case results, where `panel = cases()`. Fail the run on transport or
+shape errors. Both the exact ordered list and the effective clamp must match:
+a wrong list can leave `max` unchanged. These are explicit parser requirements,
+not inferred intent or proof of a provider retry. They do not test arbitrary
+provider formats, route overrides, or whether reasoning was actually enabled.
+
 ### Compare a frozen relation across revisions
 
 Use `observed_relations.changes(groups, before, after)` on the **same**
