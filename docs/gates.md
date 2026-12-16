@@ -795,7 +795,8 @@ Exit codes: `0` accept or done, `1` rejected by policy, `2` integrity failure.
   holds the answers and salt.
 - **Frozen arms.** `freeze` hashes both artifacts before questions go out.
   Responses must name the frozen artifact hash and cover exactly the hidden
-  task IDs.
+  task IDs. The CLI rejects duplicate JSON keys before evaluation or replay,
+  including repeated task IDs in a response file.
 - **Leak checks.** Evaluation fails if a hidden paper's ID or title appears
   in the manifest or in either artifact.
 - **Grader pinning.** The manifest records a digest of the grading source,

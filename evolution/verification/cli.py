@@ -16,8 +16,15 @@ from evolution.verification import harness
 from evolution.verification.arxiv import VerificationError, load_papers, papers_json
 
 
+def _unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
 def _read(path) -> dict:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique)
 
 
 def _write(path, value, *, exclusive=False) -> None:
@@ -118,13 +125,7 @@ def main(argv=None) -> int:
         if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support", "workload-mix"):
             from .order_selection import payback, select
 
-            def unique(pairs):
-                obj = dict(pairs)
-                if len(obj) != len(pairs):
-                    raise ValueError("duplicate panel key")
-                return obj
-
-            panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=unique)
+            panel = _read(a.panel)
             if a.cmd == "workload-mix":
                 from .workload_mix import screen
                 result = screen(**panel)
@@ -166,7 +167,7 @@ def main(argv=None) -> int:
                 return 1 if result["decision"] == "hold" else 0
             if a.cmd == "fault-panel":
                 from .repair_outcome import fault_panel
-                manifest = json.loads(Path(a.manifest).read_text(encoding="utf-8"), object_pairs_hook=unique)
+                manifest = _read(a.manifest)
                 if set(manifest) != {"required", "reference_sha256", "runtime", "faults"}:
                     raise ValueError("invalid frozen manifest")
                 result = fault_panel(**manifest, **panel)

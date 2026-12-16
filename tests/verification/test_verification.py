@@ -246,6 +246,18 @@ def test_cli_end_to_end(tmp_path, capsys):
               "--candidate-responses", str(arms / "kr.json")]
     assert main(["evaluate", *common, "--out", str(tmp_path / "v.json")]) == 0
     assert main(["replay", *common, "--verdict", str(tmp_path / "v.json")]) == 0
+
+    # A second answer for the same ID must not disappear before hashing.
+    responses = arms / "kr.json"
+    original = responses.read_text()
+    key = json.dumps(sealed["tasks"][0]["id"])
+    responses.write_text(original.replace(key + ":", f'{key}: "wrong", {key}:', 1))
+    invalid = tmp_path / "invalid.json"
+    assert main(["evaluate", *common, "--out", str(invalid)]) == 2
+    assert not invalid.exists()
+    assert main(["replay", *common, "--verdict", str(tmp_path / "v.json")]) == 2
+    responses.write_text(original)
+
     (arms / "k.md").write_bytes(CANDIDATE + b"edit")
     assert main(["replay", *common, "--verdict", str(tmp_path / "v.json")]) == 2
     swapped = [x.replace("kr.json", "TMP").replace("cr.json", "kr.json").replace("TMP", "cr.json") for x in common]
