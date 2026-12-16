@@ -392,6 +392,23 @@ success (`no_positive`), or supported. Exit 1 if any target row lacks support,
 A hold means abstain from this estimate, not that the task will fail. This does
 not authenticate family IDs, prove calibration or authorize deployment.
 
+Run `python -m evolution.verification outcome-collisions panel.json` to compare two
+renderers on the same executed cases. Pass `{"cases":[...]}` with exactly four
+nonempty strings per row: unique `id`, independently checked `outcome` (e.g.
+`failed` vs `completed`), `control` and `candidate` (lowercase SHA-256 of each
+visible representation). Freeze the cases and distinctions first. Use one panel
+per observation surface; never include hidden fixture IDs or labels in a digest.
+If executions differ between versions, check outcomes agree before pairing.
+
+For every unordered pair with different outcomes, count identical observations
+on control only (`resolved`), candidate only (`introduced`), or both (`remaining`).
+One fix can hide one new regression in aggregate counts. The command prints only
+counts and a decision. Any candidate collision holds (exit 1); malformed panels
+or fewer than two outcomes give exit 2. Exit 0 only rules out exact collisions
+here: noise like a random timestamp can distinguish two outputs without conveying
+the outcome. Pair counts weight frequent cases heavily and are not independent
+trials. For multiple acceptable actions use the decision ceiling instead.
+
 Run `python -m evolution.verification decision-ceiling panel.json` before optimizing
 a one-shot router or evaluator. Supply `{"cases":[...]}`. Each row has a unique
 string `id`, `observation` (lowercase SHA-256 of exactly what the policy can see),
