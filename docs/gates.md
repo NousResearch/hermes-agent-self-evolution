@@ -949,6 +949,23 @@ behavior. Use it only inside the worker or a loop that already sees the
 candidate source. The peer majority is a contrast, not an oracle; confirm the
 expectation with the controls above before sending it as repair feedback.
 
+### Transfer prose contrasts to timestamp and file round trips
+
+On the host, import `EPOCH, roster, grade` from
+`evolution.verification.text_roundtrip`. Freeze `keys = roster()` and send
+`json.dumps([[kind, text, EPOCH] for kind, text in keys])` to standard input
+of `scripts/probe_text_roundtrip.py` copied into an isolated read-only Hermes
+checkout with its dependencies. Run with `python -B` in a disposable,
+networkless worker. No file targets should be opened. Decode its sole JSON
+array, then `grade(dict(zip(keys, outputs, strict=True)))` on the host. Check
+both counts are zero and repeat in reverse order with the corresponding keys.
+
+The fixed panel checks 388 gateway timestamp render/strip/rerender cases
+and 756 built-in file-reference targets and spans. A common empty parse is
+a failure, even when both peers agree. Do not feed `@image` directives to
+this parser: the image history consumer has a different contract. This
+panel does not test actual file expansion, media rendering or model behavior.
+
 ### Challenge a deadline repair with matched prose
 
 For a reviewed seed such as `SCHEDULED_UNTIL={STAMP} then resume`, call
