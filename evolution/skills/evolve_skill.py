@@ -85,6 +85,7 @@ STATUS_EXIT_CODES = {
     "not_improved": EXIT_NO_IMPROVEMENT,
     "proxy_gain": EXIT_NO_IMPROVEMENT,
     "protected_veto": EXIT_NO_IMPROVEMENT,
+    "apply_blocked": EXIT_NO_IMPROVEMENT,
     "too_few_examples": EXIT_SKIPPED,
     "budget_exhausted": EXIT_BUDGET,
 }
@@ -1088,6 +1089,12 @@ def evolve(
     status = "not_improved"
     if significant:
         status = "protected_veto" if vetoed else "improved" if metric != "heuristic" else "proxy_gain"
+    if apply and significant and not vetoed and probes is not None:
+        # Reuse the frozen probes. A passing paraphrase can orphan the next run's anchors.
+        invalid = [p.lesson_id for p in probes if lp.lesion_text(evolved_body, p.anchor) is None]
+        if invalid:
+            status = "apply_blocked"
+            metrics["invalid_probe_anchors"] = invalid
     result = finish(
         status,
         constraints_passed=True,
@@ -1114,6 +1121,11 @@ def evolve(
         why = ("the edit broke protected rows" if audit["verdict"] == ph.REGRESSION
                else "too few protected units passed before the edit to check for losses")
         console.print(f"[red]✗ Not promoting: {why}. The skill is unchanged; see protected_holdout in metrics.json.[/red]")
+    elif status == "apply_blocked":
+        console.print(
+            "Not applied. Review the candidate and update missing or ambiguous probe anchors for "
+            + ", ".join(metrics["invalid_probe_anchors"]), markup=False,
+        )
     elif status == "proxy_gain":
         console.print("[yellow]Keyword overlap increased, not evidence of task quality. "
                       "Confirm with an independent evaluator on fresh cases.[/yellow]")
