@@ -891,6 +891,26 @@ inputs. Exit 0 means sufficient opportunity without observed loss, not proof
 of benefit. A tool description can affect selection itself; evaluate that as
 a whole-policy intervention rather than claiming a within-tool effect.
 
+### Gateway repair transfer: prose between tables
+
+Inside a network-disabled disposable worker, mount the candidate Hermes Agent
+checkout read-only on `PYTHONPATH` with its pinned dependencies. Run
+`python -B scripts/table_transfer.py` from this repository. The benchmark
+imports and executes candidate code; it is not itself a sandbox. No platform
+connection or model is needed. Require normal completion, a JSON report with
+`count` 2304 and no `failures` (exit 0). Exit 1 with a complete report means
+behavioral failures. Do not count crashes or incomplete reports as passes.
+
+Each `seed/cap/measure/delimiter/limit` identifies one check. Compare failed
+keys between repairs, not just totals. Two tables vary in width, outer pipes
+and Unicode content. Change one prose character between them (`:` vs `|`)
+without changing either length metric. Include a roomy limit as a control.
+Check exact nonblank rows and prose in order, header placement on each chunk,
+and character or UTF-16 limits. Ignore blank lines and terminal page counters.
+This synthetic stress panel does not grade arbitrary Markdown, delivery or
+whether the agent independently found the repair. Once used for selection,
+keep it as a regression suite, not unseen transfer evidence.
+
 ### Select component probes without correctness labels
 
 `python -m evolution.verification blind-witness panel.json` selects two
