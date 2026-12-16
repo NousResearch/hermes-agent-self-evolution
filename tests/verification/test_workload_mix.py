@@ -37,6 +37,35 @@ def test_mix_and_family_reversal(tmp_path, capsys):
     rows[0]["control"] = rows[1]["control"]
     assert "receipt" in run(2)
 
+def test_effect_floor_survives_each_family_removal(tmp_path, capsys):
+    def arm(key, amount):
+        return dict(verified=True, receipts=[dict(id=key, provider="p", models=["m"],
+                                                  prompt=10, output=2, cost=amount)])
+
+    pairs = [dict(id=k, family=k, stratum="all", control=arm("c"+k, 10), variant=arm(k, amount))
+             for k, amount in [("a", 1), ("b", 9), ("c", 9)]]
+    panel = dict(model="m", provider="p", weights={"all": 1}, pairs=pairs)
+    path = tmp_path / "panel.json"
+
+    def run(code):
+        path.write_text(json.dumps(panel).replace('"over"', '8.000000000000000000001'))
+        assert main(["workload-mix", str(path)]) == code
+        result = capsys.readouterr()
+        return json.loads(result.out) if code != 2 else None
+
+    assert not run(0)["hold"]
+    panel["min_saving_pct"] = 20
+    assert run(1)["unstable_families"] == ["a"]
+    for pair in pairs:
+        pair["variant"] = arm(pair["id"], 8)
+    assert not run(0)["hold"]
+    pairs[0]["variant"] = arm("a", "over")
+    assert run(1)["unstable_families"] == ["b", "c"]
+    for bad in (True, -1, 101, 2.5):
+        panel["min_saving_pct"] = bad
+        run(2)
+
+
 def test_savings_before_exposure_do_not_rescue_a_regression():
     import itertools
     import pytest
@@ -62,6 +91,8 @@ def test_savings_before_exposure_do_not_rescue_a_regression():
     assert run()["post_exposure"]["unstable_families"] == ["0"] and run()["hold"]
     rows[1]["variant"] = arm(1, 2)
     assert not run()["hold"]
+    result = screen(model="m", provider="p", pairs=rows, weights={"all": 1}, min_saving_pct=70)
+    assert result["weighted_saving"] == 12 and result["post_exposure"]["hold"] and result["hold"]
     receipt = rows[1]["variant"]["receipts"][1]
     receipt["exposed"] = 0
     assert run()["unmatched_exposure"] == ["1"] and run()["hold"]

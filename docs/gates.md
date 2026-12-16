@@ -486,6 +486,14 @@ Exit 2 means invalid data. Exit 0 means only that this sensitivity check
 passed: it neither validates the proposed weights nor measures uncertainty.
 Use measured exposure to make deployment claims, not a hypothetical mix.
 
+Optionally freeze `"min_saving_pct": 20` in the panel before collecting data
+(integer 0–100, default 0). Each check above must also save at least that
+percentage of its own control cost per verified task. A positive exact tie
+passes; zero savings still fails. For example, three equal-cost families
+saving 90%, 10%, and 10% clear 20% overall, but removing the first leaves
+only 10%, so `unstable_families` flags it. This floor applies again after
+exposure. The reported saving amounts remain in currency units, not percent.
+
 For a change that first affects a later request, include `"exposed": 0` on
 all earlier receipts and a positive integer on the first affected request.
 Record the actual count on every subsequent request, even if it falls back

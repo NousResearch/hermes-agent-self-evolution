@@ -1,5 +1,6 @@
 """Scenario sensitivity, not a deployment authorization or an estimate of prevalence."""
 from collections import Counter, defaultdict
+from decimal import Decimal
 from fractions import Fraction
 
 from .economics import summarize
@@ -9,7 +10,15 @@ def _arm(model, provider, arm, receipts):
     if arm.keys() != {"verified", "receipts"} or type(arm["verified"]) is not bool:
         raise ValueError("expected a boolean verdict and request receipts")
     rows = arm["receipts"]
-    summarize(model, {"attempt": rows}, set())
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise ValueError("expected request objects")
+    # Reuse counter/route checks; validate decimal prices before any float conversion.
+    for row in rows:
+        cost = row.get("cost")
+        if isinstance(cost, Decimal) and (not cost.is_finite() or cost < 0 or abs(cost.adjusted()) > 1000):
+            raise ValueError("invalid decimal cost")
+    summarize(model, {"attempt": [dict(r, cost=float(r["cost"])) if isinstance(r.get("cost"), Decimal)
+                                 else r for r in rows]}, set())
     if any(r.get("provider") != provider for r in rows):
         raise ValueError("provider mismatch")
     for row in rows:
@@ -35,23 +44,30 @@ def _saving(totals, weights, removed=None):
     spend, successes, other, verified = values
     if not successes or not verified:
         return None
-    return spend / successes - other / verified
+    baseline = spend / successes
+    return baseline - other / verified, baseline
 
 
-def screen(*, model, provider, pairs, weights):
+def _misses(result, floor):
+    return result is None or result[0] <= 0 or result[0] * 100 < floor * result[1]
+
+
+def screen(*, model, provider, pairs, weights, min_saving_pct=0):
+    if type(min_saving_pct) is not int or not 0 <= min_saving_pct <= 100:
+        raise ValueError("expected integer saving percentage from 0 to 100")
     if not isinstance(provider, str) or not provider.strip():
         raise ValueError("expected one provider")
     if not isinstance(weights, dict) or not weights or any(type(w) is not int or w <= 0 for w in weights.values()):
         raise ValueError("expected positive integer workload counts")
     if not isinstance(pairs, list) or not pairs:
         raise ValueError("expected paired observations")
-    report = _evaluate(model, provider, pairs, weights)
+    report = _evaluate(model, provider, pairs, weights, min_saving_pct)
     if any("exposed" in r for pair in pairs for arm in ("control", "variant") for r in pair[arm]["receipts"]):
         _check_exposure(report, pairs)
     return report
 
 
-def _evaluate(model, provider, pairs, weights):
+def _evaluate(model, provider, pairs, weights, floor):
     seen, receipts, lost = set(), set(), []
     totals = defaultdict(lambda: [0] * 5)
     families = defaultdict(lambda: defaultdict(lambda: [0] * 5))
@@ -80,13 +96,13 @@ def _evaluate(model, provider, pairs, weights):
         saving = _saving(totals, weights, removed)
         if saving is None:
             unsupported.append(family)
-        elif saving <= 0:
+        elif _misses(saving, floor):
             unstable.append(family)
-    hold = bool(lost or unstable or unsupported or weighted is None or weighted <= 0 or actual is None or actual <= 0)
-    return dict(model=model, provider=provider, hold=hold, observed=dict(observed), weights=weights,
+    hold = bool(lost or unstable or unsupported or _misses(weighted, floor) or _misses(actual, floor))
+    return dict(model=model, provider=provider, min_saving_pct=floor, hold=hold, observed=dict(observed), weights=weights,
                 lost=sorted(lost), unstable_families=sorted(unstable), unsupported_families=sorted(unsupported),
-                observed_saving=None if actual is None else float(actual),
-                weighted_saving=None if weighted is None else float(weighted))
+                observed_saving=None if actual is None else float(actual[0]),
+                weighted_saving=None if weighted is None else float(weighted[0]))
 
 
 def _suffix(arm):
@@ -116,6 +132,6 @@ def _check_exposure(report, pairs):
     if unmatched or inactive:
         report["hold"] = True
         return
-    post = _evaluate(report["model"], report["provider"], suffixes, report["weights"])
+    post = _evaluate(report["model"], report["provider"], suffixes, report["weights"], report["min_saving_pct"])
     report["post_exposure"] = post
     report["hold"] |= post["hold"]
