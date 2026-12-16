@@ -949,6 +949,18 @@ behavior. Use it only inside the worker or a loop that already sees the
 candidate source. The peer majority is a contrast, not an oracle; confirm the
 expectation with the controls above before sending it as repair feedback.
 
+### Pair literal and structural pipes in table rows
+
+`evolution.verification.pipe_variants.expand(cells)` accepts an existing
+reviewed list of expected cells, not cells inferred from the candidate. For
+simple single-backtick spans such as `` `x|y` ``, pad the internal pipe and
+keep the span as one cell; remove the delimiters in the paired case and
+expect two cells. Change one cell at a time. A returned empty mapping means
+abstention. Review the generated row → cells mapping before freezing it;
+this narrow transform is not a general Markdown parser. Run only the row
+strings through the isolated `split_table_row` worker. Compare the entire
+ordered list on the host, not just column count. Preserve the source tests.
+
 ### Derive proposed refusal checks from a changed test fixture
 
 `effort_contrasts.mine(before, after)` reads two Python test sources as ASTs,
