@@ -783,6 +783,27 @@ credit for that identity on the same final snapshot even across retries.
 This compares successful coverage, not suite health: a failed control probe
 sets no floor. Mixed formats and mismatched bindings exit 2.
 
+For trusted, deterministic, single-source pytest runs, use the existing
+`pytest_evidence` plugin with `--evidence-input` for the frozen dependencies
+and inputs. After independently matching the run to the executed request:
+
+```python
+from evolution.verification.evidence_stop import pytest_probes
+
+row["probes"] = pytest_probes(report, request=row["id"], state=row["state"])
+```
+
+Here `state` is the observed source SHA-256. Use isolated read-only inputs,
+a complete run and stable parameter IDs. The contract binds runtime, input
+manifest digest and the node's test module digest. The fixture digest hashes
+the node ID, **not** dynamic fixture values: freeze those in the input manifest
+or use explicit receipts instead. Only main-thread call-phase entries into the
+source count. A printed pass, setup-only call or unrelated test earns no credit.
+A call is not proof that an assertion examined the right behavior. Keep the full
+suite verdict separately; failures outside the observed source still matter.
+This adapter checks the source, not the provenance of the caller's request ID.
+Never use an untrusted worker's self-report as evidence.
+
 `python -m evolution.verification evidence-stop panel.json` reports one arm of
 an autonomous retrieval trial with no initial answer evidence. Supply `model`,
 `provider` and `attempts` mapping distinct case IDs to nonempty request lists.

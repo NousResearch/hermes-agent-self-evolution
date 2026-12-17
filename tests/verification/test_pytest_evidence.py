@@ -37,3 +37,34 @@ def test_unexpected_pass(): assert subject.value() == 1
     assert report['failed'] == ['test_sample.py::test_direct']
     assert report['exit'] == 1 and report['source_unchanged']
     assert 'secret' not in str(report)
+
+
+@pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='requires CPython 3.12+')
+def test_probe_binding_counts_only_executed_target_calls(tmp_path):
+    from evolution.verification.evidence_stop import pytest_probes
+
+    plugin = Path(__file__).resolve().parents[2] / 'evolution/verification'
+    (tmp_path / 'subject.py').write_text('def value(): return 1\n')
+    (tmp_path / 'test_sample.py').write_text('''import pytest, subject
+@pytest.mark.parametrize('expected', [1, 2], ids=['private-a', 'private-b'])
+def test_value(expected): assert subject.value() == expected
+def test_noise(): print('PASS')
+''')
+    run = subprocess.run([sys.executable, '-m', 'pytest', '-p', 'pytest_evidence', '-q',
+                          '--evidence-source', 'subject.py', '--evidence-out', 'report.json',
+                          '--evidence-input', 'test_sample.py'],
+                         env=dict(os.environ, PYTHONPATH=str(plugin), PYTEST_DISABLE_PLUGIN_AUTOLOAD='1'),
+                         cwd=tmp_path, capture_output=True, text=True)
+    assert run.returncode == 1, run.stderr
+    report = json.loads((tmp_path / 'report.json').read_text())
+    bind = dict(request='r', state=report['source_sha256'])
+    probes = pytest_probes(report, **bind)
+    assert sorted(p['passed'] for p in probes) == [False, True]
+    assert len({p['fixture'] for p in probes}) == 2 and 'private' not in str(probes)
+    changed = pytest_probes(dict(report, inputs_sha256='a' * 64), **bind)
+    assert changed[0]['contract'] != probes[0]['contract']
+    with pytest.raises(ValueError):
+        pytest_probes(report, request='r', state='b' * 64)
+    for field in ('inputs_sha256', 'test_files', 'runtime'):
+        with pytest.raises(ValueError):
+            pytest_probes(dict(report, **{field: None}), **bind)
