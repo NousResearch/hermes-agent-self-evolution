@@ -13,7 +13,10 @@ def check(report, collection):
             or any(collection.get(k) != [] for k in ("covered", "failed", "execution_order"))):
         raise ValueError("expected successful collection without test calls")
     for row in (report, collection):
-        for key in ("source_sha256", "source_path_sha256", "inputs_sha256", "invocation_sha256", "conftest_sha256"):
+        if type(row["unbound_runtime_imports"]) is not int or row["unbound_runtime_imports"] < 0:
+            raise ValueError("expected nonnegative runtime import count")
+        for key in ("source_sha256", "source_path_sha256", "inputs_sha256", "invocation_sha256",
+                    "conftest_sha256", "imports_sha256"):
             if not re.fullmatch("[0-9a-f]{64}", row[key]):
                 raise ValueError("missing or malformed digest")
         order = row["collection_order"]
@@ -22,9 +25,12 @@ def check(report, collection):
             raise ValueError("expected complete ordered inventory")
         _check_inventory(dict(row, nodes=dict.fromkeys(order)))
     _check_inventory(report)
-    changed = [k for k in ("source_path_sha256", "source_sha256", "inputs_sha256", "runtime",
-                           "test_files", "collection_order", "invocation_sha256", "conftest_sha256") if report[k] != collection[k]]
+    fields = ("source_path_sha256", "source_sha256", "inputs_sha256", "runtime", "test_files",
+              "collection_order", "invocation_sha256", "conftest_sha256", "imports_sha256")
+    changed = [k for k in fields if report[k] != collection[k]]
     if report["execution_order"] != report["collection_order"]:
         changed.append("execution_order")
-    return dict(decision="hold" if changed or failures or not report["covered"] else "declared_match_only",
+    unbound = report["unbound_runtime_imports"] + collection["unbound_runtime_imports"]
+    hold = changed or failures or not report["covered"] or unbound
+    return dict(decision="hold" if hold else "declared_match_only", unbound_runtime_imports=unbound,
                 changed=changed, failed=len(failures), covered=len(report["covered"]))
