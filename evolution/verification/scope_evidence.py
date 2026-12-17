@@ -1,5 +1,32 @@
 """Check a frozen pytest node inventory against trusted pipeline receipts."""
+import re
+
 from .order_equivalence import _validate
+
+
+def retry_feedback(*, source_sha256, run, visible, expected_sites=None):
+    """Return only host-authored labels for failed public cases, never pytest text."""
+    if not isinstance(visible, dict) or not all(
+        isinstance(label, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", label)
+        for label in visible.values()
+    ):
+        raise ValueError("expected a public node-to-label mapping")
+    scope = check(source_sha256=source_sha256, required=list(visible), runs=[run])
+    if scope["missing"] or any(run["stages"][1:]):
+        raise ValueError("incomplete public inventory or failed downstream stage")
+    nodes = run["report"]["nodes"]
+    if expected_sites is not None:
+        if (not isinstance(expected_sites, dict) or expected_sites.keys() != visible.keys()
+                or not all(isinstance(site, str) and re.fullmatch("[0-9a-f]{64}", site)
+                           for site in expected_sites.values())):
+            raise ValueError("expected one calibrated failure site per public node")
+        if "failure_sites" not in run["report"]:
+            raise ValueError("missing failure site evidence")
+    return list(dict.fromkeys(
+        label for node, label in visible.items()
+        if nodes[node] == [["call", "failed"]]
+        and (expected_sites is None or run["report"]["failure_sites"][node] == expected_sites[node])
+    ))
 
 
 def check(*, source_sha256, required, runs):

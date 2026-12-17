@@ -187,6 +187,30 @@ holds any capability difference or outcome flip in either direction. Exit 0
 means only equal observed capabilities (`preflight_only`) or also matching
 verdicts (`matched_only`), **not** success, causal proof or complete parity.
 
+## Give a retry only preapproved failure labels
+
+Use `evolution.verification.scope_evidence.retry_feedback` on one trusted
+single-process run (format below). Freeze `visible` on the host **before**
+grading: map exact public node IDs to short lowercase labels such as
+`{"test_public.py::test_route[agent]": "routing"}`. Do not derive the
+allowlist or labels from test output or from the candidate. Pass the expected
+`source_sha256`, `run` and `visible` by keyword. Only failed public cases
+produce labels, deduplicated in policy order, including failures outside the
+instrumented file. No traceback, parameter values or hidden counts are sent.
+Missing public cases, invalid evidence or a downstream stage error raise;
+keep exceptions host-side. Bind the test inventory, runtime and other files
+separately. An empty list is **not** a passing verdict. Use a fixed feedback
+schedule independent of hidden outcomes and keep the final acceptance gate
+separate. This helper does not itself send a message or change any default.
+
+For a behavioral label, pass `expected_sites` mapping every visible node to
+its failure-site digest from a trusted reproducer with the same tests and
+runtime. Freeze it before evaluating candidates. A lazy import error can
+fail a row-conservation test without reaching the assertion; a different
+failure site produces no label. Missing site evidence raises in this mode.
+Site matching is deliberately conservative: a changed call chain may hide
+a legitimate failure. Omit this option only for generic case-failed labels.
+
 ## Check focused and expanded pytest evidence
 
 `python -m evolution.verification scope-evidence panel.json` reads a trusted
