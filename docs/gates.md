@@ -1766,7 +1766,8 @@ loaded conftests and ordinary local `.py` modules in `sys.modules` at collection
 The `conftest_sha256` binding includes the selected pytest configuration file,
 `PYTEST_ADDOPTS`, `-W` filters and configured `filterwarnings`. This prevents
 credit for a warning turned from an error into a pass by changing the test
-policy. It also binds the loaded plugin set: module plugin source digests
+policy, plus the interpreter's `-O`/`PYTHONOPTIMIZE` level and `-X dev` (stripped
+assert guards in the code under test can turn a failure into a pass). It also binds the loaded plugin set: module plugin source digests
 (including `PYTEST_PLUGINS` and entry-point plugins outside the checkout) and
 plugin distribution versions, since a plugin can rewrite a failed report as a
 pass. Config-only comments can also invalidate a comparison. Recollect both

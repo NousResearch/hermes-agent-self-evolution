@@ -118,7 +118,8 @@ class Observer:
         # Warning policy can turn a red test green without changing its node or source.
         if config.inipath is not None:
             self.conftests[str(config.inipath)] = config.inipath
-        self.policy = (os.environ.get('PYTEST_ADDOPTS', ''), tuple(getattr(config.option, 'pythonwarnings', None) or ()),
+        # -O / PYTHONOPTIMIZE strip assert guards in the code under test.
+        self.policy = (sys.flags.optimize, sys.flags.dev_mode, os.environ.get('PYTEST_ADDOPTS', ''), tuple(getattr(config.option, 'pythonwarnings', None) or ()),
                        tuple(config.getini('filterwarnings') or ()) if config.pluginmanager.hasplugin('warnings') else None)
         self.plugins = _plugin_set(config.pluginmanager)
         self.conftest_digest = self._fixture_digest()
