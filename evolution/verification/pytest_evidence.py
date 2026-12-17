@@ -150,6 +150,7 @@ class Observer:
         self.files = files
         self.inputs_digest = _inputs_digest(files) if files else None
         self.src, self.out = src, out
+        self.preexisting = None
         self.co = co or {}
         self.watched = {str(src), *(str(p.resolve()) for p in self.co.values())}
         self.digest = self._source_digest()
@@ -221,7 +222,11 @@ class Observer:
         # Calls into any file the change edits count: the fix is the union of them.
         if code.co_filename not in self.watched or code.co_name == '<module>':
             return sys.monitoring.DISABLE
-        if self.active is not None and threading.current_thread() is threading.main_thread():
+        # Main-thread calls, or calls on a thread this test started (a web test client's
+        # server thread). Threads alive before its setup began belong to earlier tests.
+        if self.active is not None and (threading.current_thread() is threading.main_thread()
+                                        or (self.preexisting is not None
+                                            and threading.get_ident() not in self.preexisting)):
             self.covered.add(self.active)
 
     def close(self):
@@ -230,6 +235,11 @@ class Observer:
         m.set_events(self.slot, 0)
         m.register_callback(self.slot, m.events.PY_START, None)
         m.free_tool_id(self.slot)
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_runtest_setup(self, item):
+        self.preexisting = {t.ident for t in threading.enumerate()}
+        yield
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_call(self, item):

@@ -828,8 +828,8 @@ Legacy reports without either binding still produce `pytest-call-v1` and
 cannot substitute for v3 checks. Recollect both arms together. Even an unused
 helper edit can change this identity. The fixture digest hashes
 the node ID, **not** dynamic fixture values: freeze those in the input manifest
-or use explicit receipts instead. Only main-thread call-phase entries into the
-source count. A printed pass, setup-only call or unrelated test earns no credit.
+or use explicit receipts instead. Only call-phase entries into the source on the
+main thread or on a thread started after the test's setup began count. A printed pass, setup-only call or unrelated test earns no credit.
 A call is not proof that an assertion examined the right behavior. Keep the full
 suite verdict separately; failures outside the observed source still matter.
 This adapter checks the source, not the provenance of the caller's request ID.
@@ -1725,7 +1725,8 @@ python -m pytest -p evolution.verification.pytest_evidence \
 Use the **pytest process** exit status, not a log reader's or final pipeline stage's. Check
 `exit` against it, `source_sha256` against the staged bytes and `source_unchanged` on both runs.
 `failed` lists call exceptions with a single failed call outcome and observed target execution;
-`covered` records non-module Python starts on the main thread during the call hook, not setup
+`covered` records non-module Python starts during the call hook on the main thread or a thread
+started after that test's setup began (a web test client's server thread), not setup
 or teardown. Compare `nodes` across broken and repaired versions with the same tests. Require
 identical node sets, every expected failure covered on both sides and passing on the repair,
 and no skips, nonstandard outcomes, retries or fixture errors. Check compatibility separately.
