@@ -1,4 +1,5 @@
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -139,3 +140,32 @@ def test_setup_skips_must_be_identical_on_both_sides(tmp_path, fixed_skip, credi
     assert result["credited"] is credited
     if not credited:  # the fix also made a passing test skip itself: never hidden
         assert "skipped nodes differ" in result["fix"]["decision"]
+
+
+def test_installed_pytest_plugins_load_like_the_checkouts_own_runner(tmp_path, monkeypatch):
+    # Real Hermes fix 1bb26c5debf4: its async tests need pytest-asyncio, an autoloaded plugin.
+    site = tmp_path / "site"
+    (site / "fake_plugin-1.dist-info").mkdir(parents=True)
+    (site / "fake_plugin-1.dist-info" / "METADATA").write_text("Name: fake-plugin\nVersion: 1\n")
+    (site / "fake_plugin-1.dist-info" / "entry_points.txt").write_text("[pytest11]\nfake = fake_plugin\n")
+    (site / "fake_plugin.py").write_text(
+        "import pytest\n@pytest.fixture\ndef provided():\n    return 0\n")
+    monkeypatch.setenv("PATH", os.environ["PATH"])
+    (tmp_path / "repo").mkdir()
+    repo = tmp_path / "repo"
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo, check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    (repo / "subject.py").write_text("def clamp(x):\n    return x\n")
+    (repo / "test_subject.py").write_text("import subject\ndef test_neg(provided): assert subject.clamp(-1) == provided\n")
+    git("add", ".")
+    git("commit", "-qm", "broken")
+    (repo / "subject.py").write_text("def clamp(x):\n    return max(x, 0)\n")
+    python = tmp_path / "python"
+    python.write_text(f"#!/bin/sh\nPYTHONPATH=\"$PYTHONPATH:{site}\" exec {sys.executable} \"$@\"\n")
+    python.chmod(0o755)
+    result = grade_git_pair.grade(repo, "subject.py", ["test_subject.py"], "HEAD", str(python), out=tmp_path / "o")
+    assert result["failing_before"] == ["test_subject.py::test_neg"] and result["credited"]
