@@ -76,6 +76,26 @@ def _local_imports(root, excluded):
     return files
 
 
+def _plugin_set(manager):
+    # Out-of-tree plugins (PYTEST_PLUGINS, entry points) can rewrite reports.
+    # Hash module plugin source; unnamed objects get id-based names, so use their type.
+    from types import ModuleType
+
+    rows = set()
+    for _, plugin in manager.list_name_plugin():
+        if isinstance(plugin, ModuleType):
+            origin = vars(plugin).get('__file__')
+            if isinstance(origin, str) and Path(origin).name == 'conftest.py':
+                continue
+            digest = (hashlib.sha256(Path(origin).read_bytes()).hexdigest()
+                      if isinstance(origin, str) and origin.endswith('.py') and Path(origin).is_file() else None)
+            rows.add((plugin.__name__, digest))
+        elif plugin is not None:
+            rows.add((type(plugin).__module__, type(plugin).__qualname__))
+    dists = {(d.project_name, d.version) for _, d in manager.list_plugin_distinfo()}
+    return [sorted(rows, key=str), sorted(dists)]
+
+
 class Observer:
     active = None
 
@@ -100,6 +120,7 @@ class Observer:
             self.conftests[str(config.inipath)] = config.inipath
         self.policy = (os.environ.get('PYTEST_ADDOPTS', ''), tuple(getattr(config.option, 'pythonwarnings', None) or ()),
                        tuple(config.getini('filterwarnings') or ()) if config.pluginmanager.hasplugin('warnings') else None)
+        self.plugins = _plugin_set(config.pluginmanager)
         self.conftest_digest = self._fixture_digest()
         self.failure_sites = {}
         m = sys.monitoring
@@ -111,7 +132,7 @@ class Observer:
         m.set_events(self.slot, m.events.PY_START)
 
     def _fixture_digest(self):
-        payload = json.dumps([self.policy, _inputs_digest(self.conftests)])
+        payload = json.dumps([self.policy, self.plugins, _inputs_digest(self.conftests)])
         return hashlib.sha256(payload.encode()).hexdigest()
 
     def pytest_collection_finish(self, session):
@@ -121,6 +142,7 @@ class Observer:
         for name, plugin in session.config.pluginmanager.list_name_plugin():
             if plugin is not None and Path(name).name == 'conftest.py' and Path(name).is_absolute():
                 self.conftests[name] = Path(name)
+        self.plugins = _plugin_set(session.config.pluginmanager)
         self.conftest_digest = self._fixture_digest()
         # Bind each node to its test module, without exporting checkout paths.
         digests = {}
