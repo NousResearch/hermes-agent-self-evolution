@@ -45,8 +45,9 @@ def test_probe_binding_counts_only_executed_target_calls(tmp_path):
 
     plugin = Path(__file__).resolve().parents[2] / 'evolution/verification'
     (tmp_path / 'subject.py').write_text('def value(): return 1\n')
-    (tmp_path / 'test_sample.py').write_text('''import pytest, subject
-@pytest.mark.parametrize('expected', [1, 2], ids=['private-a', 'private-b'])
+    (tmp_path / 'test_support.py').write_text('EXPECTED = 1\ndef test_smoke(): assert EXPECTED\n')
+    (tmp_path / 'test_sample.py').write_text('''import pytest, subject, test_support
+@pytest.mark.parametrize('expected', [test_support.EXPECTED, 2], ids=['private-a', 'private-b'])
 def test_value(expected): assert subject.value() == expected
 def test_noise(): print('PASS')
 ''')
@@ -71,7 +72,12 @@ def test_noise(): print('PASS')
     legacy = {k: v for k, v in report.items()
               if k not in ('imports_sha256', 'unbound_runtime_imports', 'conftest_sha256')}
     assert pytest_probes(legacy, **bind)[0]['check'] == 'pytest-call-v1'
-    assert probes[0]['check'] == 'pytest-call-v2'
+    files = dict(report['test_files'])
+    files['test_support.py::test_smoke'] = 'f' * 64
+    sibling = pytest_probes(dict(report, test_files=files), **bind)
+    assert sibling[0]['contract'] != probes[0]['contract']
+    assert pytest_probes(dict(report, test_files=dict(reversed(report['test_files'].items()))), **bind) == probes
+    assert probes[0]['check'] == 'pytest-call-v3'
     with pytest.raises(ValueError):
         pytest_probes(report, request='r', state='b' * 64)
     for field in ('inputs_sha256', 'test_files', 'runtime'):

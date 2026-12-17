@@ -67,7 +67,13 @@ def pytest_probes(report, *, request, state):
         raise ValueError("expected request and matching source snapshot")
     _check_fixtures(report, report)
     bindings = {k: report[k] for k in ("conftest_sha256", "imports_sha256") if k in report}
-    check = "pytest-call-v2" if bindings else "pytest-call-v1"
+    check = "pytest-call-v3" if bindings else "pytest-call-v1"
+    if bindings:
+        # Collected test modules can supply fixtures or constants to each other.
+        # Hash the inventory once, not once per covered node.
+        from hashlib import sha256
+        inventory = json.dumps(report["test_files"], sort_keys=True, separators=(",", ":"))
+        bindings["inventory_sha256"] = sha256(inventory.encode()).hexdigest()
     probes = []
     for node in report["covered"]:
         parts = [report["runtime"], report["inputs_sha256"], report["test_files"][node]]
