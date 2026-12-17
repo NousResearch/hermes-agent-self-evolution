@@ -1552,6 +1552,33 @@ using a policy. No ordering is installed or run by this command.
 
 ## Is a shortlisted order worth its cost?
 
+`python -m evolution.verification batch-payback panel.json` screens **one observed
+serial batch**, not projected traffic. Supply `control` and `variant` objects
+keyed by the same distinct source SHA-256s, each mapping to `{"ns": 123,
+"verdict": "…"}`. Use lowercase hex digests, positive integer elapsed
+nanoseconds and a digest of the canonical complete grade (frozen contract,
+case inventory and all outcomes, including failures; omit timing). Verify
+provenance, completeness and the common environment before export: matching
+opaque digests cannot prove those properties. Never count repeats as new inputs.
+
+Include explicit nonnegative integer `setup_ns`, `calibration_ns` and `audit_ns`
+for incremental costs outside the timed variant, plus `target_bps` (0–9999;
+1000 means strictly more than 10% saved). Charge all three costs once, even
+when omitting one pair. `meets_target` describes the whole batch. Exit 0 only
+if the batch and **every** single-pair deletion clear the target, 1 for hold
+(including a singleton), 2 for malformed or mismatched evidence. Removing the
+largest contribution above target is the worst deletion. This checks dependence
+on one input, not statistical significance or transfer across task families.
+`target_uses` projects the first count clearing the target at unchanged mean
+per-use times (null if impossible); this estimate never overrides a hold.
+The optional `eligible` list restricts credit to distinct measured source hashes
+available for **new** work at the decision point. Freeze it before timing. For
+example, exclude reference solutions, previously graded checkpoints and the
+unmodified control. Omitting it scores the full measured panel. All outcomes
+are still validated and all fixed costs remain; charge any excluded work needed
+for selection in calibration. A retrospective subset is diagnostic only.
+No grader, cache, or deployment settings are changed.
+
 `python -m evolution.verification order-payback panel.json --sweeps 10`
 repeats the strict shortlist check, then screens a projected number of **future**
 complete sweeps of the same broken cases (not successful runs or edits).

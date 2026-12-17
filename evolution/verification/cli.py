@@ -82,6 +82,8 @@ def main(argv=None) -> int:
         else:
             e.add_argument("--verdict", required=True)
 
+    batch = sub.add_parser("batch-payback", help="charge setup against distinct matched grades")
+    batch.add_argument("panel")
     order = sub.add_parser("select-order", help="screen pytest orders before timing")
     order.add_argument("panel")
     pay = sub.add_parser("order-payback", help="screen a timed shortlist against its discovery cost")
@@ -219,6 +221,11 @@ def main(argv=None) -> int:
                 raise ValueError("invalid receipt decimal") from exc
             print(json.dumps(result, sort_keys=True))
             return int(result["decision"].startswith("stop_"))
+        if a.cmd == "batch-payback":
+            from .batch_payback import screen
+            result = screen(**_read(a.panel))
+            print(json.dumps(result, sort_keys=True))
+            return int(result["hold"])
         if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "patch-union", "outcome-collisions", "kernel-lifecycle", "nested-dispatch", "evidence-stop", "budget-frontier", "decision-support", "workload-mix", "selector-ceiling"):
             from .order_selection import payback, select
 
