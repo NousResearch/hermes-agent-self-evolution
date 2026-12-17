@@ -112,3 +112,59 @@ def test_stale_grader_failure_is_not_the_final_outcome(tmp_path):
     with speculative_grade(base, store, row, "a" * 64, grade) as finish:
         with pytest.raises(RuntimeError, match="grader failed"):
             finish(row, "a" * 64)
+
+
+def test_challenge_keeps_final_unless_an_earlier_primary_pass_strictly_improves(tmp_path):
+    from evolution.verification import repair_checkpoint as cp
+
+    base, work, store = (tmp_path / p for p in ("base", "work", "store"))
+    (base / "agent").mkdir(parents=True)
+    (base / "agent/a.py").write_text("base")
+    shutil.copytree(base, work)
+    history = []
+    for step, value in enumerate(["broken", "better", "better", "mixed", "final"]):
+        (work / "agent/a.py").write_text(value)
+        history.append(capture(work, base, store, step=step))
+    shutil.rmtree(work)
+    seen = []
+
+    def grade(edits, contract):
+        assert contract == "a" * 64
+        name = edits["agent/a.py"]
+        seen.append(name)
+        return {"required": name != "broken", "x": name != "final",
+                "y": name not in ("better", "final"), "z": name != "mixed"}
+
+    def select(rows):
+        return cp.challenge_submission(base, store, rows[:-1], rows[-1], submitted=True,
+                                       contract="a" * 64, required=["required"],
+                                       probes=["x", "y", "z"], grade=grade)
+
+    pick = select(history)
+    assert pick == {"decision": "candidate_only", "step": 2, "sha256": history[2]["sha256"],
+                    "contract": "a" * 64, "fixed": 1, "remaining": 1}
+    assert seen == ["final", "mixed", "better", "broken"]
+    assert select(history[3:])["step"] == 4  # fewer failures, but loses z
+    assert select(history[1:3])["step"] == 2  # tied
+
+
+def test_challenge_refuses_unauthorized_or_incomplete_comparisons(tmp_path):
+    from evolution.verification.repair_checkpoint import challenge_submission
+
+    base, work, store = (tmp_path / p for p in ("base", "work", "store"))
+    (base / "agent").mkdir(parents=True)
+    (base / "agent/a.py").write_text("base")
+    shutil.copytree(base, work)
+    (work / "agent/a.py").write_text("submitted")
+    final = capture(work, base, store, step=3)
+    opts = dict(submitted=True, contract="a" * 64, required=["required"], probes=["probe"])
+    for change in ({"submitted": False}, {"probes": ["required"]}, {"contract": ""}):
+        with pytest.raises(ValueError):
+            challenge_submission(base, store, [], final, grade=pytest.fail, **(opts | change))
+    for prior in ([final], [{"eligible": False}]):
+        with pytest.raises(ValueError):
+            challenge_submission(base, store, prior, final, grade=pytest.fail, **opts)
+    for row in ({"required": True}, {"required": True, "probe": 1},
+                {"required": False, "probe": True}):
+        with pytest.raises(ValueError):
+            challenge_submission(base, store, [], final, grade=lambda *_: row, **opts)

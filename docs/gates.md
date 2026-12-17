@@ -275,6 +275,32 @@ thread, only after final capture. The result is evidence, not a success
 flag: apply the same outcome gate below. Account for discarded checks and
 snapshot cost; a late edit can make this slower than serial execution.
 
+### Can an earlier checkpoint challenge a normal submission?
+
+`repair_checkpoint.challenge_submission` is an optional host-side screen, not
+an interruption handler. Pass only trusted eligible captures from one attempt,
+in increasing step order, with the normal final capture separate. Confirm
+scope, authorization and reconciliation **before** setting `submitted=True`.
+
+```python
+pick = challenge_submission(snapshot, store, earlier, final, submitted=submitted,
+                            contract=contract_sha, required=["regression"],
+                            probes=["mixed", "unicode"], grade=grade_cases)
+```
+
+The isolated adapter `grade_cases(edits, contract_sha)` must enforce the frozen
+contract above and return one boolean per named case. Include both lists in the
+contract. An unverified grade or a failed required check on the submission
+aborts selection. Older primary failures cannot win. Starting at the final
+capture, walk backwards once per distinct digest. Switch only to a strict subset
+of failed probes. Ties and incomparable results keep the incumbent; this is
+order-sensitive, not a global minimum. A perfect incumbent ends the search.
+
+`fixed` and `remaining` count probes, not repairs. The returned `candidate_only`
+digest identifies bytes to recover and grade independently, even if `remaining`
+is zero. Never apply edits or claim completion from this result. Account for
+extra grades; leave acceptance cases out of selection.
+
 ## Did a candidate repair the intended failure?
 
 Run `python -m evolution.verification repair-outcome panel.json` with
