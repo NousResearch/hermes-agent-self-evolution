@@ -1784,7 +1784,10 @@ A change to an imported but unused module can therefore hold. Local modules
 first seen at session finish (`unbound_runtime_imports`) hold even on a clean
 checkout: collection cannot establish their current bindings. Between two
 full runs (repair-outcome, order and selection checks) those late modules are
-bound by their bytes at session end (`runtime_imports_sha256`) and compared;
+bound by their bytes at session end (`runtime_imports`: hashed name -> hashed
+bytes, plus the older `runtime_imports_sha256`) and compared. Modules both runs
+loaded must match; a module only one run loaded is not compared, because a red
+run often stops before lazy imports the green run reaches;
 pytest probe receipts still refuse them. Declare those
 helpers on **both** runs (here `answer.py` is imported inside CLI dispatch).
 Use a fresh process with an external virtualenv. Only paths under the invocation

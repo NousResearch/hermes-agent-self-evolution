@@ -66,9 +66,23 @@ def _check_fixtures(before, after):
         # their bytes at session end; a collect-only snapshot cannot (freshness).
         counts = [row["unbound_runtime_imports"] for row in (before, after)]
         late = [row.get("runtime_imports_sha256") for row in (before, after)]
-        if any(counts) and not (all(isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d) for d in late)
-                                and late[0] == late[1] and counts[0] == counts[1]):
+        maps = [row.get("runtime_imports") for row in (before, after)]
+        if any(counts) and all(_digest_map(m) for m in maps):
+            # A red run often stops before lazy imports a green run reaches. Modules
+            # both runs loaded must match; one-sided ones follow the changed path.
+            if len(maps[0]) != counts[0] or len(maps[1]) != counts[1]:
+                raise ValueError("runtime import map does not match its count; recollect both runs")
+            if any(maps[0][k] != maps[1][k] for k in maps[0].keys() & maps[1].keys()):
+                raise ValueError("runtime imports both runs loaded differ; declare helpers via --evidence-input")
+        elif any(counts) and not (all(isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d) for d in late)
+                                  and late[0] == late[1] and counts[0] == counts[1]):
             raise ValueError("unbound runtime imports; declare helpers via --evidence-input on both runs")
+
+
+def _digest_map(value):
+    return isinstance(value, dict) and all(
+        isinstance(k, str) and isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", k) and re.fullmatch("[0-9a-f]{64}", v)
+        for k, v in value.items())
 
 
 def _check_inventory(full, *others):
