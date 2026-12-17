@@ -1594,6 +1594,13 @@ objects collected under each order. The plugin records `execution_order`
 explicitly because serializing a sorted object loses the actual test order.
 Pin cases and policy identities outside the panel; do not accept candidate-written reports.
 
+Keep the same fixture bindings across the four full reports **and** each
+`-x` timing for that case. The same checks as `repair-outcome` apply to
+loaded conftests, collection-time local imports and unbound runtime imports.
+Declare late-loaded helpers using `--evidence-input` on every run. Mismatched
+bindings invalidate the comparison (exit 2), even with the same failure site.
+Legacy panels without these fields do not establish fixture parity.
+
 Each candidate must match the entire control roster and pass the strict
 comparison below on every case. From those that pass, select the smallest
 sum of tests through the first failure on broken sources (one run per case).
