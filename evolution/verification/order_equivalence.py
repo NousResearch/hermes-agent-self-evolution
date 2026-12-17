@@ -60,8 +60,15 @@ def _check_fixtures(before, after):
             count = row.get("unbound_runtime_imports")
             if "conftest_sha256" not in row or "imports_sha256" not in row:
                 raise ValueError("missing fixture bindings; recollect both runs")
-            if type(count) is not int or count != 0:
-                raise ValueError("unbound runtime imports; declare helpers via --evidence-input on both runs")
+            if type(count) is not int or count < 0:
+                raise ValueError("invalid runtime import count; recollect both runs")
+        # Two full runs can bind modules first imported during test calls by
+        # their bytes at session end; a collect-only snapshot cannot (freshness).
+        counts = [row["unbound_runtime_imports"] for row in (before, after)]
+        late = [row.get("runtime_imports_sha256") for row in (before, after)]
+        if any(counts) and not (all(isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d) for d in late)
+                                and late[0] == late[1] and counts[0] == counts[1]):
+            raise ValueError("unbound runtime imports; declare helpers via --evidence-input on both runs")
 
 
 def _check_inventory(full, *others):

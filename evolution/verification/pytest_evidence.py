@@ -247,7 +247,8 @@ class Observer:
                 flags.append(arg)
         invocation = json.dumps([str(params.dir), str(session.config.rootpath), flags])
         observed = _local_imports(params.dir.resolve(), self.excluded)
-        extra = dict(unbound_runtime_imports=len(observed.keys() - self.imports.keys()),
+        late = {k: observed[k] for k in observed.keys() - self.imports.keys()}
+        extra = dict(unbound_runtime_imports=len(late), runtime_imports_sha256=_inputs_digest(late),
                      imports_sha256=self.imports_digest, conftest_sha256=self.conftest_digest,
                      invocation_sha256=hashlib.sha256(invocation.encode()).hexdigest(),
                      environment_reads=dict(self.environment.reads),
