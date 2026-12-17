@@ -91,6 +91,26 @@ def test_declared_inputs_must_match_across_full_and_timed_runs(tmp_path):
     assert check() == 2
 
 
+def test_fixture_bindings_match_across_shortlist_and_timed_prefixes(tmp_path):
+    panel = timed_panel()
+    rows = panel["control"]["one"] + panel["candidates"]["early"]["one"] + panel["timings"]["one"]
+    path = tmp_path / "panel.json"
+
+    def check():
+        path.write_text(json.dumps(panel))
+        return main(["order-payback", str(path), "--sweeps", "100"])
+
+    for row in rows:
+        row.update(conftest_sha256="a" * 64, imports_sha256="b" * 64, unbound_runtime_imports=0)
+    assert check() == 0
+    for row in rows:
+        for key, value in (("conftest_sha256", "c" * 64), ("imports_sha256", "d" * 64),
+                           ("unbound_runtime_imports", 1)):
+            original, row[key] = row[key], value
+            assert check() == 2
+            row[key] = original
+
+
 def timed_panel():
     a, b = pair("abc"), pair("cab")
     for row in a + b:

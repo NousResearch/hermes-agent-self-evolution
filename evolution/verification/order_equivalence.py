@@ -38,7 +38,27 @@ def _validate(row):
     return failures
 
 
+def _check_fixtures(before, after):
+    # Earlier observers emitted conftest bindings before tracking local imports.
+    for key in ("conftest_sha256", "imports_sha256"):
+        if key in before or key in after:
+            digest = before.get(key)
+            if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+                    or digest != after.get(key)):
+                raise ValueError("fixture bindings differ or are invalid; freeze fixtures and recollect both runs")
+    if any("imports_sha256" in row or "unbound_runtime_imports" in row for row in (before, after)):
+        for row in (before, after):
+            count = row.get("unbound_runtime_imports")
+            if "conftest_sha256" not in row or "imports_sha256" not in row:
+                raise ValueError("missing fixture bindings; recollect both runs")
+            if type(count) is not int or count != 0:
+                raise ValueError("unbound runtime imports; declare helpers via --evidence-input on both runs")
+
+
 def _check_inventory(full, *others):
+    # Single-report callers (notably freshness) handle late imports separately.
+    for other in others:
+        _check_fixtures(full, other)
     rows = (full, *others)
     if any("inputs_sha256" in row for row in rows):
         digest = full.get("inputs_sha256")
