@@ -1927,6 +1927,32 @@ Without year: 5/42 versus 1/42, three improved papers and eleven ties,
 one-sided paired p=.125. No promotion. This is a diagnostic, not a claim
 about a fresh private holdout or about the model in general.
 
+## Generate interaction cases from existing fixtures
+
+Use `insertions` before `select` when a test exercises a sequence of events.
+Give each event a stable name, not a runtime ID or private payload. The helper
+keeps the relative order of each seed and inserts each observed event once
+at every position. It includes repeated events, skips the original fixtures,
+and returns sorted, distinct tuples. A budget overflow raises rather than
+silently changing which interactions get tested.
+
+```python
+from evolution.verification.witness_selection import insertions
+
+seeds = [("reason", "batch", "reason", "call"), ("reason", "message", "call", "reason", "call")]
+probes = insertions(seeds, limit=100)
+assert ("reason", "batch", "batch", "reason", "call") in probes
+```
+
+Use small trusted fixtures. `limit` bounds the number of returned cases, not
+input length. Materialize fresh identities per occurrence. Freeze the panel
+before grading; check an independent invariant on both the reference and the
+candidate (e.g. preserve each batch's output position after persistence).
+Report invalid or ambiguous compositions separately: two valid inputs need
+not be valid together. Do not run untrusted events or promote a candidate
+just because it agrees with the reference. This helper neither executes
+fixtures nor changes the acceptance gate.
+
 ## Selecting test fixtures on development faults
 
 `evolution.verification.witness_selection` shortlists equal-cost test inputs,
