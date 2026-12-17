@@ -3,7 +3,14 @@
 import re
 
 
-def _validate(row):
+SKIPPED = [["setup", "skipped"]]
+
+
+def _skipped(row):
+    return {name for name, events in row["nodes"].items() if events == SKIPPED}
+
+
+def _validate(row, skips=False):
     if not isinstance(row, dict) or row.get("source_unchanged") is not True:
         raise ValueError("missing or modified source")
     digest = row.get("source_sha256")
@@ -18,7 +25,7 @@ def _validate(row):
             raise ValueError("missing node ID")
         if events == [["call", "failed"]]:
             failures.add(name)
-        elif events != [["call", "passed"]]:
+        elif events != [["call", "passed"]] and not (skips and events == SKIPPED):
             raise ValueError("expected one ordinary call outcome per node")
     for key in ("covered", "failed"):
         ids = row.get(key)

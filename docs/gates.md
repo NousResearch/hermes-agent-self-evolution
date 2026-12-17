@@ -1729,7 +1729,9 @@ Use the **pytest process** exit status, not a log reader's or final pipeline sta
 started after that test's setup began (a web test client's server thread), not setup
 or teardown. Compare `nodes` across broken and repaired versions with the same tests. Require
 identical node sets, every expected failure covered on both sides and passing on the repair,
-and no skips, nonstandard outcomes, retries or fixture errors. Check compatibility separately.
+and no nonstandard outcomes, retries or fixture errors. `repair-outcome` accepts tests skipped in
+setup only when exactly the same nodes skip on both sides; they are neither targets nor required
+passes. Other gates still refuse skips. Check compatibility separately.
 Never count missing reports or empty `failed` alone as success.
 
 This narrows the search for reproductions, not proof of causation or a trust boundary. Use

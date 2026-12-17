@@ -1,7 +1,7 @@
 """Compare trusted, isolated pytest runs against a predeclared repair contract."""
 import re
 
-from .order_equivalence import _check_fixtures
+from .order_equivalence import _check_fixtures, _skipped
 from .scope_evidence import check
 
 
@@ -19,10 +19,16 @@ def _pair(required, baseline, candidate):
                 or digest != after.get("inputs_sha256")):
             raise ValueError("missing, invalid or mismatched evidence inputs; freeze the same files on both sides")
     _check_fixtures(before, after)
+    # A test skipped in setup on both sides (a platform guard) runs nothing either way. A skip
+    # set that moves could hide a target or a regression, so it must not move at all.
+    skipped = _skipped(before) if isinstance(before.get("nodes"), dict) else set()
+    if isinstance(after.get("nodes"), dict) and _skipped(after) != skipped:
+        raise ValueError("skipped nodes differ between runs")
     scopes = []
     for run in (baseline, candidate):
         report = run["report"]
-        scopes.append(check(source_sha256=report["source_sha256"], required=required, runs=[run]))
+        scopes.append(check(source_sha256=report["source_sha256"], required=[n for n in required if n not in skipped],
+                            runs=[run], skips=True))
         order = report["execution_order"]
         if not isinstance(order, list) or sorted(order) != sorted(report["nodes"]):
             raise ValueError("inconsistent execution order")
@@ -50,9 +56,9 @@ def compare(*, required, targets, baseline, candidate):
     """A red control is necessary; a passing subset cannot establish a repair."""
     scope = _pair(required, baseline, candidate)
     before, after = baseline["report"], candidate["report"]
-    inventory = set(required)
+    inventory = set(required) - _skipped(before)
     red = _targets(targets, inventory)
-    if (before["nodes"].keys() != inventory or set(before["failed"]) != red
+    if (before["nodes"].keys() != set(required) or set(before["failed"]) != red
             or any(before["nodes"][n] != [["call", "passed"]] for n in inventory - red)
             or any(baseline["stages"][1:])):
         raise ValueError("baseline must reproduce only the covered targets with clean downstream stages")
@@ -60,7 +66,7 @@ def compare(*, required, targets, baseline, candidate):
     failed = {n for n, events in after["nodes"].items() if events == [["call", "failed"]]}
     result = dict(scope, order_changed=before["execution_order"] != after["execution_order"],
                   unresolved=len(red & failed), regressions=len((inventory - red) & failed),
-                  extra=len(after["nodes"].keys() - inventory),
+                  extra=len(after["nodes"].keys() - set(required)),
                   lost_coverage=len(set(before["covered"]) - set(after["covered"])),
                   same_source=before["source_sha256"] == after["source_sha256"])
     if (scope["decision"] == "scope_only" and not result["order_changed"]
