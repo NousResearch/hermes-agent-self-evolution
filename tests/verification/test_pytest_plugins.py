@@ -148,3 +148,30 @@ def test_changed_environment_read_cannot_turn_an_unchanged_failure_into_a_repair
     assert 'environment variables read by both runs differ' in capsys.readouterr().err
     # A real fix that stops reading the variable is still credited under the same environment.
     assert grade(run('fixed', 'raw', 'max(x, 0)')) == 0
+
+
+@pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='requires CPython 3.12+')
+def test_session_set_random_variables_do_not_block_identical_runs(tmp_path, capsys):
+    # Conftests commonly export a random temp home; identical reruns must still compare.
+    plugin = Path(__file__).resolve().parents[2] / 'evolution/verification'
+    (tmp_path / 'conftest.py').write_text('import os, tempfile\nos.environ["SANDBOX_HOME"] = tempfile.mkdtemp()\n')
+    (tmp_path / 'test_subject.py').write_text(
+        'import os, subject\ndef test_neg():\n    assert os.environ["SANDBOX_HOME"]\n    assert subject.clamp(-2) == 0\n')
+    ids = ['test_subject.py::test_neg']
+
+    def run(name, body):
+        (tmp_path / 'subject.py').write_text(f'def clamp(x): return {body}  # {name}\n')
+        env = dict(os.environ, PYTHONPATH=str(plugin), PYTEST_ADDOPTS='', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
+        env.pop('SANDBOX_HOME', None)
+        proc = subprocess.run([sys.executable, '-B', '-m', 'pytest', '-q', '-p', 'pytest_evidence',
+                               '--evidence-source', 'subject.py', '--evidence-out', name + '.json'],
+                              cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+        assert proc.returncode in (0, 1), proc.stderr
+        report = json.loads((tmp_path / (name + '.json')).read_text())
+        return dict(report=report, stages=[proc.returncode], shell_exit=proc.returncode)
+
+    broken, fixed = run('broken', 'x'), run('fixed', 'max(x, 0)')
+    panel = tmp_path / 'panel.json'
+    panel.write_text(json.dumps(dict(required=ids, targets=ids, baseline=broken, candidate=fixed)))
+    assert main(['repair-outcome', str(panel)]) == 0
+    capsys.readouterr()

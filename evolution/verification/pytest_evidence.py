@@ -9,6 +9,9 @@ import threading
 
 import pytest
 
+# `-p pytest_evidence` imports this before conftests run: keep the launch environment.
+_LAUNCH_ENVIRONMENT = dict(os.environ)
+
 
 def pytest_addoption(parser):
     parser.addoption('--evidence-source', type=Path, help='Python source to observe')
@@ -97,14 +100,20 @@ def _plugin_set(manager):
 
 
 class _EnvironmentReads:
-    """Record environment variables read after configure, as hashed name -> hashed value."""
+    """Record launch-environment variables read after configure, as hashed name -> hashed value.
+
+    Values that fixtures or conftests set during the session (random temp homes,
+    tmp_path-based dirs) are skipped: they differ on every run and say nothing
+    about the environment the candidate was launched with.
+    """
 
     def __init__(self):
         self.reads = {}
         self.original = type(os.environ).__getitem__
+        self.launch = _LAUNCH_ENVIRONMENT
 
     def start(self):
-        reads, original = self.reads, self.original
+        reads, original, launch = self.reads, self.original, self.launch
 
         def getitem(environ, key):
             try:
@@ -113,7 +122,7 @@ class _EnvironmentReads:
                 value = None
                 raise
             finally:
-                if environ is os.environ and key != 'PYTEST_CURRENT_TEST':
+                if environ is os.environ and key != 'PYTEST_CURRENT_TEST' and launch.get(key) == value:
                     name = hashlib.sha256(str(key).encode()).hexdigest()
                     reads.setdefault(name, hashlib.sha256(json.dumps([str(key), value]).encode()).hexdigest())
             return value
