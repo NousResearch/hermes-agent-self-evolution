@@ -293,7 +293,7 @@ def main(argv=None) -> int:
                 from .decision_ceiling import screen
                 result = screen(**panel)
                 print(json.dumps(result, sort_keys=True))
-                return 1 if result["min_errors"] else 0
+                return 1 if result["decision"] == "hold" else 0
             if a.cmd == "shared-decision":
                 from .shared_decision import reconcile
                 result = reconcile(**panel)

@@ -78,6 +78,22 @@ def test_discover_shape_without_values_or_field_allowlist(tmp_path, capsys):
     with pytest.raises(ValueError):
         screen(cases=cases, records=records, context={})
 
+def test_recheck_budget_charges_entire_conflict_group(tmp_path, capsys):
+    path = tmp_path / "panel.json"
+    cases = [case(0, ["retry", "probe"]), case(1, ["skip", "probe"]), case(2, ["skip", "probe"], "b")]
+    panel = dict(cases=cases, recheck="probe")
+    for budget, status in [(1, 1), (2, 0), (True, 2), (-1, 2), (1.5, 2)]:
+        path.write_text(json.dumps(dict(panel, max_rechecks=budget)))
+        assert main(["decision-ceiling", str(path)]) == status
+        out = capsys.readouterr().out
+        if status != 2:
+            report = json.loads(out)
+            assert report["min_errors"] == 0 and report["min_rechecks"] == 2
+            assert (report["decision"] == "hold") == bool(status)
+    path.write_text(json.dumps(dict(cases=cases, max_rechecks=0)))
+    assert main(["decision-ceiling", str(path)]) == 2
+
+
 def test_recheck_is_not_a_free_direct_decision(tmp_path, capsys):
     cases = [case(0, ["edit", "read"]), case(1, ["leave", "read"]), case(2, ["edit", "read"])]
     context = {str(i): {"changed": str(i > 0), "setting": str(i == 1)} for i in range(3)}
