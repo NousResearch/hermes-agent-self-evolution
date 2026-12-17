@@ -910,6 +910,32 @@ a whole-policy intervention rather than claiming a within-tool effect.
 
 ### Audit representative tests against a complete run
 
+To separate calls reaching the same Python function with different bound
+arguments, record each case in a dedicated synchronous test worker:
+
+```python
+from evolution.verification.caller_modes import observe, panel
+
+cases = []
+for case in fixtures:
+    with observe(target) as seen:
+        run(case)
+    cases.append(seen)
+columns = panel(cases)  # add independently recorded failed and selected lists
+```
+
+Pin one target code object and revision per panel. Use ordinary Python
+functions in the current thread, without another profiler. Closures sharing
+code are pooled; generators and coroutines are unsupported. Record only
+completed observations: never treat worker errors as missing calls. `not-called`
+is its own stratum, not proof of reach. Each call token describes positional,
+keyword-only, then variadic slots in code order after defaults. Exact built-in
+containers, strings and bytes distinguish empty from nonempty; boolean modes
+and None are explicit. No payloads, names, lengths or call order are recorded.
+Keep profiles private: branch choices can still convey information. One
+representative per shape is not correctness evidence; different strings can
+hit different behavior. Keep outcome labels out of selection.
+
 `python -m evolution.verification trace-audit panel.json` checks one suite
 on one pinned revision. Collect every case after the same warmup. Freeze
 selection before seeing test outcomes and independently replay the selected
