@@ -1872,6 +1872,33 @@ marks a route present. Presence is **not** balanced sampling, sufficient power,
 identical inference settings or evidence of performance. Use `workload-preflight`
 for composition. This command never invokes a model or changes routing.
 
+### Compare historical test coverage before replacing a suite
+
+Run `python -m evolution.verification transition-coverage panel.json` on
+one ordered history (oldest first), with a stable roster **within** each suite:
+
+```json
+{"revisions":["a","b","c"],"reference":{"x":"FPP","y":"PFF"},
+ "candidate":{"one":"FPP","two":"FPP","three":"PPF"}}
+```
+
+Use one P (pass) or F (failure) per revision. Do not encode skipped tests,
+collection errors or missing data as failures. Freeze the revision list and
+check test identities and outcome validity at collection time; this command
+cannot detect omitted revisions, flaky tests or mislabeled outcomes.
+
+Each adjacent pair votes at most once per direction per suite. In this
+example, two fixes on a→b share one reference transition. The regression
+on b→c is new but does not compensate for missing the regression on a→b.
+`shared`, `added` and `missed` list revision pairs; `*_flips` count test
+outcomes before grouping. A fix is F→P, not proof that a bug was repaired.
+
+Exit 1 (hold) if the reference never changes, any directed transition is
+lost, or none is added. Exit 2 for malformed panels. Exit 0 only advances a
+candidate for inspection: two tests changing on the same revision need not
+exercise the same defect, and an additional change can be noise. This is
+an offline comparison, not a substitute for the required acceptance suite.
+
 ### Screen a candidate before paying for replication
 
 `python -m evolution.verification workload-reach panel.json` checks the frequency
