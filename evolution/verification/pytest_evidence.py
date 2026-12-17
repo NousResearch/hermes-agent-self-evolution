@@ -68,6 +68,9 @@ class Observer:
         self.covered = set()
         self.reports = {}
         self.test_files = {}
+        self.collection_order = []
+        self.conftests = {}
+        self.conftest_digest = _inputs_digest({})
         self.failure_sites = {}
         m = sys.monitoring
         self.slot = next((i for i in (3, 4) if m.get_tool(i) is None), None)
@@ -78,8 +81,14 @@ class Observer:
         m.set_events(self.slot, m.events.PY_START)
 
     def pytest_collection_finish(self, session):
+        # Pytest registers loaded conftests by their absolute filenames.
+        for name, plugin in session.config.pluginmanager.list_name_plugin():
+            if plugin is not None and Path(name).name == 'conftest.py' and Path(name).is_absolute():
+                self.conftests[name] = Path(name)
+        self.conftest_digest = _inputs_digest(self.conftests)
         # Bind each node to its test module, without exporting checkout paths.
         digests = {}
+        self.collection_order = [item.nodeid for item in session.items]
         for item in session.items:
             if item.path not in digests:
                 digests[item.path] = hashlib.sha256(item.path.read_bytes()).hexdigest()
@@ -120,7 +129,21 @@ class Observer:
     def pytest_sessionfinish(self, session, exitstatus):
         unchanged = self.src.is_file() and hashlib.sha256(self.src.read_bytes()).hexdigest() == self.digest
         failed = sorted(n for n in self.covered if self.reports.get(n) == [['call', 'failed']])
-        extra = {}
+        if _inputs_digest(self.conftests) != self.conftest_digest:
+            raise pytest.UsageError('conftest changed during run')
+        params = session.config.invocation_params
+        args = iter(params.args)
+        flags = []
+        for arg in args:
+            if arg == '--evidence-out':
+                next(args, None)
+            elif arg != '--collect-only' and not arg.startswith('--evidence-out='):
+                flags.append(arg)
+        invocation = json.dumps([str(params.dir), str(session.config.rootpath), flags])
+        extra = dict(conftest_sha256=self.conftest_digest,
+                     invocation_sha256=hashlib.sha256(invocation.encode()).hexdigest(),
+                     collection_order=self.collection_order, collect_only=bool(session.config.option.collectonly),
+                     source_path_sha256=hashlib.sha256(str(self.src).encode()).hexdigest())
         if self.files:
             if not all(p.is_file() for p in self.files.values()) or _inputs_digest(self.files) != self.inputs_digest:
                 raise pytest.UsageError('evidence input changed during run')

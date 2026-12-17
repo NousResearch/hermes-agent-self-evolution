@@ -99,6 +99,9 @@ def main(argv=None) -> int:
     timing.add_argument("panel")
     divergence = sub.add_parser("action-divergence", help="locate the first changed tool batch")
     divergence.add_argument("panel")
+    fresh = sub.add_parser("pytest-freshness", help="compare declared inputs with a fresh collection")
+    fresh.add_argument("report")
+    fresh.add_argument("collection")
     scope = sub.add_parser("scope-evidence", help="check test coverage and pipeline exit evidence")
     scope.add_argument("panel")
     repair = sub.add_parser("repair-outcome", help="check a covered red control and its proposed fix")
@@ -169,6 +172,11 @@ def main(argv=None) -> int:
             result = select_witnesses(_read(a.panel))
             print(json.dumps(result, sort_keys=True))
             return int(result["selected"] is None)
+        if a.cmd == "pytest-freshness":
+            from .pytest_freshness import check
+            result = check(_read(a.report), _read(a.collection))
+            print(json.dumps(result, sort_keys=True))
+            return int(result["decision"] == "hold")
         if a.cmd == "page-coverage":
             from .page_coverage import check
             result = check(**_read(a.panel))
