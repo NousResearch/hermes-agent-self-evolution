@@ -2197,3 +2197,16 @@ states, or `missed` challenge states. Exit 0 covers **only** this panel.
 Distinct hashes do not establish independence, novelty, fresh execution or
 causality. Freeze the challenge partition before mining, keep fixtures and
 execution logs separately, and do not use this result to skip the full suite.
+
+
+## Grading a real one-file fix in a git checkout
+
+`scripts/grade_git_pair.py` runs a checkout's own tests three times under the
+evidence plugin (SOURCE at `--base`, SOURCE as checked out, and the base bytes
+plus a comment as a control), then grades fix and control with
+`repair-outcome`. Exit 0 only when the fix is `repair_only` and the control is
+not. SOURCE and any `--overlay REL=FILE` are restored byte for byte. The child
+gets an `env -i`-style environment (PATH, HOME, LANG, TERM), like Hermes's
+`scripts/run_tests.sh`, and the plugin is copied into `<checkout>/.evidence-plugin`
+for the run so suites with a home I/O guard can read it. It executes the
+checkout's tests: use it only on code you would run anyway.

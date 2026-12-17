@@ -1,0 +1,122 @@
+"""Grade a real one-file fix in a git checkout with repair-outcome.
+
+Runs the checkout's own pytest three times under evidence collection:
+  broken   = SOURCE as of --base,
+  fixed    = SOURCE as currently checked out,
+  control  = the --base bytes plus a trailing comment (must never be credited).
+Then grades fixed and control against broken. SOURCE and every --overlay are
+restored byte for byte afterwards, even on error.
+
+The child runs with an `env -i`-style environment (PATH, HOME, LANG, TERM) so
+pytest's temp root follows the OS default, like Hermes's scripts/run_tests.sh.
+The plugin is copied into <checkout>/.evidence-plugin for the run: suites with a
+home I/O guard refuse reads of a plugin that lives inside a guarded home.
+
+This executes the checkout's tests. Use it on code you would run anyway.
+
+  python scripts/grade_git_pair.py --checkout WT --source agent/x.py \
+      --base origin/main --python WT_VENV/bin/python tests/agent/test_x.py
+Exit: 0 fix credited and control held, 1 otherwise, 2 setup error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+PLUGIN = REPO / "evolution/verification/pytest_evidence.py"
+CHILD_ENV = ("PATH", "HOME", "LANG", "TERM")
+
+
+def _run(checkout, python, source, tests, tag, out):
+    env = {k: os.environ[k] for k in CHILD_ENV if k in os.environ}
+    env.update(PYTHONPATH=str(checkout / ".evidence-plugin"), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    local = checkout / f".evidence-{tag}.json"
+    proc = subprocess.run([python, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "pytest_evidence",
+                           "--evidence-source", source, "--evidence-out", local.name, *tests],
+                          cwd=checkout, env=env, capture_output=True, text=True, timeout=1800)
+    try:
+        if proc.returncode not in (0, 1) or not local.is_file():
+            raise RuntimeError(f"{tag}: pytest exit {proc.returncode}\n{proc.stdout[-1500:]}{proc.stderr[-1500:]}")
+        report = json.loads(local.read_text(encoding="utf-8"))
+    finally:
+        local.unlink(missing_ok=True)
+    (out / f"{tag}.json").write_text(json.dumps(report), encoding="utf-8")
+    return dict(report=report, stages=[proc.returncode], shell_exit=proc.returncode)
+
+
+def _grade(broken, candidate, out, name):
+    panel = out / f"{name}-panel.json"
+    nodes = candidate["report"]["execution_order"]
+    panel.write_text(json.dumps(dict(required=nodes, targets=broken["report"]["failed"],
+                                     baseline=broken, candidate=candidate)), encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-B", "-m", "evolution.verification", "repair-outcome", str(panel)],
+                          cwd=REPO, capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=str(REPO)))
+    decision = json.loads(proc.stdout)["decision"] if proc.stdout.strip() else proc.stderr.strip()[-300:]
+    return dict(exit=proc.returncode, decision=decision)
+
+
+def grade(checkout, source, tests, base, python, overlays=(), out=None):
+    checkout = Path(checkout).resolve()
+    out = Path(out or tempfile.mkdtemp(prefix="grade-pair-"))
+    out.mkdir(parents=True, exist_ok=True)
+    old = subprocess.run(["git", "show", f"{base}:{source}"], cwd=checkout, capture_output=True, check=True).stdout
+    saved = {rel: (checkout / rel).read_bytes() for rel in [source, *(o[0] for o in overlays)]}
+    plugin_dir = checkout / ".evidence-plugin"
+    if plugin_dir.exists():
+        raise RuntimeError(f"{plugin_dir} already exists")
+    try:
+        plugin_dir.mkdir()
+        shutil.copy2(PLUGIN, plugin_dir / PLUGIN.name)
+        for rel, path in overlays:
+            (checkout / rel).write_bytes(Path(path).read_bytes())
+        runs = {}
+        for tag, data in (("broken", old), ("fixed", saved[source]), ("control", old + b"\n# unchanged behaviour\n")):
+            (checkout / source).write_bytes(data)
+            runs[tag] = _run(checkout, python, source, tests, tag, out)
+    finally:
+        for rel, data in saved.items():
+            (checkout / rel).write_bytes(data)
+        shutil.rmtree(plugin_dir, ignore_errors=True)
+    if any((checkout / rel).read_bytes() != data for rel, data in saved.items()):
+        raise RuntimeError("checkout not restored")
+    result = dict(nodes=len(runs["fixed"]["report"]["execution_order"]), failing_before=runs["broken"]["report"]["failed"],
+                  exits={t: r["shell_exit"] for t, r in runs.items()},
+                  fix=_grade(runs["broken"], runs["fixed"], out, "fix"),
+                  control=_grade(runs["broken"], runs["control"], out, "control"), evidence=str(out))
+    result["credited"] = result["fix"]["decision"] == "repair_only" and result["control"]["decision"] != "repair_only"
+    return result
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--checkout", required=True)
+    p.add_argument("--source", required=True, help="the one changed file, relative to the checkout")
+    p.add_argument("--base", required=True, help="git revision holding the broken SOURCE")
+    p.add_argument("--python", required=True, help="interpreter with the checkout's test dependencies")
+    p.add_argument("--overlay", action="append", default=[], metavar="REL=FILE",
+                   help="temporarily replace REL with FILE for all three runs")
+    p.add_argument("--out", help="directory for evidence and panels")
+    p.add_argument("tests", nargs="+")
+    a = p.parse_args(argv)
+    try:
+        overlays = [tuple(o.split("=", 1)) for o in a.overlay]
+        if any(len(o) != 2 for o in overlays):
+            raise ValueError("--overlay takes REL=FILE")
+        result = grade(a.checkout, a.source, a.tests, a.base, a.python, overlays, a.out)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"setup error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2))
+    return 0 if result["credited"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
