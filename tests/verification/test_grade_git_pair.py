@@ -109,3 +109,33 @@ def test_failures_reached_only_through_a_co_source_are_covered(tmp_path):
                                   out=tmp_path / "o", also=["intake.py"])
     assert sorted(result["failing_before"]) == ["test_both.py::test_clamp", "test_both.py::test_name"]
     assert result["credited"] and result["control"]["decision"] != "repair_only"
+
+
+@pytest.mark.parametrize("fixed_skip, credited", [("False", True), ("subject.LIMIT == 0", False)])
+def test_setup_skips_must_be_identical_on_both_sides(tmp_path, fixed_skip, credited):
+    # Found on Hermes history (b1393b0983b8): eight Windows-only tests skip in setup on Linux.
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=tmp_path, check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / "subject.py").write_text("LIMIT = 1\ndef clamp(x):\n    return x\n")
+    (tmp_path / "test_subject.py").write_text(
+        "import sys, pytest, subject\n"
+        "@pytest.mark.skipif(sys.platform != 'nope', reason='other platform')\n"
+        "def test_platform(): pass\n"
+        "def test_neg(): assert subject.clamp(-1) == 0\n"
+        "@pytest.fixture\n"
+        "def limit():\n"
+        "    if " + fixed_skip.replace("subject.LIMIT", "subject.LIMIT") + ":\n"
+        "        pytest.skip('source asked to skip')\n"
+        "def test_limit(limit): assert subject.LIMIT >= 0\n")
+    git("add", ".")
+    git("commit", "-qm", "broken")
+    limit = "0" if fixed_skip != "False" else "1"
+    (tmp_path / "subject.py").write_text(f"LIMIT = {limit}\ndef clamp(x):\n    return max(x, 0)\n")
+    result = grade_git_pair.grade(tmp_path, "subject.py", ["test_subject.py"], "HEAD", sys.executable, out=tmp_path / "o")
+    assert result["failing_before"] == ["test_subject.py::test_neg"]
+    assert result["credited"] is credited
+    if not credited:  # the fix also made a passing test skip itself: never hidden
+        assert "skipped nodes differ" in result["fix"]["decision"]
