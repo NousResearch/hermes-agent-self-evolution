@@ -269,6 +269,8 @@ class Observer:
         observed = _local_imports(params.dir.resolve(), self.excluded)
         late = {k: observed[k] for k in observed.keys() - self.imports.keys()}
         extra = dict(unbound_runtime_imports=len(late), runtime_imports_sha256=_inputs_digest(late),
+                     runtime_imports={hashlib.sha256(str(k).encode()).hexdigest(): hashlib.sha256(p.read_bytes()).hexdigest()
+                                      for k, p in late.items()},
                      imports_sha256=self.imports_digest, conftest_sha256=self.conftest_digest,
                      invocation_sha256=hashlib.sha256(invocation.encode()).hexdigest(),
                      environment_reads=dict(self.environment.reads),

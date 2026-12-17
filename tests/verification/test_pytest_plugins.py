@@ -205,7 +205,7 @@ def test_late_imports_are_bound_between_two_full_runs(tmp_path, capsys):
     broken = run('broken', 'x')
     assert grade(run('fixed', 'max(x, 0)'))[0] == 0  # same late helper bytes: bound and credited
     code, out = grade(run('helper', 'x', '-2'))  # unchanged source, test expectation moved via helper
-    assert code == 2 and 'unbound runtime imports' in out.err
+    assert code == 2 and 'runtime imports both runs loaded differ' in out.err
 
 
 @pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='requires CPython 3.12+')
@@ -224,3 +224,32 @@ def test_environment_observer_preserves_lookup_exceptions(tmp_path):
                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stdout[-600:]
     assert len(json.loads((tmp_path / 'out.json').read_text())['environment_reads']) >= 1
+
+
+@pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='requires CPython 3.12+')
+def test_a_fix_may_reach_lazy_imports_the_red_run_never_loaded(tmp_path, capsys):
+    # Found on Hermes history: the red run stops before a lazy import the green run reaches.
+    plugin = Path(__file__).resolve().parents[2] / 'evolution/verification'
+    (tmp_path / 'test_subject.py').write_text(
+        'import subject\ndef test_neg():\n    import helper\n    assert subject.clamp(-2) == helper.FLOOR\n')
+    (tmp_path / 'helper.py').write_text('FLOOR = 0\n')
+    (tmp_path / 'extra.py').write_text('def floor(x): return max(x, 0)\n')
+    ids = ['test_subject.py::test_neg']
+
+    def run(name, body):
+        (tmp_path / 'subject.py').write_text(f'def clamp(x):\n    {body}  # {name}\n')
+        env = dict(os.environ, PYTHONPATH=str(plugin), PYTEST_ADDOPTS='', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
+        proc = subprocess.run([sys.executable, '-B', '-m', 'pytest', '-q', '-p', 'pytest_evidence',
+                               '--evidence-source', 'subject.py', '--evidence-out', name + '.json'],
+                              cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+        assert proc.returncode in (0, 1), proc.stderr
+        report = json.loads((tmp_path / (name + '.json')).read_text())
+        return dict(report=report, stages=[proc.returncode], shell_exit=proc.returncode)
+
+    broken = run('broken', 'return x')
+    fixed = run('fixed', 'import extra; return extra.floor(x)')
+    assert [broken['report']['unbound_runtime_imports'], fixed['report']['unbound_runtime_imports']] == [1, 2]
+    panel = tmp_path / 'panel.json'
+    panel.write_text(json.dumps(dict(required=ids, targets=ids, baseline=broken, candidate=fixed)))
+    assert main(['repair-outcome', str(panel)]) == 0
+    capsys.readouterr()
