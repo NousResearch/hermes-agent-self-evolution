@@ -1698,6 +1698,38 @@ one process without xdist or other instrumentation, fresh sources without stale 
 and trusted tests. Subprocesses, threads and alternate filename spellings can miss coverage.
 Keep reports local: node IDs may contain parameter values. Do not send them to repair workers.
 
+## Compare declared pytest inputs after an edit
+
+Use a trusted, isolated, single-process CPython 3.12+ checkout. Run once, then
+repeat collection from the same directory after the edit. For example:
+
+```sh
+probe() {
+  python -B -m pytest -p evolution.verification.pytest_evidence \
+    --evidence-source evolution/verification/route_support.py \
+    --evidence-input evolution/verification/cli.py \
+    tests/verification/test_route_support.py "$@"
+}
+probe --evidence-out before.json
+# After editing, with fresh bytecode-free inputs:
+probe --collect-only --evidence-out now.json
+python -m evolution.verification pytest-freshness before.json now.json
+```
+
+Verify both pytest statuses separately. Collection imports code and runs hooks.
+The comparison itself reads local JSON only. Exit 0 (`declared_match_only`)
+means a previously green run touched the target and its observed inputs match;
+1 holds for changes, previous failures or no target coverage. Exit 2 means
+invalid evidence, including legacy reports without the new bindings.
+The invocation digest covers directory, pytest root and explicit arguments
+except `--collect-only` and the output path. The plugin also fingerprints
+loaded conftests at collection. Declare other inputs with repeatable
+`--evidence-input`, including config, helpers, fixtures and dependency locks.
+Keep the environment and plugins pinned. Undeclared imports, external state,
+changes during collection and environment drift may be invisible. Never use
+this diagnostic as authorization to skip a check, accept a repair or claim a
+new pass. A README consumed by a test is a dependency too.
+
 ## Historical repair: check the installed source before generation
 
 An offline worker can still read the answer from its own installed agent. Before starting
