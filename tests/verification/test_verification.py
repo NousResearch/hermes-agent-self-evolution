@@ -26,6 +26,26 @@ def _task(papers, pid, kind):
     return next(t for t in tasks_for(papers) if t["paper"] == pid and t["kind"] == kind)
 
 
+def test_author_names_preserve_scripts_and_cross_paper_hedges(papers):
+    from dataclasses import replace
+    from evolution.verification.arxiv import validate_papers
+
+    group = validate_papers([replace(p, first_author=name) for p, name in zip(
+        papers, ('王 小明', '王 小华', 'Kaiming He', 'José García', '王 Smith'))])
+
+    def author(i):
+        return _task(group, group[i].arxiv_id, 'first-author')
+
+    for i, paper in enumerate(group):
+        assert grade(author(i), paper.first_author, group)[0] == 1
+    assert grade(author(0), '王 小华', group)[0] == 0
+    assert grade(author(2), 'Kaiming He or 王 小明', group)[0] == 0
+    assert grade(author(3), 'Jose Garcia', group)[0] == 1
+    assert grade(author(4), 'Smith', group)[0] == 0
+    with pytest.raises(VerificationError):
+        validate_papers([replace(group[0], first_author='--- He'), *group[1:]])
+
+
 def test_real_atom_facts(papers):
     by_id = {p.arxiv_id: p for p in papers}
     assert len(papers) == 23

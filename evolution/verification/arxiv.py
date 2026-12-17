@@ -47,7 +47,8 @@ class Paper:
     def check(self) -> None:
         if not NEW_ID.fullmatch(self.arxiv_id):
             raise VerificationError(f"unsupported arXiv id {self.arxiv_id!r}")
-        if not self.title.strip() or len(self.first_author.split()) < 2:
+        if (not self.title.strip() or len(self.first_author.split()) < 2
+                or len(_author_key(self.first_author).split()) < 2):
             raise VerificationError(f"incomplete metadata for {self.arxiv_id}")
         yymm = self.arxiv_id[:4]
         if 2000 + int(yymm[:2]) != self.year or not 1 <= int(yymm[2:]) <= 12:
@@ -165,8 +166,25 @@ def assert_disjoint(groups: dict[str, list[str]]) -> None:
                 raise VerificationError(f"paper leakage between {a} and {b}: {sorted(shared)}")
 
 
+def _author_key(text: str) -> str:
+    # Keep the established accent-insensitive Latin spelling without erasing
+    # other scripts or their meaningful combining marks.
+    chars = []
+    latin = False
+    for char in unicodedata.normalize("NFKD", text.casefold()):
+        if unicodedata.category(char).startswith("M"):
+            if not latin and chars and chars[-1] != " ":
+                chars.append(char)
+        else:
+            latin = unicodedata.name(char, "").startswith("LATIN ")
+            chars.append(char if char.isalnum() else " ")
+    return " ".join(unicodedata.normalize("NFC", "".join(chars)).split())
+
+
 def _name_forms(name: str) -> list[str]:
-    parts = normalize(name).split()
+    parts = _author_key(name).split()
+    if len(parts) < 2:
+        raise VerificationError("incomplete normalized first author")
     first, last = parts[0], parts[-1]
     initials = " ".join(x[0] for x in parts[:-1])
     return [" ".join(parts), f"{first} {last}", f"{first[0]} {last}",
@@ -205,10 +223,10 @@ def grade(task: dict, output: str, universe) -> tuple[float, str]:
         ok = bool(want) and want == title_key(output)
         return _hedge(ok, [], "title", expected)
     if kind == "first-author":
-        norm = normalize(output)
+        norm = _author_key(output)
         extra = [p.first_author for p in others
                  if _mentions_name(p.first_author, norm)
-                 and normalize(p.first_author) != normalize(expected)]
+                 and _author_key(p.first_author) != _author_key(expected)]
         return _hedge(_mentions_name(expected, norm), extra, "first author", expected)
     raise VerificationError(f"unknown kind {kind!r}")
 
