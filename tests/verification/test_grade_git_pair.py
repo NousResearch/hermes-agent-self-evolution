@@ -87,3 +87,25 @@ def test_children_get_run_tests_determinism_not_the_callers_zone(tmp_path, monke
     tz = grade_git_pair.grade(tmp_path, "subject.py", ["test_subject.py"], "HEAD", sys.executable,
                               out=tmp_path / "o2", extra_env={"TZ": "Pacific/Auckland"})
     assert tz["exits"]["fixed"] == 1
+
+
+def test_failures_reached_only_through_a_co_source_are_covered(tmp_path):
+    # Found on Hermes history (47050306902e): the failing test called the second changed file.
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=tmp_path, check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / "adapter.py").write_text("def name():\n    return 'a'\n")
+    (tmp_path / "intake.py").write_text("def clamp(x):\n    return x\n")
+    (tmp_path / "test_both.py").write_text(
+        "import adapter, intake\ndef test_name(): assert adapter.name() == 'b'\n"
+        "def test_clamp(): assert intake.clamp(-1) == 0\n")
+    git("add", ".")
+    git("commit", "-qm", "broken")
+    (tmp_path / "adapter.py").write_text("def name():\n    return 'b'\n")
+    (tmp_path / "intake.py").write_text("def clamp(x):\n    return max(x, 0)\n")
+    result = grade_git_pair.grade(tmp_path, "adapter.py", ["test_both.py"], "HEAD", sys.executable,
+                                  out=tmp_path / "o", also=["intake.py"])
+    assert sorted(result["failing_before"]) == ["test_both.py::test_clamp", "test_both.py::test_name"]
+    assert result["credited"] and result["control"]["decision"] != "repair_only"
