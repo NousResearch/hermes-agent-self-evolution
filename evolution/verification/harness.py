@@ -31,7 +31,7 @@ from pathlib import Path
 
 from evolution.core.stats import paired_permutation_pvalue
 from evolution.verification.arxiv import (
-    Paper, VerificationError, assert_disjoint, grade, papers_json, title_key,
+    Paper, VerificationError, assert_disjoint, _grade, papers_json, title_key,
     split_by_paper, tasks_for, validate_papers,
 )
 
@@ -165,10 +165,11 @@ def evaluate(manifest: dict, sealed: dict, frozen: dict, control: bytes, candida
     trace = sha256(canonical(expected))
     by_kind = {}
     feedback = []
+    author_forms = {}
     for task in sorted(hidden, key=lambda t: t["id"]):
         row = per_paper.setdefault(task["paper"], {"control": [], "candidate": []})
         for arm, answers in arms.items():
-            score, note = grade(task, answers[task["id"]], universe)
+            score, note = _grade(task, answers[task["id"]], universe, author_forms)
             scores = by_kind.setdefault(task['kind'], {'control': [], 'candidate': []})
             scores[arm].append(score)
             # YYMM is already present in the year question. Diagnostic only.

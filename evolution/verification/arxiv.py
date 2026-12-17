@@ -191,11 +191,6 @@ def _name_forms(name: str) -> list[str]:
             f"{initials} {last}", f"{last} {first}"]
 
 
-def _mentions_name(name: str, text: str) -> bool:
-    padded = f" {text} "
-    return any(f" {form} " in padded for form in _name_forms(name))
-
-
 def _hedge(correct: bool, others: list[str], what: str, expected: str):
     if not correct:
         found = f" (response named {others[:3]})" if others else ""
@@ -207,10 +202,13 @@ def _hedge(correct: bool, others: list[str], what: str, expected: str):
 
 def grade(task: dict, output: str, universe) -> tuple[float, str]:
     """Return (binary correctness, feedback)."""
+    return _grade(task, output, universe, {})
+
+
+def _grade(task, output, universe, forms):
     if not isinstance(output, str) or not output.strip():
         return 0.0, "empty response"
     kind, expected = task["kind"], task["answer"]
-    others = [p for p in universe if p.arxiv_id != task["paper"]]
     if kind == "arxiv-id":
         ids = set(ID_RE.findall(output))
         return _hedge(expected in ids, sorted(ids - {expected}), "arXiv id", expected)
@@ -223,11 +221,16 @@ def grade(task: dict, output: str, universe) -> tuple[float, str]:
         ok = bool(want) and want == title_key(output)
         return _hedge(ok, [], "title", expected)
     if kind == "first-author":
-        norm = _author_key(output)
-        extra = [p.first_author for p in others
-                 if _mentions_name(p.first_author, norm)
-                 and _author_key(p.first_author) != _author_key(expected)]
-        return _hedge(_mentions_name(expected, norm), extra, "first author", expected)
+        padded = f" {_author_key(output)} "
+
+        def mentions(name):
+            if name not in forms:
+                forms[name] = _name_forms(name)
+            return any(f" {form} " in padded for form in forms[name])
+
+        extra = [p.first_author for p in universe if p.arxiv_id != task["paper"]
+                 and mentions(p.first_author) and _author_key(p.first_author) != _author_key(expected)]
+        return _hedge(mentions(expected), extra, "first author", expected)
     raise VerificationError(f"unknown kind {kind!r}")
 
 
