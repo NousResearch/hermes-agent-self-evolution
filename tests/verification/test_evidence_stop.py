@@ -91,3 +91,41 @@ def test_invalid_timelines_do_not_earn_credit(tmp_path):
                  [batch, dict(done, models=["other"])], []):
         path.write_text(json.dumps(dict(model="m", provider="p", attempts={"a": rows})))
         assert main(["evidence-stop", str(path)]) == 2
+
+def test_frontier_preserves_final_checks_per_case_not_call_counts(tmp_path, capsys):
+    path = tmp_path / "checks.json"
+
+    def run(prefix, checks, calls):
+        return [dict(turn(prefix + "1", "batch", True, calls), checks=checks, state="a" * 64),
+                dict(turn(prefix + "2", "verified"), state="a" * 64)]
+
+    def compare():
+        path.write_text(json.dumps(panel))
+        return main(["budget-frontier", str(path)])
+
+    left = {"x": run("a", ["normalize", "banner"], 2), "y": run("b", [], 1)}
+    right = {"x": run("c", ["banner", "normalize"], 1), "y": run("d", [], 1)}
+    panel = dict(model="m", provider="p", control=left, candidate=right)
+    assert compare() == 0
+    capsys.readouterr()
+    right["x"][0].update(checks=["normalize"], cost=0.001)
+    right["y"][0]["checks"] = ["banner"]
+    assert compare() == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["points"][-1]["lost"] == 0
+    assert result["points"][-1]["lost_checks"] == 1
+    assert result["points"][0]["lost_checks"] == 0
+    right["x"][-1]["state"] = "b" * 64
+    assert compare() == 1
+    assert json.loads(capsys.readouterr().out)["points"][-1]["lost_checks"] == 2
+
+
+def test_frontier_rejects_partial_or_ambiguous_check_records(tmp_path):
+    path = tmp_path / "bad.json"
+    rows = [dict(turn("a", "batch", True, 1), state="a" * 64, checks=["run"]),
+            dict(turn("b", "verified"), state="a" * 64)]
+    for change in ({"checks": None}, {"checks": "run"}, {"checks": ["run", "run"]},
+                   {"checks": [" "]}, {"state": ""}, {"state": True}):
+        other = [dict(rows[0], id="c", **change), dict(rows[1], id="d")]
+        path.write_text(json.dumps(dict(model="m", provider="p", control={"x": rows}, candidate={"x": other})))
+        assert main(["budget-frontier", str(path)]) == 2
