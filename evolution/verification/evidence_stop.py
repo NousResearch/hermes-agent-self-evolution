@@ -57,7 +57,7 @@ def pytest_probes(report, *, request, state):
     """Project a complete trusted single-source pytest run into batch receipts."""
     import json
 
-    from .order_equivalence import _check_inventory, _validate
+    from .order_equivalence import _check_fixtures, _check_inventory, _validate
 
     failed = _validate(report)
     _check_inventory(report)
@@ -65,11 +65,16 @@ def pytest_probes(report, *, request, state):
         raise ValueError("pytest probes require frozen inputs, runtime and test inventory")
     if state != report["source_sha256"] or not isinstance(request, str) or not request.strip():
         raise ValueError("expected request and matching source snapshot")
+    _check_fixtures(report, report)
+    bindings = {k: report[k] for k in ("conftest_sha256", "imports_sha256") if k in report}
+    check = "pytest-call-v2" if bindings else "pytest-call-v1"
     probes = []
     for node in report["covered"]:
-        contract = json.dumps([report["runtime"], report["inputs_sha256"], report["test_files"][node]],
-                              sort_keys=True, separators=(",", ":")).encode()
-        probes.append(probe_receipt(request=request, state=state, check="pytest-call-v1",
+        parts = [report["runtime"], report["inputs_sha256"], report["test_files"][node]]
+        if bindings:
+            parts.append(bindings)
+        contract = json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()
+        probes.append(probe_receipt(request=request, state=state, check=check,
                                     contract=contract, fixture=node.encode(), passed=node not in failed))
     return probes
 

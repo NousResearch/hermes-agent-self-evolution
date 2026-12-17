@@ -805,7 +805,12 @@ row["probes"] = pytest_probes(report, request=row["id"], state=row["state"])
 
 Here `state` is the observed source SHA-256. Use isolated read-only inputs,
 a complete run and stable parameter IDs. The contract binds runtime, input
-manifest digest and the node's test module digest. The fixture digest hashes
+manifest digest and the node's test module digest. `pytest-call-v2` also
+binds the available conftest and collection-time local import digests. Declare
+late imports via `--evidence-input`; unbound runtime imports are rejected.
+Legacy reports without either binding still produce `pytest-call-v1` and
+cannot substitute for v2 checks. Recollect both arms together. Even an unused
+helper edit can change this identity. The fixture digest hashes
 the node ID, **not** dynamic fixture values: freeze those in the input manifest
 or use explicit receipts instead. Only main-thread call-phase entries into the
 source count. A printed pass, setup-only call or unrelated test earns no credit.
