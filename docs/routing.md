@@ -20,11 +20,58 @@ python -m evolution.routing eval      --skills-dir D [--split test] [--fields na
 python -m evolution.routing compare   --skills-dir D --candidate C.json --pin DIGEST
                                       [--max-token-increase N] [--baseline-execution x --candidate-execution y]
 python -m evolution.routing benchmark --skills-dir D [--broaden-skill github] [--output R.json]
+python -m evolution.routing mine-sessiondb --db ~/.hermes/state.db --skills-dir D
+                                      --dataset held-out.jsonl --output reviewed-candidates.jsonl
 ```
 
 Exit codes: `0` ok/accepted, `1` gate rejected, `2` integrity/usage error.
-`--dataset` defaults to the bundled `evolution/routing/data/hermes_public_v1.jsonl`.
+For commands other than `mine-sessiondb`, `--dataset` defaults to the bundled
+`evolution/routing/data/hermes_public_v1.jsonl`; mining requires an explicit
+held-out `--dataset`.
 `C.json` is `{"skill-name": "new description", ...}`; names/order may not change.
+
+### Opt-in SessionDB mining
+
+`mine-sessiondb` is a local, opt-in extractor for weakly supervised routing
+examples. It opens the supplied Hermes `state.db` with SQLite `mode=ro` and
+`query_only`; it does not make network calls. It supports the current Hermes
+schema: `sessions(id, source, started_at)` and
+`messages(id, session_id, role, content, tool_calls, active)`. It reads active
+messages only, skips `subagent` and `cron` sessions, and orders them by session
+start time, session ID, then durable message ID. A missing or incompatible
+schema is an error rather than a best-effort guess. This is a schema contract,
+not a promise to read legacy or future database layouts.
+
+Hermes does not persist the literal `/<skill>` command as a user message. It
+stores a generated skill-scaffold message naming the invoked skill. The
+extractor accepts only a bare, single-skill scaffold with no embedded user
+instruction, associated with the immediately preceding ordinary user request
+in the same session. There must be an intervening assistant response and it
+must contain either no `skill_view` call (a possible missed selection) or
+exactly one distinct, valid `skill_view` skill different from the manually
+invoked skill (a possible incorrect selection). Tool-call arguments are parsed
+from Hermes' serialized function-call JSON. Unknown names, malformed calls,
+ambiguous or stacked selections, repeated loads of the already selected skill,
+empty requests, unrelated slash commands, and corrections without an
+unambiguous preceding request are skipped. These rules deliberately prefer
+precision over recall; the resulting label remains a weak signal, not verified
+ground truth.
+
+The required `--dataset` is used only as a leakage guard. Its `dev` and `test`
+examples are checked against the candidate `train` rows with the existing
+exact- and near-duplicate integrity checks; a missing held-out split or any
+integrity error prevents output. Candidates are written only to a new,
+explicit `--output` JSONL path; an existing destination is never overwritten.
+The bundled evaluation dataset and skill descriptions are not changed.
+Output rows are `train` examples marked as requiring human review. Review and
+move any approved examples into a deliberate dataset-building workflow; do not
+treat mining as automatic promotion.
+
+The output contains the original user request text, which may be sensitive:
+choose a protected local destination and review it before sharing. Terminal
+output includes aggregate counts only, and candidate IDs are deterministic
+hashes that do not contain raw SessionDB identifiers. No session contents are
+transmitted.
 
 ## Semantics
 
@@ -154,9 +201,16 @@ query, a victim of the IDF shift). An identity candidate is accepted.
   numbers are 0/1. McNemar on this n only detects large shifts.
 * Queries were written by one author who had seen the descriptions; blinding
   is enforced mechanically (no names, ≤50% copied words), not by process.
-* Families bootstrap from category dirs; confusion-based clustering, the
-  pairwise mutation operator and sessiondb mining (beyond the
-  `examples_from_events` adapter) are not implemented.
+* Families bootstrap from category dirs; confusion-based clustering and the
+  pairwise mutation operator remain unimplemented.
+* SessionDB mining is intentionally conservative and schema-specific. It
+  cannot recover the literal typed slash command, mine commands that include
+  their own instruction, resolve multi-skill corrections, or prove that a
+  manually invoked skill was the correct answer. Held-out leakage checks reuse
+  the routing integrity normalizer, which tokenizes ASCII words; non-English
+  queries may be conservatively rejected as exact duplicates, and near-duplicate
+  detection is limited for those queries. Session content remains private data
+  even though extraction is offline.
 * Bundled data is found via `__file__`; packaging it as package-data needs a
   pyproject change outside this lane.
 
