@@ -1770,7 +1770,12 @@ policy, plus the interpreter's `-O`/`PYTHONOPTIMIZE` level and `-X dev` (strippe
 assert guards in the code under test can turn a failure into a pass). It also binds the loaded plugin set: module plugin source digests
 (including `PYTEST_PLUGINS` and entry-point plugins outside the checkout) and
 plugin distribution versions, since a plugin can rewrite a failed report as a
-pass. Config-only comments can also invalidate a comparison. Recollect both
+pass. Reports also carry `environment_reads`: a hashed name -> hashed value map of
+every `os.environ` read after configure (except `PYTEST_CURRENT_TEST`).
+Repair, order and selection comparisons refuse pairs where a variable read by
+both runs has different values; a variable read by only one side follows a
+changed code path and is not compared. Reads through `os.environb`, C code or
+subprocesses are invisible. Config-only comments can also invalidate a comparison. Recollect both
 sides after upgrading: older pairs lack these checks. Keep other options,
 environment and plugins fixed; this is not a complete environment fingerprint.
 A change to an imported but unused module can therefore hold. Local modules

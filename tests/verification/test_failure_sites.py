@@ -39,7 +39,12 @@ def test_value():
     other = run("different", 1, "other")
     assert red["nodes"] == other["nodes"] and red["covered"] == other["covered"]
     assert compare(red, fixed, same, fixed)["equivalent"]
-    assert not compare(red, fixed, other, fixed)["equivalent"]
+    # The branch is an environment variable both runs read, so it is refused outright.
+    with pytest.raises(ValueError, match="environment variables read by both runs differ"):
+        compare(red, fixed, other, fixed)
+    # Without that binding, the differing assertion site still breaks equivalence.
+    unbound = [{k: v for k, v in r.items() if k != "environment_reads"} for r in (red, fixed, other)]
+    assert not compare(unbound[0], unbound[1], unbound[2], unbound[1])["equivalent"]
 
 def test_no_silent_downgrade_to_outcomes_only():
     from evolution.verification.order_equivalence import compare

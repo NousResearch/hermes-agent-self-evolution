@@ -117,3 +117,34 @@ def test_reordering_or_shadowing_cannot_turn_an_unchanged_failure_into_a_repair(
         assert candidate['shell_exit'] == 0 and result['order_changed']
     else:  # `python -m` puts the invocation dir first: the shadow copy never loads.
         assert candidate['shell_exit'] == 1
+
+
+@pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='requires CPython 3.12+')
+def test_changed_environment_read_cannot_turn_an_unchanged_failure_into_a_repair(tmp_path, capsys):
+    plugin = Path(__file__).resolve().parents[2] / 'evolution/verification'
+    (tmp_path / 'test_subject.py').write_text('import subject\ndef test_neg(): assert subject.clamp(-2) == 0\n')
+    ids = ['test_subject.py::test_neg']
+
+    def run(name, mode, body='max(x, 0) if os.environ.get("CLAMP_MODE") == "safe" else x'):
+        (tmp_path / 'subject.py').write_text(f'import os\ndef clamp(x): return {body}  # {name}\n')
+        env = dict(os.environ, PYTHONPATH=str(plugin), PYTEST_ADDOPTS='', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1',
+                   CLAMP_MODE=mode)
+        proc = subprocess.run([sys.executable, '-B', '-m', 'pytest', '-q', '-p', 'pytest_evidence',
+                               '--evidence-source', 'subject.py', '--evidence-out', name + '.json'],
+                              cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+        assert proc.returncode in (0, 1), proc.stderr
+        report = json.loads((tmp_path / (name + '.json')).read_text())
+        return dict(report=report, stages=[proc.returncode], shell_exit=proc.returncode)
+
+    def grade(candidate):
+        panel = tmp_path / 'panel.json'
+        panel.write_text(json.dumps(dict(required=ids, targets=ids, baseline=broken, candidate=candidate)))
+        return main(['repair-outcome', str(panel)])
+
+    broken = run('broken', 'raw')
+    flipped = run('flipped', 'safe')
+    assert flipped['shell_exit'] == 0
+    assert grade(flipped) == 2
+    assert 'environment variables read by both runs differ' in capsys.readouterr().err
+    # A real fix that stops reading the variable is still credited under the same environment.
+    assert grade(run('fixed', 'raw', 'max(x, 0)')) == 0
