@@ -560,6 +560,18 @@ quality, a split audit, or a bound on agents that can gather more information.
 The caller verifies observations and labels. No prompts or action labels are
 needed in the output.
 
+When every case accepts the same safe fallback, set `"recheck": "probe"`
+(where `probe` is the fallback action) and optionally `"max_rechecks": 10`.
+The ceiling counts one probe per case in every observation group with no
+shared direct answer. If two indistinguishable cases need opposite actions,
+both need a probe, not just the minority. Exit 1 holds a panel if this
+zero-error floor exceeds the budget even when `min_errors` is zero. With
+context, the budget applies to the full supplied context; compare
+`base_min_rechecks` to see the cost without it. Omit the budget for the
+original diagnostic. A budget requires a recheck and a nonnegative integer.
+This assumes the probe resolves the ambiguity; it does not prove a probe
+exists, price its latency, or forecast real traffic.
+
 ## Locate a changed tool decision
 
 `python -m evolution.verification shared-decision panel.json` reconciles forked

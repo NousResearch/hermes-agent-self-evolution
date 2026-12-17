@@ -35,7 +35,12 @@ def discover(records):
     return context
 
 
-def screen(*, cases, context=None, records=None, recheck=None):
+_UNSET = object()
+
+
+def screen(*, cases, context=None, records=None, recheck=None, max_rechecks=_UNSET):
+    if max_rechecks is not _UNSET and (recheck is None or type(max_rechecks) is not int or max_rechecks < 0):
+        raise ValueError("max_rechecks requires a recheck action and a nonnegative integer budget")
     if not isinstance(cases, list) or not cases:
         raise ValueError("expected nonempty case list")
     seen = set()
@@ -55,7 +60,12 @@ def screen(*, cases, context=None, records=None, recheck=None):
             raise ValueError("recheck must be an accepted action for every case")
 
     def bound(keys=()):
-        return _bound(cases, context, keys, recheck)
+        result = _bound(cases, context, keys, recheck)
+        if max_rechecks is not _UNSET:
+            result["max_rechecks"] = max_rechecks
+            if result["min_rechecks"] > max_rechecks:
+                result["decision"] = "hold"
+        return result
 
     metric = "min_errors" if recheck is None else "min_rechecks"
     if records is not None:
