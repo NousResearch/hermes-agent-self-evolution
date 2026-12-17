@@ -326,7 +326,17 @@ Freeze these inputs before collecting evidence; do not include the source being 
 The observer binds sorted path names and file contents into one `inputs_sha256`
 digest, checks again at session finish, and does not export the paths or contents.
 `repair-outcome` and `fault-panel` reject mismatched or one-sided bindings.
-Two reports without bindings remain compatible; the observer cannot discover
+They also compare the observer's loaded `conftest.py` and collection-time
+local import digests. A helper first imported during execution is not bound
+by collection: declare it with `--evidence-input` on both runs and recollect.
+Otherwise these gates reject the comparison (exit 2), even if all tests pass.
+Use the same absolute checkout path for both runs: the conftest digest
+includes paths. Even a comment in an imported helper can invalidate a pair.
+Legacy pairs without these fields do not acquire this protection. These
+checks do not cover arbitrary file reads, external packages or removed
+modules; continue to freeze the environment independently.
+
+Two reports without explicit input bindings remain compatible; the observer cannot discover
 omissions on both sides or detect a temporary change reverted before session end.
 Use trusted read-only mounts and verify the reference behavior independently.
 

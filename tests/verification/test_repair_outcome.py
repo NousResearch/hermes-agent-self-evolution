@@ -134,6 +134,15 @@ def test_positive(): assert subject.clamp(3) == 3
 
     assert json.loads(screen(broken, 0))["detected"] == 1
     assert json.loads(screen(dict(fixed, report=dict(fixed["report"], source_sha256=digest)), 1))["missed"] == 1
+    for key in ("imports_sha256", "conftest_sha256"):
+        for value in (None, "0" * 64):
+            changed = dict(fixed, report=dict(fixed["report"], **{key: value}))
+            assert "fixture" in grade(changed, 2)
+        changed = dict(broken, report={k: v for k, v in broken["report"].items() if k != key})
+        screen(changed, 2)
+    late = dict(fixed, report=dict(fixed["report"], unbound_runtime_imports=1))
+    assert "runtime import" in grade(late, 2)
+    screen(dict(broken, report=dict(broken["report"], unbound_runtime_imports=True)), 2)
     screen(fixed, 2)  # substituted source
     policy.write_text("relaxed")
     drift = run("drift", "x  # behavior unchanged")
