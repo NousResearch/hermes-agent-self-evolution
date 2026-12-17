@@ -2072,3 +2072,30 @@ families would fail). Exit 2 rejects inconsistent inputs. Exit 0 means only
 `trial_candidate`: both floors are already met. The bounds assume the supplied
 classifications are correct; they do not validate sampling or estimate fleet
 prevalence, dollars saved or statistical confidence. No automatic spending.
+
+## Counterexample replay
+
+`python -m evolution.verification witness-replay panel.json` audits a proposed
+regression corpus without loading source or executing a submitted test. Use
+trusted, deterministic, externally graded inputs. Each batch is an object
+with a nonblank `id`, `state` (lowercase SHA-256 of the source), and a
+nonempty `probes` array from `evidence_stop.probe_receipt`. Bind each probe's
+request and state to that batch. Include environment and test semantics in
+the contract bytes and the actual test input in fixture bytes.
+
+* `origins`: nonempty list of discovery batches, each with a failure. The
+  corpus is the union of failed `(check, contract, fixture)` identities.
+* `clean`: one known-good batch. All corpus checks must pass.
+* `replay`: one new batch per origin state, with a different request ID.
+  Every previously observed result on the corpus must reproduce, not merely
+  some failure on the same source.
+* `challenges`: nonempty list of independently confirmed faulty states,
+  separate from clean and discovery. Require at least one failure per state.
+
+Clean, replay and challenge batches must each run the exact full corpus once.
+State hashes are unique within each list. Exit 2 rejects malformed, overlapping
+or incomplete panels. Exit 1 holds on clean failures, `unreproduced` origin
+states, or `missed` challenge states. Exit 0 covers **only** this panel.
+Distinct hashes do not establish independence, novelty, fresh execution or
+causality. Freeze the challenge partition before mining, keep fixtures and
+execution logs separately, and do not use this result to skip the full suite.
