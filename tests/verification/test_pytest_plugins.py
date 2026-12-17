@@ -253,3 +253,34 @@ def test_a_fix_may_reach_lazy_imports_the_red_run_never_loaded(tmp_path, capsys)
     panel.write_text(json.dumps(dict(required=ids, targets=ids, baseline=broken, candidate=fixed)))
     assert main(['repair-outcome', str(panel)]) == 0
     capsys.readouterr()
+
+
+@pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='requires CPython 3.12+')
+def test_calls_on_a_thread_the_test_started_are_covered_but_older_threads_are_not(tmp_path):
+    # Found on Hermes history (b1393b0983b8): a web test client runs handlers on its own thread.
+    plugin = Path(__file__).resolve().parents[2] / 'evolution/verification'
+    (tmp_path / 'subject.py').write_text('def f():\n    return 1\n')
+    (tmp_path / 'test_t.py').write_text(
+        'import queue, threading, subject\n'
+        'jobs, out = queue.Queue(), queue.Queue()\n'
+        'def _serve():\n'
+        '    while True:\n'
+        '        out.put(jobs.get()())\n'
+        'def test_a_starts_worker():\n'
+        '    threading.Thread(target=_serve, daemon=True).start()\n'
+        'def test_b_old_worker():\n'
+        '    jobs.put(subject.f)\n'
+        '    assert out.get(timeout=5) == 2\n'
+        'def test_c_own_thread():\n'
+        '    got = []\n'
+        '    t = threading.Thread(target=lambda: got.append(subject.f()))\n'
+        '    t.start(); t.join()\n'
+        '    assert got == [2]\n')
+    env = dict(os.environ, PYTHONPATH=str(plugin), PYTEST_ADDOPTS='', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
+    proc = subprocess.run([sys.executable, '-B', '-m', 'pytest', '-q', '-p', 'pytest_evidence', '-p', 'no:cacheprovider',
+                           '--evidence-source', 'subject.py', '--evidence-out', 'r.json'],
+                          cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    report = json.loads((tmp_path / 'r.json').read_text())
+    assert report['covered'] == ['test_t.py::test_c_own_thread']
+    assert report['failed'] == ['test_t.py::test_c_own_thread']
