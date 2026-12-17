@@ -1,6 +1,7 @@
 import json
 
 from evolution.verification.cli import main
+from evolution.verification.evidence_stop import probe_receipt
 
 
 def turn(key, kind, evidence=False, calls=0):
@@ -129,3 +130,40 @@ def test_frontier_rejects_partial_or_ambiguous_check_records(tmp_path):
         other = [dict(rows[0], id="c", **change), dict(rows[1], id="d")]
         path.write_text(json.dumps(dict(model="m", provider="p", control={"x": rows}, candidate={"x": other})))
         assert main(["budget-frontier", str(path)]) == 2
+
+
+def test_frontier_matches_bound_probes_not_labels(tmp_path, capsys):
+    path = tmp_path / "panel.json"
+
+    def run(prefix, state):
+        batch = dict(turn(prefix, "batch", True, 1), state=state, probes=[])
+        for fixture in ("a", "b"):
+            batch["probes"].append(probe_receipt(request=prefix, state=state, check="replay",
+                                                 contract=b"order", fixture=fixture.encode(), passed=True))
+        return [batch, dict(turn(prefix + "2", "verified"), state=state)]
+
+    left, right = run("l", "d" * 64), run("r", "e" * 64)
+
+    def compare():
+        path.write_text(json.dumps(dict(model="m", provider="p", control={"x": left}, candidate={"x": right})))
+        code = main(["budget-frontier", str(path)])
+        return code, capsys.readouterr().out
+
+    assert compare()[0] == 0
+    probe = right[0]["probes"][1]
+    for change in ({"fixture": "f" * 64}, {"contract": "f" * 64}, {"passed": False}):
+        right[0]["probes"][1] = dict(probe, **change)
+        code, out = compare()
+        assert code == 1
+        assert json.loads(out)["points"][-1]["lost_checks"] == 1
+    right[0]["probes"][1] = dict(probe, passed=False)
+    right[0]["probes"].append(probe)
+    assert compare()[0] == 1
+    right[0]["probes"] = [probe, probe]
+    assert compare()[0] == 1
+    for change in ({"request": "l"}, {"state": "d" * 64}, {"passed": 1}, {"contract": ""}, {"fixture": None}):
+        right[0]["probes"] = [dict(probe, **change)]
+        assert compare()[0] == 2
+    right[0].pop("probes")
+    right[0]["checks"] = []
+    assert compare()[0] == 2

@@ -761,6 +761,28 @@ Any loss also exits 1. A case absent from the candidate is already counted by
 not a minimum suite: two equally untested runs can tie. It does not validate
 the recorder, freshness outside the snapshot, or the adequacy of the checks.
 
+Alternatively, replace `checks` on **every** batch with `probes` (empty list
+if none). The trusted harness can build each record with:
+
+```python
+from evolution.verification.evidence_stop import probe_receipt
+
+receipt = probe_receipt(request=row["id"], state=row["state"], check="ordering",
+                        contract=assertion_bytes, fixture=input_bytes, passed=verdict)
+```
+
+Use canonical bytes for the assertion and its environment/dependency manifest
+(`contract`) and the specific input (`fixture`). Keep implementation bytes in
+`state`, not in the contract: different solutions can satisfy the same test.
+The helper hashes the two byte strings with SHA-256; it does not run the check
+or authenticate a recorder. Use opaque identifiers and non-sensitive fixtures:
+hashes do not conceal low-entropy data. Record failures too. A receipt must
+match its batch request and state, and `passed` must be a boolean. Only a
+matching (check, contract digest, fixture digest) gets credit. A failure cancels
+credit for that identity on the same final snapshot even across retries.
+This compares successful coverage, not suite health: a failed control probe
+sets no floor. Mixed formats and mismatched bindings exit 2.
+
 `python -m evolution.verification evidence-stop panel.json` reports one arm of
 an autonomous retrieval trial with no initial answer evidence. Supply `model`,
 `provider` and `attempts` mapping distinct case IDs to nonempty request lists.

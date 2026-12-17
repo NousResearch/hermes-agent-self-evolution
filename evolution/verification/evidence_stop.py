@@ -45,19 +45,48 @@ def _steps(attempts):
         yield depth, costs[depth], wins.get(depth, set())
 
 
-def _final_checks(attempts):
+def probe_receipt(*, request, state, check, contract, fixture, passed):
+    """Encode a trusted verdict without saving the probe, input or output."""
+    from hashlib import sha256
+
+    return dict(request=request, state=state, check=check, passed=passed,
+                contract=sha256(contract).hexdigest(), fixture=sha256(fixture).hexdigest())
+
+
+def _bound_probes(row):
+    probes = row.get("probes")
+    if not isinstance(probes, list) or "checks" in row:
+        raise ValueError("expected probe receipts instead of check labels on every batch")
+    for probe in probes:
+        if probe["request"] != row["id"] or probe["state"] != row["state"]:
+            raise ValueError("probe belongs to another request or snapshot")
+        check = probe["check"]
+        if not isinstance(check, str) or not check or check != check.strip() or type(probe["passed"]) is not bool:
+            raise ValueError("invalid probe ID or verdict")
+        for field in ("contract", "fixture"):
+            if not isinstance(probe[field], str) or not re.fullmatch(r"[0-9a-f]{64}", probe[field]):
+                raise ValueError("expected contract and fixture SHA-256")
+        yield (check, probe["contract"], probe["fixture"]), probe["passed"]
+
+
+def _final_checks(attempts, bound):
     """Trusted successful probes on each arm's own final snapshot, not tool counts."""
     result = {}
     for key, rows in attempts.items():
         final = rows[-1].get("state")
-        passed = set()
+        passed, failed = set(), set()
         for row in rows:
             state = row.get("state")
             if not isinstance(state, str) or not re.fullmatch(r"[0-9a-f]{64}", state):
                 raise ValueError("expected a snapshot SHA-256 on every request")
             if row["kind"] != "batch":
-                if "checks" in row:
+                if "checks" in row or "probes" in row:
                     raise ValueError("only executed batches can supply checks")
+                continue
+            if bound:
+                for identity, ok in _bound_probes(row):
+                    if state == final:
+                        (passed if ok else failed).add(identity)
                 continue
             checks = row.get("checks")
             if (not isinstance(checks, list)
@@ -66,7 +95,7 @@ def _final_checks(attempts):
                 raise ValueError("expected distinct passed check IDs for every batch")
             if state == final:
                 passed.update(checks)
-        result[key] = passed
+        result[key] = passed - failed
     return result
 
 
@@ -83,9 +112,11 @@ def frontier(*, model, provider, control, candidate):
                 raise ValueError("only identical first receipts may be shared within a pair")
     track = any("checks" in row or "state" in row for arm in (control, candidate)
                 for rows in arm.values() for row in rows)
-    if track:
-        baseline = _final_checks(control)
-        proposed = _final_checks(candidate)
+    bound = any("probes" in row for arm in (control, candidate)
+                for rows in arm.values() for row in rows)
+    if track or bound:
+        baseline = _final_checks(control, bound)
+        proposed = _final_checks(candidate, bound)
     steps = iter(_steps(candidate))
     step = next(steps)
     cap = 0
@@ -103,7 +134,7 @@ def frontier(*, model, provider, control, candidate):
         points.append(dict(control_cap=depth, candidate_cap=cap, control_cost=float(left_cost),
                            candidate_cost=float(right_cost), control_verified=len(left),
                            candidate_verified=len(right), gained=len(right - left), lost=len(left - right)))
-        if track:
+        if track or bound:
             points[-1]["lost_checks"] = sum(len(baseline[k] - proposed[k]) for k in left & right)
     return dict(points=points, hold=any(p["lost"] or p.get("lost_checks") for p in points))
 
