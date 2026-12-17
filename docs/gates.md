@@ -1899,6 +1899,32 @@ candidate for inspection: two tests changing on the same revision need not
 exercise the same defect, and an additional change can be noise. This is
 an offline comparison, not a substitute for the required acceptance suite.
 
+### Check what each suite detects within a two-component repair
+
+A shared transition can hide a missing check. For one repair, run
+`python -m evolution.verification mechanism-coverage panel.json`:
+
+```json
+{"components":["splice","guard"],"reference":{"x":"FFPFPP","y":"FFFPPP"},
+ "candidate":{"one":"FFPFPP","two":"FFPFPP","extra":"FFPPPP"}}
+```
+
+Run the **same tests** against six builds in order: real parent, neither
+component, first only, second only, both, real child. Record one P or F
+per build. Each test must reproduce the parent with neither enabled and
+the child with both enabled. Mismatches or malformed inputs exit 2.
+
+The middle four outcomes are the response signature. In the example,
+`FPFP` is shared, `FFPP` is missing and `FPPP` is new. Neither extra
+copies nor a new signature offset a loss. Even a test that passes at
+both endpoints can fail with just one component enabled. Constant rows
+carry no signal. Exit 1 holds unless the reference has signal and the
+candidate is a strict superset of its nonconstant signatures. Exit 0
+means inspect, not promote: matching signatures do not prove common
+causes. Confirm that each variant builds and runs, freeze test identities
+and check input provenance separately. Never encode infrastructure errors
+as failing assertions. This checks supplied observations, not source code.
+
 ### Screen a candidate before paying for replication
 
 `python -m evolution.verification workload-reach panel.json` checks the frequency
