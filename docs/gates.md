@@ -1771,7 +1771,9 @@ assert guards in the code under test can turn a failure into a pass). It also bi
 (including `PYTEST_PLUGINS` and entry-point plugins outside the checkout) and
 plugin distribution versions, since a plugin can rewrite a failed report as a
 pass. Reports also carry `environment_reads`: a hashed name -> hashed value map of
-every `os.environ` read after configure (except `PYTEST_CURRENT_TEST`).
+every `os.environ` read after configure (except `PYTEST_CURRENT_TEST`) whose value
+still equals the launch environment captured when the plugin is imported.
+Values conftests or fixtures set during the session (random temp homes) are skipped.
 Repair, order and selection comparisons refuse pairs where a variable read by
 both runs has different values; a variable read by only one side follows a
 changed code path and is not compared. Reads through `os.environb`, C code or
