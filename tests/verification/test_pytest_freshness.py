@@ -36,6 +36,16 @@ def test_refresh_collection_without_running_test(tmp_path, capsys):
     snapshot = record('now.json', '--collect-only')
     assert main(['pytest-freshness', original, snapshot]) == 0
     assert json.loads(capsys.readouterr().out)['decision'] == 'declared_match_only'
+    for name, ini, opts in [('ini', 'filterwarnings = error', ''), ('env', '', '-W error')]:
+        config = tmp_path / 'pytest.ini'
+        if ini:
+            config.write_text('[pytest]\n' + ini + '\n')
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv('PYTEST_ADDOPTS', opts)
+            current = record(name + '.json', '--collect-only')
+        assert main(['pytest-freshness', original, current]) == 1
+        assert json.loads(capsys.readouterr().out)['changed'] == ['conftest_sha256']
+        config.unlink(missing_ok=True)
     helper.write_text('def value(): return 2\n')
     assert main(['pytest-freshness', original, record('import.json', '--collect-only')]) == 1
     assert json.loads(capsys.readouterr().out)['changed'] == ['imports_sha256']

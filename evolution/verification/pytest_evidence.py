@@ -1,6 +1,7 @@
 """Opt-in, single-process pytest evidence for trusted historical regression tests."""
 import hashlib
 import json
+import os
 import platform
 from pathlib import Path
 import sys
@@ -32,7 +33,7 @@ def pytest_configure(config):
         if path.is_absolute() or '..' in path.parts or not path.is_file() or not path.resolve().is_relative_to(root):
             raise pytest.UsageError('expected existing relative evidence input inside working directory')
         files[path.as_posix()] = root / path
-    observer = Observer(src.resolve(), out.resolve(), files)
+    observer = Observer(src.resolve(), out.resolve(), files, config)
     config.pluginmanager.register(observer)
     config.add_cleanup(observer.close)
 
@@ -78,7 +79,7 @@ def _local_imports(root, excluded):
 class Observer:
     active = None
 
-    def __init__(self, src, out, files):
+    def __init__(self, src, out, files, config):
         self.files = files
         self.inputs_digest = _inputs_digest(files) if files else None
         self.src, self.out = src, out
@@ -94,7 +95,12 @@ class Observer:
         self.imports = {}
         self.imports_digest = _inputs_digest({})
         self.conftests = {}
-        self.conftest_digest = _inputs_digest({})
+        # Warning policy can turn a red test green without changing its node or source.
+        if config.inipath is not None:
+            self.conftests[str(config.inipath)] = config.inipath
+        self.policy = (os.environ.get('PYTEST_ADDOPTS', ''), tuple(getattr(config.option, 'pythonwarnings', None) or ()),
+                       tuple(config.getini('filterwarnings') or ()) if config.pluginmanager.hasplugin('warnings') else None)
+        self.conftest_digest = self._fixture_digest()
         self.failure_sites = {}
         m = sys.monitoring
         self.slot = next((i for i in (3, 4) if m.get_tool(i) is None), None)
@@ -104,12 +110,18 @@ class Observer:
         m.register_callback(self.slot, m.events.PY_START, self.observe)
         m.set_events(self.slot, m.events.PY_START)
 
+    def _fixture_digest(self):
+        payload = json.dumps([self.policy, _inputs_digest(self.conftests)])
+        return hashlib.sha256(payload.encode()).hexdigest()
+
     def pytest_collection_finish(self, session):
+        if self._fixture_digest() != self.conftest_digest:
+            raise pytest.UsageError('pytest configuration changed during collection')
         # Pytest registers loaded conftests by their absolute filenames.
         for name, plugin in session.config.pluginmanager.list_name_plugin():
             if plugin is not None and Path(name).name == 'conftest.py' and Path(name).is_absolute():
                 self.conftests[name] = Path(name)
-        self.conftest_digest = _inputs_digest(self.conftests)
+        self.conftest_digest = self._fixture_digest()
         # Bind each node to its test module, without exporting checkout paths.
         digests = {}
         self.collection_order = [item.nodeid for item in session.items]
@@ -157,8 +169,8 @@ class Observer:
     def pytest_sessionfinish(self, session, exitstatus):
         unchanged = self.src.is_file() and hashlib.sha256(self.src.read_bytes()).hexdigest() == self.digest
         failed = sorted(n for n in self.covered if self.reports.get(n) == [['call', 'failed']])
-        if _inputs_digest(self.conftests) != self.conftest_digest:
-            raise pytest.UsageError('conftest changed during run')
+        if self._fixture_digest() != self.conftest_digest:
+            raise pytest.UsageError('pytest configuration or conftest changed during run')
         if _inputs_digest(self.imports) != self.imports_digest:
             raise pytest.UsageError('local import changed during run')
         params = session.config.invocation_params
