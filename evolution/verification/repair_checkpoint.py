@@ -30,14 +30,14 @@ def _base(snapshot: Path) -> str:
     return hashlib.sha256(json.dumps(manifest).encode()).hexdigest()
 
 
-def capture(work: Path, snapshot: Path, store: Path, *, step: int) -> dict:
+def capture(work: Path, snapshot: Path, store: Path, *, step: int, allowed_files=None) -> dict:
     """Return a content address, not private code. Repeated states share a blob."""
     if type(step) is not int or step < 0:
         raise ValueError("expected nonnegative decision index")
     for root in (work, snapshot):
         if store.resolve().is_relative_to(root.resolve()) or root.resolve().is_relative_to(store.resolve()):
             raise ValueError("use a separate private store")
-    result = collect(work, snapshot)
+    result = collect(work, snapshot, allowed_files=allowed_files)
     if not result["eligible"]:
         return {"step": step, **result}
     payload = {"base": _base(snapshot), "patches": result.pop("patches")}
@@ -82,6 +82,45 @@ def _identity(receipt, contract):
     ):
         raise ValueError("expected eligible checkpoint and frozen grading contract")
     return digest, contract
+
+
+def recover_verified(snapshot, store, receipts, contract, verify, *, max_checks):
+    """Regrade distinct prior edits newest first. Never accept a submission.
+
+    Pass one stopped attempt's trusted capture history, not a worker-provided
+    list. The host verifier must run the whole edit in a fresh isolated sandbox
+    against the supplied current contract. No historical verdicts are reused.
+    """
+    if type(max_checks) is not int or max_checks < 1:
+        raise ValueError("expected a positive recovery budget")
+    previous = -1
+    candidates = []
+    for row in receipts:
+        step = row.get("step")
+        if type(step) is not int or step <= previous or type(row.get("eligible")) is not bool:
+            raise ValueError("expected ordered capture receipts")
+        previous = step
+        if row["eligible"]:
+            digest, _ = _identity(row, contract)
+            candidates.append((step, digest))
+
+    seen = set()
+    for step, digest in reversed(candidates):
+        if digest in seen:
+            continue
+        seen.add(digest)
+        edits = recover(snapshot, store, digest)
+        passed = verify(edits, contract)
+        if type(passed) is not bool:
+            raise ValueError("expected explicit verification verdict")
+        if passed:
+            if recover(snapshot, store, digest) != edits:
+                raise ValueError("verifier modified the candidate")
+            return dict(decision="candidate_only", sha256=digest, step=step,
+                        contract=contract, checks=len(seen))
+        if len(seen) == max_checks:
+            break
+    return None
 
 
 @contextmanager
