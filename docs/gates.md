@@ -1871,3 +1871,26 @@ counts panel calls on routes with zero target upper count. A single panel call
 marks a route present. Presence is **not** balanced sampling, sufficient power,
 identical inference settings or evidence of performance. Use `workload-preflight`
 for composition. This command never invokes a model or changes routing.
+
+### Screen a candidate before paying for replication
+
+`python -m evolution.verification workload-reach panel.json` checks the frequency
+of the exact benchmark condition before `workload-preflight` checks trial mix.
+Freeze the population, classifier, independence rule and floors before sampling.
+For example, a line-preview optimization may require **single-hit** results:
+
+```json
+{"unit":"search result","total":1000,"eligible":20,"matched":4,
+ "families":3,"unknown":1,"min_bps":50,"min_families":3}
+```
+
+Deduplicate units first. `eligible` counts known prerequisites, `matched` the
+subset matching the actual scenario, and `families` the distinct groups among
+matches (each unit belongs to one group). `unknown` units are disjoint from
+`eligible` but included in `total`. Here 50 basis points requires five matches.
+Four are known; the unresolved result could be the fifth. Exit 1 holds both
+`insufficient_evidence` and `below_floor` (even all unknowns matching in new
+families would fail). Exit 2 rejects inconsistent inputs. Exit 0 means only
+`trial_candidate`: both floors are already met. The bounds assume the supplied
+classifications are correct; they do not validate sampling or estimate fleet
+prevalence, dollars saved or statistical confidence. No automatic spending.

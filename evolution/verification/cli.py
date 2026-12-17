@@ -143,6 +143,7 @@ def main(argv=None) -> int:
     support.add_argument("panel")
     sub.add_parser("choice-transfer", help="audit autonomous control exposure per route").add_argument("panel")
     sub.add_parser("route-support", help="bound exact route versus family coverage").add_argument("panel")
+    sub.add_parser("workload-reach", help="bound observed trial reach before sampling").add_argument("panel")
     sub.add_parser("workload-preflight", help="check planned case counts against target traffic").add_argument("panel")
     sub.add_parser("selector-ceiling", help="test joint hindsight cost and time feasibility").add_argument("panel")
     mix = sub.add_parser("workload-mix", help="stress paired costs under a target workload mix")
@@ -343,9 +344,11 @@ def main(argv=None) -> int:
                 result = select(**panel)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["selected"] is not None else 1
-        if a.cmd in ("workload-preflight", "route-support", "choice-transfer"):
+        if a.cmd in ("workload-reach", "workload-preflight", "route-support", "choice-transfer"):
             from .answer import _unique as panel_keys
-            if a.cmd == "choice-transfer":
+            if a.cmd == "workload-reach":
+                from .workload_reach import screen
+            elif a.cmd == "choice-transfer":
                 from .choice_transfer import screen
             elif a.cmd == "route-support":
                 from .route_support import screen
