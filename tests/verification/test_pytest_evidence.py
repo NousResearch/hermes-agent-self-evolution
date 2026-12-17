@@ -63,6 +63,15 @@ def test_noise(): print('PASS')
     assert len({p['fixture'] for p in probes}) == 2 and 'private' not in str(probes)
     changed = pytest_probes(dict(report, inputs_sha256='a' * 64), **bind)
     assert changed[0]['contract'] != probes[0]['contract']
+    for field in ('conftest_sha256', 'imports_sha256'):
+        drift = pytest_probes(dict(report, **{field: 'a' * 64}), **bind)
+        assert drift[0]['contract'] != probes[0]['contract']
+    with pytest.raises(ValueError, match='runtime import'):
+        pytest_probes(dict(report, unbound_runtime_imports=1), **bind)
+    legacy = {k: v for k, v in report.items()
+              if k not in ('imports_sha256', 'unbound_runtime_imports', 'conftest_sha256')}
+    assert pytest_probes(legacy, **bind)[0]['check'] == 'pytest-call-v1'
+    assert probes[0]['check'] == 'pytest-call-v2'
     with pytest.raises(ValueError):
         pytest_probes(report, request='r', state='b' * 64)
     for field in ('inputs_sha256', 'test_files', 'runtime'):
