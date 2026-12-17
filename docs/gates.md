@@ -1708,6 +1708,7 @@ probe() {
   python -B -m pytest -p evolution.verification.pytest_evidence \
     --evidence-source evolution/verification/route_support.py \
     --evidence-input evolution/verification/cli.py \
+    --evidence-input evolution/verification/answer.py \
     tests/verification/test_route_support.py "$@"
 }
 probe --evidence-out before.json
@@ -1723,7 +1724,14 @@ means a previously green run touched the target and its observed inputs match;
 invalid evidence, including legacy reports without the new bindings.
 The invocation digest covers directory, pytest root and explicit arguments
 except `--collect-only` and the output path. The plugin also fingerprints
-loaded conftests at collection. Declare other inputs with repeatable
+loaded conftests and ordinary local `.py` modules in `sys.modules` at collection.
+A change to an imported but unused module can therefore hold. Local modules
+first seen at session finish (`unbound_runtime_imports`) hold even on a clean
+checkout: collection cannot establish their current bindings. Declare those
+helpers on **both** runs (here `answer.py` is imported inside CLI dispatch).
+Use a fresh process with an external virtualenv. Only paths under the invocation
+directory are scanned. Removed modules, custom loaders, bytecode, reads of data
+and external packages can escape observation. Declare other inputs with repeatable
 `--evidence-input`, including config, helpers, fixtures and dependency locks.
 Keep the environment and plugins pinned. Undeclared imports, external state,
 changes during collection and environment drift may be invisible. Never use

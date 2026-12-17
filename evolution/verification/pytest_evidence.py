@@ -54,6 +54,27 @@ def _inputs_digest(files):
     return hashlib.sha256(json.dumps(pairs).encode()).hexdigest()
 
 
+def _local_imports(root, excluded):
+    # Inspect module dictionaries, not module-level __getattr__ hooks. Do not
+    # follow files outside the invocation tree or try to open virtual origins.
+    from types import ModuleType
+
+    files = {}
+    for name, module in sys.modules.copy().items():
+        if type(module) is not ModuleType:
+            continue
+        origin = vars(module).get('__file__')
+        if not isinstance(origin, str) or not origin.endswith('.py'):
+            continue
+        path = Path(origin)
+        if not path.is_absolute() or not path.is_relative_to(root):
+            continue
+        path = path.resolve()
+        if path.is_relative_to(root) and path not in excluded and path.is_file():
+            files[json.dumps([name, str(path.relative_to(root))])] = path
+    return files
+
+
 class Observer:
     active = None
 
@@ -69,6 +90,9 @@ class Observer:
         self.reports = {}
         self.test_files = {}
         self.collection_order = []
+        self.excluded = set()
+        self.imports = {}
+        self.imports_digest = _inputs_digest({})
         self.conftests = {}
         self.conftest_digest = _inputs_digest({})
         self.failure_sites = {}
@@ -93,6 +117,10 @@ class Observer:
             if item.path not in digests:
                 digests[item.path] = hashlib.sha256(item.path.read_bytes()).hexdigest()
             self.test_files[item.nodeid] = digests[item.path]
+        self.excluded = {self.src, *(p.resolve() for p in digests),
+                         *(p.resolve() for p in self.conftests.values()), *(p.resolve() for p in self.files.values())}
+        self.imports = _local_imports(session.config.invocation_params.dir.resolve(), self.excluded)
+        self.imports_digest = _inputs_digest(self.imports)
 
     def observe(self, code, offset):
         if code.co_filename != str(self.src) or code.co_name == '<module>':
@@ -131,6 +159,8 @@ class Observer:
         failed = sorted(n for n in self.covered if self.reports.get(n) == [['call', 'failed']])
         if _inputs_digest(self.conftests) != self.conftest_digest:
             raise pytest.UsageError('conftest changed during run')
+        if _inputs_digest(self.imports) != self.imports_digest:
+            raise pytest.UsageError('local import changed during run')
         params = session.config.invocation_params
         args = iter(params.args)
         flags = []
@@ -140,7 +170,9 @@ class Observer:
             elif arg != '--collect-only' and not arg.startswith('--evidence-out='):
                 flags.append(arg)
         invocation = json.dumps([str(params.dir), str(session.config.rootpath), flags])
-        extra = dict(conftest_sha256=self.conftest_digest,
+        observed = _local_imports(params.dir.resolve(), self.excluded)
+        extra = dict(unbound_runtime_imports=len(observed.keys() - self.imports.keys()),
+                     imports_sha256=self.imports_digest, conftest_sha256=self.conftest_digest,
                      invocation_sha256=hashlib.sha256(invocation.encode()).hexdigest(),
                      collection_order=self.collection_order, collect_only=bool(session.config.option.collectonly),
                      source_path_sha256=hashlib.sha256(str(self.src).encode()).hexdigest())
