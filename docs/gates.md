@@ -718,6 +718,23 @@ as billed spend. Exit 1 if any point loses a case, 2 for malformed input,
 future prices, estimate unobserved continuations or authorize promotion.
 A cap is a maximum per attempt, not a shared pool to reallocate by outcome.
 
+For verification coverage, attach `state` (lowercase SHA-256 of the relevant
+snapshot after each batch and at termination) to every row in both arms.
+On every batch also supply `checks`, a list of distinct successful probe IDs
+on **that snapshot**, e.g. `["normalize:mixed-case", "banner:nightly"]`.
+Use `[]` for no passes. Either field enables validation of the entire panel.
+A trusted recorder must bind probes to the observed bytes, including dependencies
+and test inputs; exclude stale checks within a batch. Never infer passes from
+command strings, a clean exit alone, or the agent's claims. Freeze IDs across
+arms. Repeating a check gives no extra credit; one call can pass several checks.
+
+At each ceiling `lost_checks` counts missing (case, probe) pairs among cases
+verified in both arms. Only checks matching each arm's own final snapshot count.
+Any loss also exits 1. A case absent from the candidate is already counted by
+`lost`. Omit both fields for legacy case-only scoring. This is a relative floor,
+not a minimum suite: two equally untested runs can tie. It does not validate
+the recorder, freshness outside the snapshot, or the adequacy of the checks.
+
 `python -m evolution.verification evidence-stop panel.json` reports one arm of
 an autonomous retrieval trial with no initial answer evidence. Supply `model`,
 `provider` and `attempts` mapping distinct case IDs to nonempty request lists.
