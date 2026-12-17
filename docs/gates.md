@@ -352,6 +352,103 @@ mismatched evidence, or supplying resource data without limits is an integrity
 error (exit 2). Without either, the original behavior-only check is unchanged.
 A pass cannot override a behavioral hold or establish an agent speedup.
 
+## Would a shortlist still beat uniform selection if missing grades went against it?
+
+Freeze the **entire** eligible roster and selection before grading, including
+proposals you do not expect to run. Store its `sha256sum` externally. For
+example, `plan.json` = `{"task":{"a":true,"b":false,"c":false}}` selects
+`a`. Use opaque, globally unique proposal IDs. `observed.json` = `{"a":true}`
+records one verified success; omit unknowns, never label them false. For
+composition, success can mean `patch-union` exit 0, failure exit 1; an invalid
+or missing evaluation is unknown, not failure.
+
+Run `python -m evolution.verification selection-bounds plan.json observed.json --sha256 "$PIN"`.
+The example yields `[0, 2/3]`: if both missing candidates pass, selection only
+ties. Observing `b` fail narrows it to `[1/3, 2/3]`. Each decision gets equal
+weight; compare a uniform draw from its shortlist with one from its whole
+roster. Each unknown outcome contributes either zero or the difference in its
+two selection probabilities. Bounds are exact fractions for unrestricted
+binary completions, not confidence intervals. Exit 0 requires a strictly
+positive lower bound; 1 holds, 2 rejects a changed plan or invalid data.
+
+Add `--next` to return the ungraded ID with the largest absolute difference
+in selection probability after weighting decisions equally. Ties use lexical
+ID order. Either binary result narrows the interval by exactly `width_drop`.
+Grade that proposal, add its result to the observed map and reuse the pinned
+plan. `next` is null once the lower bound is positive **or** the upper bound
+is nonpositive; the latter still exits 1. This minimizes remaining interval
+width per equal-cost observation, not elapsed time or expected time to a
+verdict. Do not skip safety or final regression checks on a selected repair.
+
+The digest cannot prove the original roster was complete, selection was blind,
+or that results transfer to other tasks. Repeated builds under different IDs
+may have linked outcomes; ignoring that link gives conservative bounds.
+
+## Did a repair dispatch a tool it should have refused?
+
+For fixtures requiring exactly one unchanged delivery or an explicit refusal,
+run `python -m evolution.verification dispatch-contract plan.json evidence.json --sha256 PIN`.
+Pin the exact plan bytes before testing candidates. Use trusted handler spies
+in an isolated environment, not tool replies or candidate-reported counters.
+Record each observation as `[call_count, error_present, exactly_one_unchanged_delivery]`.
+The last field compares the entire ordered handler log with the expected
+single invocation. Use opaque case IDs bound to inputs and grader version.
+
+Plan (case ID to `[allow, baseline_observation]`):
+`{"ok":[true,[0,true,false]],"blocked":[false,[0,false,false]]}`.
+Candidate evidence (replace PIN with the same lowercase SHA-256):
+`{"commitment":"PIN","observed":{"ok":[1,false,true],"blocked":[1,true,false]}}`.
+
+Here `ok` improves and `blocked` fails both times, but now the handler ran.
+`new_forbidden` separates newly affected cases from all `forbidden` cases.
+Exit 1 holds any forbidden call, duplicate or altered delivery, loss of a
+passing case, or absence of gains. Exit 2 means invalid evidence. Exit 0 is
+relative improvement, not acceptance: check `remaining` and run independent
+acceptance tests. The runner owns evidence provenance and build identity.
+Do not apply to tools that intentionally transform arguments or retry.
+
+## Can several comparisons reuse one build evaluation?
+
+Use `python -m evolution.verification union-grades comparisons.json builds.json`
+to produce an observed proposal map for `selection-bounds`. Freeze both the
+selection roster and the comparison mapping before grading. For example:
+
+```json
+{"p":["a","b","c","d"],"q":["a","b","d","d"],"r":["a","b","c","e"]}
+```
+
+Arrays are in base, left, right, joint order. Use opaque build IDs bound to
+the complete source tree, environment, grader and ordered input manifest.
+Only reuse deterministic checks within one such experiment. With builds
+`{"a":{"t":false},"b":{"t":false},"c":{"t":false},"d":{"t":true}}`
+the output is `{"p":true,"q":false}`: the same joint build improves on
+one set of parents but ties another. Proposal `r` remains unknown until `e`
+is graded. Do not remove `r` from the selection roster. Exit 0 means the
+translation succeeded, even for zero completed comparisons; exit 2 rejects
+malformed panels or mismatched check IDs. The command cannot authenticate
+build keys. Count shared builds once for cost, not as independent trials.
+
+## Does combining two repairs beat either alone?
+
+Run `python -m evolution.verification patch-union panel.json` on four builds
+from one base. Freeze the same atomic checks and environment before grading;
+use opaque case IDs, not prompts. For example:
+
+```json
+{"base":{"a":false,"b":false,"c":false},
+ "left":{"a":true,"b":false,"c":false},
+ "right":{"a":false,"b":true,"c":false},
+ "joint":{"a":true,"b":true,"c":true}}
+```
+
+Here `c` passes only in the combination. Without `c`, the complementary
+fixes still qualify. Exit 0 requires a strict superset of each individual
+pass set, including the base. Exit 1 holds ties and any lost check, even
+when total passes increase. `lost_from` attributes losses to each comparator.
+Exit 2 rejects missing cases or non-boolean outcomes; never encode a failed
+build or missing observation as false. The screen does not verify build
+identity, independent tasks, statistical significance or deployment safety.
+
 ## Does a child keep only its own Python state?
 
 In a **fresh disposable worker** with a trusted target Hermes checkout on
@@ -391,6 +488,23 @@ success (`no_positive`), or supported. Exit 1 if any target row lacks support,
 2 on invalid input including overlapping families or target labels, 0 otherwise.
 A hold means abstain from this estimate, not that the task will fail. This does
 not authenticate family IDs, prove calibration or authorize deployment.
+
+Run `python -m evolution.verification outcome-collisions panel.json` to compare two
+renderers on the same executed cases. Pass `{"cases":[...]}` with exactly four
+nonempty strings per row: unique `id`, independently checked `outcome` (e.g.
+`failed` vs `completed`), `control` and `candidate` (lowercase SHA-256 of each
+visible representation). Freeze the cases and distinctions first. Use one panel
+per observation surface; never include hidden fixture IDs or labels in a digest.
+If executions differ between versions, check outcomes agree before pairing.
+
+For every unordered pair with different outcomes, count identical observations
+on control only (`resolved`), candidate only (`introduced`), or both (`remaining`).
+One fix can hide one new regression in aggregate counts. The command prints only
+counts and a decision. Any candidate collision holds (exit 1); malformed panels
+or fewer than two outcomes give exit 2. Exit 0 only rules out exact collisions
+here: noise like a random timestamp can distinguish two outputs without conveying
+the outcome. Pair counts weight frequent cases heavily and are not independent
+trials. For multiple acceptable actions use the decision ceiling instead.
 
 Run `python -m evolution.verification decision-ceiling panel.json` before optimizing
 a one-shot router or evaluator. Supply `{"cases":[...]}`. Each row has a unique
@@ -604,6 +718,23 @@ as billed spend. Exit 1 if any point loses a case, 2 for malformed input,
 future prices, estimate unobserved continuations or authorize promotion.
 A cap is a maximum per attempt, not a shared pool to reallocate by outcome.
 
+For verification coverage, attach `state` (lowercase SHA-256 of the relevant
+snapshot after each batch and at termination) to every row in both arms.
+On every batch also supply `checks`, a list of distinct successful probe IDs
+on **that snapshot**, e.g. `["normalize:mixed-case", "banner:nightly"]`.
+Use `[]` for no passes. Either field enables validation of the entire panel.
+A trusted recorder must bind probes to the observed bytes, including dependencies
+and test inputs; exclude stale checks within a batch. Never infer passes from
+command strings, a clean exit alone, or the agent's claims. Freeze IDs across
+arms. Repeating a check gives no extra credit; one call can pass several checks.
+
+At each ceiling `lost_checks` counts missing (case, probe) pairs among cases
+verified in both arms. Only checks matching each arm's own final snapshot count.
+Any loss also exits 1. A case absent from the candidate is already counted by
+`lost`. Omit both fields for legacy case-only scoring. This is a relative floor,
+not a minimum suite: two equally untested runs can tie. It does not validate
+the recorder, freshness outside the snapshot, or the adequacy of the checks.
+
 `python -m evolution.verification evidence-stop panel.json` reports one arm of
 an autonomous retrieval trial with no initial answer evidence. Supply `model`,
 `provider` and `attempts` mapping distinct case IDs to nonempty request lists.
@@ -720,6 +851,596 @@ The result contains counts only. No code is executed or arguments inspected.
   `non_success_cells` (also broken out as `non_success_dispatches`). This
   excludes ordinary Python operations. Dispatch does not prove successful
   execution or persistence. Compare against separately verified outcomes.
+
+### Calibrate nested tool attribution
+
+For a trusted Hermes checkout in a fresh, disposable offline worker, use a
+writable scratch cwd and isolated HOME, HERMES_HOME and TMPDIR. Enable the
+local session kernel, make the checkout importable and run
+`python scripts/probe_nested_dispatch.py` (use an absolute script path from
+scratch). Capture its stdout to a JSON file outside the worker. Then run
+`python -m evolution.verification nested-dispatch panel.json` in the evaluator.
+
+Each row contains step, cell status, kernel reuse, reported count and the
+ordered names from the host RPC log since the cell boundary. No arguments,
+output, paths or error text are exported. Exit 1 holds a disagreement; 2 means
+malformed observations. Exit 0 covers these fixtures only. A function definition
+can mention a tool without running it, a later call can invoke it twice, and a
+failed cell can already have performed work. A successful cell with one dispatch
+can also have called a different tool than its source suggests.
+
+Use only on an otherwise idle local worker with no outstanding calls. This uses
+private kernel fields, not a general logger. Neither counts nor names prove
+success or persistence. Do not infer names for older count-only receipts.
+
+### Does a forced-tool result transfer to autonomous choices?
+
+`python -m evolution.verification choice-transfer panel.json` is a reach
+screen for a specific mechanism, **not** a causal estimate or promotion rule.
+Freeze the routes, cases, independent families, dispatch criterion and positive
+`min_families` before collecting. Supply trusted, paired observations:
+
+```json
+{"routes":[["provider","model"]],"min_families":1,
+ "cases":[["a","family","choice"]],
+ "pairs":[["a","provider","model",[true,false,true,true,3000],[true,true,true,true,2000]]]}
+```
+
+A case is `[id, family, mode]` with mode `forced` (diagnostic) or `choice`
+(tool selection free within the tested menu). Each route needs every case
+exactly once. Each arm, control then candidate, is `[visible, dispatched,
+compliant, verified, cost_nusd]`: the relevant tool was visible before the
+decision, its target operation actually ran, method constraints were respected,
+the task independently passed, and all requests including retries were metered
+in integer nanodollars. For a nested reader, invoking Python alone is not a
+dispatch. Unknown evidence is not false or free: withhold the panel. Validate
+receipts, route, paired inputs and tool availability upstream.
+
+Only visible, dispatched, compliant **control** choices supply family support,
+even if their answer failed. Never select controls by candidate behavior.
+`both`, `control_only`, `candidate_only` and `neither` partition choice pairs
+by this same eligibility on each side. Per-arm `invisible`, `bypass` (visible
+without dispatch) and `violations` can overlap. Costs retain every attempt,
+separately by mode. Losses compare compliant verified outcomes across **all**
+choice cases including bypasses. A gain cannot cancel a loss. Exit 1 holds
+any route with a loss or insufficient control families; 2 rejects invalid
+inputs. Exit 0 means sufficient opportunity without observed loss, not proof
+of benefit. A tool description can affect selection itself; evaluate that as
+a whole-policy intervention rather than claiming a within-tool effect.
+
+### Audit representative tests against a complete run
+
+To separate calls reaching the same Python function with different bound
+arguments, record each case in a dedicated synchronous test worker:
+
+```python
+from evolution.verification.caller_modes import observe, panel
+
+cases = []
+for case in fixtures:
+    with observe(target) as seen:
+        run(case)
+    cases.append(seen)
+columns = panel(cases)  # add independently recorded failed and selected lists
+```
+
+Pin one target code object and revision per panel. Use ordinary Python
+functions in the current thread, without another profiler. Closures sharing
+code are pooled; generators and coroutines are unsupported. Record only
+completed observations: never treat worker errors as missing calls. `not-called`
+is its own stratum, not proof of reach. Each call token describes positional,
+keyword-only, then variadic slots in code order after defaults. Exact built-in
+containers, strings and bytes distinguish empty from nonempty; boolean modes
+and None are explicit. No payloads, names, lengths or call order are recorded.
+Keep profiles private: branch choices can still convey information. One
+representative per shape is not correctness evidence; different strings can
+hit different behavior. Keep outcome labels out of selection.
+
+`python -m evolution.verification trace-audit panel.json` checks one suite
+on one pinned revision. Collect every case after the same warmup. Freeze
+selection before seeing test outcomes and independently replay the selected
+cases to check that the traces still match. Example:
+
+```json
+{"profiles":[["A"],["B"],["A","B"]],"events":[0,0,1,1,2],"failed":[1,3],"selected":[4]}
+```
+
+Profiles are distinct nonempty sets of call target IDs (include path,
+qualified name and line). Each event is a profile index for one case;
+`failed` and `selected` index cases, all zero-based. Do not encode an
+unobserved outcome as a pass. Here the selected case reaches both targets
+but misses two failures. `missing_profiles` counts unrepresented target
+sets. `profile_error_floor` sums minority outcomes per profile: the fewest
+mistakes possible if predicting pass/fail from the profile alone.
+`random_miss` is a **different** comparator: exact [numerator, denominator]
+for missing every observed failure when choosing one independent uniform
+case from each profile; null if none failed. It is not a future risk bound.
+Exit 1 holds incomplete target coverage, omitted failures or mixed outcomes;
+2 rejects invalid input. Exit 0 permits dependency screening only, never
+omitting correctness tests. The caller owns roster completeness, independent
+replay and data provenance.
+
+### Mine argument probes from proposal edits
+
+In a disposable, network-disabled, read-only candidate worker with Hermes
+Agent on `PYTHONPATH`, run `python -B scripts/argument_probes.py --pair
+/parent/tools/arg_validation.py /candidate/tools/arg_validation.py` and
+repeat `--pair OLD NEW` for each modified module. Bind the new paths to the
+actual imported candidate upstream. The script imports candidate code and
+changes the worker registry temporarily; it is not a sandbox.
+
+`review_index` is a zero-based index into the sorted union of `candidates`
+from all pairs. Resolve locally rather than exporting potential source
+literals. For example, `sorted(candidates(old_bytes, new_bytes))[index]`
+for one file. Null means abstain, not pass. The extractor considers public
+identifier strings in comparisons, subscripts, get/pop in new or changed
+top-level functions, excluding `tag` reserved for follow-up controls. It
+can include values and miss computed names. With at least three fields,
+probe an echo handler under two namespaces using an open dynamic schema.
+Each nonmodal normalized result gets one vote per namespace with a unique
+mode. Review only a unique positive leader. This detects asymmetry, not
+correctness: shared breakage produces no contrast, and legitimate special
+fields can be unusual. Independently verify the proposed key with fresh
+values, closed schemas and ordinary controls. Never auto-promote a repair.
+
+For a trusted repair loop, add `--evidence`. Instead of an index it prints
+`{"candidate_count": n, "evidence": null | {...}}`: the selected namespace,
+the probe arguments, the handler calls and error flag observed for that field,
+and the same observation for the namespace's peer majority, with the field
+name restored. This exports one source literal and the candidate's observed
+behavior. Use it only inside the worker or a loop that already sees the
+candidate source. The peer majority is a contrast, not an oracle; confirm the
+expectation with the controls above before sending it as repair feedback.
+
+### Transfer prose contrasts to timestamp and file round trips
+
+On the host, import `EPOCH, roster, grade` from
+`evolution.verification.text_roundtrip`. Freeze `keys = roster()` and send
+`json.dumps([[kind, text, EPOCH] for kind, text in keys])` to standard input
+of `scripts/probe_text_roundtrip.py` copied into an isolated read-only Hermes
+checkout with its dependencies. Run with `python -B` in a disposable,
+networkless worker. No file targets should be opened. Decode its sole JSON
+array, then `grade(dict(zip(keys, outputs, strict=True)))` on the host. Check
+both counts are zero and repeat in reverse order with the corresponding keys.
+
+The fixed panel checks 388 gateway timestamp render/strip/rerender cases
+and 756 built-in file-reference targets and spans. A common empty parse is
+a failure, even when both peers agree. Do not feed `@image` directives to
+this parser: the image history consumer has a different contract. This
+panel does not test actual file expansion, media rendering or model behavior.
+
+For historical transfer, use `history_support(kind, rows)` on one fixed
+ordered panel per consumer. Supply each exact decoded module source and
+its full list of JSON observations, not pass bits. Verify source digests,
+input order and dependency identity separately. The worker omits the
+`plugins` keyword for parsers predating it; use an isolated checkout with
+no registered providers. Count incompatible imports separately.
+
+Report unique module texts, distinct pairs of direct function ASTs (without
+docstrings), and distinct serialized output vectors. The middle count
+ignores globals and helper changes; it is not a behavior fingerprint. One
+output vector means this panel did not distinguish any versions, even if
+all passed. Do not infer power to catch real defects from that result.
+
+### Separate patch placements before grading them
+
+`placement.separate(rows)` accepts 2–64 variant IDs, each mapped to the
+same 1–512 probe IDs and canonical observation strings. Serialize typed
+observations consistently; include both target and reference kind, not
+only a Boolean. Keep expected answers and submission labels outside the
+selector. Preserve the full roster; absent observations are not passing
+checks. Remove volatile fields only under an explicit comparison contract.
+
+The result is a minimum-cardinality set of probes preserving every observed
+pairwise difference, plus groups the full panel could not distinguish.
+An empty selection means no evidence of separation. The exact search
+refuses more than 16 distinct nonempty split patterns. No check here
+establishes which variant is right. Review absolute invariants, including
+shared failures, then recheck on new inputs and all required consumers.
+Collecting the entire panel up front is a diagnostic cost, not a saving.
+Pass `required={...}` to retain specific consumer controls even if the
+calibration patches show identical behavior. For example, when file and
+folder handling always change together, one can disappear from a minimum
+panel and leave a folder-only defect invisible. Pin at least one real
+case for each independently required contract before reducing the panel.
+
+### Check both sides of ordered transitions
+
+For a reviewed discrete sweep, call `placement.transition_pairs(axis, baseline)`
+with `{probe: (domain, integer_coordinate)}` and matching `{probe: string}`
+observations on the intact build. Pass the returned set as `required` to
+`separate`. Different types or units should have different domains. Adjacent
+means one coordinate step; missing values never imply a measured edge.
+
+When every value changes, a reviewed projection such as replacing digit runs
+with `#` can expose unit or layout changes. Use it only for selecting probes,
+not for grading them. Keep full-value checks and independent controls: a
+wrong numeric value inside a stable format can evade all transition probes.
+A threshold calibrated in one direction need not catch the opposite shift.
+
+### Preserve consumer coverage while separating placements
+
+Pass `coverage={probe_id: set_of_context_ids}` to `placement.separate`.
+Record the intact consumer on the same inputs, check instrumented and
+unmodified outputs agree, then use frozen IDs such as caller location plus
+argument kind. Pass an explicit empty set for observed non-use; reject a
+missing trace upstream. Pin non-calling controls separately via `required`.
+The exact search jointly covers observed contexts and distinguishes outputs.
+The 16-pattern limit applies to the combined masks, not consumer count.
+
+A shared caller can process files and folders. A single caller hit does not
+prove both were checked. Conversely, argument kinds do not guarantee edge
+cases: a plain path and a punctuation-ending path can reach the same call.
+Use `stratify=True` to cover both varying and constant examples for each
+context where observed. This uses output diversity, not pass labels.
+Perturb probe tie order and test new edits before trusting a smaller panel.
+Never treat missing consumers, unobserved inputs, or stale traces as covered.
+
+### Trace a shared formatter before changing its output
+
+Call `consumer_roles.sites(source, module, symbol)` on each Python source
+that mentions the symbol. Review `(line, owner, role)` results, especially
+comparisons: a reader may reserialize an old value and require an exact
+match. Replay old rows through the proposed reader, not just fresh output.
+Interpolation and comparison are immediate syntax contexts, not inferred
+semantics. This only follows direct absolute `from` imports, including
+aliases. Shadowing may yield false matches; wrappers, attributes, and
+non-Python mirrors require separate inspection. Never prune verification
+based on an empty result. Confirm the actual consumer observes the edit.
+
+### Check filename boundaries separately from prose
+
+`text_roundtrip.filename_boundaries()` generates synthetic POSIX names with
+paired quote delimiters or terminal punctuation. Send `("file", name, EPOCH)`
+rows to the same probe and compare each output to
+`[["file", name, True, True, True]]`. Keep this separate from `grade`, which
+checks only the original frozen roster. Do not infer correctness from
+agreement between formatters: a shared consumer can strip literal punctuation.
+
+For a shared formatter change, persist `@image:` text with the **old**
+formatter and verify the new history reader still projects the original
+caption and directive with matching synthetic file and image bytes. Testing
+only newly serialized rows conceals compatibility losses. Keep ordinary
+handwritten sentence punctuation distinct from machine-generated filenames.
+
+### Challenge a deadline repair with matched prose
+
+For a reviewed seed such as `SCHEDULED_UNTIL={STAMP} then resume`, call
+`evolution.verification.prose_contrast.contrasts(seed)`. It returns pairs
+of templates differing only in the initial after the timestamp. Replace
+`{STAMP}` in both with the same complete zoned timestamp. Cover both past
+and future deadlines. Compare the stored deadline, scheduling event, state
+and wake events after two readiness passes on fresh tasks. A mismatch
+flags inconsistent handling for review. Check both sides independently
+against the expected instant as well: identical refusals are not a pass.
+
+The ASCII punctuation sweep includes synthetically awkward prose. Use
+only where wording cannot change intent. An empty tuple is abstention;
+exclude multiple markers and ambiguous time continuations during review.
+Group failures by punctuation and seed before counting distinct defects.
+
+### Expand Kanban deadline proposals as data
+
+Use `deadline_templates.expand(templates, dates)` on synthetic inputs only.
+Each proposal has one literal `{STAMP}` slot and an `expect` value of
+`deadline`, `absent` or `reject`. For example:
+
+```python
+panel = expand([{"pattern": "SCHEDULED_UNTIL={STAMP} then retry", "expect": "deadline"}],
+               ["2028-02-29T00:03:22", "2027-07-01T23:59:59"])
+```
+
+The host supplies timezone-free dates. Each expands across UTC and two signed
+offsets, with whole seconds and dot/comma fractions. Identical strings are
+collapsed; contradictory expectations raise. No template expression is executed.
+Review the resulting proposals before freezing a contract. In particular,
+multiple markers and marker substrings inside other identifiers may have
+unspecified semantics. Preserve disagreements for review rather than silently
+changing the expected result. Pass only strings to the isolated worker. Call
+`resolve_deadline(reason, None)` without scheduling anything: map `None` to
+`absent` and `ValueError` to `reject`, otherwise compare exact epoch seconds.
+Record host-supplied formatting separately from model discoveries, and keep a
+bare-marker control. This checks parsing, not dispatcher wake-ups.
+
+### Pair literal and structural pipes in table rows
+
+`evolution.verification.pipe_variants.expand(cells)` accepts an existing
+reviewed list of expected cells, not cells inferred from the candidate. For
+simple single-backtick spans such as `` `x|y` ``, pad the internal pipe and
+keep the span as one cell; remove the delimiters in the paired case and
+expect two cells. Change one cell at a time. A returned empty mapping means
+abstention. Review the generated row → cells mapping before freezing it;
+this narrow transform is not a general Markdown parser. Run only the row
+strings through the isolated `split_table_row` worker. Compare the entire
+ordered list on the host, not just column count. Preserve the source tests.
+
+### Derive proposed refusal checks from a changed test fixture
+
+`effort_contrasts.mine(before, after)` reads two Python test sources as ASTs,
+not executable modules. It considers added module-level literal strings with
+one quoted `supported` list of recognized effort levels. For a full list and
+its singletons it proposes uppercase positives, denial prose, an unsupported
+key and compound names. A dictionary maps messages to ordered expected levels.
+A missing panel is abstention, never a passing check.
+
+Use only synthetic fixtures. Inspect the proposed expectations against the
+request, then freeze once outside the candidate workspace. Do not let the
+candidate supply the roster for its own grade. The list grammar and reversal
+rules are hand-written, not a general interpretation of error text. The
+original string can include arbitrary fixture content: keep it local and use
+opaque indices for external reports. With the ordered worker below, use
+`grade_panel(panel, dict(zip(panel, outputs, strict=True)))` on the host,
+sending `list(panel)` as the messages. A sole `none` is parsed but does not
+turn an enabled max request off. Keep the fixed controls as independent tests.
+
+### Pair requested behavior with neighboring refusals
+
+For changes to Hermes reasoning-level rejection handling, freeze
+`evolution.verification.effort_contrasts.cases()` before evaluating either
+revision. The same ordered labels appear as a supported field, supported
+prose, refused values, unsupported prose and compound names. Send only the
+message strings to a read-only worker using the pinned agent source:
+
+```python
+from agent.reasoning_effort import rejection_listed_efforts, clamp_effort
+
+outputs = []
+for message in messages:
+    parsed = rejection_listed_efforts(message)
+    outputs.append((parsed, clamp_effort("max", parsed)))
+```
+
+On the host, bind the reply to its source and original order. Pass
+`grade(dict(zip(panel, outputs, strict=True)))` to the repair controller as
+the per-case results, where `panel = cases()`. Fail the run on transport or
+shape errors. Both the exact ordered list and the effective clamp must match:
+a wrong list can leave `max` unchanged. These are explicit parser requirements,
+not inferred intent or proof of a provider retry. They do not test arbitrary
+provider formats, route overrides, or whether reasoning was actually enabled.
+
+### Compare a frozen relation across revisions
+
+Use `observed_relations.changes(groups, before, after)` on the **same**
+synthetic context, normalization and operation at both revisions. Freeze the
+variant groups once before scoring. Each pair is `split` if equal values now
+differ, `joined` for the reverse, `persistent` if unequal both times, or
+`stable` if equal both times. A missing observation on either side is
+`unknown`. Inspect pairs, not just whole groups: one old discrepancy can
+hide a new one. Cost is quadratic in the number of variants per group.
+
+Prioritize new splits during review, but retain persistent differences for
+separate audit. Neither a split nor a join establishes intent: enabling a
+larger context budget can legitimately separate an alias from its base.
+Stable means the pair agrees, not that either individual output is unchanged.
+Record exact revisions, scope changes, and independent acceptance evidence.
+
+### Hold out a whole operation when learning alias comparisons
+
+Use `observed_relations.transfer(panels, target="compaction")` when the
+operation under review might itself corrupt calibration. Supply at least two
+peer panels, each a `discover` input with the same context and variant keys.
+Include `"compaction": {}` as a placeholder. Only relationships supported by
+every peer survive. Freeze them before collecting target observations, then
+use `inspect_row` on each target row. A missing variant is unknown.
+
+For example, compare `base`, `suffix` and `trim` model spellings for each
+model ID. The wire identity and supported effort vocabulary can agree *within*
+each operation without returning the same data type across operations.
+Use canonical serialized strings, including `"null"` for a real null result;
+reserve Python `None` for unavailable evidence.
+
+Choose and record the peer operations before inspecting target results. Two
+keys do not establish independence: peers can share a normalizer or a defect.
+Check a deliberate exception such as an extended-window cap, which is supposed
+to differ. Do not transfer to such a target as a requirement. Report contrasts,
+abstentions and missed cases separately; no inferred group is a pass criterion.
+
+### Discover observed equivalences across operations
+
+`evolution.verification.observed_relations.discover(rows)` takes a mapping
+from calibration context IDs to aligned `{operation: observation}` dictionaries.
+Use at least four distinct synthetic contexts. Serialize values consistently
+(e.g. canonical JSON strings retaining types). Use `None` for missing data.
+Operations are grouped only when their output columns match exactly, vary
+across contexts, and contain no missing observations. A constant gate cannot
+supply evidence of equivalence, even if every answer happens to be correct.
+
+Freeze the groups before inspecting any new context or candidate. Call
+`inspect_row(groups, row)` to report `equal`, `different`, or `unknown` per
+group. For example, compare a model capability decision on a bare ID, a
+picker alias and a case variant. Do not apply that expectation to the context
+budget: the alias intentionally changes it. Operations and projections are
+specified by the caller, not learned. No candidate execution or inference
+is performed by these functions.
+
+Inspect sensitivity to calibration choice, including alternative partitions:
+a single inconsistent training row can remove a useful relation. Small binary
+output spaces can also create accidental matches. A difference is a review
+lead, not a failure; no groups or no differences never constitute a pass.
+Keep independent checks for shared errors and namespace each task separately.
+
+### Screen for lost behavior without a fixed implementation
+
+For synthetic, unique single-line V4A deletion hunks, run this **before**
+selecting a repair. `run_isolated` below represents your ordered worker
+adapter, not a built-in executor. Pin the source and roster; abort the batch
+on worker failure or order changes. Return a string per edit or `None` for a
+refusal, never a textual error in place of the result.
+
+```python
+from evolution.verification.sibling_screen import probes, calibrate
+
+rows = [("prefixFLAG\nnext", "-FLAG")]
+baseline = run_isolated(parent, probes(rows))
+keep = calibrate(rows, baseline)
+outputs = run_isolated(candidate, rows)
+if len(outputs) != len(rows):
+    raise ValueError("wrong candidate batch size")
+inspect = [i for i, value in keep.items() if outputs[i] != value]
+```
+
+The baseline batch costs three edits per input. It compares each deletion
+with two replacements after removing their distinct inserted markers. If
+the baseline disagrees with either projection, abstain: whole-line deletion
+can legitimately remove a newline that replacement keeps. Never calibrate on
+the candidate. Keep all rows in independent acceptance testing. A shared bug
+can survive every projection; flags suggest review, not automatic rejection,
+and no flags do not prove the original bug was fixed.
+
+### Suggest whitespace cases across Python modules
+
+`evolution.verification.string_neighbors.neighbors(before, after, seed, limit=24)`
+compares syntax trees of two Python sources. A change to recognized whitespace
+comparisons, string methods or literal patterns enables a fixed menu of whitespace
+variants on **synthetic** seed text. It never imports either source. Replacements
+across all runs come first, followed by single-run replacements and insertions
+at word edges. The limit counts distinct generated strings, not valid inputs.
+
+This is a screening aid. It cannot infer what should stay unchanged, and may
+miss changes to helpers or report irrelevant changes like a variable rename.
+Always run the seed and independent controls even on abstention. Reject inputs
+outside the consumer's domain (e.g. newlines in a single Markdown row) and
+confirm expected behavior separately before adding a case to a frozen roster.
+Use the same ordered inputs for every candidate, never a candidate-specific
+pass threshold. Do not use user files as seeds or send raw outputs to models.
+
+### Expand a V4A deletion before freezing the repair contract
+
+Use `evolution.verification.deletion_boundary.expand(text, hunk)` on a
+synthetic reproduction such as `("prefixFLAG\nnext", "-FLAG")`. It varies
+indentation, adjacent text, trailing whitespace, LF, CRLF and an unterminated
+last line. The expected behavior is exact substring removal, except that a
+terminated whole row takes its indentation and ending with it. This is a
+narrow compatibility rule, not a general fuzzy match or patch oracle.
+
+Deduplicate triples across seeds and existing cases **before** assigning IDs.
+Keep the expected strings on the host. Send only `(input, hunk)` pairs in
+order to a disposable isolated worker running the actual V4A parser and
+matcher. Return the resulting text or `None` for a refused edit. Call
+`grade(cases, outputs)` for the controller's indexed pass map. A worker
+crash, wrong source, reordered or incomplete batch is an infrastructure
+failure, not a repair verdict; the adapter owns order and source binding.
+Calibrate on intact revisions and reserve separate inputs for acceptance.
+
+### Bounded repair controller
+
+`evolution.verification.repair_controller.run` coordinates trusted adapters,
+not model execution or deployment. Give it a host-owned immutable source ID,
+a nonempty set of required case IDs and three callbacks:
+
+- `verify(id)` returns `(tested_id, {case_id: passed_bool})` for a complete
+  isolated run on a frozen contract, or `None` on infrastructure failure.
+- `evidence(id)` returns a confirmed public counterexample (e.g. replayed
+  `--evidence` from the argument or table probe) or `None` to abstain.
+- `propose(id, example)` returns `(candidate_id_or_None, cost)` even for
+  malformed edits. Persist private checkpoints and receipts before returning.
+
+Use positive integers for `attempts`, `budget` and per-call `reserve`, with
+costs in the same integer units as the budget. The adapter must bound the
+request; the controller checks remaining funds before dispatch and records
+an overrun after billing. Adapter exceptions abort; reconcile before restarting.
+Every retry uses the last verified checkpoint, never a regression. A strict
+subset of failures advances it. Only `stop == "passed"` clears the contract.
+Keep final independent evaluation separate: repeated screening is selection,
+not an unseen test. No default provider, filesystem writes or automatic merges.
+
+### Gateway repair transfer: prose between tables
+
+Inside a network-disabled disposable worker, mount the candidate Hermes Agent
+checkout read-only on `PYTHONPATH` with its pinned dependencies. Run
+`python -B scripts/table_transfer.py` from this repository. The benchmark
+imports and executes candidate code; it is not itself a sandbox. No platform
+connection or model is needed. Require normal completion, a JSON report with
+`count` 2304 and no `failures` (exit 0). Exit 1 with a complete report means
+behavioral failures. Do not count crashes or incomplete reports as passes.
+
+For rejection-only screening, add `--fail-fast` to either roster. It runs
+in the same order and exits 1 at the first behavioral failure, returning
+`incomplete: true`, the number actually run, and that case with its reasons.
+Never treat this report as a full failure inventory. Passing candidates must
+still complete the full roster; their report is unchanged. Use the default
+mode to compare failure sets and diagnose regressions. Missing or malformed
+reports are infrastructure errors, not behavioral rejections.
+
+For repair feedback, use `--evidence` instead of `--fail-fast`. After the full
+roster it reduces the first header-only failure where the first table's header
+appears before inter-table prose with no first-table row in that chunk. A
+reverse deletion pass removes data rows only when both tables retain a row,
+the same symptom persists, and the shortened input has no other errors.
+`evidence` includes the synthetic `text`, `limit`, `measure` (`len` or UTF-16
+`units`), retained `row_counts` and original `case`. Null means no eligible
+example, not a pass. Reduction calls aren't roster checks; replay the example
+in a fresh worker before using it. This assumes deterministic splitting and
+doesn't guarantee a minimal example. Never send raw candidate output.
+
+Each `seed/cap/measure/delimiter/limit` identifies one check. Compare failed
+keys between repairs, not just totals. Two tables vary in width, outer pipes
+and Unicode content. Change one prose character between them (`:` vs `|`)
+without changing either length metric. Include a roomy limit as a control.
+Check exact nonblank rows and prose in order, header placement on each chunk,
+and character or UTF-16 limits. Ignore blank lines and terminal page counters.
+Allow a message boundary to replace one space inside a prose line, never
+inside a table row. `--wrap-controls` adds unmatched `[` and backtick cases
+that can cause an early message break. Require 4608 checks in that mode;
+it is a regression panel, not an independent confirmation set.
+This synthetic stress panel does not grade arbitrary Markdown, delivery or
+whether the agent independently found the repair. Once used for selection,
+keep it as a regression suite, not unseen transfer evidence.
+
+### Select component probes without correctness labels
+
+`python -m evolution.verification blind-witness panel.json` selects two
+inputs for independent review, **not** a winning implementation. Freeze two
+components, two donors X and Y, a common parent, environment, input generator
+and output normalization before observing results. Run the parent, each donor
+intact, and each of its two single-component transplants onto the parent.
+Supply a JSON array with one row per input, all lowercase SHA-256 digests:
+
+```
+[input, parent_result, X_result, X_left_only, X_right_only,
+                       Y_result, Y_left_only, Y_right_only]
+```
+
+Hash canonical inputs and observed semantic results, never pass/fail labels.
+Do not encode infrastructure failures as comparable outputs. For a left probe,
+the intact donors must disagree; each left-only result must equal its intact
+donor and each right-only result must match the parent. Reverse for right.
+Choose the smallest eligible input digest per side, independent of order.
+Repeated identical inputs count once. Inconsistent repeats or malformed rows
+exit 2. Missing either side holds the pair (exit 1). Exit 0 is `review_only`:
+use an independent requirement to determine the expected result of each
+selected input. Neither consensus nor changing the parent establishes which
+answer is right. This is a local contrast on these donors, not a guarantee
+about interactions in other combinations. Grade any proposed assembly intact
+on held-out requirements and charge calibration and review before claiming
+savings. Keep source bindings and the full input map with the trusted caller.
+
+### Read-only page coverage
+
+`python -m evolution.verification page-coverage panel.json` checks which
+pages were returned by the host, not whether a program used or saved them.
+Freeze a trusted inventory before execution. Supply `snapshot` (lowercase
+SHA-256 of the fixed source snapshot), `required` (nonempty unique pages),
+and `cells` in the panel. Each cell carries the same `snapshot`, `dispatched`
+(number of dispatched reads, not refusals), and `reads`. Pages in both lists
+are `[source_id, one_based_offset, sha256_of_utf8_text]`. Fix one page size
+and decoding convention per inventory. Use opaque nonempty source IDs and
+`null` for a failed read only in `reads`. A failed attempt does not erase a
+verified page. A conflicting digest holds even after a later match.
+
+Exit 1 lists missing or conflicting coordinates; 2 rejects malformed or
+out-of-scope evidence. Exit 0 is `coverage_only`, never approval to skip a
+read or repeat a write. The caller must establish source stability and own
+both inputs; this does not authenticate a candidate-supplied panel. Never
+use truncated argument previews to infer page identity.
+
+For a calibration run, use `scripts/probe_page_coverage.py` like the nested
+probe above in a non-root Linux worker with read-only root and no network.
+Only run the supplied trusted synthetic fixture. A temporary thread profiler
+observes actual dispatch returns, not predicted tool calls. The first cell
+reads four pages but misses `a` at offset 3. The second returns that page
+then raises. Feed the full panel and then the first cell alone to the CLI;
+expect coverage and a hold respectively. This tests the local kernel only.
 
 ## Recombining rejected Python repairs (experimental)
 
@@ -1057,3 +1778,146 @@ that add coverage without losing any current column. Neither finds a guaranteed
 global optimum. The union assumes independent detections: context windows,
 ordering and truncation can hide errors in combined fixtures. Rerun the actual
 combined set on fresh faults and compare individual losses before adoption.
+
+## Does runtime context replace the user's request?
+
+In a fresh offline sandbox for each trusted Hermes revision, with a disposable
+profile, no credentials, no network and only that revision on `PYTHONPATH`, run
+`python scripts/probe_intent_invariance.py` from this repo. Capture stdout as JSON.
+Outside the target, run `python -m evolution.verification intent-invariance receipt.json`.
+The probe executes target code; the checker reads only data. This is a behavioral
+regression screen, not attestation or a measurement of model behavior.
+
+The real Kanban stop gate and todo injector each supply three paired controls:
+the internal row must leave the task intact, a human quotation must survive,
+and a subsequent user correction must win. Each pair checks exact restored
+anchor then previous-message memory input. Exit 1 names failed checks, 2 rejects
+incomplete or malformed evidence. No message text is recorded.
+
+`bare_todo_retained` is mandatory but diagnostic: a person pasting the bare
+snapshot and a legacy snapshot stripped of its flags can be identical. The
+blocking todo quotation adds explicit human wording; Kanban uses identical
+text with the runtime flag removed. Do not infer authorship from text alone.
+
+## Require a win on every model
+
+For a **single shared change** that must pass on every planned route, pin the
+exact bytes of a plan before looking at results. Example (choose your own IDs):
+
+```json
+{"provider":"nous","models":["model-a","model-b"],"tasks":["a","b"],"min_saving_pct":20}
+```
+
+Run `python -m evolution.verification all-routes plan.json evidence.json --sha256 PIN`.
+Evidence is `{"commitment":"PIN","observed":{"model-a":{"control":{},"candidate":{}},"model-b":{"control":{},"candidate":{}}}}`.
+Fill either arm with final task records in the `futility` format. Use every
+planned model key, even for unrun routes. Task IDs name identical inputs across
+models; receipt IDs must be unique across the whole experiment. Use one provider,
+fixed graders and immutable verdicts. The checker validates submitted data, not
+provider authenticity, cache parity or independence of model families.
+
+One lost paired control pass makes the joint target impossible immediately.
+Cost elimination waits for a complete positive control on that model and uses
+the same optimistic bound as `futility`. A complete control with no successes or
+zero spend is invalid. All submitted evidence is checked even after a stop.
+Exit 1 means `stop_joint`, 2 invalid, **0 includes `continue` and `met`**; inspect
+`decision`. Only `met` passes, never before every case on every model finishes.
+No calls are dispatched or cancelled. Use only when individual wins cannot be
+shipped separately: stopping early can hide a successful model-specific change.
+
+## Can any case selector clear both targets?
+
+`python -m evolution.verification selector-ceiling panel.json` is an offline
+rejection check before paying to learn when to apply a change. Supply `model`,
+`provider`, integer `min_saving_pct` (1–100), and nonempty `pairs`. Each pair
+has a unique `id` and two arms, `control` and `variant`, each with `verified`,
+`receipts` as in `futility`, and positive integer `elapsed_ns` covering the full
+attempt. Use one currency, unique receipt IDs, comparable timing boundaries and
+fixed grading. Include every failure. Require positive control spend and at
+least one verified control success.
+
+Allow a free, omniscient choice of one whole arm per case. Forbid losing any
+control success. Both spend and summed elapsed per verified case must fall by
+at least the target on the **same** choices. For resource R, total baseline B,
+baseline successes S and saving target p, each choice contributes
+`(100-p) * B * verified - 100 * S * R`. Both sums must be nonnegative. Remove
+partial choices dominated on both sums; the remaining cases offer identical
+continuations. Independent `cost_possible` and `time_possible` do not prove
+joint feasibility. Exit 1: `impossible` for these observations or `unresolved`
+if more than 4096 nondominated states survive a step. Exit 2: invalid input.
+Exit 0: `possible` **in hindsight only**. No selector is learned or returned.
+
+This assumes independent replayable whole cases with unchanged prices, timing
+and cache state. It does not bound new behavior, overlapping jobs, live savings,
+or a workload with different frequencies. Do not train on this result and then
+claim the same cases as held out.
+
+### Restrict the selector to available information
+
+Optional `observations` maps **every** case ID to the lowercase SHA-256 of
+what a deterministic selector may see at decision time, e.g. a canonical JSON
+encoding of the task class and repository language. Freeze that projection
+before the comparison. Cases with the same digest must take the same arm. One
+lost baseline success disallows the variant for that entire group. Savings are
+still summed per case, not averaged over groups. Omission keeps the unrestricted
+hindsight calculation. An empty, null, missing-key or extra-key map is invalid.
+
+Optional `selector_cost` (decimal in the receipts' currency) and `selector_ns`
+(integer nanoseconds) each default to zero. Both must be nonnegative. Charge
+these fixed overheads **once on every selected case**, including fallback to
+control and failed attempts, not on the unmodified reference. Do not include
+charges already present in the receipts. Use measured overhead or label the
+result as sensitivity only. Neither the hashes nor a feasible result establish
+that a signal was available, affordable, or predictive on unseen inputs. Avoid
+including opaque task IDs, answer labels or future request counts in the view.
+
+## Does the comparison cover the routes actually in use?
+
+Run `python -m evolution.verification route-support panel.json` with disjoint
+aggregate counts from a frozen population. Row order: provider, exact model ID,
+explicit family label, minimum target calls, maximum target calls, panel calls.
+
+```json
+{"min_coverage_pct":80,"routes":[["a","m","f",20,25,10],["b","m","f",75,80,0]]}
+```
+
+Here the family is fully covered but the measured provider/model supports
+only 20–25% of traffic. Use equal bounds for known counts. For cumulative
+usage buckets overlapping a window, a conservative recording-time interval
+is zero to the entire bucket unless fully contained. Do not interpret bucket
+updates as individual request times. Include unmatched traffic and panel-only
+routes. Aggregate duplicate provider/model pairs first and freeze aliases
+before grading. Check primary, auxiliary and distinct workloads separately.
+
+For each view divide minimum supported calls by that plus maximum unsupported
+calls; reverse the extrema for the upper bound. Results are exact numerator,
+denominator pairs. Empty possible populations are uncertain. Exit 0 only if
+exact-route lower coverage meets the floor and the target cannot be empty;
+1 for uncertain or shortfall, 2 for malformed data. `panel_calls_without_target_support`
+counts panel calls on routes with zero target upper count. A single panel call
+marks a route present. Presence is **not** balanced sampling, sufficient power,
+identical inference settings or evidence of performance. Use `workload-preflight`
+for composition. This command never invokes a model or changes routing.
+
+### Screen a candidate before paying for replication
+
+`python -m evolution.verification workload-reach panel.json` checks the frequency
+of the exact benchmark condition before `workload-preflight` checks trial mix.
+Freeze the population, classifier, independence rule and floors before sampling.
+For example, a line-preview optimization may require **single-hit** results:
+
+```json
+{"unit":"search result","total":1000,"eligible":20,"matched":4,
+ "families":3,"unknown":1,"min_bps":50,"min_families":3}
+```
+
+Deduplicate units first. `eligible` counts known prerequisites, `matched` the
+subset matching the actual scenario, and `families` the distinct groups among
+matches (each unit belongs to one group). `unknown` units are disjoint from
+`eligible` but included in `total`. Here 50 basis points requires five matches.
+Four are known; the unresolved result could be the fifth. Exit 1 holds both
+`insufficient_evidence` and `below_floor` (even all unknowns matching in new
+families would fail). Exit 2 rejects inconsistent inputs. Exit 0 means only
+`trial_candidate`: both floors are already met. The bounds assume the supplied
+classifications are correct; they do not validate sampling or estimate fleet
+prevalence, dollars saved or statistical confidence. No automatic spending.

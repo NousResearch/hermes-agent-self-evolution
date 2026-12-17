@@ -113,6 +113,27 @@ def main(argv=None) -> int:
     shared.add_argument("panel")
     ceiling = sub.add_parser("decision-ceiling", help="detect conflicting labels for identical observations")
     ceiling.add_argument("panel")
+    sub.add_parser("nested-dispatch", help="verify named nested calls per session cell").add_argument("panel")
+    sub.add_parser("intent-invariance", help="check runtime reminders against human intent").add_argument("panel")
+    joint = sub.add_parser("all-routes", help="screen a candidate required to pass on every model")
+    joint.add_argument("plan")
+    joint.add_argument("evidence")
+    joint.add_argument("--sha256", required=True)
+    contract = sub.add_parser("dispatch-contract", help="check handler effects against pinned expectations")
+    contract.add_argument("plan")
+    contract.add_argument("evidence")
+    contract.add_argument("--sha256", required=True)
+    union = sub.add_parser("union-grades", help="derive proposal grades from shared build checks")
+    union.add_argument("plan")
+    union.add_argument("builds")
+    bounds_parser = sub.add_parser("selection-bounds", help="bound shortlist gains with incomplete grading")
+    bounds_parser.add_argument("plan")
+    bounds_parser.add_argument("observed")
+    bounds_parser.add_argument("--sha256", required=True)
+    bounds_parser.add_argument("--next", action="store_true", help="suggest a grade to narrow undecided bounds")
+    sub.add_parser("patch-union", help="screen a joint repair against both parents and base").add_argument("panel")
+    collisions = sub.add_parser("outcome-collisions", help="compare lost outcome distinctions on paired cases")
+    collisions.add_argument("panel")
     lifecycle = sub.add_parser("kernel-lifecycle", help="check child state, isolation and disposal")
     lifecycle.add_argument("panel")
     stop = sub.add_parser("evidence-stop", help="count tool batches after sufficient evidence arrived")
@@ -122,18 +143,78 @@ def main(argv=None) -> int:
     curve.add_argument("panel")
     support = sub.add_parser("decision-support", help="check training coverage for positive outcomes")
     support.add_argument("panel")
+    sub.add_parser("choice-transfer", help="audit autonomous control exposure per route").add_argument("panel")
+    sub.add_parser("route-support", help="bound exact route versus family coverage").add_argument("panel")
+    sub.add_parser("workload-reach", help="bound observed trial reach before sampling").add_argument("panel")
     sub.add_parser("workload-preflight", help="check planned case counts against target traffic").add_argument("panel")
+    sub.add_parser("selector-ceiling", help="test joint hindsight cost and time feasibility").add_argument("panel")
     mix = sub.add_parser("workload-mix", help="stress paired costs under a target workload mix")
     mix.add_argument("panel")
+    sub.add_parser("trace-audit", help="compare trace reach with observed failure recall").add_argument("panel")
+    sub.add_parser("blind-witness", help="select unlabeled component probes for review").add_argument("panel")
+    sub.add_parser("page-coverage", help="reconcile read-only page receipts").add_argument("panel")
     a = p.parse_args(argv)
     try:
-        if a.cmd == "futility":
+        if a.cmd == "trace-audit":
+            from .trace_audit import audit
+            result = audit(**_read(a.panel))
+            print(json.dumps(result, sort_keys=True))
+            return int(result["decision"] == "hold")
+        if a.cmd == "blind-witness":
+            from .blind_witness import select as select_witnesses
+            result = select_witnesses(_read(a.panel))
+            print(json.dumps(result, sort_keys=True))
+            return int(result["selected"] is None)
+        if a.cmd == "page-coverage":
+            from .page_coverage import check
+            result = check(**_read(a.panel))
+            print(json.dumps(result, sort_keys=True))
+            return int(result["decision"] == "hold")
+        if a.cmd == "intent-invariance":
+            from .intent_invariance import check
+            result = check(_read(a.panel))
+            print(json.dumps(result, sort_keys=True))
+            return int(bool(result["failed"]))
+        if a.cmd == "dispatch-contract":
+            from hashlib import sha256
+            from .dispatch_contract import compare
+            raw = Path(a.plan).read_bytes()
+            if sha256(raw).hexdigest() != a.sha256:
+                raise ValueError("dispatch plan digest mismatch")
+            result = compare(json.loads(raw, object_pairs_hook=_unique), _read(a.evidence), a.sha256)
+            print(json.dumps(result, sort_keys=True))
+            return int(result["hold"])
+        if a.cmd == "union-grades":
+            from .patch_union import grades
+            print(json.dumps(grades(_read(a.plan), _read(a.builds)), sort_keys=True))
+            return 0
+        if a.cmd == "selection-bounds":
+            from hashlib import sha256
+            from .answer import _unique as plan_keys
+            from .selection_bounds import bounds
+            raw = Path(a.plan).read_bytes()
+            if sha256(raw).hexdigest() != a.sha256:
+                raise ValueError("selection plan digest mismatch")
+            result = bounds(json.loads(raw.decode("utf-8"), object_pairs_hook=plan_keys), _read(a.observed),
+                            suggest=a.next)
+            print(json.dumps(result, sort_keys=True))
+            return int(result["hold"])
+        if a.cmd in ("futility", "all-routes"):
             from decimal import Decimal, InvalidOperation
             from .answer import _unique as unique_pairs
             from .futility import screen
-            data = Path(a.panel).read_text(encoding="utf-8")
             try:
-                result = screen(**json.loads(data, object_pairs_hook=unique_pairs, parse_float=Decimal))
+                if a.cmd == "all-routes":
+                    from hashlib import sha256
+                    from .futility import all_routes
+                    raw = Path(a.plan).read_bytes()
+                    if sha256(raw).hexdigest() != a.sha256:
+                        raise ValueError("route plan digest mismatch")
+                    evidence = json.loads(Path(a.evidence).read_bytes(), object_pairs_hook=_unique, parse_float=Decimal)
+                    result = all_routes(json.loads(raw, object_pairs_hook=_unique), evidence, a.sha256)
+                else:
+                    data = Path(a.panel).read_text(encoding="utf-8")
+                    result = screen(**json.loads(data, object_pairs_hook=unique_pairs, parse_float=Decimal))
             except InvalidOperation as exc:
                 raise ValueError("invalid receipt decimal") from exc
             print(json.dumps(result, sort_keys=True))
@@ -143,13 +224,16 @@ def main(argv=None) -> int:
             result = screen(**_read(a.panel))
             print(json.dumps(result, sort_keys=True))
             return int(result["hold"])
-        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "kernel-lifecycle", "evidence-stop", "budget-frontier", "decision-support", "workload-mix"):
+        if a.cmd in ("select-order", "order-payback", "generation-budget", "cache-sensitivity", "paired-requests", "instruction-timing", "action-divergence", "scope-evidence", "repair-outcome", "fault-panel", "environment-parity", "shared-decision", "decision-ceiling", "patch-union", "outcome-collisions", "kernel-lifecycle", "nested-dispatch", "evidence-stop", "budget-frontier", "decision-support", "workload-mix", "selector-ceiling"):
             from .order_selection import payback, select
 
-            if a.cmd == "workload-mix":
+            if a.cmd in ("workload-mix", "selector-ceiling"):
                 from decimal import Decimal, InvalidOperation
                 from .answer import _unique as mix_keys
-                from .workload_mix import screen
+                if a.cmd == "selector-ceiling":
+                    from .selector_ceiling import screen
+                else:
+                    from .workload_mix import screen
                 try:
                     panel = json.loads(Path(a.panel).read_text(encoding="utf-8"),
                                        object_pairs_hook=mix_keys, parse_float=Decimal)
@@ -157,8 +241,15 @@ def main(argv=None) -> int:
                     raise ValueError("invalid receipt decimal") from exc
                 result = screen(**panel)
                 print(json.dumps(result, sort_keys=True))
+                if a.cmd == "selector-ceiling":
+                    return int(result["decision"] != "possible")
                 return int(result["hold"])
             panel = _read(a.panel)
+            if a.cmd == "patch-union":
+                from .patch_union import screen
+                result = screen(**panel)
+                print(json.dumps(result, sort_keys=True))
+                return int(result["hold"])
             if a.cmd == "decision-support":
                 from .decision_support import screen
                 result = screen(**panel)
@@ -173,11 +264,19 @@ def main(argv=None) -> int:
                 from .evidence_stop import report
                 print(json.dumps(report(**panel), sort_keys=True))
                 return 0
-            if a.cmd == "kernel-lifecycle":
-                from .kernel_lifecycle import check
+            if a.cmd in ("kernel-lifecycle", "nested-dispatch"):
+                if a.cmd == "nested-dispatch":
+                    from .nested_dispatch import check
+                else:
+                    from .kernel_lifecycle import check
                 result = check(panel)
                 print(json.dumps(result, sort_keys=True))
                 return 1 if result["failed"] else 0
+            if a.cmd == "outcome-collisions":
+                from .outcome_collisions import compare
+                result = compare(**panel)
+                print(json.dumps(result, sort_keys=True))
+                return 1 if result["decision"] == "hold" else 0
             if a.cmd == "decision-ceiling":
                 from .decision_ceiling import screen
                 result = screen(**panel)
@@ -252,11 +351,18 @@ def main(argv=None) -> int:
                 result = select(**panel)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["selected"] is not None else 1
-        if a.cmd == "workload-preflight":
-            from .answer import _unique
-            from .workload_preflight import screen
+        if a.cmd in ("workload-reach", "workload-preflight", "route-support", "choice-transfer"):
+            from .answer import _unique as panel_keys
+            if a.cmd == "workload-reach":
+                from .workload_reach import screen
+            elif a.cmd == "choice-transfer":
+                from .choice_transfer import screen
+            elif a.cmd == "route-support":
+                from .route_support import screen
+            else:
+                from .workload_preflight import screen
             try:
-                panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=_unique)
+                panel = json.loads(Path(a.panel).read_text(encoding="utf-8"), object_pairs_hook=panel_keys)
             except RecursionError as exc:
                 raise ValueError("workload panel JSON is nested too deeply") from exc
             result = screen(**panel)

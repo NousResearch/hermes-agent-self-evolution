@@ -2,6 +2,7 @@
 from collections import Counter
 from fractions import Fraction
 from math import fsum
+import re
 
 from .economics import summarize
 
@@ -44,6 +45,31 @@ def _steps(attempts):
         yield depth, costs[depth], wins.get(depth, set())
 
 
+def _final_checks(attempts):
+    """Trusted successful probes on each arm's own final snapshot, not tool counts."""
+    result = {}
+    for key, rows in attempts.items():
+        final = rows[-1].get("state")
+        passed = set()
+        for row in rows:
+            state = row.get("state")
+            if not isinstance(state, str) or not re.fullmatch(r"[0-9a-f]{64}", state):
+                raise ValueError("expected a snapshot SHA-256 on every request")
+            if row["kind"] != "batch":
+                if "checks" in row:
+                    raise ValueError("only executed batches can supply checks")
+                continue
+            checks = row.get("checks")
+            if (not isinstance(checks, list)
+                    or not all(isinstance(c, str) and c and c == c.strip() for c in checks)
+                    or len(set(checks)) != len(checks)):
+                raise ValueError("expected distinct passed check IDs for every batch")
+            if state == final:
+                passed.update(checks)
+        result[key] = passed
+    return result
+
+
 def frontier(*, model, provider, control, candidate):
     """Compare recorded prefixes under each control spend ceiling."""
     for attempts in (control, candidate):
@@ -55,6 +81,11 @@ def frontier(*, model, provider, control, candidate):
         for i, row in enumerate(rows):
             if row["id"] in receipts and (i or row != control[key][0]):
                 raise ValueError("only identical first receipts may be shared within a pair")
+    track = any("checks" in row or "state" in row for arm in (control, candidate)
+                for rows in arm.values() for row in rows)
+    if track:
+        baseline = _final_checks(control)
+        proposed = _final_checks(candidate)
     steps = iter(_steps(candidate))
     step = next(steps)
     cap = 0
@@ -72,7 +103,9 @@ def frontier(*, model, provider, control, candidate):
         points.append(dict(control_cap=depth, candidate_cap=cap, control_cost=float(left_cost),
                            candidate_cost=float(right_cost), control_verified=len(left),
                            candidate_verified=len(right), gained=len(right - left), lost=len(left - right)))
-    return dict(points=points, hold=any(point["lost"] for point in points))
+        if track:
+            points[-1]["lost_checks"] = sum(len(baseline[k] - proposed[k]) for k in left & right)
+    return dict(points=points, hold=any(p["lost"] or p.get("lost_checks") for p in points))
 
 
 def _summarize(model, provider, attempts):
