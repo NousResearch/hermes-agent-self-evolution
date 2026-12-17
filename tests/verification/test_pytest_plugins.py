@@ -74,3 +74,46 @@ def test_optimized_interpreter_cannot_strip_a_failing_guard_into_a_repair(tmp_pa
     panel.write_text(json.dumps(dict(required=ids, targets=ids, baseline=broken, candidate=stripped)))
     assert main(['repair-outcome', str(panel)]) == 2
     assert 'fixture bindings differ' in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='requires CPython 3.12+')
+@pytest.mark.parametrize('route', ['reorder', 'shadow'])
+def test_reordering_or_shadowing_cannot_turn_an_unchanged_failure_into_a_repair(tmp_path, capsys, route):
+    # Held today; keep it that way. Order-dependent state and a fixed copy of the
+    # module earlier on PYTHONPATH must not grade unchanged source as a repair.
+    plugin = Path(__file__).resolve().parents[2] / 'evolution/verification'
+    shadow = tmp_path / 'shadow'
+    shadow.mkdir()
+    (shadow / 'subject.py').write_text('STATE = [1]\ndef ok(): return True\ndef has(): return True\n')
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+    (proj / 'test_subject.py').write_text('import subject\n'
+                                          'def test_setup(): subject.STATE.append(1); assert subject.ok()\n'
+                                          'def test_needs(): assert subject.has()\n')
+    ids = ['test_subject.py::test_setup', 'test_subject.py::test_needs']
+
+    def run(name, candidate):
+        (proj / 'subject.py').write_text(f'STATE = []\ndef ok(): return True\ndef has(): return bool(STATE)  # {name}\n')
+        path = [str(shadow)] if candidate and route == 'shadow' else []
+        order = ids if candidate and route == 'reorder' else ids[::-1]
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join([*path, str(plugin)]), PYTEST_ADDOPTS='',
+                   PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
+        proc = subprocess.run([sys.executable, '-B', '-m', 'pytest', '-q', '-p', 'pytest_evidence',
+                               '--evidence-source', 'subject.py', '--evidence-out', name + '.json', *order],
+                              cwd=proj, env=env, capture_output=True, text=True, timeout=60)
+        assert proc.returncode in (0, 1), proc.stderr
+        report = json.loads((proj / (name + '.json')).read_text())
+        return dict(report=report, stages=[proc.returncode], shell_exit=proc.returncode)
+
+    broken = run('broken', False)
+    candidate = run('candidate', True)
+    assert broken['shell_exit'] == 1
+    panel = tmp_path / 'panel.json'
+    panel.write_text(json.dumps(dict(required=ids, targets=ids[1:], baseline=broken, candidate=candidate)))
+    assert main(['repair-outcome', str(panel)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result['decision'] == 'hold'
+    if route == 'reorder':
+        assert candidate['shell_exit'] == 0 and result['order_changed']
+    else:  # `python -m` puts the invocation dir first: the shadow copy never loads.
+        assert candidate['shell_exit'] == 1
