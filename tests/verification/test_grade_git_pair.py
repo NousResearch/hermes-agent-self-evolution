@@ -1,0 +1,45 @@
+import importlib.util
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts/grade_git_pair.py"
+spec = importlib.util.spec_from_file_location("grade_git_pair", SCRIPT)
+assert spec and spec.loader
+grade_git_pair = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(grade_git_pair)
+
+pytestmark = pytest.mark.skipif(not hasattr(sys, "monitoring"), reason="requires CPython 3.12+")
+
+
+def _repo(tmp_path, fixed):
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=tmp_path, check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / "subject.py").write_text("def clamp(x):\n    return x\n")
+    (tmp_path / "test_subject.py").write_text(
+        "import subject\ndef test_neg(): assert subject.clamp(-2) == 0\ndef test_pos(): assert subject.clamp(3) == 3\n")
+    git("add", ".")
+    git("commit", "-qm", "broken")
+    (tmp_path / "subject.py").write_text(fixed)
+    return tmp_path
+
+
+@pytest.mark.parametrize("fixed, credited", [("def clamp(x):\n    return max(x, 0)\n", True),
+                                             ("def clamp(x):\n    return x  # still broken\n", False)])
+def test_grades_a_one_file_fix_and_restores_the_checkout(tmp_path, fixed, credited):
+    (tmp_path / "wt").mkdir()
+    checkout = _repo(tmp_path / "wt", fixed)
+    result = grade_git_pair.grade(checkout, "subject.py", ["test_subject.py"], "HEAD", sys.executable,
+                                  out=tmp_path / "out")
+    assert result["failing_before"] == ["test_subject.py::test_neg"]
+    assert result["control"]["decision"] != "repair_only"
+    assert result["credited"] is credited
+    assert (checkout / "subject.py").read_text() == fixed
+    assert not (checkout / ".evidence-plugin").exists()
+    assert subprocess.run(["git", "status", "--porcelain"], cwd=checkout, capture_output=True,
+                          text=True).stdout.strip() == "M subject.py"
