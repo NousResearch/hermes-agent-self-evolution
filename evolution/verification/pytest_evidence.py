@@ -284,6 +284,8 @@ class Observer:
                      runtime_imports={hashlib.sha256(str(k).encode()).hexdigest(): hashlib.sha256(p.read_bytes()).hexdigest()
                                       for k, p in late.items()},
                      imports_sha256=self.imports_digest, conftest_sha256=self.conftest_digest,
+                     imports={hashlib.sha256(str(k).encode()).hexdigest(): hashlib.sha256(p.read_bytes()).hexdigest()
+                              for k, p in self.imports.items()},
                      invocation_sha256=hashlib.sha256(invocation.encode()).hexdigest(),
                      environment_reads=dict(self.environment.reads),
                      collection_order=self.collection_order, collect_only=bool(session.config.option.collectonly),
