@@ -206,3 +206,21 @@ def test_late_imports_are_bound_between_two_full_runs(tmp_path, capsys):
     assert grade(run('fixed', 'max(x, 0)'))[0] == 0  # same late helper bytes: bound and credited
     code, out = grade(run('helper', 'x', '-2'))  # unchanged source, test expectation moved via helper
     assert code == 2 and 'unbound runtime imports' in out.err
+
+
+@pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='requires CPython 3.12+')
+def test_environment_observer_preserves_lookup_exceptions(tmp_path):
+    # Found on Hermes's terminal_hints suite: a bytes key must still raise TypeError, not
+    # an UnboundLocalError from the observer, or the evaluator changes the code under test.
+    plugin = Path(__file__).resolve().parents[2] / 'evolution/verification'
+    (tmp_path / 'subject.py').write_text('import os\ndef lookup(k): return os.environ[k]\n')
+    (tmp_path / 'test_subject.py').write_text(
+        'import pytest, subject\n'
+        'def test_bytes():\n    with pytest.raises(TypeError):\n        subject.lookup(b"HOME")\n'
+        'def test_missing():\n    with pytest.raises(KeyError):\n        subject.lookup("NO_SUCH_VAR_4271")\n')
+    env = dict(os.environ, PYTHONPATH=str(plugin), PYTEST_ADDOPTS='', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
+    proc = subprocess.run([sys.executable, '-B', '-m', 'pytest', '-q', '-p', 'pytest_evidence',
+                           '--evidence-source', 'subject.py', '--evidence-out', 'out.json'],
+                          cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stdout[-600:]
+    assert len(json.loads((tmp_path / 'out.json').read_text())['environment_reads']) >= 1
