@@ -106,7 +106,7 @@ def grade(checkout, source, tests, base, python, overlays=(), out=None, also=(),
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--checkout", required=True)
-    p.add_argument("--source", required=True, help="the changed file whose calls must cover the targets")
+    p.add_argument("--source", required=True, help="a changed file; calls into it or an --also file cover the targets")
     p.add_argument("--env", action="append", default=[], metavar="K=V",
                    help="child environment variable (repeatable); overrides the deterministic defaults")
     p.add_argument("--also", action="append", default=[], metavar="REL",

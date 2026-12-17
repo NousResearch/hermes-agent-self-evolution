@@ -151,6 +151,7 @@ class Observer:
         self.inputs_digest = _inputs_digest(files) if files else None
         self.src, self.out = src, out
         self.co = co or {}
+        self.watched = {str(src), *(str(p.resolve()) for p in self.co.values())}
         self.digest = self._source_digest()
         # Capture before collection: tests may temporarily patch platform attributes.
         self.runtime = dict(implementation=sys.implementation.name, python=platform.python_version(),
@@ -217,7 +218,8 @@ class Observer:
         self.imports_digest = _inputs_digest(self.imports)
 
     def observe(self, code, offset):
-        if code.co_filename != str(self.src) or code.co_name == '<module>':
+        # Calls into any file the change edits count: the fix is the union of them.
+        if code.co_filename not in self.watched or code.co_name == '<module>':
             return sys.monitoring.DISABLE
         if self.active is not None and threading.current_thread() is threading.main_thread():
             self.covered.add(self.active)

@@ -2219,6 +2219,6 @@ swapped with SOURCE in every run and passed to the plugin as
 `--evidence-co-source`: each is left out of the import digests and bound into
 `source_sha256` instead (a hash over the source digest and the co-sources'
 paths and bytes; without co-sources `source_sha256` stays the plain file
-digest). Coverage still counts calls into SOURCE only. Leaving a changed
+digest). Coverage counts calls into SOURCE or any co-source. Leaving a changed
 helper undeclared keeps its fixed bytes in the "broken" run, so the baseline
 usually stops failing and the pair is refused.
