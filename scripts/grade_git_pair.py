@@ -7,8 +7,10 @@ Runs the checkout's own pytest three times under evidence collection:
 Then grades fixed and control against broken. SOURCE and every --overlay are
 restored byte for byte afterwards, even on error.
 
-The child runs with an `env -i`-style environment (PATH, HOME, LANG, TERM) so
-pytest's temp root follows the OS default, like Hermes's scripts/run_tests.sh.
+The child runs with an `env -i`-style environment (PATH, HOME, TERM) plus the
+deterministic TZ=UTC, LANG=C.UTF-8, PYTHONHASHSEED=0 that Hermes's
+scripts/run_tests.sh sets; `--env K=V` adds or overrides one. Without TZ=UTC,
+real Hermes fixes whose tests render local dates fail in the "fixed" run.
 The plugin is copied into <checkout>/.evidence-plugin for the run: suites with a
 home I/O guard refuse reads of a plugin that lives inside a guarded home.
 
@@ -32,11 +34,13 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN = REPO / "evolution/verification/pytest_evidence.py"
-CHILD_ENV = ("PATH", "HOME", "LANG", "TERM")
+CHILD_ENV = ("PATH", "HOME", "TERM")
+DETERMINISTIC = dict(TZ="UTC", LANG="C.UTF-8", PYTHONHASHSEED="0")
 
 
-def _run(checkout, python, source, tests, tag, out, also=()):
+def _run(checkout, python, source, tests, tag, out, also=(), extra_env=None):
     env = {k: os.environ[k] for k in CHILD_ENV if k in os.environ}
+    env.update(DETERMINISTIC, **(extra_env or {}))
     env.update(PYTHONPATH=str(checkout / ".evidence-plugin"), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     local = checkout / f".evidence-{tag}.json"
     proc = subprocess.run([python, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "pytest_evidence",
@@ -64,7 +68,7 @@ def _grade(broken, candidate, out, name):
     return dict(exit=proc.returncode, decision=decision)
 
 
-def grade(checkout, source, tests, base, python, overlays=(), out=None, also=()):
+def grade(checkout, source, tests, base, python, overlays=(), out=None, also=(), extra_env=None):
     checkout = Path(checkout).resolve()
     out = Path(out or tempfile.mkdtemp(prefix="grade-pair-"))
     out.mkdir(parents=True, exist_ok=True)
@@ -84,7 +88,7 @@ def grade(checkout, source, tests, base, python, overlays=(), out=None, also=())
         for tag, files in (("broken", old), ("fixed", {rel: saved[rel] for rel in old}), ("control", control)):
             for rel, data in files.items():
                 (checkout / rel).write_bytes(data)
-            runs[tag] = _run(checkout, python, source, tests, tag, out, also)
+            runs[tag] = _run(checkout, python, source, tests, tag, out, also, extra_env)
     finally:
         for rel, data in saved.items():
             (checkout / rel).write_bytes(data)
@@ -103,6 +107,8 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--checkout", required=True)
     p.add_argument("--source", required=True, help="the changed file whose calls must cover the targets")
+    p.add_argument("--env", action="append", default=[], metavar="K=V",
+                   help="child environment variable (repeatable); overrides the deterministic defaults")
     p.add_argument("--also", action="append", default=[], metavar="REL",
                    help="another file the fix changes; swapped with SOURCE and bound into its digest")
     p.add_argument("--base", required=True, help="git revision holding the broken SOURCE")
@@ -116,7 +122,10 @@ def main(argv=None):
         overlays = [tuple(o.split("=", 1)) for o in a.overlay]
         if any(len(o) != 2 for o in overlays):
             raise ValueError("--overlay takes REL=FILE")
-        result = grade(a.checkout, a.source, a.tests, a.base, a.python, overlays, a.out, a.also)
+        extra_env = dict(item.split("=", 1) for item in a.env if "=" in item)
+        if len(extra_env) != len(a.env):
+            raise ValueError("--env expects K=V")
+        result = grade(a.checkout, a.source, a.tests, a.base, a.python, overlays, a.out, a.also, extra_env)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"setup error: {exc}", file=sys.stderr)
         return 2

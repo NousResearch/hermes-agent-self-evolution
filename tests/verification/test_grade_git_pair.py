@@ -65,3 +65,25 @@ def test_multi_file_fix_needs_every_changed_file_declared(tmp_path):
                                 out=tmp_path / "o2", also=["floor.py"])
     assert both["credited"] and both["control"]["decision"] != "repair_only"
     assert (tmp_path / "floor.py").read_text() == "FLOOR = 0\n"
+
+
+def test_children_get_run_tests_determinism_not_the_callers_zone(tmp_path, monkeypatch):
+    # Real Hermes fix 89b05abd06 rendered a local date: it only passes under TZ=UTC.
+    monkeypatch.setenv("TZ", "Pacific/Auckland")
+    monkeypatch.setenv("PYTHONHASHSEED", "random")
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=tmp_path, check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / "subject.py").write_text("import time\ndef zone():\n    return time.strftime('%Z', time.localtime(0))\n")
+    (tmp_path / "test_subject.py").write_text("import subject\ndef test_zone(): assert subject.zone() == 'UTC'\n")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    (tmp_path / "subject.py").write_text("import time\ndef zone():\n    return time.strftime('%Z', time.localtime(0))  # x\n")
+    result = grade_git_pair.grade(tmp_path, "subject.py", ["test_subject.py"], "HEAD", sys.executable, out=tmp_path / "o")
+    assert result["exits"]["fixed"] == 0
+    tz = grade_git_pair.grade(tmp_path, "subject.py", ["test_subject.py"], "HEAD", sys.executable,
+                              out=tmp_path / "o2", extra_env={"TZ": "Pacific/Auckland"})
+    assert tz["exits"]["fixed"] == 1
