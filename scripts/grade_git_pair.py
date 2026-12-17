@@ -11,6 +11,7 @@ The child runs with an `env -i`-style environment (PATH, HOME, TERM) plus the
 deterministic TZ=UTC, LANG=C.UTF-8, PYTHONHASHSEED=0 that Hermes's
 scripts/run_tests.sh sets; `--env K=V` adds or overrides one. Without TZ=UTC,
 real Hermes fixes whose tests render local dates fail in the "fixed" run.
+Installed pytest plugins autoload, as under the checkout's own runner.
 The plugin is copied into <checkout>/.evidence-plugin for the run: suites with a
 home I/O guard refuse reads of a plugin that lives inside a guarded home.
 
@@ -41,7 +42,9 @@ DETERMINISTIC = dict(TZ="UTC", LANG="C.UTF-8", PYTHONHASHSEED="0")
 def _run(checkout, python, source, tests, tag, out, also=(), extra_env=None):
     env = {k: os.environ[k] for k in CHILD_ENV if k in os.environ}
     env.update(DETERMINISTIC, **(extra_env or {}))
-    env.update(PYTHONPATH=str(checkout / ".evidence-plugin"), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    # Installed plugins load as they do in the checkout's own runner: without pytest-asyncio
+    # every async test fails. The evidence plugin still refuses retries and odd outcomes.
+    env.update(PYTHONPATH=str(checkout / ".evidence-plugin"))
     local = checkout / f".evidence-{tag}.json"
     proc = subprocess.run([python, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "pytest_evidence",
                            "--evidence-source", source, "--evidence-out", local.name,
