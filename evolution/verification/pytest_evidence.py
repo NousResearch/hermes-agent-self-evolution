@@ -115,16 +115,20 @@ class _EnvironmentReads:
     def start(self):
         reads, original, launch = self.reads, self.original, self.launch
 
+        def record(environ, key, value):
+            if environ is os.environ and isinstance(key, str) and key != 'PYTEST_CURRENT_TEST' \
+                    and launch.get(key) == value:
+                name = hashlib.sha256(key.encode()).hexdigest()
+                reads.setdefault(name, hashlib.sha256(json.dumps([key, value]).encode()).hexdigest())
+
+        # Observe only: every exception the real lookup raises must reach the caller unchanged.
         def getitem(environ, key):
             try:
                 value = original(environ, key)
             except KeyError:
-                value = None
+                record(environ, key, None)
                 raise
-            finally:
-                if environ is os.environ and key != 'PYTEST_CURRENT_TEST' and launch.get(key) == value:
-                    name = hashlib.sha256(str(key).encode()).hexdigest()
-                    reads.setdefault(name, hashlib.sha256(json.dumps([str(key), value]).encode()).hexdigest())
+            record(environ, key, value)
             return value
 
         setattr(type(os.environ), '__getitem__', getitem)
