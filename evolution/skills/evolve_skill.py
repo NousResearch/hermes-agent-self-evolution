@@ -74,6 +74,7 @@ STATUS_EXIT_CODES = {
     "constraints_failed": EXIT_NO_IMPROVEMENT,
     "not_improved": EXIT_NO_IMPROVEMENT,
     "proxy_gain": EXIT_NO_IMPROVEMENT,
+    "apply_blocked": EXIT_NO_IMPROVEMENT,
     "too_few_examples": EXIT_SKIPPED,
     "budget_exhausted": EXIT_BUDGET,
 }
@@ -635,6 +636,12 @@ def evolve(
     status = "not_improved"
     if significant:
         status = "improved" if metric != "heuristic" else "proxy_gain"
+    if apply and significant and probes is not None:
+        # Reuse the frozen probes. A passing paraphrase can orphan the next run's anchors.
+        invalid = [p.lesson_id for p in probes if lp.lesion_text(evolved_body, p.anchor) is None]
+        if invalid:
+            status = "apply_blocked"
+            metrics["invalid_probe_anchors"] = invalid
     result = finish(
         status,
         constraints_passed=True,
@@ -651,7 +658,12 @@ def evolve(
         evolved_scores=evolved_scores,
     )
 
-    if status == "proxy_gain":
+    if status == "apply_blocked":
+        console.print(
+            "Not applied. Review the candidate and update missing or ambiguous probe anchors for "
+            + ", ".join(metrics["invalid_probe_anchors"]), markup=False,
+        )
+    elif status == "proxy_gain":
         console.print("[yellow]Keyword overlap increased, not evidence of task quality. "
                       "Confirm with an independent evaluator on fresh cases.[/yellow]")
     elif significant:
