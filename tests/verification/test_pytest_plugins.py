@@ -205,7 +205,7 @@ def test_late_imports_are_bound_between_two_full_runs(tmp_path, capsys):
     broken = run('broken', 'x')
     assert grade(run('fixed', 'max(x, 0)'))[0] == 0  # same late helper bytes: bound and credited
     code, out = grade(run('helper', 'x', '-2'))  # unchanged source, test expectation moved via helper
-    assert code == 2 and 'runtime imports both runs loaded differ' in out.err
+    assert code == 2 and 'both runs loaded differ' in out.err
 
 
 @pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='requires CPython 3.12+')
@@ -284,3 +284,32 @@ def test_calls_on_a_thread_the_test_started_are_covered_but_older_threads_are_no
     report = json.loads((tmp_path / 'r.json').read_text())
     assert report['covered'] == ['test_t.py::test_c_own_thread']
     assert report['failed'] == ['test_t.py::test_c_own_thread']
+
+
+@pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='requires CPython 3.12+')
+@pytest.mark.parametrize('helper_changes, credited', [(False, True), (True, False)])
+def test_collection_imports_compare_only_modules_both_runs_loaded(tmp_path, capsys, helper_changes, credited):
+    # Found on Hermes history (874f75d42037): the fixed cli.py imports another module at top level.
+    plugin = Path(__file__).resolve().parents[2] / 'evolution/verification'
+    (tmp_path / 'test_subject.py').write_text('import subject, shared\ndef test_neg(): assert subject.clamp(-2) == shared.FLOOR\n')
+    (tmp_path / 'extra.py').write_text('def floor(x): return max(x, 0)\n')
+    ids = ['test_subject.py::test_neg']
+
+    def run(name, body, floor):
+        (tmp_path / 'shared.py').write_text(f'FLOOR = {floor}\n')
+        (tmp_path / 'subject.py').write_text(body)
+        env = dict(os.environ, PYTHONPATH=str(plugin), PYTEST_ADDOPTS='', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
+        proc = subprocess.run([sys.executable, '-B', '-m', 'pytest', '-q', '-p', 'pytest_evidence',
+                               '--evidence-source', 'subject.py', '--evidence-out', name + '.json'],
+                              cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+        assert proc.returncode in (0, 1), proc.stderr
+        report = json.loads((tmp_path / (name + '.json')).read_text())
+        return dict(report=report, stages=[proc.returncode], shell_exit=proc.returncode)
+
+    broken = run('broken', 'def clamp(x):\n    return x\n', 0)
+    fixed = run('fixed', 'import extra\ndef clamp(x):\n    return extra.floor(x)\n', -2 if helper_changes else 0)
+    assert len(fixed['report']['imports']) == len(broken['report']['imports']) + 1
+    panel = tmp_path / 'panel.json'
+    panel.write_text(json.dumps(dict(required=ids, targets=ids, baseline=broken, candidate=fixed)))
+    assert (main(['repair-outcome', str(panel)]) == 0) is credited
+    capsys.readouterr()

@@ -48,6 +48,18 @@ def _validate(row, skips=False):
 def _check_fixtures(before, after):
     # Earlier observers emitted conftest bindings before tracking local imports.
     for key in ("conftest_sha256", "imports_sha256"):
+        if key == "imports_sha256" and all(key in row and _digest_map(row.get("imports")) for row in (before, after)):
+            # Changed source can import different modules at collection, or the same one later:
+            # compare every local module both runs loaded, whenever each loaded it.
+            digests = [row.get(key) for row in (before, after)]
+            if (not all(isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d) for d in digests)
+                    or (before["imports"].keys() == after["imports"].keys() and digests[0] != digests[1])):
+                raise ValueError("fixture bindings differ or are invalid; freeze fixtures and recollect both runs")
+            maps = [{**(row["runtime_imports"] if _digest_map(row.get("runtime_imports")) else {}), **row["imports"]}
+                    for row in (before, after)]
+            if any(maps[0][k] != maps[1][k] for k in maps[0].keys() & maps[1].keys()):
+                raise ValueError("local modules both runs loaded differ; declare helpers via --evidence-input")
+            continue
         if key in before or key in after:
             digest = before.get(key)
             if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)

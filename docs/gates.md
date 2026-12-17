@@ -1790,7 +1790,10 @@ full runs (repair-outcome, order and selection checks) those late modules are
 bound by their bytes at session end (`runtime_imports`: hashed name -> hashed
 bytes, plus the older `runtime_imports_sha256`) and compared. Modules both runs
 loaded must match; a module only one run loaded is not compared, because a red
-run often stops before lazy imports the green run reaches;
+run often stops before lazy imports the green run reaches; likewise reports
+with an `imports` map (local modules loaded at collection) compare only the
+modules both runs loaded, at collection or later, because changed source can
+import different modules at its top level;
 pytest probe receipts still refuse them. Declare those
 helpers on **both** runs (here `answer.py` is imported inside CLI dispatch).
 Use a fresh process with an external virtualenv. Only paths under the invocation
