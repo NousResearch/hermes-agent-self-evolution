@@ -46,6 +46,15 @@ def _check_fixtures(before, after):
             if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
                     or digest != after.get(key)):
                 raise ValueError("fixture bindings differ or are invalid; freeze fixtures and recollect both runs")
+    if "environment_reads" in before or "environment_reads" in after:
+        reads = [row.get("environment_reads") for row in (before, after)]
+        if not all(isinstance(r, dict) and all(
+                isinstance(k, str) and isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", k)
+                and re.fullmatch("[0-9a-f]{64}", v) for k, v in r.items()) for r in reads):
+            raise ValueError("missing or invalid environment reads; recollect both runs")
+        # Compare variables both runs read; one-sided reads follow changed code paths.
+        if any(reads[0][k] != reads[1][k] for k in reads[0].keys() & reads[1].keys()):
+            raise ValueError("environment variables read by both runs differ; pin the environment and recollect")
     if any("imports_sha256" in row or "unbound_runtime_imports" in row for row in (before, after)):
         for row in (before, after):
             count = row.get("unbound_runtime_imports")

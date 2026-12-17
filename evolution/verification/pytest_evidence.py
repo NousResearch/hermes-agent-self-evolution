@@ -96,6 +96,34 @@ def _plugin_set(manager):
     return [sorted(rows, key=str), sorted(dists)]
 
 
+class _EnvironmentReads:
+    """Record environment variables read after configure, as hashed name -> hashed value."""
+
+    def __init__(self):
+        self.reads = {}
+        self.original = type(os.environ).__getitem__
+
+    def start(self):
+        reads, original = self.reads, self.original
+
+        def getitem(environ, key):
+            try:
+                value = original(environ, key)
+            except KeyError:
+                value = None
+                raise
+            finally:
+                if environ is os.environ and key != 'PYTEST_CURRENT_TEST':
+                    name = hashlib.sha256(str(key).encode()).hexdigest()
+                    reads.setdefault(name, hashlib.sha256(json.dumps([str(key), value]).encode()).hexdigest())
+            return value
+
+        setattr(type(os.environ), '__getitem__', getitem)
+
+    def stop(self):
+        setattr(type(os.environ), '__getitem__', self.original)
+
+
 class Observer:
     active = None
 
@@ -128,6 +156,9 @@ class Observer:
         self.slot = next((i for i in (3, 4) if m.get_tool(i) is None), None)
         if self.slot is None:
             raise pytest.UsageError('no free monitoring slot')
+        # Code under test can read a variable whose value differs between runs.
+        self.environment = _EnvironmentReads()
+        self.environment.start()
         m.use_tool_id(self.slot, 'pytest-evidence')
         m.register_callback(self.slot, m.events.PY_START, self.observe)
         m.set_events(self.slot, m.events.PY_START)
@@ -164,6 +195,7 @@ class Observer:
             self.covered.add(self.active)
 
     def close(self):
+        self.environment.stop()
         m = sys.monitoring
         m.set_events(self.slot, 0)
         m.register_callback(self.slot, m.events.PY_START, None)
@@ -209,6 +241,7 @@ class Observer:
         extra = dict(unbound_runtime_imports=len(observed.keys() - self.imports.keys()),
                      imports_sha256=self.imports_digest, conftest_sha256=self.conftest_digest,
                      invocation_sha256=hashlib.sha256(invocation.encode()).hexdigest(),
+                     environment_reads=dict(self.environment.reads),
                      collection_order=self.collection_order, collect_only=bool(session.config.option.collectonly),
                      source_path_sha256=hashlib.sha256(str(self.src).encode()).hexdigest())
         if self.files:
