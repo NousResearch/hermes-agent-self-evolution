@@ -1763,6 +1763,12 @@ invalid evidence, including legacy reports without the new bindings.
 The invocation digest covers directory, pytest root and explicit arguments
 except `--collect-only` and the output path. The plugin also fingerprints
 loaded conftests and ordinary local `.py` modules in `sys.modules` at collection.
+The `conftest_sha256` binding includes the selected pytest configuration file,
+`PYTEST_ADDOPTS`, `-W` filters and configured `filterwarnings`. This prevents
+credit for a warning turned from an error into a pass by changing the test
+policy. Config-only comments can also invalidate a comparison. Recollect both
+sides after upgrading: older pairs lack these checks. Keep other options,
+environment and plugins fixed; this is not a complete environment fingerprint.
 A change to an imported but unused module can therefore hold. Local modules
 first seen at session finish (`unbound_runtime_imports`) hold even on a clean
 checkout: collection cannot establish their current bindings. Declare those
