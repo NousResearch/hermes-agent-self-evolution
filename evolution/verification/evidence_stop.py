@@ -66,6 +66,8 @@ def pytest_probes(report, *, request, state):
     if state != report["source_sha256"] or not isinstance(request, str) or not request.strip():
         raise ValueError("expected request and matching source snapshot")
     _check_fixtures(report, report)
+    if report.get("unbound_runtime_imports"):  # receipts outlive this run; never bind late imports here
+        raise ValueError("unbound runtime imports; declare helpers via --evidence-input")
     bindings = {k: report[k] for k in ("conftest_sha256", "imports_sha256") if k in report}
     check = "pytest-call-v3" if bindings else "pytest-call-v1"
     if bindings:

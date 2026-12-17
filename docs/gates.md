@@ -1782,7 +1782,10 @@ sides after upgrading: older pairs lack these checks. Keep other options,
 environment and plugins fixed; this is not a complete environment fingerprint.
 A change to an imported but unused module can therefore hold. Local modules
 first seen at session finish (`unbound_runtime_imports`) hold even on a clean
-checkout: collection cannot establish their current bindings. Declare those
+checkout: collection cannot establish their current bindings. Between two
+full runs (repair-outcome, order and selection checks) those late modules are
+bound by their bytes at session end (`runtime_imports_sha256`) and compared;
+pytest probe receipts still refuse them. Declare those
 helpers on **both** runs (here `answer.py` is imported inside CLI dispatch).
 Use a fresh process with an external virtualenv. Only paths under the invocation
 directory are scanned. Removed modules, custom loaders, bytecode, reads of data
