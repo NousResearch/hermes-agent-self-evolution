@@ -128,6 +128,25 @@ def _eval(r, **kw):
                             r["control"], r["candidate"], **kw)
 
 
+def test_author_preparation_is_shared_only_inside_one_evaluation(run, monkeypatch):
+    from collections import Counter
+    from evolution.verification import arxiv
+
+    calls = Counter()
+    original = arxiv._name_forms
+
+    def counted(name):
+        calls[name] += 1
+        return original(name)
+
+    monkeypatch.setattr(arxiv, '_name_forms', counted)
+    first = _eval(run)
+    assert calls and max(calls.values()) == 1
+    before = calls.copy()
+    assert _eval(run) == first
+    assert calls == before + before
+
+
 def test_sealed_task_guard_catches_a_loss_hidden_by_paper_gains(papers):
     for strict in (False, True):
         manifest, sealed = harness.seal(papers, seed=11, hidden_fraction=0.5,
