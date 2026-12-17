@@ -2210,3 +2210,12 @@ gets an `env -i`-style environment (PATH, HOME, LANG, TERM), like Hermes's
 `scripts/run_tests.sh`, and the plugin is copied into `<checkout>/.evidence-plugin`
 for the run so suites with a home I/O guard can read it. It executes the
 checkout's tests: use it only on code you would run anyway.
+
+A fix that edits several files names the others with `--also REL`. They are
+swapped with SOURCE in every run and passed to the plugin as
+`--evidence-co-source`: each is left out of the import digests and bound into
+`source_sha256` instead (a hash over the source digest and the co-sources'
+paths and bytes; without co-sources `source_sha256` stays the plain file
+digest). Coverage still counts calls into SOURCE only. Leaving a changed
+helper undeclared keeps its fixed bytes in the "broken" run, so the baseline
+usually stops failing and the pair is refused.

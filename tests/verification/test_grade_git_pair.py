@@ -43,3 +43,25 @@ def test_grades_a_one_file_fix_and_restores_the_checkout(tmp_path, fixed, credit
     assert not (checkout / ".evidence-plugin").exists()
     assert subprocess.run(["git", "status", "--porcelain"], cwd=checkout, capture_output=True,
                           text=True).stdout.strip() == "M subject.py"
+
+
+def test_multi_file_fix_needs_every_changed_file_declared(tmp_path):
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=tmp_path, check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / "floor.py").write_text("FLOOR = -10\n")
+    (tmp_path / "subject.py").write_text("import floor\ndef clamp(x):\n    return max(x, floor.FLOOR)\n")
+    (tmp_path / "test_subject.py").write_text("import subject\ndef test_neg(): assert subject.clamp(-2) == 0\n")
+    git("add", ".")
+    git("commit", "-qm", "broken")
+    (tmp_path / "floor.py").write_text("FLOOR = 0\n")
+    (tmp_path / "subject.py").write_text("import floor\ndef clamp(x):\n    return max(x, floor.FLOOR)  # fixed\n")
+    # Undeclared, the helper keeps its fixed bytes in every run: the baseline is not broken.
+    alone = grade_git_pair.grade(tmp_path, "subject.py", ["test_subject.py"], "HEAD", sys.executable, out=tmp_path / "o1")
+    assert not alone["credited"] and alone["failing_before"] == []
+    both = grade_git_pair.grade(tmp_path, "subject.py", ["test_subject.py"], "HEAD", sys.executable,
+                                out=tmp_path / "o2", also=["floor.py"])
+    assert both["credited"] and both["control"]["decision"] != "repair_only"
+    assert (tmp_path / "floor.py").read_text() == "FLOOR = 0\n"

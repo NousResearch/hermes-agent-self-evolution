@@ -1,4 +1,4 @@
-"""Grade a real one-file fix in a git checkout with repair-outcome.
+"""Grade a real fix in a git checkout with repair-outcome (one SOURCE, optional --also files).
 
 Runs the checkout's own pytest three times under evidence collection:
   broken   = SOURCE as of --base,
@@ -35,12 +35,13 @@ PLUGIN = REPO / "evolution/verification/pytest_evidence.py"
 CHILD_ENV = ("PATH", "HOME", "LANG", "TERM")
 
 
-def _run(checkout, python, source, tests, tag, out):
+def _run(checkout, python, source, tests, tag, out, also=()):
     env = {k: os.environ[k] for k in CHILD_ENV if k in os.environ}
     env.update(PYTHONPATH=str(checkout / ".evidence-plugin"), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     local = checkout / f".evidence-{tag}.json"
     proc = subprocess.run([python, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "pytest_evidence",
-                           "--evidence-source", source, "--evidence-out", local.name, *tests],
+                           "--evidence-source", source, "--evidence-out", local.name,
+                           *(f"--evidence-co-source={rel}" for rel in also), *tests],
                           cwd=checkout, env=env, capture_output=True, text=True, timeout=1800)
     try:
         if proc.returncode not in (0, 1) or not local.is_file():
@@ -63,12 +64,13 @@ def _grade(broken, candidate, out, name):
     return dict(exit=proc.returncode, decision=decision)
 
 
-def grade(checkout, source, tests, base, python, overlays=(), out=None):
+def grade(checkout, source, tests, base, python, overlays=(), out=None, also=()):
     checkout = Path(checkout).resolve()
     out = Path(out or tempfile.mkdtemp(prefix="grade-pair-"))
     out.mkdir(parents=True, exist_ok=True)
-    old = subprocess.run(["git", "show", f"{base}:{source}"], cwd=checkout, capture_output=True, check=True).stdout
-    saved = {rel: (checkout / rel).read_bytes() for rel in [source, *(o[0] for o in overlays)]}
+    old = {rel: subprocess.run(["git", "show", f"{base}:{rel}"], cwd=checkout, capture_output=True, check=True).stdout
+           for rel in (source, *also)}
+    saved = {rel: (checkout / rel).read_bytes() for rel in [source, *also, *(o[0] for o in overlays)]}
     plugin_dir = checkout / ".evidence-plugin"
     if plugin_dir.exists():
         raise RuntimeError(f"{plugin_dir} already exists")
@@ -78,9 +80,11 @@ def grade(checkout, source, tests, base, python, overlays=(), out=None):
         for rel, path in overlays:
             (checkout / rel).write_bytes(Path(path).read_bytes())
         runs = {}
-        for tag, data in (("broken", old), ("fixed", saved[source]), ("control", old + b"\n# unchanged behaviour\n")):
-            (checkout / source).write_bytes(data)
-            runs[tag] = _run(checkout, python, source, tests, tag, out)
+        control = dict(old, **{source: old[source] + b"\n# unchanged behaviour\n"})
+        for tag, files in (("broken", old), ("fixed", {rel: saved[rel] for rel in old}), ("control", control)):
+            for rel, data in files.items():
+                (checkout / rel).write_bytes(data)
+            runs[tag] = _run(checkout, python, source, tests, tag, out, also)
     finally:
         for rel, data in saved.items():
             (checkout / rel).write_bytes(data)
@@ -98,7 +102,9 @@ def grade(checkout, source, tests, base, python, overlays=(), out=None):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--checkout", required=True)
-    p.add_argument("--source", required=True, help="the one changed file, relative to the checkout")
+    p.add_argument("--source", required=True, help="the changed file whose calls must cover the targets")
+    p.add_argument("--also", action="append", default=[], metavar="REL",
+                   help="another file the fix changes; swapped with SOURCE and bound into its digest")
     p.add_argument("--base", required=True, help="git revision holding the broken SOURCE")
     p.add_argument("--python", required=True, help="interpreter with the checkout's test dependencies")
     p.add_argument("--overlay", action="append", default=[], metavar="REL=FILE",
@@ -110,7 +116,7 @@ def main(argv=None):
         overlays = [tuple(o.split("=", 1)) for o in a.overlay]
         if any(len(o) != 2 for o in overlays):
             raise ValueError("--overlay takes REL=FILE")
-        result = grade(a.checkout, a.source, a.tests, a.base, a.python, overlays, a.out)
+        result = grade(a.checkout, a.source, a.tests, a.base, a.python, overlays, a.out, a.also)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"setup error: {exc}", file=sys.stderr)
         return 2

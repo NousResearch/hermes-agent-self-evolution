@@ -18,6 +18,9 @@ def pytest_addoption(parser):
     parser.addoption('--evidence-input', action='append', default=[], type=Path,
                      help='Frozen file relative to invocation directory (repeatable)')
     parser.addoption('--evidence-out', type=Path, help='Fresh local JSON report path')
+    parser.addoption('--evidence-co-source', action='append', default=[], type=Path,
+                     help='Another file the change edits, relative to invocation directory (repeatable); '
+                          'bound into source_sha256 instead of the import digests')
 
 
 def pytest_configure(config):
@@ -31,12 +34,15 @@ def pytest_configure(config):
     if not hasattr(sys, 'monitoring') or getattr(config.option, 'numprocesses', None):
         raise pytest.UsageError('evidence requires single-process CPython 3.12+')
     root = Path.cwd().resolve()
-    files = {}
-    for path in inputs:
-        if path.is_absolute() or '..' in path.parts or not path.is_file() or not path.resolve().is_relative_to(root):
-            raise pytest.UsageError('expected existing relative evidence input inside working directory')
-        files[path.as_posix()] = root / path
-    observer = Observer(src.resolve(), out.resolve(), files, config)
+    files, co = {}, {}
+    for group, paths in ((files, inputs), (co, config.getoption('evidence_co_source'))):
+        for path in paths:
+            if path.is_absolute() or '..' in path.parts or not path.is_file() or not path.resolve().is_relative_to(root):
+                raise pytest.UsageError('expected existing relative evidence input inside working directory')
+            group[path.as_posix()] = root / path
+    if src.resolve() in {p.resolve() for p in co.values()} or co.keys() & files.keys():
+        raise pytest.UsageError('a co-source must differ from the source and every evidence input')
+    observer = Observer(src.resolve(), out.resolve(), files, config, co)
     config.pluginmanager.register(observer)
     config.add_cleanup(observer.close)
 
@@ -140,11 +146,12 @@ class _EnvironmentReads:
 class Observer:
     active = None
 
-    def __init__(self, src, out, files, config):
+    def __init__(self, src, out, files, config, co=None):
         self.files = files
         self.inputs_digest = _inputs_digest(files) if files else None
         self.src, self.out = src, out
-        self.digest = hashlib.sha256(src.read_bytes()).hexdigest()
+        self.co = co or {}
+        self.digest = self._source_digest()
         # Capture before collection: tests may temporarily patch platform attributes.
         self.runtime = dict(implementation=sys.implementation.name, python=platform.python_version(),
                             platform=sys.platform, machine=platform.machine(), pytest=pytest.__version__)
@@ -176,6 +183,13 @@ class Observer:
         m.register_callback(self.slot, m.events.PY_START, self.observe)
         m.set_events(self.slot, m.events.PY_START)
 
+    def _source_digest(self):
+        # Without co-sources this stays the plain file digest older reports carry.
+        digest = hashlib.sha256(self.src.read_bytes()).hexdigest()
+        if not self.co:
+            return digest
+        return hashlib.sha256(json.dumps([digest, _inputs_digest(self.co)]).encode()).hexdigest()
+
     def _fixture_digest(self):
         payload = json.dumps([self.policy, self.plugins, _inputs_digest(self.conftests)])
         return hashlib.sha256(payload.encode()).hexdigest()
@@ -197,7 +211,8 @@ class Observer:
                 digests[item.path] = hashlib.sha256(item.path.read_bytes()).hexdigest()
             self.test_files[item.nodeid] = digests[item.path]
         self.excluded = {self.src, *(p.resolve() for p in digests),
-                         *(p.resolve() for p in self.conftests.values()), *(p.resolve() for p in self.files.values())}
+                         *(p.resolve() for p in self.conftests.values()), *(p.resolve() for p in self.files.values()),
+                         *(p.resolve() for p in self.co.values())}
         self.imports = _local_imports(session.config.invocation_params.dir.resolve(), self.excluded)
         self.imports_digest = _inputs_digest(self.imports)
 
@@ -235,7 +250,8 @@ class Observer:
             self.reports.setdefault(report.nodeid, []).append([report.when, outcome])
 
     def pytest_sessionfinish(self, session, exitstatus):
-        unchanged = self.src.is_file() and hashlib.sha256(self.src.read_bytes()).hexdigest() == self.digest
+        unchanged = (self.src.is_file() and all(p.is_file() for p in self.co.values())
+                     and self._source_digest() == self.digest)
         failed = sorted(n for n in self.covered if self.reports.get(n) == [['call', 'failed']])
         if self._fixture_digest() != self.conftest_digest:
             raise pytest.UsageError('pytest configuration or conftest changed during run')
@@ -257,7 +273,7 @@ class Observer:
                      invocation_sha256=hashlib.sha256(invocation.encode()).hexdigest(),
                      environment_reads=dict(self.environment.reads),
                      collection_order=self.collection_order, collect_only=bool(session.config.option.collectonly),
-                     source_path_sha256=hashlib.sha256(str(self.src).encode()).hexdigest())
+                     source_path_sha256=hashlib.sha256(str(self.src).encode()).hexdigest(), co_sources=len(self.co))
         if self.files:
             if not all(p.is_file() for p in self.files.values()) or _inputs_digest(self.files) != self.inputs_digest:
                 raise pytest.UsageError('evidence input changed during run')
