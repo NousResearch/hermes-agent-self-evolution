@@ -1968,6 +1968,35 @@ marks a route present. Presence is **not** balanced sampling, sufficient power,
 identical inference settings or evidence of performance. Use `workload-preflight`
 for composition. This command never invokes a model or changes routing.
 
+### Check a replacement suite against independent faults
+
+Run `python -m evolution.verification probe-preservation panel.json` before
+crediting a cheaper suite. Unlike adjacent revisions, every fault is compared
+with the **same** unmodified source. Build the panel from trusted `probe_receipt`
+or `pytest_probes` outputs, not from test counts:
+
+```python
+def observation(request_id, source_sha256, reference_probes, candidate_probes):
+    return dict(id=request_id, state=source_sha256,
+                reference=reference_probes, candidate=candidate_probes)
+
+panel = dict(clean=original, faults={"order": swapped, "identity": renamed})
+```
+
+Each value is an observation from one evaluation request covering both suites.
+Freeze the fault roster externally and use distinct source digests. Within each
+suite supply the same nonempty set of (check, contract, fixture) identities once
+per source. A detection requires a passing check on the original that fails on
+the variant. The report lists retained, lost, added and jointly blind faults.
+Exit 0 requires both suites green on the original, at least one reference
+detection and every supplied fault detected by the candidate. Exit 1 holds;
+exit 2 means invalid evidence. Contradictory outcomes for a shared probe on
+the same source are invalid, not a gain.
+
+This offline screen does not run tests or establish that a fault is realistic,
+that the panel is complete, or that a failure was for the intended reason.
+Review those separately. Never use a pass to skip required regression tests.
+
 ### Compare historical test coverage before replacing a suite
 
 Run `python -m evolution.verification transition-coverage panel.json` on
