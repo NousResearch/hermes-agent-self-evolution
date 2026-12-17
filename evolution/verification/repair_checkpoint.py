@@ -118,3 +118,55 @@ def speculative_grade(snapshot, store, first, contract, grade):
         finally:
             closed = True
             pending.cancel()
+
+
+def challenge_submission(snapshot, store, earlier, final, *, submitted, contract,
+                         required, probes, grade):
+    """Nominate bytes for independent acceptance, never apply or approve them.
+
+    Supply trusted eligible receipts in step order from one normal submission.
+    The deterministic host grader runs a frozen suite in isolation and returns
+    {case_id: bool}. An incomplete grade aborts rather than changing the roster.
+    """
+    if submitted is not True:
+        raise ValueError("expected normal submission")
+    required, probes = tuple(required), tuple(probes)
+    cases = required + probes
+    if (not required or not probes or not all(isinstance(k, str) and k for k in cases)
+            or len(set(cases)) != len(cases)):
+        raise ValueError("expected distinct required and probe cases")
+    rows = []
+    for receipt in (*earlier, final):
+        digest, _ = _identity(receipt, contract)
+        step = receipt.get("step")
+        if type(step) is not int or step < 0 or (rows and step <= rows[-1][0]):
+            raise ValueError("expected increasing checkpoint steps")
+        rows.append((step, digest))
+
+    def failures(digest):
+        scores = grade(recover(snapshot, store, digest), contract)
+        if (not isinstance(scores, dict) or scores.keys() != set(cases)
+                or any(type(v) is not bool for v in scores.values())):
+            raise ValueError("expected complete boolean grade")
+        if not all(scores[k] for k in required):
+            return None
+        return {k for k in probes if not scores[k]}
+
+    chosen = rows.pop()
+    best = failures(chosen[1])
+    if best is None:
+        raise ValueError("submission failed required checks")
+    original = len(best)
+    seen = {chosen[1]}
+    for step, digest in reversed(rows):
+        if not best:
+            break
+        if digest in seen:
+            continue
+        seen.add(digest)
+        failed = failures(digest)
+        if failed is not None and failed < best:
+            best, chosen = failed, (step, digest)
+    recover(snapshot, store, chosen[1])
+    return dict(decision="candidate_only", step=chosen[0], sha256=chosen[1],
+                contract=contract, fixed=original - len(best), remaining=len(best))
