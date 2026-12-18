@@ -40,6 +40,23 @@ def test_relay_plans_for_upstream_and_checks_the_final_packet():
     with pytest.raises(ValueError):
         verify(moved)
 
+def test_only_declared_user_split_is_accepted():
+    body = {"model": ROUTE["model"], "messages": [{"role": "user", "content": "α\nreview"}]}
+
+    def split(messages, tools, **route):
+        messages[0]["content"] = [{"type": "text", "text": "α\n", "cache_control": {"type": "ephemeral"}},
+                                  {"type": "text", "text": "review"}]
+        return messages, tools
+
+    packet = prepare(body, planner=split, cache_disabled=False, user_prefixes={0: "α\n"}, **ROUTE)
+    assert packet.body()["messages"][0]["content"][1]["text"] == "review"
+    for prefixes in ({}, {0: "α"}, {1: "α\n"}):
+        with pytest.raises(ValueError):
+            prepare(body, planner=split, cache_disabled=False, user_prefixes=prefixes, **ROUTE)
+    with pytest.raises(ValueError):
+        prepare(body, planner=split, cache_disabled=True, user_prefixes={0: "α\n"}, **ROUTE)
+
+
 def test_preparation_rejects_drift_without_requiring_cache_support():
     body = {"model": ROUTE["model"], "messages": [{"role": "user", "content": "hello"}],
             "tools": [{"type": "function", "function": {"name": "lookup"}}]}
