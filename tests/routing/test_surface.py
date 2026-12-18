@@ -27,9 +27,18 @@ def roster(**over):
     return base
 
 
-def rows():
+def test_loaded_roster_cannot_be_reused_after_catalog_edit(tmp_path):
+    path = tmp_path / 'roster.json'
+    path.write_text(json.dumps(roster()))
+    loaded = load_roster(path, CAT)
+    edited = CAT.with_descriptions({'shown': 'edited description'})
+    with pytest.raises(ValueError, match='replayed catalog'):
+        order.replay(DS, edited, rows(edited), roster=loaded)
+
+
+def rows(catalog=CAT):
     return [dict(id=e.id, arm=arm, output=e.expected or 'NONE', catalog=c.digest(), dataset=DS.digest())
-            for e, arm, c in order.plan(DS, CAT)]
+            for e, arm, c in order.plan(DS, catalog)]
 
 
 def test_surface_split_keeps_scores_and_never_counts_unknown_as_supported(tmp_path):

@@ -52,9 +52,7 @@ def load_roster(path: Path, catalog) -> dict:
     for key in ('platform', 'session'):
         if not isinstance(data[key], str) or not data[key].strip():
             raise ValueError(f'surface roster {key} must be a nonempty string')
-    if data['catalog_digest'] != catalog.digest():
-        raise ValueError(f"surface roster was captured for catalog {data['catalog_digest']!r}, "
-                         f'not the replayed catalog {catalog.digest()!r}')
+    _check_catalog(data, catalog)
     skills = data['skills']
     if not isinstance(skills, dict) or not skills:
         raise ValueError('surface roster skills must be a nonempty object')
@@ -64,6 +62,12 @@ def load_roster(path: Path, catalog) -> dict:
                 or not isinstance(row['load'], str) or not row['load']):
             raise ValueError(f'surface roster entry {name!r} must be {{indexed: bool, listed: bool, load: str}}')
     return dict(data, sha256=hashlib.sha256(raw).hexdigest())
+
+
+def _check_catalog(data, catalog):
+    if data['catalog_digest'] != catalog.digest():
+        raise ValueError(f"surface roster was captured for catalog {data['catalog_digest']!r}, "
+                         f'not the replayed catalog {catalog.digest()!r}')
 
 
 def status(expected, roster: dict) -> str:
@@ -81,6 +85,7 @@ def status(expected, roster: dict) -> str:
 
 def coverage(examples, decisions: dict, roster: dict, catalog) -> dict:
     """Group the original decisions by availability of each expected skill."""
+    _check_catalog(roster, catalog)
     by_id = {}
     counts = {s: 0 for s in STATUSES}
     hits: dict = {s: {} for s in STATUSES}
