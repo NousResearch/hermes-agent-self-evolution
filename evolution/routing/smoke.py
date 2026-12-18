@@ -148,19 +148,26 @@ def verify(skills, out):
     return dict(meter, decision=decision)
 
 
+class _Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"duplicate {option_string}")
+        setattr(namespace, self.dest, values)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m evolution.routing.smoke", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    r = sub.add_parser("run", help="one metered remote request (needs NOUS_API_KEY)")
+    r = sub.add_parser("run", allow_abbrev=False, help="one metered remote request (needs NOUS_API_KEY)")
     r.add_argument("skills", type=Path)
-    r.add_argument("--role", choices=ROLES, required=True)
-    r.add_argument("--provider", choices=("nous",), required=True)
-    r.add_argument("--model", required=True)
-    r.add_argument("--max-tokens", type=int, required=True)
-    r.add_argument("--max-requests", type=int, required=True)
-    r.add_argument("--request-id", required=True)
-    r.add_argument("--out", type=Path, required=True)
+    r.add_argument("--role", choices=ROLES, action=_Once, required=True)
+    r.add_argument("--provider", choices=("nous",), action=_Once, required=True)
+    r.add_argument("--model", action=_Once, required=True)
+    r.add_argument("--max-tokens", type=int, action=_Once, required=True)
+    r.add_argument("--max-requests", type=int, action=_Once, required=True)
+    r.add_argument("--request-id", action=_Once, required=True)
+    r.add_argument("--out", type=Path, action=_Once, required=True)
     v = sub.add_parser("verify", help="offline replay of one smoke")
     v.add_argument("skills", type=Path)
     v.add_argument("out", type=Path)
