@@ -45,10 +45,13 @@ class Nous:
 
     def _read(self, response, start, request_hash):
         models, text, finishes = set(), [], []
-        usage = None
+        usage = {}
+        partial = event_error = False
         complete = False
         try:
             for line in response:
+                if line.startswith(b"event:") and line[6:].strip() == b"error":
+                    event_error = True
                 if not line.startswith(b"data:"):
                     continue
                 data = line[5:].strip()
@@ -58,7 +61,14 @@ class Nous:
                 if event.get("usage"):
                     if not isinstance(event["usage"], dict):
                         raise ValueError("invalid Nous usage")
-                    usage = event["usage"]
+                    # Only a single snapshot can authorize scoring. Keep the last
+                    # reported billing fields even if a later update omits them.
+                    fields = ("prompt_tokens", "completion_tokens", "cost", "prompt_tokens_details")
+                    snapshot = {k: event["usage"][k] for k in fields if event["usage"].get(k) is not None}
+                    partial = not usage.keys() <= snapshot.keys()
+                    usage.update(snapshot)
+                if event_error or event.get("error") is not None:
+                    raise ValueError("Nous stream reported an error")
                 if event.get("model"):
                     if not isinstance(event["model"], str):
                         raise ValueError("invalid Nous model")
@@ -66,9 +76,17 @@ class Nous:
                 for choice in event.get("choices", []):
                     if choice.get("index") != 0:
                         raise ValueError("expected one completion")
-                    text.append(choice.get("delta", {}).get("content") or "")
+                    content = choice.get("delta", {}).get("content")
+                    if content is not None:
+                        if not isinstance(content, str):
+                            raise TypeError("invalid Nous content")
+                        text.append(content)
                     if choice.get("finish_reason"):
                         finishes.append(choice["finish_reason"])
+            if event_error:
+                raise ValueError("Nous stream reported an error")
+            if partial:
+                raise ValueError("partial Nous usage update; check billing before retrying")
             complete = True
         finally:
             # A later parse or transport failure must not erase already reported spend.

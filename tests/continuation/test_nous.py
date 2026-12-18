@@ -36,18 +36,34 @@ def test_stream_failure_keeps_observed_usage_but_cannot_be_scored(tmp_path, monk
     model = nous.MODELS[1]
     client = nous.Nous(model, 1536, path)
 
-    def interrupted():
+    def interrupted(tail):
         yield b"data: " + json.dumps(dict(model=model, usage=dict(prompt_tokens=50, completion_tokens=8, cost=0.01),
                                          choices=[dict(index=0, delta={"content": "private"}, finish_reason="stop")])).encode()
-        raise ConnectionResetError("interrupted")
+        yield from tail
 
-    with pytest.raises(ConnectionResetError):
-        client._read(interrupted(), time.monotonic(), "a" * 64)
-    receipt = json.loads(path.read_text())
-    assert receipt["cost"] == 0.01 and receipt["request_sha256"] == "a" * 64
-    assert receipt["stream_failed"] and "private" not in path.read_text()
-    with pytest.raises(ValueError, match="failed stream"):
-        nous.verify_meter([{"calls": 1}], path)
+    for tail, error in [
+        ([b'data: {"usage":{"prompt_tokens":50}}'], ConnectionResetError),
+        ([b'data: {"error":{"message":"failed"}}'], ValueError),
+        ([b'event: error', b'data: {"message":"failed"}'], ValueError),
+        ([b'data: {"choices":[{"index":0,"delta":{"content":42}}]}'], TypeError),
+        ([b'data: {"usage":{"prompt_tokens":51}}', b'data: [DONE]'], ValueError),
+    ]:
+        def stream():
+            yield from interrupted(tail)
+            if error is ConnectionResetError:
+                raise ConnectionResetError("interrupted")
+
+        with pytest.raises(error):
+            client._read(stream(), time.monotonic(), "a" * 64)
+        receipt = json.loads(path.read_text())
+        assert receipt["cost"] == 0.01 and receipt["request_sha256"] == "a" * 64
+        assert receipt["stream_failed"] and "private" not in path.read_text()
+        with pytest.raises(ValueError, match="failed stream"):
+            nous.verify_meter([{"calls": 1}], path)
+        path.unlink()
+
+    # Clean EOF after stop and usage was already supported without a DONE sentinel.
+    assert client._read(interrupted([]), time.monotonic(), "a" * 64)["text"] == "private"
 
 
 def test_nous_replay_reconciles_receipts_with_each_episode(tmp_path):
