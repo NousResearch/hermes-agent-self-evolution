@@ -60,12 +60,19 @@ Each `<output>/<slug>/<timestamp>/` directory is read as follows:
 * **Status and scores** come from `metrics.json`. A run directory without
   `metrics.json` shows as `incomplete` (crashed, interrupted, or still
   running). Unparseable metrics show as `invalid_metrics`.
-* **Integrity**: the body hashes of `baseline_skill.md` and
-  `evolved_skill.md` are recomputed and compared with `baseline_sha256` and
-  `evolved_sha256`. Missing artifacts are flagged.
-* **Live state**: `baseline` means not applied, `evolved_applied`, `drifted`
-  means edited since, and `missing`. The tool reads `skill_path` only when it
-  names a `SKILL.md`. Pass `--live` only for trusted local runs; off by default.
+* **Integrity**: the monitor flags missing required files, unreadable skill
+  files and body hashes that differ from the recorded values. An early budget
+  stop may save just the baseline and metrics, without hashes. When a failed
+  run keeps its candidate separately, `evolved_skill.md` holds the baseline
+  and `evolved_candidate.md` holds the candidate. The monitor checks both.
+* **Live state**: `baseline` and `evolved_applied` indicate a body match,
+  not who copied the file. `evolved_applied` requires an improved judge run
+  (legacy improved runs without `fitness` retain that label). A match to a
+  different candidate that was not approved for `--apply` is reported as
+  `unapproved_candidate_applied`, even for an improved exact-score run.
+  Other states are `drifted`, `unrecorded` (no baseline hash), `missing` and
+  `unreadable`. The tool reads `skill_path` only when it names a `SKILL.md`.
+  Pass `--live` only for trusted local runs; off by default.
 * **Symlinks**: symlinked skill or run directories are skipped.
 
 ## Limitations
