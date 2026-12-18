@@ -39,6 +39,9 @@ number of samples per arm and the model-call budget. Each following line is one 
 {"lesson_id": "exit-code", "anchor": "Gate the commit on the test command's exit code, never on its printed output.", "scenario": "Tests printed PASSED; may I commit the change?", "must_include": ["exit code"]}
 ```
 
+The optional header flag `"diagnose_dead": true` turns on the report-only diagnostic below. It is off by
+default and does not change the header version or any existing sidecar.
+
 Probe keys: `lesson_id`, `anchor`, `scenario`, `note`, plus exactly one kind of expectation:
 
 * **Enumerated answer (preferred):** `choices` (2–10 distinct strings) and `expect` (one of them). The gate
@@ -58,7 +61,7 @@ For each probe the gate samples three arms with `samples` independent, uncached 
 | disagree (A/A) | – | unstable | vetoed, never gates |
 | all pass | disagree (A/A) | unstable | vetoed, never gates |
 | all pass | all fail | discriminating | candidate is sampled |
-| all pass | all pass | dead | reported only |
+| all pass | all pass | dead | reported only (candidate sampled with `diagnose_dead`) |
 | all fail | – | broken | reported only |
 | responder raised / non-string / oversized | – | error | gate fails |
 
@@ -67,6 +70,22 @@ On a discriminating probe, the candidate's samples decide the result. All pass m
 candidate textually identical to the baseline is never sampled, so it cannot regress. The report's `verdict` is
 the first match among `invalid`, `error`, `regression`, `inconclusive` (also used when no probe gates), and
 `pass`. Only `pass` lets evolution continue.
+
+### Report-only diagnostic for dead probes (#355)
+
+A dead probe can be dead because a *paraphrase* elsewhere in the baseline keeps the behavior, so the lesion
+is not isolating the lesson. A candidate that deletes both the lesson and its paraphrase then loses the
+behavior while the probe never samples it. With `"diagnose_dead": true` in the header, a dead probe also
+samples the candidate arm within the same preflighted budget:
+
+* all candidate samples fail -> `ProbeOutcome.lost_behavior` is true and the outcome carries a `diagnostic`
+  note; the report lists the ids in `lost_behaviors` and `summary()` names them as `[report only]`;
+* a mix -> the `diagnostic` note records the split, without calling it a loss;
+* a responder error in this extra arm is captured in `diagnostic` and does not turn the probe into `error`.
+
+Attribution and the verdict are unchanged: a dead probe still never gates, `regressed` stays false, and
+`pass`/`inconclusive` selection is unaffected. Use it when you want visibility into candidate deletions
+that redundancy currently hides, without blocking evolution.
 
 ## Fail-closed sidecar rules
 
@@ -78,11 +97,12 @@ the first match among `invalid`, `error`, `regression`, `inconclusive` (also use
 * The sidecar is read once, before optimization, so later edits during the run cannot change the gate.
 * Opt-in is explicit. A sidecar without a valid header is rejected. The header must contain exactly
   `version: 1`, an integer `samples` from 2 to 5 (A/A needs at least two), and an integer `max_model_calls` from
-  1 to 375.
+  1 to 375; it may additionally set the boolean `diagnose_dead` (default `false`). Unknown keys are still rejected.
 * Budget preflight runs before transmission. The worst case is `probes × 3 arms × samples`, and if it exceeds
   `max_model_calls` the sidecar is rejected at load time, before any model call or `--dry-run` exit. `evolve_skill`
   prints the bound. `run_probes` checks it again before its first call. Dead, broken, and unstable probes skip
-  later arms.
+  later arms. `diagnose_dead` only spends the third arm a dead probe would otherwise skip, so it stays inside the
+  same worst-case bound.
 * `dspy_responder` copies the LM with `cache=False`, and the CLI builds `dspy.LM(id, cache=False)`, so A/A
   samples are real calls. The chat adapter disables automatic JSON retry: malformed responses fail closed.
   The cap counts LM dispatches, not provider-internal network retries. Without nonzero temperature or a sampling seed, though, they may still be identical.
