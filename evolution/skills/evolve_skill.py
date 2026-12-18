@@ -694,11 +694,13 @@ def evolve(
 @click.option("--reflection-api-key-env", default=None, help="NAME of the env var holding the reflection endpoint key")
 @click.option("--allow-remote-endpoint", is_flag=True, help="Permit a non-loopback/private (https) endpoint")
 @click.option("--request-timeout", default=DEFAULT_TIMEOUT_SECONDS, show_default=True, type=float,
-              help="Per-request LM timeout, seconds")
+              help="Request timeout in seconds, excluding retry delays")
 @click.option("--lm-retries", default=DEFAULT_NUM_RETRIES, show_default=True, type=int,
               help="Retries per LM request for transient errors (auth errors are not retried)")
-@click.option("--max-lm-calls", default=None, type=int, help="Stop cleanly after this many LM calls across all roles")
-@click.option("--max-wall-seconds", default=None, type=float, help="Stop cleanly once this much time has elapsed")
+@click.option("--max-lm-calls", default=None, type=int,
+              help="Limit LM calls across roles, including cache hits; retries do not count separately")
+@click.option("--max-wall-seconds", default=None, type=float,
+              help="Refuse new LM calls after this many seconds; active calls and retries continue")
 @click.option("--hermes-repo", default=None, help="Path to hermes-agent repo (default: auto-discover)")
 @click.option("--output-dir", default=None, help="Where run artifacts are written (default: ./output)")
 @click.option("--run-tests", is_flag=True, help="Run the hermes-agent pytest suite as a constraint gate")

@@ -41,11 +41,15 @@ python -m evolution.skills.evolve_skill --skill my-skill --eval-source golden --
 
 - Every request has a finite `--request-timeout` (default 120 s, max 1800 s) and `--lm-retries` (default 2,
   max 8) using DSPy's own retry loop, which does not retry auth/permission errors.
-- `--max-lm-calls` and `--max-wall-seconds` set a shared, cooperative budget over all roles. The budget counts
-  every LM call, including DSPy cache hits. Once spent, calls are refused before any I/O
-  (`BudgetExhausted`); there is no watchdog thread and no `os._exit`. A call already in flight is bounded by
-  `timeout × (retries + 1)`. The wall clock starts when the factory is built.
-- On exhaustion the run exits **5** with status `budget_exhausted`: `baseline_skill.md` is always saved; if the
+- `--max-lm-calls` counts logical LM calls across all roles, including cache hits. It does not cap HTTP
+  attempts or spending. For example, with two retries, a single call can send three requests if the server
+  keeps returning HTTP 503. Use `--lm-retries 0` to disable DSPy retries.
+- `--max-wall-seconds` starts when the factory is built. Both limits are checked **before each LM call**.
+  Once a limit is reached, the next call raises `BudgetExhausted` before I/O. Work already in progress is
+  not cancelled. Retry backoff and server `Retry-After` delays can extend a call beyond the wall budget
+  and beyond `request timeout × (retries + 1)`. Use an external supervisor if you need a hard deadline;
+  forcibly stopping the process may prevent it from saving artifacts.
+- When a call is refused, the run exits **5** with status `budget_exhausted`: `baseline_skill.md` is always saved; if the
   optimizer returned, its candidate is kept as `evolved_candidate.md` while `evolved_skill.md` stays the baseline.
   Holdout scores, improvement and p-value are `null`, never `0.0`. `--apply` never fires.
   This includes a refused call during behavioral lesson checks (`budget_stage: lesson_probes`):
@@ -57,7 +61,8 @@ python -m evolution.skills.evolve_skill --skill my-skill --eval-source golden --
   its configured generation settings and finish reason. Other legacy string calls that
   return only a list do not expose a finish reason to this check.
 - `metrics.json` gains `models` (roles, endpoints, limits; no keys) and `lm_budget` (calls per role, failures by
-  error type, refused calls, elapsed time, exhaustion reason).
+  error type, refused calls, elapsed time, exhaustion reason). Failures count failed LM calls, not individual
+  HTTP attempts. Use provider records to reconcile charges.
 
 ## Dataset generation and scoring
 
