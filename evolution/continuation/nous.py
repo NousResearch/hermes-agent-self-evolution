@@ -46,6 +46,7 @@ class Nous:
     def _read(self, response, start, request_hash):
         models, text, finishes = set(), [], []
         usage = {}
+        costs = []
         partial = event_error = False
         complete = False
         try:
@@ -65,6 +66,8 @@ class Nous:
                     # reported billing fields even if a later update omits them.
                     fields = ("prompt_tokens", "completion_tokens", "cost", "prompt_tokens_details")
                     snapshot = {k: event["usage"][k] for k in fields if event["usage"].get(k) is not None}
+                    if "cost" in snapshot and snapshot["cost"] not in costs:
+                        costs.append(snapshot["cost"])
                     partial = not usage.keys() <= snapshot.keys()
                     previous = usage.get("prompt_tokens_details", {})
                     details = snapshot.pop("prompt_tokens_details", {})
@@ -93,6 +96,8 @@ class Nous:
                         finishes.append(choice["finish_reason"])
             if event_error:
                 raise ValueError("Nous stream reported an error")
+            if len(costs) > 1:
+                raise ValueError("conflicting Nous charges; reconcile billing before retrying")
             if partial:
                 raise ValueError("partial Nous usage update; check billing before retrying")
             complete = True
@@ -103,6 +108,8 @@ class Nous:
                                output=usage.get("completion_tokens"), cost=usage.get("cost"),
                                cache=usage.get("prompt_tokens_details") or {}, finish=finishes,
                                num_predict=self.num_predict, request_sha256=request_hash)
+                if len(costs) > 1:
+                    receipt.update(cost=None, reported_costs=costs)
                 if not complete:
                     receipt["stream_failed"] = True
                 with self.receipts.open("a") as f:

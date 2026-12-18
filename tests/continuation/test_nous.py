@@ -48,6 +48,7 @@ def test_stream_failure_keeps_observed_usage_but_cannot_be_scored(tmp_path, monk
     for tail, error in [
         ([b"data: " + json.dumps(dict(usage=partial)).encode()], ValueError),
         ([b'data: {"usage":{}}'], ValueError),
+        ([b"data: " + json.dumps(dict(usage=dict(usage, cost=0.001))).encode()], ValueError),
         ([b'data: {"usage":{"prompt_tokens":50}}'], ConnectionResetError),
         ([b'data: {"error":{"message":"failed"}}'], ValueError),
         ([b'event: error', b'data: {"message":"failed"}'], ValueError),
@@ -62,7 +63,11 @@ def test_stream_failure_keeps_observed_usage_but_cannot_be_scored(tmp_path, monk
         with pytest.raises(error):
             client._read(stream(), time.monotonic(), "a" * 64)
         receipt = json.loads(path.read_text())
-        assert receipt["cost"] == 0.01 and receipt["request_sha256"] == "a" * 64
+        if "reported_costs" in receipt:
+            assert receipt["reported_costs"] == [0.01, 0.001] and receipt["cost"] is None
+        else:
+            assert receipt["cost"] == 0.01
+        assert receipt["request_sha256"] == "a" * 64
         assert receipt["cache"] == details
         assert receipt["stream_failed"] and "private" not in path.read_text()
         with pytest.raises(ValueError, match="failed stream"):
