@@ -298,6 +298,7 @@ def evolve(
     max_wall_seconds: Optional[float] = None,
     model_factory: Optional[ModelFactory] = None,
     score_saved_task: bool = False,
+    dataset_model: Optional[str] = None,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
@@ -366,6 +367,10 @@ def evolve(
         isinstance(m, str) and m.strip() for m in (eval_model, optimizer_model)
     ):
         raise EvolutionError("Choose --eval-model and --optimizer-model explicitly for live evolution.")
+    if dataset_model is not None and eval_source != "synthetic":
+        raise EvolutionError("--dataset-model applies only to --eval-source synthetic")
+    if dataset_model is not None and not (isinstance(dataset_model, str) and dataset_model.strip()):
+        raise EvolutionError("--dataset-model must be a non-empty model ID")
 
     # All LMs come from one per-role factory: explicit endpoints, finite
     # timeouts, bounded retries and a shared call/wall-clock budget.
@@ -374,6 +379,7 @@ def evolve(
             optimizer_model=optimizer_model or "offline/reflection",
             eval_model=eval_model or "offline/task",
             judge_model=judge_model,
+            dataset_model=dataset_model,
             endpoint=Endpoint(api_base, api_key_env, allow_remote_endpoint) if api_base else None,
             reflection_endpoint=(
                 Endpoint(reflection_api_base, reflection_api_key_env, allow_remote_endpoint)
@@ -388,10 +394,23 @@ def evolve(
             raise ModelConfigError("--reflection-api-key-env needs --reflection-api-base")
         if api_key_env and not api_base:
             raise ModelConfigError("--api-key-env needs --api-base")
-        for role in ("task", "judge", "reflection"):
+        preflight = ("task", "judge", "reflection") + (("dataset",) if eval_source == "synthetic" else ())
+        for role in preflight:
             factory.kwargs_for(role)  # resolves keys now: fail before any work
     except ModelConfigError as exc:
         raise EvolutionError(str(exc)) from exc
+
+    if eval_source == "synthetic":
+        # Disclose before any dataset call: the generator writing the benchmark
+        # and the judge scoring it may be the same model. Only exact IDs are
+        # compared; distinct IDs may still share a model family.
+        gen = factory.roles["dataset"].model
+        if dataset_model is not None and gen != dataset_model:
+            raise EvolutionError("--dataset-model conflicts with the injected model factory's dataset role")
+        shared = [r for r in ("judge", "task") if r in factory.roles and factory.roles[r].model == gen]
+        relation = (f"same exact model ID as {' and '.join(shared)}" if shared
+                    else "differs from judge/task IDs; model family not checked")
+        console.print(f"  Dataset model: {gen} ({relation})", markup=False)
 
     if dry_run:
         console.print("\n[bold green]DRY RUN — local setup validated; model availability not checked.[/bold green]")
@@ -685,8 +704,10 @@ def evolve(
 @click.option("--metric", "metric", default="judge", show_default=True, type=click.Choice(["judge", "heuristic", "exact"]),
               help="Fitness: LLM judge, exact golden answers (exact:<answer> or json:<object>), or diagnostic keyword overlap")
 @click.option("--optimizer-model", default="", help="Required for live runs. Model for GEPA reflection / MIPROv2 proposals")
-@click.option("--eval-model", default="", help="Required for live runs. Model that runs the skill, judges, and builds datasets")
+@click.option("--eval-model", default="", help="Required for live runs. Model that runs the skill; also the default judge")
 @click.option("--judge-model", default=None, help="Judge model (default: --eval-model)")
+@click.option("--dataset-model", default=None,
+              help="synthetic only: model that writes the eval dataset (default: the judge model)")
 @click.option("--api-base", default=None,
               help="OpenAI-compatible endpoint for all roles, e.g. http://127.0.0.1:8000/v1 (models need a provider prefix such as openai/)")
 @click.option("--api-key-env", default=None, help="NAME of the env var holding the --api-base key (never the key itself)")
@@ -709,7 +730,8 @@ def evolve(
 @click.option("--claude-projects", is_flag=True, help="Include Claude project transcripts with session consent")
 @click.option("--no-lesson-probes", is_flag=True, help="Skip the SKILL.probes.jsonl behavioral gate")
 def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimizer_model, eval_model,
-         judge_model, api_base, api_key_env, reflection_api_base, reflection_api_key_env, allow_remote_endpoint,
+         judge_model, dataset_model, api_base, api_key_env, reflection_api_base, reflection_api_key_env,
+         allow_remote_endpoint,
          request_timeout, lm_retries, max_lm_calls, max_wall_seconds,
          hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes, claude_projects,
          score_saved_task):
@@ -734,6 +756,7 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             claude_projects=claude_projects,
             score_saved_task=score_saved_task,
             judge_model=judge_model,
+            dataset_model=dataset_model,
             api_base=api_base,
             api_key_env=api_key_env,
             reflection_api_base=reflection_api_base,

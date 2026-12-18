@@ -7,8 +7,14 @@
 | `task` | `--eval-model` | runs the skill being optimized |
 | `judge` | `--judge-model` (default: eval model) | temperature 0 |
 | `reflection` | `--optimizer-model` | temperature 1, 32k output tokens, optional own endpoint |
-| `dataset` | judge model | synthetic generation |
+| `dataset` | `--dataset-model` (default: judge model) | synthetic generation |
 | `relevance` | eval model | session relevance scoring |
+
+`--dataset-model` applies only to `--eval-source synthetic`; golden and sessiondb runs refuse it. Before any
+dataset call the run prints the dataset model and whether it is the *same exact model ID* as the judge or task.
+Distinct IDs are reported as "model family not checked": a different ID can still be the same family. Omitting
+the flag keeps the previous behavior (the judge model writes the dataset). An injected `model_factory` keeps its
+own dataset role; a conflicting `dataset_model` is refused rather than ignored.
 
 Direct Python callers of `LLMJudge(config)` use `config.judge_model` when set,
 otherwise `config.eval_model`. Passing `lm=` overrides both. Older versions
