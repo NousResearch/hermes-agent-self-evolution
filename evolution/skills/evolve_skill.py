@@ -23,6 +23,7 @@ import re
 import sys
 import time
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 from typing import Optional
 
@@ -240,14 +241,14 @@ def _means(units, scores):
     return [sum(values) / len(values) for values in buckets.values()]
 
 
-def _score_holdout(module, examples, metric) -> list[float]:
+def _score_holdout(module, examples, metric) -> list[float | Fraction]:
     scores = []
     for ex in examples:
         pred = module(task_input=ex.task_input)
         output = getattr(pred, "output", None)
         if not isinstance(output, str) or not output.strip():
             raise EvolutionError("Missing or blank holdout output")
-        score = float(metric(ex, pred))
+        score = metric(ex, pred)
         if not 0 <= score <= 1:
             raise EvolutionError("Invalid holdout score")
         scores.append(score)
@@ -591,7 +592,8 @@ def evolve(
     try:
         with dspy.context(lm=task_lm):
             baseline_scores, evolved_scores, order = _score_pairs(
-                baseline_module, optimized_module, holdout, metric_fn, units, config.seed)
+                baseline_module, optimized_module, holdout,
+                make_skill_metric(judge, holdout=True) if judge is not None else metric_fn, units, config.seed)
     except BudgetExhausted:
         return budget_stop("holdout")
     except Exception as exc:
@@ -604,6 +606,17 @@ def evolve(
     improvement = avg_evolved - avg_baseline
     p_value = paired_permutation_pvalue(base_units, new_units, seed=config.seed)
     significant = improvement > 0 and p_value < config.significance_alpha
+
+    # Only reporting needs floats. Rounding before unit means or paired
+    # subtraction can turn an exact tie into a deciding extra win.
+    if judge is not None:
+        # Keep the exact inputs alongside the existing numeric JSON fields for replay.
+        metrics["judge_unit_ratios"] = {
+            "baseline": [str(v) for v in base_units], "evolved": [str(v) for v in new_units],
+        }
+        avg_baseline, avg_evolved, improvement = map(float, (avg_baseline, avg_evolved, improvement))
+        base_units, new_units = list(map(float, base_units)), list(map(float, new_units))
+        baseline_scores, evolved_scores = list(map(float, baseline_scores)), list(map(float, evolved_scores))
 
     # ── 9. Report results ───────────────────────────────────────────────
     table = Table(title="Evolution Results")
