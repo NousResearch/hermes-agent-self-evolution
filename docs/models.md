@@ -42,6 +42,23 @@ python -m evolution.skills.evolve_skill --skill my-skill --eval-source golden --
   the custom host.
 - `--reflection-api-base` / `--reflection-api-key-env` put the reflection model on another server.
 
+## Repeating a skill evaluation
+
+By default, identical requests can reuse DSPy responses across runs. To compare
+fresh task and judge responses, run the same command with `--trial-id panel:1`
+and then `--trial-id panel:2`. Use a fixed golden dataset for a paired comparison.
+A new tag can increase provider charges. Reusing `panel:1` allows cache hits
+for matching requests while the entries remain available. It does not guarantee
+an identical run. Repeated rows within one trial can still hit the cache.
+
+The tag affects task and judge requests during both optimization and holdout.
+Reflection, dataset generation and relevance scoring keep their usual cache
+behavior. The tag is not a provider seed and does not guarantee independent
+samples. It is not sent in the model request. Use a non-sensitive label of
+1–128 printable characters without surrounding whitespace: `metrics.json`
+records `trial_id` (null by default) and the evaluation `seed` even on budget
+stops. Call counts include cache hits.
+
 ## Timeouts, retries, budgets
 
 - Every request has a finite `--request-timeout` (default 120 s, max 1800 s) and `--lm-retries` (default 2,

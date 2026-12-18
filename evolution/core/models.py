@@ -217,21 +217,57 @@ def _check_generation(result):
     return result
 
 
+_TRIAL_SCOPE = "evolution.trial"
+# Only the roles whose outputs are re-sampled per trial; reflection, dataset and
+# relevance stay shared so a new trial does not regenerate the eval set or proposals.
+TRIAL_ROLES = ("task", "judge")
+MAX_TRIAL_ID_LENGTH = 128
+
+
+def validate_trial_id(trial_id: Optional[str]) -> Optional[str]:
+    """``None`` (the default) or a short printable tag; refused before any I/O."""
+    if trial_id is None:
+        return None
+    if not isinstance(trial_id, str) or not trial_id.strip() or trial_id != trial_id.strip() \
+            or len(trial_id) > MAX_TRIAL_ID_LENGTH or not trial_id.isprintable():
+        raise ModelConfigError(
+            f"trial id must be 1-{MAX_TRIAL_ID_LENGTH} printable characters without surrounding whitespace")
+    return trial_id
+
+
+def _caller_rollout(rollout_id):
+    """The caller's own rollout ID inside a key this module composed (for DSPy's warning)."""
+    if isinstance(rollout_id, tuple) and len(rollout_id) == 3 and rollout_id[0] == _TRIAL_SCOPE:
+        return rollout_id[2]
+    return rollout_id
+
+
 _ENDPOINT_SCOPE = "evolution.endpoint"
 
 
 class BudgetedLM(dspy.LM):
     """A ``dspy.LM`` that charges a shared :class:`CallBudget` per call."""
 
-    def __init__(self, model: str, *, role: str, budget: CallBudget, **kwargs):
+    def __init__(self, model: str, *, role: str, budget: CallBudget, trial_id: Optional[str] = None, **kwargs):
         super().__init__(model, **kwargs)
         self.role = role
         self.budget = budget
+        # Cache-key-only trial tag (never sent). Kept off ``self.kwargs`` so a caller's
+        # per-call or ``copy(rollout_id=...)`` ID is composed with it, not replaced by it.
+        self.trial_id = validate_trial_id(trial_id)
+
+    def _trial_rollout(self, rollout_id):
+        if self.trial_id is None:
+            return rollout_id
+        if rollout_id is None:
+            rollout_id = self.kwargs.get("rollout_id")
+        return (_TRIAL_SCOPE, self.trial_id, rollout_id)
 
     def _scoped(self, rollout_id, options):
         # DSPy drops api_base/base_url from response-cache keys, so two endpoints serving
         # the same model id share replies. rollout_id is cache-key-only (never sent): scope
         # it by a digest of the endpoint this call will use (constructor, copy() or per call).
+        rollout_id = self._trial_rollout(rollout_id)
         merged = {**self.kwargs, **options}
         endpoint = (merged.get("api_base") or None, merged.get("base_url") or None)
         if endpoint == (None, None):
@@ -255,7 +291,7 @@ class BudgetedLM(dspy.LM):
         # Warn only when the caller's own rollout_id would make DSPy warn.
         if isinstance(rollout_id, tuple) and len(rollout_id) == 3 and rollout_id[0] == _ENDPOINT_SCOPE:
             rollout_id = rollout_id[2]
-        super()._warn_zero_temp_rollout(temperature, rollout_id)
+        super()._warn_zero_temp_rollout(temperature, _caller_rollout(rollout_id))
 
     def __call__(self, *args, rollout_id=None, **kwargs):
         self.budget.charge(self.role)
@@ -299,9 +335,11 @@ class ModelFactory:
     budget: CallBudget = field(default_factory=CallBudget)
     cache: bool = True
     environ: Optional[dict] = field(default=None, repr=False)
+    trial_id: Optional[str] = None  # opt-in cache-key tag for TRIAL_ROLES
     _built: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
+        self.trial_id = validate_trial_id(self.trial_id)
         unknown = set(self.roles) - set(ROLES)
         if unknown:
             raise ModelConfigError(f"unknown model role(s): {', '.join(sorted(unknown))}")
@@ -351,7 +389,9 @@ class ModelFactory:
     def lm(self, role: str) -> BudgetedLM:
         if role not in self._built:
             kwargs = self.kwargs_for(role)  # validates the role first
-            self._built[role] = BudgetedLM(self.roles[role].model, role=role, budget=self.budget, **kwargs)
+            trial_id = self.trial_id if role in TRIAL_ROLES else None
+            self._built[role] = BudgetedLM(self.roles[role].model, role=role, budget=self.budget,
+                                           trial_id=trial_id, **kwargs)
         return self._built[role]
 
     def describe(self) -> dict:
@@ -365,7 +405,8 @@ class ModelFactory:
                 "max_tokens": spec.max_tokens,
                 "endpoint": endpoint.describe() if endpoint else None,
             }
-        return {"roles": out, "timeout_seconds": self.timeout, "num_retries": self.num_retries}
+        return {"roles": out, "timeout_seconds": self.timeout, "num_retries": self.num_retries,
+                "trial_id": self.trial_id, "trial_roles": list(TRIAL_ROLES) if self.trial_id is not None else []}
 
 
 def evolution_factory(
@@ -382,6 +423,7 @@ def evolution_factory(
     max_seconds: Optional[float] = None,
     reflection_max_tokens: int = 32_000,
     environ: Optional[dict] = None,
+    trial_id: Optional[str] = None,
 ) -> ModelFactory:
     """The standard role layout used by ``evolve_skill``.
 
@@ -399,7 +441,8 @@ def evolution_factory(
         "relevance": RoleSpec(eval_model, temperature=0.0),
     }
     return ModelFactory(roles=roles, endpoint=endpoint, timeout=timeout, num_retries=num_retries,
-                        budget=CallBudget(max_calls=max_calls, max_seconds=max_seconds), environ=environ)
+                        budget=CallBudget(max_calls=max_calls, max_seconds=max_seconds), environ=environ,
+                        trial_id=trial_id)
 
 
 def accepts_lm(target: Callable, name: str = "lm") -> bool:
@@ -422,4 +465,4 @@ def with_role(factory: ModelFactory, role: str, **overrides) -> ModelFactory:
     roles[role] = replace(roles[role], **overrides)
     return ModelFactory(roles=roles, endpoint=factory.endpoint, timeout=factory.timeout,
                         num_retries=factory.num_retries, budget=factory.budget, cache=factory.cache,
-                        environ=factory.environ)
+                        environ=factory.environ, trial_id=factory.trial_id)
