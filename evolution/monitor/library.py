@@ -405,7 +405,9 @@ def inspect_run(run_dir: Path, check_live: bool = False) -> dict:
         elif metrics.get(key) and digest != metrics[key]:
             info["findings"].append(f"{name} does not match recorded {key}")
     if check_live and metrics.get("skill_path"):
-        info["live"] = _live_state(Path(str(metrics["skill_path"])), metrics, info["status"] == "improved")
+        # Only judge runs allow --apply. Older metrics omitted fitness.
+        approved = info["status"] == "improved" and metrics.get("fitness", "judge") == "judge"
+        info["live"] = _live_state(Path(str(metrics["skill_path"])), metrics, approved)
     return info
 
 

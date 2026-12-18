@@ -356,3 +356,13 @@ def test_unreadable_preserved_run_artifact(tmp_path, name):
     report = lib.inspect_run(d)
     assert report["artifacts"][name]
     assert report["findings"] == [f"unreadable artifact {name}"]
+
+
+@pytest.mark.parametrize("fitness", ["exact", "heuristic"])
+def test_improved_non_judge_run_cannot_authorize_apply(tmp_path, fitness):
+    skill = _skill(tmp_path / "skills", "c/one", "one", "baseline body")
+    d = _run(tmp_path / "output", skill, "improved")
+    path = d / "metrics.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "fitness": fitness}))
+    skill.write_text((d / "evolved_skill.md").read_text())
+    assert lib.inspect_run(d, check_live=True)["live"] == "unapproved_candidate_applied"
