@@ -25,8 +25,17 @@ python -m evolution.skills.evolve_skill --skill my-skill --eval-source golden --
   --request-timeout 60 --lm-retries 2 --max-lm-calls 2000 --max-wall-seconds 3600
 ```
 
-- The endpoint is passed explicitly to each LM. `OPENAI_BASE_URL` is never read and no LiteLLM/DSPy global is
-  set; the task LM is scoped with `dspy.context`, not `dspy.configure`.
+- An explicit endpoint takes precedence over environment defaults. Without one, DSPy can
+  select an environment URL even for a bare model ID. For OpenAI routes in DSPy 3.5,
+  `OPENAI_API_BASE` takes precedence over `OPENAI_BASE_URL`. The explicit endpoint
+  validation below does not govern SDK environment settings. The task LM is scoped
+  with `dspy.context`, not `dspy.configure`.
+- Each role's `route.source` reports `explicit`, `environment`, `provider-default` or
+  `unknown` at report time. `endpoint: null` means no explicit override, not necessarily
+  a provider default. Environment URLs are omitted. `local` classifies a literal host
+  without DNS resolution; it is not proof of where a request went. A native DSPy
+  selection can change at dispatch, and unsupported backends report `unknown`.
+  Use request receipts, not this snapshot, to establish the actual transport.
 - Custom endpoints use the chat-completions API (`model_type="chat"`). DSPy 3.5 otherwise sends `openai/*`
   models to `/v1/responses`, which vLLM/Ollama/llama.cpp servers do not serve, and returns empty text.
 - Models need a provider prefix (`openai/...`) with a custom endpoint.

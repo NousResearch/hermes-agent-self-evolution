@@ -10,8 +10,8 @@ Every LM the evolution pipeline uses is built here, by role:
 
 Design rules (salvaged from #15/#19/#41/#163/#165/#167/#197, see docs/models.md):
 
-* Endpoints are explicit. Nothing reads ``OPENAI_BASE_URL`` or sets a LiteLLM
-  global; a custom ``api_base`` is passed to each LM it applies to. Plain HTTP
+* Explicit endpoints override SDK environment defaults. No LiteLLM global
+  is set; a custom ``api_base`` is passed to each LM it applies to. Plain HTTP
   is only accepted for loopback/private hosts; a public host needs HTTPS *and*
   an explicit ``allow_remote`` opt-in. URLs carrying credentials, queries or
   fragments are refused.
@@ -321,6 +321,37 @@ class ModelFactory:
             self._built[role] = BudgetedLM(self.roles[role].model, role=role, budget=self.budget, **kwargs)
         return self._built[role]
 
+    def _route(self, role: str) -> dict:
+        """Configuration at report time, not a receipt for a dispatched request."""
+        spec = self.roles[role]
+        endpoint = self._endpoint_for(spec)
+        if endpoint is not None:
+            return {"source": "explicit", "local": endpoint.is_local}
+        # DSPy resolves bare names as well as provider-qualified ones. Do not
+        # duplicate its prefix rules or store the ambient URL in the metrics.
+        unknown = {"source": "unknown"}
+        try:
+            from dspy.clients.backend_selection import select_backend
+
+            lm = self._built.get(role)
+            if lm is None:
+                lm = dspy.LM(spec.model, **self.kwargs_for(role))
+            selected = select_backend(lm)
+            if not selected.native or selected.resolution is None or selected.resolution.declared:
+                return unknown
+            provider = selected.resolution.provider
+            base = selected.clients.get("base_url")
+            if not base:
+                return {"source": "provider-default", "provider": provider}
+            url = urlsplit(base)
+            if url.scheme not in ("http", "https") or not url.hostname:
+                return unknown
+            return {"source": "environment", "provider": provider, "local": _is_local_host(url.hostname)}
+        except Exception:
+            # This optional DSPy internal can change. Never fail run reporting
+            # or copy an exception containing endpoint details into the record.
+            return unknown
+
     def describe(self) -> dict:
         """Metrics-safe settings: models, endpoints and limits, never keys."""
         out = {}
@@ -331,6 +362,7 @@ class ModelFactory:
                 "temperature": spec.temperature,
                 "max_tokens": spec.max_tokens,
                 "endpoint": endpoint.describe() if endpoint else None,
+                "route": self._route(role),
             }
         return {"roles": out, "timeout_seconds": self.timeout, "num_retries": self.num_retries}
 
