@@ -73,3 +73,25 @@ def test_partial_holdout_never_turns_into_a_zero_or_proxy():
     for module in [Mock(side_effect=TimeoutError), Mock(return_value=SimpleNamespace(output='rubric'))]:
         with pytest.raises(TimeoutError):
             _score_holdout(module, [example], metric)
+
+
+def test_judge_holdout_preserves_decimal_ties_through_grouping_and_sign_flips():
+    from evolution.core.fitness import FitnessScore
+
+    def scores(*rows):
+        judge = Mock()
+        judge.score.side_effect = [FitnessScore(*row) for row in rows]
+        metric = make_skill_metric(judge, holdout=True)
+        return _score_holdout(lambda **kw: SimpleNamespace(output="ok"),
+                              [EvalExample(str(i), "rubric") for i in range(len(rows))], metric)
+
+    # Both rubrics score 0.08. Four wins and a tie cannot reach p < 0.05.
+    baseline = scores(*([(0.5,) * 3] * 4), (0, 0.2, 0.1))
+    candidate = scores(*([(0.6,) * 3] * 4), (0, 0, 0.4))
+    assert paired_permutation_pvalue(baseline, candidate) == 1 / 16
+    # Five gains of 0.1 and one loss of 0.1, including one two-turn unit.
+    units = [0, 0, 1, 2, 3, 4, 5]
+    base = scores(*[(x,) * 3 for x in [0, 0.2, 0.1, 0.1, 0.1, 0.1, 0.3]])
+    new = scores(*[(0.2,) * 3] * 7)
+    assert paired_permutation_pvalue(_means(units, base), _means(units, new)) == 7 / 64
+    assert scores((0, 0, 1e-16))[0] > 0
