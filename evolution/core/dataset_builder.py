@@ -528,6 +528,24 @@ def link_related(examples: list[EvalExample], threshold: Optional[float] = NEAR_
     return out
 
 
+def _cross_split_matches(named, threshold):
+    toks = [_tokens(ex.task_input) for _, ex in named]
+    for i, j, sim in _near_pairs(toks, threshold):
+        si, ei = named[i]
+        sj, ej = named[j]
+        if si != sj and _norm(ei.task_input) != _norm(ej.task_input):
+            yield i, j, sim
+
+
+def split_overlap_counts(dataset: EvalDataset) -> dict[str, int]:
+    """Count near-matching pairs without storing findings or emitting task text."""
+    named = [(s, ex) for s in ("train", "val", "holdout") for ex in getattr(dataset, s)]
+    counts = {"train/val": 0, "train/holdout": 0, "val/holdout": 0}
+    for i, j, _ in _cross_split_matches(named, NEAR_DUPLICATE):
+        counts[f"{named[i][0]}/{named[j][0]}"] += 1
+    return counts
+
+
 def audit_leakage(dataset: EvalDataset, threshold: float = NEAR_DUPLICATE) -> list[dict]:
     """List cross-split leaks: shared ids/groups, identical or near-identical inputs.
 
@@ -560,13 +578,9 @@ def audit_leakage(dataset: EvalDataset, threshold: float = NEAR_DUPLICATE) -> li
         if named[i][0] != named[j][0]:
             findings.append({"kind": "case_reference", "key": f"{location(i)} / {location(j)}",
                              "splits": sorted((named[i][0], named[j][0]))})
-    toks = [_tokens(ex.task_input) for _, ex in named]
-    for i, j, sim in _near_pairs(toks, threshold):
-        si, ei = named[i]
-        sj, ej = named[j]
-        if si != sj and _norm(ei.task_input) != _norm(ej.task_input):
-            findings.append({"kind": "near_duplicate", "key": f"{location(i)} / {location(j)}",
-                             "splits": sorted({si, sj}), "similarity": round(sim, 3)})
+    for i, j, sim in _cross_split_matches(named, threshold):
+        findings.append({"kind": "near_duplicate", "key": f"{location(i)} / {location(j)}",
+                         "splits": sorted({named[i][0], named[j][0]}), "similarity": round(sim, 3)})
     return findings
 
 

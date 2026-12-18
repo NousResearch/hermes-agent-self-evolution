@@ -98,7 +98,11 @@ python -m evolution.skills.evolve_skill --skill arxiv \
    sweep to get there, so grow the dataset to make smaller gains detectable.
    For grouped data, each conversation gets one vote (its mean score), not
    one per turn. Repeated normalized tasks and overlapping conversation
-   groups are rejected. Keep a fresh holdout for each independent claim;
+   groups are rejected. Before optimization, the CLI warns about pairs of tasks across splits
+   with token-set Jaccard similarity ≥ 0.90. Check these for repeated requests before trusting
+   a gain. Similar wording can mean opposite things, so the warning never moves or drops rows.
+   `near_duplicate_pairs_by_split` in completed run metrics counts pairs, not individual tasks.
+   A zero count does not rule out paraphrases. Keep a fresh holdout for each independent claim;
    reusing it to select among runs invalidates the nominal significance.
    An incomplete holdout gives no verdict. A heuristic run cannot `--apply`.
    Significant keyword gains record `proxy_gain` and exit 3, not `improved`:
