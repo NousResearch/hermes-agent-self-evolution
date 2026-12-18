@@ -279,7 +279,8 @@ python -m evolution.routing.smoke verify ../hermes-agent/skills smoke/opus.json 
 Every flag is required. The role must be `selector`, the provider `nous`, the
 model one of `continuation.nous.MODELS`, and `--max-requests` exactly 1. A missing
 or unsupported value, an unpinned listing or split, a missing key, or an existing
-output exits 2 before any file or request. The prompt is the exact
+output exits 2 before any file or request. Failure to create the plan or
+receipt file also exits 2 without dispatch; a partial plan may remain. The prompt is the exact
 `selection_prompt` the order study's `original` arm sends for that pinned test
 request. `smoke/opus.plan.json` records the serialized body's sha256 before
 dispatch. `Nous` appends the receipt to `smoke/opus.receipts.jsonl` before it

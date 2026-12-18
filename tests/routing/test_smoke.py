@@ -86,6 +86,9 @@ def test_smoke_refuses_missing_key_unpinned_catalog_and_reused_output(tmp_path, 
     skills, sent = _skills(tmp_path, monkeypatch), []
     _wire(monkeypatch, sent)
     out = tmp_path / "s.json"
+    with pytest.raises(SystemExit) as exc:
+        smoke.main(_args(skills, tmp_path / "missing" / "out.json"))
+    assert exc.value.code == 2 and not sent
     monkeypatch.delenv("NOUS_API_KEY")
     with pytest.raises(SystemExit):
         smoke.main(_args(skills, out))

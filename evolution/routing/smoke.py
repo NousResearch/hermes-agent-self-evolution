@@ -71,9 +71,12 @@ def run(a, parser):
     plan = dict(role=a.role, provider=a.provider, model=a.model, max_tokens=a.max_tokens, max_requests=1,
                 retries=0, request_id=a.request_id, catalog=catalog.digest(), dataset=data.digest(),
                 prompt_sha256=_sha(prompt), expected_request_sha256=_sha(client.body(messages)))
-    with plan_path.open("x") as f:
-        json.dump(plan, f, sort_keys=True)
-    receipts.open("x").close()
+    try:
+        with plan_path.open("x") as f:
+            json.dump(plan, f, sort_keys=True)
+        receipts.open("x").close()
+    except OSError as exc:
+        parser.error(f"cannot create smoke files; no request sent: {exc}")
     try:
         result = client(messages)  # exactly one dispatch; no retry on any failure
     except Exception as exc:  # noqa: BLE001 - every failure is final for a smoke
@@ -173,7 +176,11 @@ def main(argv=None):
     v.add_argument("out", type=Path)
     a = parser.parse_args(argv)
     if a.cmd == "run":
-        return run(a, parser)
+        try:
+            return run(a, parser)
+        except (OSError, ValueError) as exc:
+            print(f"smoke failed: {exc}; check files and billing before retrying", file=sys.stderr)
+            return 3
     try:
         print(json.dumps(verify(a.skills, a.out)))
     except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
