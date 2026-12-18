@@ -25,6 +25,59 @@ def test_remote_grid_checks_budget_and_key_before_writing(tmp_path, monkeypatch,
     assert not list(tmp_path.iterdir())
 
 
+def test_stream_failure_keeps_observed_usage_but_cannot_be_scored(tmp_path, monkeypatch):
+    import json
+    import time
+    import pytest
+    from evolution.continuation import nous
+
+    monkeypatch.setenv("NOUS_API_KEY", "offline-fixture")
+    path = tmp_path / "attempts.jsonl"
+    model = nous.MODELS[1]
+    client = nous.Nous(model, 1536, path)
+
+    details = dict(cached_tokens=4, cache_write_tokens=2)
+    usage = dict(prompt_tokens=50, completion_tokens=8, cost=0.01, prompt_tokens_details=details)
+
+    def interrupted(tail):
+        yield b"data: " + json.dumps(dict(model=model, usage=usage,
+                                         choices=[dict(index=0, delta={"content": "private"}, finish_reason="stop")])).encode()
+        yield from tail
+
+    partial = dict(usage, prompt_tokens_details=dict(cached_tokens=4))
+    for tail, error in [
+        ([b"data: " + json.dumps(dict(usage=partial)).encode()], ValueError),
+        ([b'data: {"usage":{}}'], ValueError),
+        ([b"data: " + json.dumps(dict(usage=dict(usage, cost=0.001))).encode()], ValueError),
+        ([b'data: {"usage":{"prompt_tokens":50}}'], ConnectionResetError),
+        ([b'data: {"error":{"message":"failed"}}'], ValueError),
+        ([b'event: error', b'data: {"message":"failed"}'], ValueError),
+        ([b'data: {"choices":[{"index":0,"delta":{"content":42}}]}'], TypeError),
+        ([b'data: {"usage":{"prompt_tokens":51}}', b'data: [DONE]'], ValueError),
+    ]:
+        def stream():
+            yield from interrupted(tail)
+            if error is ConnectionResetError:
+                raise ConnectionResetError("interrupted")
+
+        with pytest.raises(error):
+            client._read(stream(), time.monotonic(), "a" * 64)
+        receipt = json.loads(path.read_text())
+        if "reported_costs" in receipt:
+            assert receipt["reported_costs"] == [0.01, 0.001] and receipt["cost"] is None
+        else:
+            assert receipt["cost"] == 0.01
+        assert receipt["request_sha256"] == "a" * 64
+        assert receipt["cache"] == details
+        assert receipt["stream_failed"] and "private" not in path.read_text()
+        with pytest.raises(ValueError, match="failed stream"):
+            nous.verify_meter([{"calls": 1}], path)
+        path.unlink()
+
+    # Clean EOF after stop and usage was already supported without a DONE sentinel.
+    assert client._read(interrupted([]), time.monotonic(), "a" * 64)["text"] == "private"
+
+
 def test_nous_replay_reconciles_receipts_with_each_episode(tmp_path):
     import json
     import pytest

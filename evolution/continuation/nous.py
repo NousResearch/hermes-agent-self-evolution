@@ -53,32 +53,77 @@ class Nous:
 
     def _read(self, response, start, request_hash):
         models, text, finishes = set(), [], []
-        usage = None
-        for line in response:
-            if not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if data == b"[DONE]":
-                break
-            event = json.loads(data)
-            if event.get("model"):
-                models.add(event["model"])
-            if event.get("usage"):
-                usage = event["usage"]
-            for choice in event.get("choices", []):
-                if choice.get("index") != 0:
-                    raise ValueError("expected one completion")
-                text.append(choice.get("delta", {}).get("content") or "")
-                if choice.get("finish_reason"):
-                    finishes.append(choice["finish_reason"])
+        usage = {}
+        costs = []
+        partial = event_error = False
+        complete = False
+        try:
+            for line in response:
+                if line.startswith(b"event:") and line[6:].strip() == b"error":
+                    event_error = True
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    break
+                event = json.loads(data)
+                if event.get("usage") is not None:
+                    if not isinstance(event["usage"], dict):
+                        raise ValueError("invalid Nous usage")
+                    # Only a single snapshot can authorize scoring. Keep the last
+                    # reported billing fields even if a later update omits them.
+                    fields = ("prompt_tokens", "completion_tokens", "cost", "prompt_tokens_details")
+                    snapshot = {k: event["usage"][k] for k in fields if event["usage"].get(k) is not None}
+                    if "cost" in snapshot and snapshot["cost"] not in costs:
+                        costs.append(snapshot["cost"])
+                    partial = not usage.keys() <= snapshot.keys()
+                    previous = usage.get("prompt_tokens_details", {})
+                    details = snapshot.pop("prompt_tokens_details", {})
+                    usage.update(snapshot)
+                    if not isinstance(details, dict):
+                        raise ValueError("invalid Nous cache details")
+                    reported = {k: v for k, v in details.items() if v is not None}
+                    if previous or reported:
+                        partial |= not previous.keys() <= reported.keys()
+                        usage["prompt_tokens_details"] = previous | reported
+                if event_error or event.get("error") is not None:
+                    raise ValueError("Nous stream reported an error")
+                if event.get("model"):
+                    if not isinstance(event["model"], str):
+                        raise ValueError("invalid Nous model")
+                    models.add(event["model"])
+                for choice in event.get("choices", []):
+                    if choice.get("index") != 0:
+                        raise ValueError("expected one completion")
+                    content = choice.get("delta", {}).get("content")
+                    if content is not None:
+                        if not isinstance(content, str):
+                            raise TypeError("invalid Nous content")
+                        text.append(content)
+                    if choice.get("finish_reason"):
+                        finishes.append(choice["finish_reason"])
+            if event_error:
+                raise ValueError("Nous stream reported an error")
+            if len(costs) > 1:
+                raise ValueError("conflicting Nous charges; reconcile billing before retrying")
+            if partial:
+                raise ValueError("partial Nous usage update; check billing before retrying")
+            complete = True
+        finally:
+            # A later parse or transport failure must not erase already reported spend.
+            if usage:
+                receipt = dict(provider="nous", models=sorted(models), prompt=usage.get("prompt_tokens"),
+                               output=usage.get("completion_tokens"), cost=usage.get("cost"),
+                               cache=usage.get("prompt_tokens_details") or {}, finish=finishes,
+                               num_predict=self.num_predict, request_sha256=request_hash)
+                if len(costs) > 1:
+                    receipt.update(cost=None, reported_costs=costs)
+                if not complete:
+                    receipt["stream_failed"] = True
+                with self.receipts.open("a") as f:
+                    print(json.dumps(receipt), file=f)
         if not usage:
             raise ValueError("missing Nous usage; check billing before retrying")
-        receipt = dict(provider="nous", models=sorted(models), prompt=usage.get("prompt_tokens"),
-                       output=usage.get("completion_tokens"), cost=usage.get("cost"),
-                       cache=usage.get("prompt_tokens_details") or {}, finish=finishes,
-                       num_predict=self.num_predict, request_sha256=request_hash)
-        with self.receipts.open("a") as f:
-            print(json.dumps(receipt), file=f)
         summarize(self.name, {"action": [receipt]}, set())
         if finishes not in (["stop"], ["length"]):
             raise ValueError("unsupported Nous finish status")
@@ -91,6 +136,8 @@ class Nous:
 
 def verify_meter(rows, path):
     receipts = [load_record(line) for line in path.read_text().splitlines()]
+    if any(r.get("stream_failed") for r in receipts):
+        raise ValueError("failed stream: retain usage for billing, not episode scoring")
     if len(receipts) != sum(row["calls"] for row in rows):
         raise ValueError("incomplete or extra Nous receipts")
     bound = any("request_sha256" in r for r in receipts) or any("receipt_sha256" in row for row in rows)
