@@ -72,6 +72,11 @@ def test_dataset_model_refusals_and_compatibility(tmp_path, monkeypatch):
     fresh = with_role(injected, "dataset", model="o/writer")
     builder = cli.SyntheticDatasetBuilder(cli.EvolutionConfig(), **cli._lm_hook(cli.SyntheticDatasetBuilder, fresh, "dataset"))
     assert builder.lm is not None and builder.lm.model == "o/writer"
+    builder.lm.model = "o/unexpected"
+    with pytest.raises(cli.EvolutionError, match="dataset"):
+        cli.evolve(path, model_factory=fresh, dataset_model="o/writer", dry_run=True)
+    with pytest.raises(cli.ModelConfigError, match="dataset"):
+        fresh.lm("dataset")
     del injected.roles["dataset"]
     with pytest.raises(cli.EvolutionError, match="dataset"):
         cli.evolve(path, model_factory=injected)

@@ -266,7 +266,8 @@ class ModelFactory:
     budget: CallBudget = field(default_factory=CallBudget)
     cache: bool = True
     environ: Optional[dict] = field(default=None, repr=False)
-    _built: dict = field(default_factory=dict, init=False, repr=False)
+    _built: dict[str, BudgetedLM] = field(default_factory=dict, init=False, repr=False)
+    _built_config: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
         unknown = set(self.roles) - set(ROLES)
@@ -297,7 +298,9 @@ class ModelFactory:
             raise ModelConfigError(f"no model configured for role {role!r}")
         spec = self.roles[role]
         cached = self._built.get(role)
-        if cached is not None and cached[:2] != (spec, self._endpoint_for(spec)):
+        if cached is not None and (
+            cached.model != spec.model or self._built_config.get(role) != (spec, self._endpoint_for(spec))
+        ):
             raise ModelConfigError(f"{role} configuration changed after construction; use with_role or a new factory")
         return spec
 
@@ -327,8 +330,9 @@ class ModelFactory:
         if role not in self._built:
             kwargs = self.kwargs_for(role)  # validates the role first
             lm = BudgetedLM(spec.model, role=role, budget=self.budget, **kwargs)
-            self._built[role] = (spec, self._endpoint_for(spec), lm)
-        return self._built[role][2]
+            self._built_config[role] = (spec, self._endpoint_for(spec))
+            self._built[role] = lm
+        return self._built[role]
 
     def describe(self) -> dict:
         """Metrics-safe settings: models, endpoints and limits, never keys."""
