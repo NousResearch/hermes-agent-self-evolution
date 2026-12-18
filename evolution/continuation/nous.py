@@ -58,7 +58,7 @@ class Nous:
                 if data == b"[DONE]":
                     break
                 event = json.loads(data)
-                if event.get("usage"):
+                if event.get("usage") is not None:
                     if not isinstance(event["usage"], dict):
                         raise ValueError("invalid Nous usage")
                     # Only a single snapshot can authorize scoring. Keep the last
@@ -66,7 +66,15 @@ class Nous:
                     fields = ("prompt_tokens", "completion_tokens", "cost", "prompt_tokens_details")
                     snapshot = {k: event["usage"][k] for k in fields if event["usage"].get(k) is not None}
                     partial = not usage.keys() <= snapshot.keys()
+                    previous = usage.get("prompt_tokens_details", {})
+                    details = snapshot.pop("prompt_tokens_details", {})
                     usage.update(snapshot)
+                    if not isinstance(details, dict):
+                        raise ValueError("invalid Nous cache details")
+                    reported = {k: v for k, v in details.items() if v is not None}
+                    if previous or reported:
+                        partial |= not previous.keys() <= reported.keys()
+                        usage["prompt_tokens_details"] = previous | reported
                 if event_error or event.get("error") is not None:
                     raise ValueError("Nous stream reported an error")
                 if event.get("model"):

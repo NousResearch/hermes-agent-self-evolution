@@ -36,12 +36,18 @@ def test_stream_failure_keeps_observed_usage_but_cannot_be_scored(tmp_path, monk
     model = nous.MODELS[1]
     client = nous.Nous(model, 1536, path)
 
+    details = dict(cached_tokens=4, cache_write_tokens=2)
+    usage = dict(prompt_tokens=50, completion_tokens=8, cost=0.01, prompt_tokens_details=details)
+
     def interrupted(tail):
-        yield b"data: " + json.dumps(dict(model=model, usage=dict(prompt_tokens=50, completion_tokens=8, cost=0.01),
+        yield b"data: " + json.dumps(dict(model=model, usage=usage,
                                          choices=[dict(index=0, delta={"content": "private"}, finish_reason="stop")])).encode()
         yield from tail
 
+    partial = dict(usage, prompt_tokens_details=dict(cached_tokens=4))
     for tail, error in [
+        ([b"data: " + json.dumps(dict(usage=partial)).encode()], ValueError),
+        ([b'data: {"usage":{}}'], ValueError),
         ([b'data: {"usage":{"prompt_tokens":50}}'], ConnectionResetError),
         ([b'data: {"error":{"message":"failed"}}'], ValueError),
         ([b'event: error', b'data: {"message":"failed"}'], ValueError),
@@ -57,6 +63,7 @@ def test_stream_failure_keeps_observed_usage_but_cannot_be_scored(tmp_path, monk
             client._read(stream(), time.monotonic(), "a" * 64)
         receipt = json.loads(path.read_text())
         assert receipt["cost"] == 0.01 and receipt["request_sha256"] == "a" * 64
+        assert receipt["cache"] == details
         assert receipt["stream_failed"] and "private" not in path.read_text()
         with pytest.raises(ValueError, match="failed stream"):
             nous.verify_meter([{"calls": 1}], path)
