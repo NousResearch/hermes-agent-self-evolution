@@ -48,6 +48,15 @@ def _saving(totals, weights, removed=None):
     return baseline - other / verified, baseline
 
 
+def _reported_saving(result):
+    if result is None:
+        return None
+    amount = float(result[0])
+    if not amount and result[0]:
+        raise ValueError("saving would underflow to zero in the report")
+    return amount
+
+
 def _misses(result, floor):
     return result is None or result[0] <= 0 or result[0] * 100 < floor * result[1]
 
@@ -101,8 +110,7 @@ def _evaluate(model, provider, pairs, weights, floor):
     hold = bool(lost or unstable or unsupported or _misses(weighted, floor) or _misses(actual, floor))
     return dict(model=model, provider=provider, min_saving_pct=floor, hold=hold, observed=dict(observed), weights=weights,
                 lost=sorted(lost), unstable_families=sorted(unstable), unsupported_families=sorted(unsupported),
-                observed_saving=None if actual is None else float(actual[0]),
-                weighted_saving=None if weighted is None else float(weighted[0]))
+                observed_saving=_reported_saving(actual), weighted_saving=_reported_saving(weighted))
 
 
 def _suffix(arm):
