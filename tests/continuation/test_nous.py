@@ -76,6 +76,17 @@ def test_stream_failure_keeps_observed_usage_but_cannot_be_scored(tmp_path, monk
             nous.verify_meter([{"calls": 1}], path)
         path.unlink()
 
+    # Duplicate fields invalidate the event, not its independently readable fields.
+    for payload, cost in [
+        (b'{"usage":{"cost":0.01,"prompt_tokens":50},"choices":[{"index":0,"index":0}]}', 0.01),
+        (b'{"usage":{"cost":0.01,"cost":0.02,"cost":0.03,"prompt_tokens":50}}', None),
+    ]:
+        with pytest.raises(ValueError, match="duplicate"):
+            client._read([b"data: " + payload], time.monotonic(), "a" * 64)
+        record = json.loads(path.read_text())
+        assert record["stream_failed"] and record["prompt"] == 50 and record["cost"] == cost
+        path.unlink()
+
     # Clean EOF after stop and usage was already supported without a DONE sentinel.
     assert client._read(interrupted([]), time.monotonic(), "a" * 64)["text"] == "private"
 
