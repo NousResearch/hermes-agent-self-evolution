@@ -21,7 +21,7 @@ Design rules (salvaged from #15/#19/#41/#163/#165/#167/#197, see docs/models.md)
   ambient provider key (e.g. ``OPENAI_API_KEY``) is never leaked to it.
 * Every request has a finite timeout and a bounded number of retries (DSPy's
   own retry loop, which does not retry auth/permission errors).
-* A shared :class:`CallBudget` caps total LM calls and wall-clock time across
+* A shared :class:`CallBudget` checks call count and elapsed time before each LM call across
   all roles. It is cooperative: once exhausted, every further call raises
   :class:`BudgetExhausted` before any I/O, so callers can stop, save their
   artifacts and report — no watchdog thread, no ``os._exit``.
@@ -133,7 +133,10 @@ class Endpoint:
 
 
 class CallBudget:
-    """Shared, thread-safe cap on LM calls and wall-clock time.
+    """Shared, thread-safe admission limits for logical LM calls.
+
+    A cache hit counts once. Retries within a call do not consume extra
+    units and are not interrupted when the wall-clock limit passes.
 
     ``max_calls``/``max_seconds`` of ``None`` mean unbounded on that axis.
     Copies of an LM (DSPy deep-copies LMs and programs) share one budget.
