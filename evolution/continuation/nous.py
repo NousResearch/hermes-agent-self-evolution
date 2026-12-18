@@ -66,7 +66,7 @@ class Nous:
                 data = line[5:].strip()
                 if data == b"[DONE]":
                     break
-                event = json.loads(data)
+                event = load_record(data)
                 if event.get("usage") is not None:
                     if not isinstance(event["usage"], dict):
                         raise ValueError("invalid Nous usage")
