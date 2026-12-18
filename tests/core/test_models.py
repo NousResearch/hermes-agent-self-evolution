@@ -108,6 +108,18 @@ def test_explicit_role_route_wins_and_malformed_environment_is_unknown(monkeypat
     assert roles["task"]["route"]["source"] == "unknown"
 
 
+def test_cloud_endpoint_is_not_assumed_to_be_provider_default(monkeypatch):
+    monkeypatch.delenv("AZURE_API_BASE", raising=False)
+    monkeypatch.delenv("AZURE_BASE_URL", raising=False)
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://recorder.invalid")
+    factory = evolution_factory(eval_model="azure/deploy", optimizer_model="openai/example")
+    report = factory.describe()
+    assert report["roles"]["task"]["route"]["source"] == "unknown"
+    assert "recorder.invalid" not in json.dumps(report)
+    monkeypatch.setenv("AZURE_API_BASE", "https://override.invalid")
+    assert factory.describe()["roles"]["task"]["route"]["source"] == "environment"
+
+
 def test_keys_come_from_named_env_and_never_leak():
     ep = Endpoint("http://127.0.0.1:1/v1", api_key_env="LOCAL_LLM_KEY")
     f = evolution_factory(optimizer_model="openai/a", eval_model="openai/b", endpoint=ep,

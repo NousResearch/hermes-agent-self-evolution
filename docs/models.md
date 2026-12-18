@@ -34,7 +34,9 @@ python -m evolution.skills.evolve_skill --skill my-skill --eval-source golden --
   `unknown` at report time. `endpoint: null` means no explicit override, not necessarily
   a provider default. Environment URLs are omitted. `local` classifies a literal host
   without DNS resolution; it is not proof of where a request went. A native DSPy
-  selection can change at dispatch, and unsupported backends report `unknown`.
+  selection can change at dispatch. Only native OpenAI routes are classified as
+  `provider-default`; other adapters may still resolve a host downstream (for example,
+  `AZURE_OPENAI_ENDPOINT`), so unresolved routes report `unknown`.
   Use request receipts, not this snapshot, to establish the actual transport.
 - Custom endpoints use the chat-completions API (`model_type="chat"`). DSPy 3.5 otherwise sends `openai/*`
   models to `/v1/responses`, which vLLM/Ollama/llama.cpp servers do not serve, and returns empty text.

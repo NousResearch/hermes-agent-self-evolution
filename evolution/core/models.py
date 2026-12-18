@@ -342,6 +342,10 @@ class ModelFactory:
             provider = selected.resolution.provider
             base = selected.clients.get("base_url")
             if not base:
+                # Cloud adapters can resolve a host later (e.g. AZURE_OPENAI_ENDPOINT).
+                # Only infer a default for the verified native OpenAI path.
+                if provider not in ("openai", "openai-chat"):
+                    return unknown
                 return {"source": "provider-default", "provider": provider}
             url = urlsplit(base)
             if url.scheme not in ("http", "https") or not url.hostname:
