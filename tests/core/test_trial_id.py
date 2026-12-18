@@ -88,6 +88,21 @@ def test_caller_rollout_ids_are_composed_not_replaced(disk_cache, server):
     assert len(server.requests) == 4
 
 
+def test_retagged_factory_does_not_reuse_another_trials_lm(disk_cache, server):
+    factory = _factory(server.base_url, _model(), "first")
+    first = _ask(factory.lm("task"))
+    factory.trial_id = "second"
+    assert _ask(factory.lm("task")) != first
+    assert factory.lm("task").trial_id == factory.describe()["trial_id"]
+    assert len(server.requests) == 2
+
+
+def test_copy_rejects_invalid_trial(server):
+    lm = _factory(server.base_url, _model(), "first").lm("task")
+    with pytest.raises(ModelConfigError):
+        lm.copy(trial_id=" ")
+
+
 def test_with_role_keeps_the_tag(disk_cache, server):
     factory = with_role(_factory(server.base_url, _model(), "t1"), "task", temperature=0.5)
     assert factory.trial_id == "t1" and factory.lm("task").trial_id == "t1"

@@ -256,6 +256,11 @@ class BudgetedLM(dspy.LM):
         # per-call or ``copy(rollout_id=...)`` ID is composed with it, not replaced by it.
         self.trial_id = validate_trial_id(trial_id)
 
+    def copy(self, **kwargs):
+        if "trial_id" in kwargs:
+            validate_trial_id(kwargs["trial_id"])
+        return super().copy(**kwargs)
+
     def _trial_rollout(self, rollout_id):
         if self.trial_id is None:
             return rollout_id
@@ -387,9 +392,11 @@ class ModelFactory:
         return kwargs
 
     def lm(self, role: str) -> BudgetedLM:
-        if role not in self._built:
+        trial_id = self.trial_id if role in TRIAL_ROLES else None
+        # A caller may reuse a factory across trials. Keep its shared budget,
+        # but never return a memoized LM belonging to a previous trial.
+        if role not in self._built or self._built[role].trial_id != trial_id:
             kwargs = self.kwargs_for(role)  # validates the role first
-            trial_id = self.trial_id if role in TRIAL_ROLES else None
             self._built[role] = BudgetedLM(self.roles[role].model, role=role, budget=self.budget,
                                            trial_id=trial_id, **kwargs)
         return self._built[role]

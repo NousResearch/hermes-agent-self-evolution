@@ -47,6 +47,7 @@ from evolution.core.models import (
     ModelFactory,
     accepts_lm,
     evolution_factory,
+    validate_trial_id,
 )
 from evolution.core.stats import paired_permutation_pvalue
 from evolution.skills import lesson_probes as lp
@@ -386,7 +387,8 @@ def evolve(
             max_seconds=max_wall_seconds,
             trial_id=trial_id,
         )
-        if model_factory is not None and trial_id is not None and model_factory.trial_id != trial_id:
+        effective_trial = validate_trial_id(getattr(factory, "trial_id", None))
+        if trial_id is not None and effective_trial != trial_id:
             # Never rewrite a caller's factory (its LMs may already be built); tag it there.
             raise ModelConfigError("trial_id conflicts with model_factory.trial_id; set it on the factory")
         if reflection_api_key_env and not reflection_api_base:
@@ -421,7 +423,7 @@ def evolve(
             "skill_name": skill["name"], "skill_path": str(skill_path), "timestamp": timestamp,
             "optimizer": optimizer, "fitness": metric, "iterations": iterations,
             "models": factory.describe(), "lm_budget": factory.budget.snapshot(),
-            "trial_id": factory.trial_id, "seed": config.seed,
+            "trial_id": effective_trial, "seed": config.seed,
             "elapsed_seconds": time.time() - start_time, "status": "budget_exhausted",
             "budget_stage": stage, "candidate_preserved": False,
             "baseline_score": None, "evolved_score": None, "improvement": None, "p_value": None,
@@ -528,7 +530,7 @@ def evolve(
         "optimizer_model": factory.roles["reflection"].model,
         "eval_model": factory.roles["task"].model,
         "models": factory.describe(),
-        "trial_id": factory.trial_id,
+        "trial_id": effective_trial,
         "seed": config.seed,
         "train_examples": len(dataset.train),
         "val_examples": len(dataset.val),
