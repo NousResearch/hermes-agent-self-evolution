@@ -10,6 +10,7 @@ from evolution.routing import RoutingDataset, SkillCatalog, is_correct, parse_se
 from evolution.routing.cli import DEFAULT_DATASET
 from evolution.routing.selectors import selection_prompt
 from evolution.routing.shortlist import _complete, trace_model
+from evolution.routing.surface import coverage, load_roster
 
 
 def plan(dataset, catalog):
@@ -30,7 +31,7 @@ def _digest(prompt):
     return hashlib.sha256(prompt.encode('utf-8')).hexdigest()
 
 
-def replay(dataset, catalog, rows, *, require_prompt=False):
+def replay(dataset, catalog, rows, *, require_prompt=False, roster=None):
     bound = require_prompt
     observed = []
     pin = dataset.digest()
@@ -66,9 +67,12 @@ def replay(dataset, catalog, rows, *, require_prompt=False):
             delta = is_correct(ex, d['reverse0']) - is_correct(ex, d['original0'])
             wins += delta > 0
             losses += delta < 0
-    return dict(model=model, prompt_verified=bound, requests=len(decisions), correct=hits, unknown_outputs=unknown,
-                stable_order_flips=len(stable), repeat_disagreements=len(noisy),
-                reverse_wins_stable=wins, reverse_losses_stable=losses, flip_ids=stable, noisy_ids=noisy)
+    result = dict(model=model, prompt_verified=bound, requests=len(decisions), correct=hits, unknown_outputs=unknown,
+                  stable_order_flips=len(stable), repeat_disagreements=len(noisy),
+                  reverse_wins_stable=wins, reverse_losses_stable=losses, flip_ids=stable, noisy_ids=noisy)
+    if roster is not None:  # diagnostic only: same rows, scores and denominators
+        result['surface'] = coverage(dataset.examples, decisions, roster, catalog)
+    return result
 
 
 def _read_rows(stream):
@@ -88,12 +92,20 @@ def main():
     parser.add_argument('trace', type=Path)
     parser.add_argument('--collect', action='store_true', help='240 local Ollama calls; default replay')
     parser.add_argument('--require-prompt', action='store_true', help='reject legacy traces without prompt digests')
+    parser.add_argument('--surface-roster', type=Path,
+                        help='opt-in: split replayed requests by what one captured Hermes surface indexed/listed/loaded')
     args = parser.parse_args()
     catalog = SkillCatalog.from_skills_dir(args.skills)
     ds = RoutingDataset.load(DEFAULT_DATASET).split('test')
     pin = ds.digest()
     if (catalog.digest(), pin) != ('96adc9a5f48fd92d', 'cfa1b3841ac4bf9a42e8fe3c3ebc9653c8e49ebc0584bd571d7884192281bd02'):
         parser.error('requires pinned public listing and requests')
+    roster = None
+    if args.surface_roster:
+        try:
+            roster = load_roster(args.surface_roster, catalog)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
     if args.collect:
         local_probe_model()  # refuse before creating the trace
         with args.trace.open('x', encoding='utf-8') as out:
@@ -104,7 +116,7 @@ def main():
                 _complete(prompt, row)
                 print(json.dumps(row), file=out, flush=True)
     with args.trace.open(encoding='utf-8') as stream:
-        result = replay(ds, catalog, _read_rows(stream), require_prompt=args.require_prompt)
+        result = replay(ds, catalog, _read_rows(stream), require_prompt=args.require_prompt, roster=roster)
         print(json.dumps(result, sort_keys=True))
 
 
