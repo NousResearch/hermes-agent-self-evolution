@@ -290,3 +290,69 @@ def test_pick_refuses_unknown_lock_state(tmp_path, capsys):
         (tmp_path / '.usage.json').write_text(text)
         assert lib.main(['pick', '--root', str(tmp_path), '--output-dir', str(tmp_path)]) == 2
         assert not capsys.readouterr().out
+
+
+def _placeholder(d: Path, stage_key: str):
+    m = json.loads((d / "metrics.json").read_text())
+    m.update({"status": "budget_exhausted", "candidate_preserved": True} if stage_key == "budget"
+             else {"status": "evaluation_failed", "failure_stage": "optimization"})
+    (d / "metrics.json").write_text(json.dumps(m))
+    (d / "evolved_candidate.md").write_text((d / "evolved_skill.md").read_text())
+    (d / "evolved_skill.md").write_text((d / "baseline_skill.md").read_text())
+
+
+@pytest.mark.parametrize("stage_key", ["budget", "optimization"])
+def test_placeholder_runs_valid_clean_and_tamper_flagged(tmp_path, stage_key):
+    skill = _skill(tmp_path / "skills", "c/one", "one", "baseline body")
+    d = _run(tmp_path / "output", skill, "x")
+    _placeholder(d, stage_key)
+    assert lib.inspect_run(d)["findings"] == []
+    cand = (d / "evolved_candidate.md").read_text()
+    (d / "evolved_candidate.md").write_text(cand + "\nedited\n")
+    assert any("evolved_candidate.md" in f for f in lib.inspect_run(d)["findings"])
+    (d / "evolved_candidate.md").write_text(cand)
+    (d / "evolved_skill.md").write_text(cand)  # candidate swapped into the placeholder
+    assert any("evolved_skill.md" in f for f in lib.inspect_run(d)["findings"])
+    (d / "evolved_skill.md").write_text((d / "baseline_skill.md").read_text())
+    (d / "evolved_candidate.md").unlink()
+    assert "missing artifact evolved_candidate.md" in lib.inspect_run(d)["findings"]
+
+
+def test_forged_placeholder_in_improved_run_is_flagged(tmp_path):
+    skill = _skill(tmp_path / "skills", "c/one", "one", "baseline body")
+    d = _run(tmp_path / "output", skill, "improved")
+    (d / "evolved_candidate.md").write_text((d / "evolved_skill.md").read_text())
+    (d / "evolved_skill.md").write_text((d / "baseline_skill.md").read_text())
+    assert any("evolved_skill.md" in f for f in lib.inspect_run(d)["findings"])
+
+
+def test_early_budget_stop_baseline_only(tmp_path):
+    skill = _skill(tmp_path / "skills", "c/one", "one", "baseline body")
+    d = tmp_path / "output" / "one" / "20260101_000000_000001"
+    d.mkdir(parents=True)
+    (d / "baseline_skill.md").write_text(skill.read_text())
+    (d / "metrics.json").write_text(json.dumps({"skill_name": "one", "skill_path": str(skill),
+                                                "status": "budget_exhausted", "candidate_preserved": False}))
+    info = lib.inspect_run(d, check_live=True)
+    assert info["findings"] == [] and info["live"] == "unrecorded"
+    (d / "evolved_skill.md").write_text("---\nname: one\n---\nplanted\n")
+    assert lib.inspect_run(d)["findings"]
+
+
+@pytest.mark.parametrize("status", ["not_improved", "constraints_failed", "evaluation_failed", "proxy_gain"])
+def test_copied_unapproved_candidate_is_not_labelled_applied(tmp_path, status):
+    skill = _skill(tmp_path / "skills", "c/one", "one", "baseline body")
+    d = _run(tmp_path / "output", skill, status)
+    skill.write_text((d / "evolved_skill.md").read_text())
+    assert lib.inspect_run(d, check_live=True)["live"] == "unapproved_candidate_applied"
+
+
+@pytest.mark.parametrize("name", ["baseline_skill.md", "evolved_skill.md", "evolved_candidate.md"])
+def test_unreadable_preserved_run_artifact(tmp_path, name):
+    skill = _skill(tmp_path / "skills", "c/one", "one", "baseline body")
+    d = _run(tmp_path / "output", skill, "x")
+    _placeholder(d, "budget")
+    (d / name).write_bytes(b"\xff")
+    report = lib.inspect_run(d)
+    assert report["artifacts"][name]
+    assert report["findings"] == [f"unreadable artifact {name}"]
