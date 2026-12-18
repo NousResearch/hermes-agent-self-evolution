@@ -25,8 +25,13 @@ python -m evolution.skills.evolve_skill --skill my-skill --eval-source golden --
   --request-timeout 60 --lm-retries 2 --max-lm-calls 2000 --max-wall-seconds 3600
 ```
 
-- The endpoint is passed explicitly to each LM. `OPENAI_BASE_URL` is never read and no LiteLLM/DSPy global is
-  set; the task LM is scoped with `dspy.context`, not `dspy.configure`.
+- Custom endpoints are passed explicitly to each LM. The task LM is scoped with `dspy.context`, not `dspy.configure`.
+- DSPy omits endpoint URLs from its response-cache keys. The model wrapper adds an endpoint digest to
+  the cache-only rollout ID, preserving any caller-supplied ID. Without an explicit endpoint it accounts
+  for `OPENAI_API_BASE` or `OPENAI_BASE_URL` (in that order), which DSPy can use for OpenAI routes.
+  This does not change request routing. Existing entries for configured endpoints will miss once.
+  Repeats may still reuse a response: logical call counts are not fresh inference counts. This is not
+  isolation between credentials or different model revisions at the same endpoint.
 - Custom endpoints use the chat-completions API (`model_type="chat"`). DSPy 3.5 otherwise sends `openai/*`
   models to `/v1/responses`, which vLLM/Ollama/llama.cpp servers do not serve, and returns empty text.
 - Models need a provider prefix (`openai/...`) with a custom endpoint.
