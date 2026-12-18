@@ -101,7 +101,7 @@ def test_smoke_refuses_missing_key_unpinned_catalog_and_reused_output(tmp_path, 
 
 @pytest.mark.parametrize("wire,receipt", [
     (dict(status=503), False), (dict(status=401), False), (dict(model="other/model"), True),
-    (dict(usage=False), False), (dict(finish="length"), True), (dict(text=""), True),
+    (dict(text=chr(0xD800)), True), (dict(usage=False), False), (dict(finish="length"), True), (dict(text=""), True),
 ])
 def test_smoke_fails_closed_without_retry(tmp_path, monkeypatch, wire, receipt):
     skills, sent = _skills(tmp_path, monkeypatch), []
@@ -109,7 +109,11 @@ def test_smoke_fails_closed_without_retry(tmp_path, monkeypatch, wire, receipt):
     out = tmp_path / "s.json"
     assert smoke.main(_args(skills, out)) == 3
     assert len(sent) == 1 and not out.exists()
-    assert bool(out.with_suffix(".receipts.jsonl").read_text()) is receipt
+    saved = out.with_suffix(".receipts.jsonl").read_text()
+    assert bool(saved) is receipt
+    if wire.get("text") == chr(0xD800):
+        record = json.loads(saved)
+        assert record["stream_failed"] and record["cost"] == 0.002 and "output_sha256" not in record
 
 
 def test_verify_rejects_tampered_or_unbound_evidence(tmp_path, monkeypatch):
