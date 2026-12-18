@@ -1,0 +1,105 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hermes-evolve-core",
+    "crates/hermes-evolve-text",
+    "crates/hermes-evolve-lm",
+    "crates/hermes-evolve-stats",
+    "crates/hermes-evolve-python-src",
+    "crates/hermes-evolve-dataset",
+    "crates/hermes-evolve-routing",
+    "crates/hermes-evolve-ingest",
+    "crates/hermes-evolve-gates",
+    "crates/hermes-evolve-optimize",
+    "crates/hermes-evolve-code",
+    "crates/hermes-evolve-verification",
+    "crates/hermes-evolve-instruments",
+    "crates/hermes-evolve-continuation",
+    "crates/hermes-evolve-factory",
+    "crates/hermes-evolve-targets",
+    "crates/hermes-evolve-report",
+    "crates/hermes-evolve-pipeline",
+    "crates/hermes-evolve-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/madronis/mad-hermes-agent-self-evolution"
+authors = ["Madronis <58168744+awops@users.noreply.github.com>"]
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+doc_markdown = "allow"
+
+[workspace.dependencies]
+clap = { version = "4.6", features = ["derive", "env"] }
+hex = "0.4"
+num-bigint = "0.4"
+num-rational = "0.4"
+rand_mt = "6.1"
+regex = "1.13"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+tempfile = "3.27"
+thiserror = "2.0"
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+unicode_names2 = "4.0"
+walkdir = "2.5"
+zeroize = { version = "1.9", features = ["derive"] }
+
+hermes-evolve-cli = { path = "crates/hermes-evolve-cli" }
+hermes-evolve-code = { path = "crates/hermes-evolve-code" }
+hermes-evolve-continuation = { path = "crates/hermes-evolve-continuation" }
+hermes-evolve-core = { path = "crates/hermes-evolve-core" }
+hermes-evolve-dataset = { path = "crates/hermes-evolve-dataset" }
+hermes-evolve-factory = { path = "crates/hermes-evolve-factory" }
+hermes-evolve-gates = { path = "crates/hermes-evolve-gates" }
+hermes-evolve-ingest = { path = "crates/hermes-evolve-ingest" }
+hermes-evolve-instruments = { path = "crates/hermes-evolve-instruments" }
+hermes-evolve-lm = { path = "crates/hermes-evolve-lm" }
+hermes-evolve-optimize = { path = "crates/hermes-evolve-optimize" }
+hermes-evolve-pipeline = { path = "crates/hermes-evolve-pipeline" }
+hermes-evolve-python-src = { path = "crates/hermes-evolve-python-src" }
+hermes-evolve-report = { path = "crates/hermes-evolve-report" }
+hermes-evolve-routing = { path = "crates/hermes-evolve-routing" }
+hermes-evolve-stats = { path = "crates/hermes-evolve-stats" }
+hermes-evolve-targets = { path = "crates/hermes-evolve-targets" }
+hermes-evolve-text = { path = "crates/hermes-evolve-text" }
+hermes-evolve-verification = { path = "crates/hermes-evolve-verification" }
+
+[package]
+name = "hermes-evolve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+description = "Pure-Rust port of the hermes-agent-self-evolution toolkit"
+
+[[bin]]
+name = "evolve"
+path = "src/main.rs"
+
+[lints]
+workspace = true
