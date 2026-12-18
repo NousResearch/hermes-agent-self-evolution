@@ -262,6 +262,33 @@ with no lost targets. These are exposed diagnostics. A visible target may
 still be missed, and a changed pool may induce false loads. Character counts
 exclude prompt wrappers and are not token counts or prices.
 
+## Remote N=1 smoke (before any remote collection)
+
+All `--collect` studies on this page are local diagnostics. Before funding any
+remote routing run, send exactly one metered request on the approved route:
+
+```sh
+# Set NOUS_API_KEY in the environment first. Use the skills tree at 9d752b43.
+mkdir -p smoke
+python -m evolution.routing.smoke run ../hermes-agent/skills \
+  --role selector --provider nous --model anthropic/claude-opus-5.5 \
+  --max-tokens 256 --max-requests 1 --request-id pos-apple-notes-test --out smoke/opus.json
+python -m evolution.routing.smoke verify ../hermes-agent/skills smoke/opus.json   # offline
+```
+
+Every flag is required. The role must be `selector`, the provider `nous`, the
+model one of `continuation.nous.MODELS`, and `--max-requests` exactly 1. A missing
+or unsupported value, an unpinned listing or split, a missing key, or an existing
+output exits 2 before any file or request. The prompt is the exact
+`selection_prompt` the order study's `original` arm sends for that pinned test
+request. `smoke/opus.plan.json` records the serialized body's sha256 before
+dispatch. `Nous` appends the receipt to `smoke/opus.receipts.jsonl` before it
+validates the reply. A result row is written only when exactly one receipt binds
+to the planned request, with matching model, `stop` finish and non-empty output.
+Any failure exits 3 without a retry. Check the returned model, finish, tokens and
+cost, then project spend before writing a grid. Nous sends
+`reasoning_effort=medium`, so a very small `--max-tokens` may end in `length`.
+
 ## Shortlist pilot: a latency reversal under different request orders
 
 For the public skill tree at `NousResearch/hermes-agent@f085bcd201a`, run
