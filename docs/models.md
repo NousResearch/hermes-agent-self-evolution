@@ -14,7 +14,9 @@
 dataset call the run prints the dataset model and whether it is the *same exact model ID* as the judge or task.
 Distinct IDs are reported as "model family not checked": a different ID can still be the same family. Omitting
 the flag keeps the previous behavior (the judge model writes the dataset). An injected `model_factory` keeps its
-own dataset role; a conflicting `dataset_model` is refused rather than ignored.
+own dataset role; a conflicting `dataset_model` is refused rather than ignored. Once a role has a cached
+client, changing its specification or effective endpoint in place is rejected at preflight or reuse. Use
+`with_role(factory, "dataset", model=...)` to create a fresh factory sharing the same budget.
 
 Direct Python callers of `LLMJudge(config)` use `config.judge_model` when set,
 otherwise `config.eval_model`. Passing `lm=` overrides both. Older versions

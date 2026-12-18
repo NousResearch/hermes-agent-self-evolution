@@ -292,11 +292,18 @@ class ModelFactory:
     def _endpoint_for(self, spec: RoleSpec) -> Optional[Endpoint]:
         return spec.endpoint or self.endpoint
 
-    def kwargs_for(self, role: str) -> dict[str, Any]:
-        """Constructor kwargs for ``role`` (contains the resolved key: do not log)."""
+    def _checked_role(self, role: str) -> RoleSpec:
         if role not in self.roles:
             raise ModelConfigError(f"no model configured for role {role!r}")
         spec = self.roles[role]
+        cached = self._built.get(role)
+        if cached is not None and cached[:2] != (spec, self._endpoint_for(spec)):
+            raise ModelConfigError(f"{role} configuration changed after construction; use with_role or a new factory")
+        return spec
+
+    def kwargs_for(self, role: str) -> dict[str, Any]:
+        """Constructor kwargs for ``role`` (contains the resolved key: do not log)."""
+        spec = self._checked_role(role)
         kwargs: dict[str, Any] = {
             "timeout": float(self.timeout),
             "num_retries": self.num_retries,
@@ -316,10 +323,12 @@ class ModelFactory:
         return kwargs
 
     def lm(self, role: str) -> BudgetedLM:
+        spec = self._checked_role(role)
         if role not in self._built:
             kwargs = self.kwargs_for(role)  # validates the role first
-            self._built[role] = BudgetedLM(self.roles[role].model, role=role, budget=self.budget, **kwargs)
-        return self._built[role]
+            lm = BudgetedLM(spec.model, role=role, budget=self.budget, **kwargs)
+            self._built[role] = (spec, self._endpoint_for(spec), lm)
+        return self._built[role][2]
 
     def describe(self) -> dict:
         """Metrics-safe settings: models, endpoints and limits, never keys."""
