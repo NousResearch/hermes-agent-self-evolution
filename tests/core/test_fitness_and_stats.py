@@ -25,6 +25,8 @@ def test_judge_rejects_boolean_dimensions_before_numeric_coercion(adapter):
 
     judge.judge = predict
     assert judge.score("task", "rubric", "answer").composite == pytest.approx(0.45)
+    fields["conciseness"] = '"0.75"'
+    assert judge.score("task", "rubric", "answer").composite == pytest.approx(0.45)
     for field in ("correctness", "procedure_following", "conciseness"):
         for bad in (True, False, "true", "false"):
             prior = fields[field]
