@@ -8,5 +8,19 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[dependencies]
+hex.workspace = true
+num-bigint.workspace = true
+num-integer.workspace = true
+num-traits.workspace = true
+rand_mt.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
