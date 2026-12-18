@@ -29,7 +29,8 @@ attempts. Receipts are local records, not independently authenticated bills.
 If a stream fails after usage arrives, the client records the reported usage
 with `stream_failed: true` and propagates the error. Keep that receipt for
 cost reconciliation; the report refuses to score it. A final partial update
-retains earlier billing fields, including cache counts, but cannot authorize scoring. Conflicting charges are retained as `reported_costs` with no selected cost;
+retains earlier billing fields, including cache counts, but cannot authorize scoring. Duplicate keys invalidate the event for scoring. The receipt keeps only unambiguous
+fields from that event; a missing cost is not a zero charge. Conflicting charges across events are retained as `reported_costs` with no selected cost;
 check provider billing instead of summing them. Explicit stream errors fail even after a stop. Clean EOF after a valid finish and usage is
 still accepted without a `[DONE]` marker. If no usage arrived,
 check provider billing before retrying. Missing usage is not a zero charge.

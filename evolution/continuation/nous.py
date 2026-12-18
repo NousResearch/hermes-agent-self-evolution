@@ -17,6 +17,28 @@ def _receipt_hash(receipt):
     return hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()
 
 
+def _stream_event(data):
+    """Discard ambiguous keys but let the caller persist independent usage before failing."""
+    duplicate = False
+
+    def unique_fields(pairs):
+        nonlocal duplicate
+        fields, seen = {}, set()
+        for key, value in pairs:
+            if key in seen:
+                duplicate = True
+                fields.pop(key, None)
+            else:
+                seen.add(key)
+                fields[key] = value
+        return fields
+
+    event = json.loads(data, object_pairs_hook=unique_fields)
+    if not isinstance(event, dict):
+        raise ValueError("expected a Nous stream object")
+    return event, duplicate
+
+
 class Nous:
     def __init__(self, model, limit, receipts):
         validate_num_predict(limit)
@@ -58,7 +80,7 @@ class Nous:
                 data = line[5:].strip()
                 if data == b"[DONE]":
                     break
-                event = load_record(data)
+                event, duplicate = _stream_event(data)
                 if event.get("usage") is not None:
                     if not isinstance(event["usage"], dict):
                         raise ValueError("invalid Nous usage")
@@ -78,6 +100,8 @@ class Nous:
                     if previous or reported:
                         partial |= not previous.keys() <= reported.keys()
                         usage["prompt_tokens_details"] = previous | reported
+                if duplicate:
+                    raise ValueError("duplicate Nous stream field; check billing before retrying")
                 if event_error or event.get("error") is not None:
                     raise ValueError("Nous stream reported an error")
                 if event.get("model"):
