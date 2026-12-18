@@ -34,7 +34,7 @@ from rich.table import Table
 from evolution.core.config import EvolutionConfig, _discover_hermes_agent_path
 from evolution.core.constraints import ConstraintResult, ConstraintValidator
 from evolution.core.dataset_builder import (
-    EvalDataset, GoldenCaseError, GoldenDatasetLoader, SyntheticDatasetBuilder, task_vote_key,
+    EvalDataset, GoldenCaseError, GoldenDatasetLoader, SyntheticDatasetBuilder, split_overlap_counts, task_vote_key,
 )
 from evolution.core.external_importers import build_dataset_from_external
 from evolution.core.fitness import LLMJudge, exact_target, make_skill_metric
@@ -440,6 +440,11 @@ def evolve(
             "Separate prose rubrics from exact labels and omit --apply."
         )
     units = _holdout_units(dataset)
+    overlap = split_overlap_counts(dataset)
+    if any(overlap.values()):
+        counts = ", ".join(f"{pair}: {n}" for pair, n in overlap.items())
+        console.print(f"[yellow]Possible task overlap across splits ({counts}). "
+                      "Review similar pairs before relying on scores; no examples removed.[/yellow]")
     if metric == "exact":
         try:
             for row in dataset.all_examples:
@@ -525,6 +530,7 @@ def evolve(
         "train_examples": len(dataset.train),
         "val_examples": len(dataset.val),
         "holdout_examples": len(dataset.holdout),
+        "near_duplicate_pairs_by_split": overlap,
         "elapsed_seconds": elapsed,
         "baseline_sha256": _sha256(skill["body"].strip()),
         "evolved_sha256": _sha256(evolved_body),

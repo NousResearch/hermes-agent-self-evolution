@@ -73,3 +73,24 @@ def test_partial_holdout_never_turns_into_a_zero_or_proxy():
     for module in [Mock(side_effect=TimeoutError), Mock(return_value=SimpleNamespace(output='rubric'))]:
         with pytest.raises(TimeoutError):
             _score_holdout(module, [example], metric)
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_split_overlap_warning_is_private_and_advisory(tmp_path, capsys, overlap):
+    from evolution.skills import evolve_skill as cli
+
+    path = tmp_path / "SKILL.md"
+    path.write_text("---\nname: manual\ndescription: docs\n---\n\nReview the saved records.")
+    root = "private_marker review all archived deployment logs for the latest configuration change on staging"
+    data = tmp_path / "data"
+    # A small dataset stops after preflight, before any model call.
+    EvalDataset(train=[EvalExample(root, "review")], val=[EvalExample(root + " please", "review")],
+                holdout=[EvalExample(root + " now" if overlap else "unrelated task", "review")]).save(data)
+    result = cli.evolve(str(path), eval_source="golden", dataset_path=str(data),
+                        optimizer_model="openai/opt", eval_model="openai/task")
+    assert result["status"] == "too_few_examples"
+    output = capsys.readouterr().out
+    assert "private_marker" not in output
+    assert "train/val: 1" in output
+    assert f"train/holdout: {int(overlap)}" in output
+    assert "val/holdout: 0" in output
