@@ -45,10 +45,12 @@ def test_stream_failure_keeps_observed_usage_but_cannot_be_scored(tmp_path, monk
         yield from tail
 
     partial = dict(usage, prompt_tokens_details=dict(cached_tokens=4))
+    conflict = [b"data: " + json.dumps(dict(usage=dict(usage, cost=0.001))).encode()]
     for tail, error in [
         ([b"data: " + json.dumps(dict(usage=partial)).encode()], ValueError),
         ([b'data: {"usage":{}}'], ValueError),
-        ([b"data: " + json.dumps(dict(usage=dict(usage, cost=0.001))).encode()], ValueError),
+        (conflict, ValueError),
+        ([b'data: {"usage":{"cost":0.001,"cost":0.01,"completion_tokens":8,"prompt_tokens":50,"prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":2}}}'], ValueError),
         ([b'data: {"usage":{"prompt_tokens":50}}'], ConnectionResetError),
         ([b'data: {"error":{"message":"failed"}}'], ValueError),
         ([b'event: error', b'data: {"message":"failed"}'], ValueError),
@@ -63,7 +65,7 @@ def test_stream_failure_keeps_observed_usage_but_cannot_be_scored(tmp_path, monk
         with pytest.raises(error):
             client._read(stream(), time.monotonic(), "a" * 64)
         receipt = json.loads(path.read_text())
-        if "reported_costs" in receipt:
+        if tail == conflict:
             assert receipt["reported_costs"] == [0.01, 0.001] and receipt["cost"] is None
         else:
             assert receipt["cost"] == 0.01
