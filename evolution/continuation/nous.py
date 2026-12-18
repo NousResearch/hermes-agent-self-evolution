@@ -120,6 +120,8 @@ class Nous:
                     receipt.update(cost=None, reported_costs=costs)
                 if not complete:
                     receipt["stream_failed"] = True
+                elif finishes == ["stop"] and getattr(self, "bind_output", False):
+                    receipt["output_sha256"] = hashlib.sha256("".join(text).encode()).hexdigest()
                 with self.receipts.open("a") as f:
                     print(json.dumps(receipt), file=f)
         if not usage:

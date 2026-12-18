@@ -285,7 +285,10 @@ request. `smoke/opus.plan.json` records the serialized body's sha256 before
 dispatch. `Nous` appends the receipt to `smoke/opus.receipts.jsonl` before it
 validates the reply. A result row is written only when exactly one receipt binds
 to the planned request, with matching model, `stop` finish and non-empty output.
-Any failure exits 3 without a retry. Check the returned model, finish, tokens and
+The successful receipt includes a digest of the exact answer. Offline replay
+checks that digest, the token limit and the parsed decision. This detects
+inconsistent files, not coordinated rewriting of all records. A provider or
+response validation failure exits 3 without a retry. Check the returned model, finish, tokens and
 cost, then project spend before writing a grid. Nous sends
 `reasoning_effort=medium`, so a very small `--max-tokens` may end in `length`.
 

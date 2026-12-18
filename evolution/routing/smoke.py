@@ -13,6 +13,7 @@ result row is written only when exactly one receipt binds to the planned request
 """
 import argparse
 import hashlib
+import math
 import json
 import sys
 from pathlib import Path
@@ -65,6 +66,7 @@ def run(a, parser):
         client = nous.Nous(a.model, a.max_tokens, receipts)  # key check; no file, no request
     except ValueError as exc:
         parser.error(str(exc))
+    client.bind_output = True
     messages = [dict(role="user", content=prompt)]
     plan = dict(role=a.role, provider=a.provider, model=a.model, max_tokens=a.max_tokens, max_requests=1,
                 retries=0, request_id=a.request_id, catalog=catalog.digest(), dataset=data.digest(),
@@ -86,6 +88,9 @@ def run(a, parser):
     if result["incomplete"]:
         print(f"smoke failed: incomplete reply ({result['incomplete']}); receipt kept", file=sys.stderr)
         return 3
+    if result["output_tokens"] > a.max_tokens or receipt.get("output_sha256") != _sha(result["text"]):
+        print("smoke failed: output exceeds cap or differs from receipt", file=sys.stderr)
+        return 3
     row = dict(role=a.role, provider=a.provider, model=a.model, returned=receipt["models"][0],
                request_id=a.request_id, prompt_sha256=plan["prompt_sha256"],
                request_sha256=receipt["request_sha256"], receipt_sha256=result["receipt_sha256"],
@@ -102,8 +107,14 @@ def run(a, parser):
 def verify(skills, out):
     """Offline replay: recompute the prompt and body, then bind plan, receipt and row."""
     out, plan_path, receipts = _paths(out)
-    plan = json.loads(plan_path.read_text())
-    row = json.loads(out.read_text())
+    plan = nous.load_record(plan_path.read_text())
+    row = nous.load_record(out.read_text())
+    validate_num_predict(plan["max_tokens"])
+    if any(type(row[k]) is not int for k in ("max_tokens", "input_tokens", "output_tokens")):
+        raise ValueError("expected integer token counts and limit")
+    for key in ("cost", "seconds"):
+        if type(row[key]) not in (int, float) or not math.isfinite(row[key]) or row[key] < 0:
+            raise ValueError(f"invalid {key}")
     if (plan.get("role") not in ROLES or plan.get("provider") != "nous" or plan.get("model") not in nous.MODELS
             or type(plan.get("max_requests")) is not int or plan["max_requests"] != 1
             or type(plan.get("retries")) is not int or plan["retries"] != 0
@@ -129,6 +140,8 @@ def verify(skills, out):
         raise ValueError("result cost differs from receipt")
     if row.get("finish") != "stop" or not isinstance(row.get("output"), str) or not row["output"].strip():
         raise ValueError("missing or incomplete result")
+    if row["output_tokens"] > plan["max_tokens"] or records[0].get("output_sha256") != _sha(row["output"]):
+        raise ValueError("output exceeds cap or differs from receipt")
     decision = parse_selection(row["output"], catalog).outcome_label
     if row.get("decision") != decision:
         raise ValueError("decision differs from recorded output")
@@ -156,7 +169,7 @@ def main(argv=None):
         return run(a, parser)
     try:
         print(json.dumps(verify(a.skills, a.out)))
-    except (OSError, KeyError, TypeError, ValueError) as exc:
+    except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
         print(f"smoke rejected: {exc}", file=sys.stderr)
         return 2
     return 0

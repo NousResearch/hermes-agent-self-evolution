@@ -119,7 +119,10 @@ def test_verify_rejects_tampered_or_unbound_evidence(tmp_path, monkeypatch):
     def change(key, value):
         return lambda text: json.dumps({**json.loads(text), key: value})
 
-    edits = [("plan", change("catalog", "unrelated")), ("plan", change("dataset", "unrelated")),
+    edits = [("row", change("seconds", -1)), ("row", change("output_tokens", 3.0)),
+             ("row", lambda t: json.dumps({**json.loads(t), "output": "NONE", "decision": "NONE"})),
+             ("plan", lambda t: '{"provider":"other",' + t[1:]),
+             ("plan", change("catalog", "unrelated")), ("plan", change("dataset", "unrelated")),
              ("plan", change("max_requests", True)), ("row", change("finish", "length")),
              ("row", change("decision", "unrelated")), ("row", change("output", "")),
              ("receipt", lambda t: t.replace('"cost": 0.002', '"cost": 0.001')),
