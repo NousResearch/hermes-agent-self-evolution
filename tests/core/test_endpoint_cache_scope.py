@@ -95,3 +95,20 @@ def test_ambient_base_url_switch_does_not_replay_the_previous_server(disk_cache,
         monkeypatch.setenv(variable, a.base_url)
         assert _ask(ambient()) == "alpha"  # back on the first server: cache hit
         assert len(a.requests) == 1
+
+
+def test_ambient_scope_tracks_only_the_selected_provider(disk_cache, monkeypatch):
+    model = f"openrouter/cache-scope-{uuid.uuid4().hex[:8]}"
+    monkeypatch.setenv("OPENROUTER_API_KEY", "placeholder")
+    monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
+    with _server("alpha") as a, _server("beta") as b:
+        monkeypatch.setenv("OPENROUTER_BASE_URL", a.base_url)
+        monkeypatch.setenv("OPENAI_BASE_URL", a.base_url)
+        lm = evolution_factory(optimizer_model=model, eval_model=model, num_retries=0).lm("judge")
+        assert _ask(lm) == "alpha"
+        monkeypatch.setenv("OPENAI_BASE_URL", b.base_url)
+        assert _ask(lm) == "alpha"
+        assert len(a.requests) == 1
+        monkeypatch.setenv("OPENROUTER_BASE_URL", b.base_url)
+        assert _ask(lm) == "beta"
+        assert len(b.requests) == 1

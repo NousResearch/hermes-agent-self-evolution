@@ -11,7 +11,7 @@ Every LM the evolution pipeline uses is built here, by role:
 Design rules (salvaged from #15/#19/#41/#163/#165/#167/#197, see docs/models.md):
 
 * Custom endpoints are passed explicitly to each LM. Cache keys also account
-  for OpenAI endpoint variables that DSPy may resolve. Plain HTTP
+  for provider endpoint variables that DSPy may resolve. Plain HTTP
   is only accepted for loopback/private hosts; a public host needs HTTPS *and*
   an explicit ``allow_remote`` opt-in. URLs carrying credentials, queries or
   fragments are refused.
@@ -233,10 +233,16 @@ class BudgetedLM(dspy.LM):
         # the same model id share replies. rollout_id is cache-key-only (never sent): scope
         # it by a digest of the endpoint this call will use (constructor, copy() or per call).
         merged = {**self.kwargs, **options}
-        # DSPy treats empty values as unset and resolves OPENAI_API_BASE before OPENAI_BASE_URL.
         endpoint = (merged.get("api_base") or None, merged.get("base_url") or None)
         if endpoint == (None, None):
-            ambient = os.getenv("OPENAI_API_BASE") or os.getenv("OPENAI_BASE_URL")
+            if not isinstance(self.engine, str):
+                return rollout_id
+            # Use DSPy's offline resolver for the actual provider, including bare
+            # model names. An unrelated provider's environment must not affect hits.
+            from dspy.clients.backend_selection import select_backend
+
+            clients = select_backend(self, options).clients
+            ambient = clients.get("api_base") or clients.get("base_url")
             if not ambient:
                 return rollout_id
             endpoint = ("ambient", ambient)
