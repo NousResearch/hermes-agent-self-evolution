@@ -46,31 +46,43 @@ class Nous:
     def _read(self, response, start, request_hash):
         models, text, finishes = set(), [], []
         usage = None
-        for line in response:
-            if not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if data == b"[DONE]":
-                break
-            event = json.loads(data)
-            if event.get("model"):
-                models.add(event["model"])
-            if event.get("usage"):
-                usage = event["usage"]
-            for choice in event.get("choices", []):
-                if choice.get("index") != 0:
-                    raise ValueError("expected one completion")
-                text.append(choice.get("delta", {}).get("content") or "")
-                if choice.get("finish_reason"):
-                    finishes.append(choice["finish_reason"])
+        complete = False
+        try:
+            for line in response:
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    break
+                event = json.loads(data)
+                if event.get("usage"):
+                    if not isinstance(event["usage"], dict):
+                        raise ValueError("invalid Nous usage")
+                    usage = event["usage"]
+                if event.get("model"):
+                    if not isinstance(event["model"], str):
+                        raise ValueError("invalid Nous model")
+                    models.add(event["model"])
+                for choice in event.get("choices", []):
+                    if choice.get("index") != 0:
+                        raise ValueError("expected one completion")
+                    text.append(choice.get("delta", {}).get("content") or "")
+                    if choice.get("finish_reason"):
+                        finishes.append(choice["finish_reason"])
+            complete = True
+        finally:
+            # A later parse or transport failure must not erase already reported spend.
+            if usage:
+                receipt = dict(provider="nous", models=sorted(models), prompt=usage.get("prompt_tokens"),
+                               output=usage.get("completion_tokens"), cost=usage.get("cost"),
+                               cache=usage.get("prompt_tokens_details") or {}, finish=finishes,
+                               num_predict=self.num_predict, request_sha256=request_hash)
+                if not complete:
+                    receipt["stream_failed"] = True
+                with self.receipts.open("a") as f:
+                    print(json.dumps(receipt), file=f)
         if not usage:
             raise ValueError("missing Nous usage; check billing before retrying")
-        receipt = dict(provider="nous", models=sorted(models), prompt=usage.get("prompt_tokens"),
-                       output=usage.get("completion_tokens"), cost=usage.get("cost"),
-                       cache=usage.get("prompt_tokens_details") or {}, finish=finishes,
-                       num_predict=self.num_predict, request_sha256=request_hash)
-        with self.receipts.open("a") as f:
-            print(json.dumps(receipt), file=f)
         summarize(self.name, {"action": [receipt]}, set())
         if finishes not in (["stop"], ["length"]):
             raise ValueError("unsupported Nous finish status")
@@ -83,6 +95,8 @@ class Nous:
 
 def verify_meter(rows, path):
     receipts = [load_record(line) for line in path.read_text().splitlines()]
+    if any(r.get("stream_failed") for r in receipts):
+        raise ValueError("failed stream: retain usage for billing, not episode scoring")
     if len(receipts) != sum(row["calls"] for row in rows):
         raise ValueError("incomplete or extra Nous receipts")
     bound = any("request_sha256" in r for r in receipts) or any("receipt_sha256" in row for row in rows)

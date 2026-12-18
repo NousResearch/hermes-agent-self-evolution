@@ -25,6 +25,31 @@ def test_remote_grid_checks_budget_and_key_before_writing(tmp_path, monkeypatch,
     assert not list(tmp_path.iterdir())
 
 
+def test_stream_failure_keeps_observed_usage_but_cannot_be_scored(tmp_path, monkeypatch):
+    import json
+    import time
+    import pytest
+    from evolution.continuation import nous
+
+    monkeypatch.setenv("NOUS_API_KEY", "offline-fixture")
+    path = tmp_path / "attempts.jsonl"
+    model = nous.MODELS[1]
+    client = nous.Nous(model, 1536, path)
+
+    def interrupted():
+        yield b"data: " + json.dumps(dict(model=model, usage=dict(prompt_tokens=50, completion_tokens=8, cost=0.01),
+                                         choices=[dict(index=0, delta={"content": "private"}, finish_reason="stop")])).encode()
+        raise ConnectionResetError("interrupted")
+
+    with pytest.raises(ConnectionResetError):
+        client._read(interrupted(), time.monotonic(), "a" * 64)
+    receipt = json.loads(path.read_text())
+    assert receipt["cost"] == 0.01 and receipt["request_sha256"] == "a" * 64
+    assert receipt["stream_failed"] and "private" not in path.read_text()
+    with pytest.raises(ValueError, match="failed stream"):
+        nous.verify_meter([{"calls": 1}], path)
+
+
 def test_nous_replay_reconciles_receipts_with_each_episode(tmp_path):
     import json
     import pytest
