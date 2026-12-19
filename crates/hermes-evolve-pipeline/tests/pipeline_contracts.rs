@@ -1,0 +1,1762 @@
+//! Integration tests for the end-to-end evolution pipeline contracts.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::float_cmp,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::items_after_statements,
+    clippy::unreadable_literal
+)]
+
+use std::fmt::Write as _;
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+
+use hermes_evolve_core::config::EvolutionConfig;
+use hermes_evolve_core::digest::sha256_str;
+use hermes_evolve_core::pyrand::PyRandom;
+use hermes_evolve_dataset::types::{DatasetSplit, EvalExample};
+use hermes_evolve_ingest::external_importers::{
+    ClaudeCodeImporter, CopilotImporter, HermesSessionImporter, Importers, RelevanceJudge,
+    ScoringRequest,
+};
+use hermes_evolve_lm::LmError;
+use hermes_evolve_lm::budget::CallBudget;
+use hermes_evolve_lm::roles::{EvolutionSpec, FactoryOptions, ModelFactory};
+use hermes_evolve_optimize::lesson_probes::{ResponderError, SIDECAR_NAME};
+use hermes_evolve_optimize::skill_module::SkillPredictor;
+use hermes_evolve_pipeline::dataset::{
+    DatasetProvider, DatasetRequest, GoldenDatasetProvider, RawDatasetProvider,
+    SessionDatasetProvider, SyntheticDatasetProvider,
+};
+use hermes_evolve_pipeline::diff::unified_diff;
+use hermes_evolve_pipeline::fsutil;
+use hermes_evolve_pipeline::mock::{
+    OptimizeSummary, ScriptedJudge, ScriptedPredictor, StaticDatasetProvider, StaticOptimizer,
+    StaticSyntheticGenerator, StaticTestGate, judge_result,
+};
+use hermes_evolve_pipeline::optimizer::{OptimizeRequest, SkillOptimizer};
+use hermes_evolve_pipeline::options::{EvalSource, MetricKind, PipelineOptions};
+use hermes_evolve_pipeline::pipeline::{PipelineDependencies, RunStatus, evolve, status_exit_code};
+use hermes_evolve_pipeline::{
+    EXIT_BUDGET, EXIT_ERROR, EXIT_NO_IMPROVEMENT, EXIT_OK, EXIT_SKIPPED, PipelineError,
+};
+use hermes_evolve_report::library::inspect_run;
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+const TIMESTAMP: &str = "20260101_000000_000000";
+const RUBRIC: &str = "state final answer checklist ready";
+const GOOD_OUTPUT: &str = "state final answer checklist ready";
+const BASELINE_BODY: &str =
+    "# Checklist\n\nFollow the checklist and report the final value.\n\n```bash\necho ready\n```";
+const EVOLVED_BODY: &str =
+    "# Checklist\n\nFollow the checklist and state the final answer.\n\n```bash\necho ready\n```";
+const LESSON_BASELINE_BODY: &str = "# Operations\n\nRun the command `echo check` and confirm the exit code before continuing.\n\nAlways take a backup before running migrations in production.\n\nReview the output carefully and record what changed.";
+const LESSON_CANDIDATE_BODY: &str = "# Operations\n\nRun the command `echo check` and confirm the exit code before continuing.\n\nReview the output carefully and record what changed.";
+const LESSON_EDITED_BODY: &str = "# Operations\n\nRun the command `echo check` and confirm the exit code before continuing.\n\nAlways take a backup before running migrations in production.\n\nReview the output carefully and record every change.";
+
+/// Render a minimal valid skill document.
+fn skill_doc(name: &str, body: &str) -> String {
+    format!("---\nname: {name}\ndescription: A small test skill\n---\n\n{body}\n")
+}
+
+/// Write a skill under `<root>/skills/<name>/SKILL.md`.
+fn write_skill(root: &Path, name: &str, body: &str) -> PathBuf {
+    let directory = root.join("skills").join(name);
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("SKILL.md");
+    fs::write(&path, skill_doc(name, body)).unwrap();
+    path
+}
+
+/// Build options for a live heuristic run against a temporary tree.
+fn base_options(skill_path: &Path, root: &Path) -> PipelineOptions {
+    let mut options = PipelineOptions::new(skill_path.to_string_lossy().into_owned());
+    options.eval_source = EvalSource::Synthetic;
+    options.metric = MetricKind::Heuristic;
+    "openai/reflection".clone_into(&mut options.optimizer_model);
+    "openai/task".clone_into(&mut options.eval_model);
+    options.output_dir = Some(root.join("out"));
+    options.hermes_repo = Some(root.to_path_buf());
+    options.lesson_probes = false;
+    options.config = EvolutionConfig {
+        hermes_agent_path: Some(root.to_path_buf()),
+        ..Default::default()
+    };
+    options
+}
+
+/// Build one heuristic evaluation row with a unique task.
+fn heuristic_row(index: usize) -> EvalExample {
+    EvalExample::new(format!("heuristic{index}"), RUBRIC)
+}
+
+/// Build heuristic rows over an index range.
+fn heuristic_rows(range: Range<usize>) -> Vec<EvalExample> {
+    range.map(heuristic_row).collect()
+}
+
+/// Build one exact-answer evaluation row with a unique task.
+fn exact_row(index: usize) -> EvalExample {
+    EvalExample::new(format!("tasktoken{index}"), format!("exact:{index}"))
+}
+
+/// Build a pre-split dataset with two train rows, one val row, and eight holdout rows.
+fn heuristic_split(holdout: Vec<EvalExample>) -> DatasetSplit {
+    DatasetSplit {
+        train: heuristic_rows(0..2),
+        val: heuristic_rows(2..3),
+        holdout,
+    }
+}
+
+/// Build a predictor that answers exact rows only for the evolved body.
+fn exact_predictor() -> ScriptedPredictor {
+    let mut predictor = ScriptedPredictor::new().with_fallback("unknown");
+    for index in 3..11 {
+        predictor =
+            predictor.with_response(EVOLVED_BODY, format!("tasktoken{index}"), index.to_string());
+    }
+    predictor
+}
+
+/// Build a predictor that improves heuristic outputs only for the evolved body.
+fn heuristic_predictor(holdout: &[EvalExample]) -> ScriptedPredictor {
+    let mut predictor = ScriptedPredictor::new().with_fallback("nothing relevant");
+    for row in holdout {
+        predictor = predictor.with_response(EVOLVED_BODY, row.task_input.as_str(), GOOD_OUTPUT);
+    }
+    predictor
+}
+
+/// Encode examples as JSONL rows.
+fn write_jsonl_file(path: &Path, examples: &[EvalExample]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut text = String::new();
+    for example in examples {
+        let row = json!({
+            "task_input": example.task_input.as_str(),
+            "expected_behavior": example.expected_behavior.as_str(),
+        });
+        text.push_str(&row.to_string());
+        text.push('\n');
+    }
+    fs::write(path, text).unwrap();
+}
+
+/// Write a pre-split golden dataset directory.
+fn write_golden_dir(root: &Path) -> (PathBuf, DatasetSplit) {
+    let directory = root.join("golden-data");
+    let train: Vec<EvalExample> = (0..2).map(exact_row).collect();
+    let val: Vec<EvalExample> = (2..3).map(exact_row).collect();
+    let holdout: Vec<EvalExample> = (3..11).map(exact_row).collect();
+    write_jsonl_file(&directory.join("train.jsonl"), &train);
+    write_jsonl_file(&directory.join("val.jsonl"), &val);
+    write_jsonl_file(&directory.join("holdout.jsonl"), &holdout);
+    let dataset = DatasetSplit {
+        train,
+        val,
+        holdout,
+    };
+    (directory, dataset)
+}
+
+/// Build a model factory with a shared call budget.
+fn budgeted_factory(max_calls: u64) -> ModelFactory {
+    let spec = EvolutionSpec::new("openai/reflection", "openai/task");
+    let options =
+        FactoryOptions::new().with_budget(CallBudget::new(Some(max_calls), None).unwrap());
+    ModelFactory::evolution(&spec, options).unwrap()
+}
+
+/// Build an unbounded model factory.
+fn unbounded_factory() -> ModelFactory {
+    let spec = EvolutionSpec::new("openai/reflection", "openai/task");
+    ModelFactory::evolution(&spec, FactoryOptions::new()).unwrap()
+}
+
+/// Find parsed metrics JSON in one skill run directory.
+fn read_metrics(output_dir: &Path, slug: &str, timestamp: &str) -> Value {
+    let text =
+        fs::read_to_string(output_dir.join(slug).join(timestamp).join("metrics.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Check that a directory contains no temporary artifact files.
+fn assert_no_temp_files(directory: &Path) {
+    for entry in fs::read_dir(directory).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with('.'), "leftover temp file: {name}");
+    }
+}
+
+/// Dataset provider that always reports budget exhaustion.
+struct BudgetDatasetProvider;
+
+impl DatasetProvider for BudgetDatasetProvider {
+    fn load(&self, _request: &DatasetRequest<'_>) -> hermes_evolve_pipeline::Result<DatasetSplit> {
+        Err(PipelineError::BudgetExhausted("spent".to_owned()))
+    }
+}
+
+/// Relevance judge that always declines every session candidate.
+struct DecliningRelevanceJudge;
+
+impl RelevanceJudge for DecliningRelevanceJudge {
+    fn score(&self, _request: &ScoringRequest<'_>) -> std::result::Result<String, String> {
+        Ok("{\"relevant\":false}".to_owned())
+    }
+}
+
+/// Optimizer that charges the shared budget once before returning a body.
+struct ChargingOptimizer {
+    body: String,
+    factory: ModelFactory,
+}
+
+impl SkillOptimizer for ChargingOptimizer {
+    fn optimize(
+        &mut self,
+        _request: &mut OptimizeRequest<'_>,
+    ) -> hermes_evolve_pipeline::Result<String> {
+        self.factory
+            .budget()
+            .charge("reflection")
+            .map_err(|error| PipelineError::Value(error.to_string()))?;
+        Ok(self.body.clone())
+    }
+}
+
+/// Optimizer that records a model failure and returns a candidate.
+struct FailureRecordingOptimizer {
+    body: String,
+    factory: ModelFactory,
+}
+
+impl SkillOptimizer for FailureRecordingOptimizer {
+    fn optimize(
+        &mut self,
+        _request: &mut OptimizeRequest<'_>,
+    ) -> hermes_evolve_pipeline::Result<String> {
+        self.factory
+            .budget()
+            .record_failure("reflection", "RuntimeError");
+        Ok(self.body.clone())
+    }
+}
+
+/// Optimizer that rewrites the source skill while running.
+struct MutatingOptimizer {
+    skill_path: PathBuf,
+    replacement: String,
+    body: String,
+}
+
+impl SkillOptimizer for MutatingOptimizer {
+    fn optimize(
+        &mut self,
+        _request: &mut OptimizeRequest<'_>,
+    ) -> hermes_evolve_pipeline::Result<String> {
+        fs::write(&self.skill_path, &self.replacement).unwrap();
+        Ok(self.body.clone())
+    }
+}
+
+/// Predictor that charges the shared budget on every call.
+struct BudgetPredictor {
+    factory: ModelFactory,
+    output: String,
+}
+
+impl SkillPredictor for BudgetPredictor {
+    fn predict(
+        &self,
+        _skill_text: &str,
+        _task_input: &str,
+    ) -> std::result::Result<String, LmError> {
+        self.factory.budget().charge("task")?;
+        Ok(self.output.clone())
+    }
+}
+
+#[test]
+fn dry_run_validates_without_dataset_or_optimizer_calls() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let options = PipelineOptions {
+        dry_run: true,
+        ..base_options(&skill, root)
+    };
+    let predictor = ScriptedPredictor::new();
+    let dataset = BudgetDatasetProvider;
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::DryRun);
+    assert_eq!(result.exit_code(), EXIT_OK);
+    assert_eq!(result.output_dir, None);
+    assert_eq!(optimizer.requests(), &[] as &[OptimizeSummary]);
+    assert_eq!(predictor.calls(), [] as [(String, String); 0]);
+    assert!(!root.join("out").exists());
+    assert_eq!(
+        result.metric("status"),
+        Some(&Value::String("dry_run".to_owned()))
+    );
+    assert!(result.to_value().get("output_dir").is_none());
+}
+
+#[test]
+fn skill_not_found_and_invalid_baseline_fail_preflight() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let predictor = ScriptedPredictor::new();
+    let dataset = StaticDatasetProvider::new(DatasetSplit::default());
+    let mut optimizer = StaticOptimizer::unchanged();
+
+    let mut options = base_options(Path::new("missing-skill"), root);
+    options.dry_run = true;
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(matches!(&error, PipelineError::SkillNotFound(_)));
+    assert!(error.to_string().contains("not found"));
+
+    let mut no_frontmatter = base_options(&root.join("plain.md"), root);
+    no_frontmatter.dry_run = true;
+    fs::write(root.join("plain.md"), "Just markdown body").unwrap();
+    let error = evolve(
+        &no_frontmatter,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Invalid baseline skill"));
+
+    let header = "---\nname: manual\ndescription: docs\n---\n\n";
+    let oversized = root.join("oversized.md");
+    fs::write(&oversized, format!("{header}{}", "x".repeat(100_001))).unwrap();
+    let mut options = base_options(&oversized, root);
+    options.dry_run = true;
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Invalid baseline skill"));
+
+    let nested = root.join("nested.md");
+    fs::write(&nested, format!("{header}{header}copy")).unwrap();
+    let mut options = base_options(&nested, root);
+    options.dry_run = true;
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Invalid baseline skill"));
+    assert_eq!(optimizer.requests(), &[] as &[OptimizeSummary]);
+}
+
+#[test]
+fn flag_and_model_preflight_rejections() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let predictor = ScriptedPredictor::new();
+    let dataset = StaticDatasetProvider::new(DatasetSplit::default());
+
+    let mut options = base_options(&skill, root);
+    options.iterations = 0;
+    let mut optimizer = StaticOptimizer::unchanged();
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("positive"));
+
+    let mut options = base_options(&skill, root);
+    options.dry_run = true;
+    options.apply = true;
+    options.metric = MetricKind::Heuristic;
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("--apply requires judge"));
+
+    let mut options = base_options(&skill, root);
+    options.dry_run = true;
+    options.metric = MetricKind::Exact;
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("--eval-source golden"));
+
+    let mut options = base_options(&skill, root);
+    options.dry_run = true;
+    options.score_saved_task = true;
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("--score-saved-task requires"));
+
+    let mut options = base_options(&skill, root);
+    options.dry_run = true;
+    options.claude_projects = true;
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("--claude-projects requires"));
+
+    let mut options = base_options(&skill, root);
+    options.eval_source = EvalSource::SessionDb;
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("--allow-session-data"));
+
+    let mut options = base_options(&skill, root);
+    options.run_tests = true;
+    options.config.hermes_agent_path = None;
+    options.hermes_repo = None;
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("--run-tests needs"));
+
+    let mut options = base_options(&skill, root);
+    options.run_tests = true;
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("candidate test gate"));
+    assert!(!root.join("out").exists());
+    assert_eq!(optimizer.requests(), &[] as &[OptimizeSummary]);
+}
+
+#[test]
+fn model_preflight_rejections() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let predictor = ScriptedPredictor::new();
+    let dataset = StaticDatasetProvider::new(DatasetSplit::default());
+    let mut optimizer = StaticOptimizer::unchanged();
+
+    let mut options = base_options(&skill, root);
+    options.optimizer_model.clear();
+    options.eval_model.clear();
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("--eval-model and --optimizer-model")
+    );
+
+    let mut options = base_options(&skill, root);
+    options.dry_run = true;
+    options.api_base = Some("http://api.example.com/v1".to_owned());
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("loopback"));
+
+    let mut options = base_options(&skill, root);
+    options.dry_run = true;
+    options.reflection_api_key_env = Some("UNSET".to_owned());
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("needs --reflection-api-base"));
+
+    let mut options = base_options(&skill, root);
+    options.dry_run = true;
+    options.api_key_env = Some("UNSET".to_owned());
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("needs --api-base"));
+
+    let mut options = base_options(&skill, root);
+    options.dry_run = true;
+    options.max_lm_calls = Some(0);
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("positive"));
+    assert_eq!(optimizer.requests(), &[] as &[OptimizeSummary]);
+}
+
+#[test]
+fn invalid_lesson_sidecar_is_rejected_unless_disabled() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "operations", LESSON_BASELINE_BODY);
+    let sidecar = skill.parent().unwrap().join(SIDECAR_NAME);
+    fs::write(&sidecar, "{oops\n").unwrap();
+
+    let mut options = base_options(&skill, root);
+    options.dry_run = true;
+    options.lesson_probes = true;
+    let predictor = ScriptedPredictor::new();
+    let dataset = StaticDatasetProvider::new(DatasetSplit::default());
+    let mut optimizer = StaticOptimizer::unchanged();
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Invalid lesson probes"));
+    assert!(matches!(&error, PipelineError::InvalidLessonProbes(_)));
+
+    options.lesson_probes = false;
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::DryRun);
+}
+
+#[test]
+fn golden_exact_run_improves_and_writes_artifacts() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let original = fs::read_to_string(&skill).unwrap();
+    let (golden_dir, _) = write_golden_dir(root);
+    let mut options = base_options(&skill, root);
+    options.eval_source = EvalSource::Golden;
+    options.metric = MetricKind::Exact;
+    options.dataset_path = Some(golden_dir);
+    let predictor = exact_predictor();
+    let dataset = GoldenDatasetProvider;
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &dataset, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::Improved);
+    assert_eq!(result.exit_code(), EXIT_OK);
+    let run_dir = result.output_dir.clone().unwrap();
+    assert_eq!(run_dir.file_name().unwrap().to_str(), Some(TIMESTAMP));
+    let metrics = &result.metrics;
+    assert_eq!(metrics["status"], Value::String("improved".to_owned()));
+    assert_eq!(metrics["baseline_score"], json!(0.0));
+    assert_eq!(metrics["evolved_score"], json!(1.0));
+    assert_eq!(metrics["improvement"], json!(1.0));
+    assert_eq!(metrics["train_examples"], json!(2));
+    assert_eq!(metrics["val_examples"], json!(1));
+    assert_eq!(metrics["holdout_examples"], json!(8));
+    assert_eq!(metrics["holdout_units"], json!(8));
+    assert_eq!(
+        metrics["baseline_scores"],
+        Value::Array(vec![json!(0.0); 8])
+    );
+    assert_eq!(metrics["evolved_scores"], Value::Array(vec![json!(1.0); 8]));
+    assert_eq!(
+        metrics["baseline_sha256"],
+        Value::String(sha256_str(BASELINE_BODY))
+    );
+    assert_eq!(
+        metrics["evolved_sha256"],
+        Value::String(sha256_str(EVOLVED_BODY))
+    );
+    let p_value = metrics["p_value"].as_f64().unwrap();
+    assert!((p_value - 1.0 / 256.0).abs() < 1e-12);
+    assert_eq!(metrics["constraints_passed"], Value::Bool(true));
+    assert!(
+        metrics["constraints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| { entry.get("passed") == Some(&Value::Bool(true)) })
+    );
+
+    let written = fs::read_to_string(run_dir.join("baseline_skill.md")).unwrap();
+    assert_eq!(written, original);
+    let evolved = fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap();
+    assert_eq!(evolved, skill_doc("addition", EVOLVED_BODY));
+    let diff = fs::read_to_string(run_dir.join("skill.diff")).unwrap();
+    assert!(diff.starts_with("--- baseline/SKILL.md\n+++ evolved/SKILL.md\n"));
+    assert!(diff.contains("-Follow the checklist and report the final value."));
+    assert!(diff.contains("+Follow the checklist and state the final answer."));
+    let saved = read_metrics(&root.join("out"), "addition", TIMESTAMP);
+    assert_eq!(saved, Value::Object(result.metrics.clone()));
+    assert_no_temp_files(&run_dir);
+
+    let info = inspect_run(&run_dir, false);
+    assert_eq!(info.status, Value::String("improved".to_owned()));
+    assert!(info.artifacts.baseline_skill_md);
+    assert!(info.artifacts.evolved_skill_md);
+    assert!(info.artifacts.skill_diff);
+    assert_eq!(
+        info.findings,
+        [] as [String; 0],
+        "findings: {:?}",
+        info.findings
+    );
+    assert_eq!(optimizer.requests().len(), 1);
+    assert_eq!(optimizer.requests()[0].baseline_body, BASELINE_BODY);
+    assert_eq!(optimizer.requests()[0].iterations, 10);
+    assert_eq!(optimizer.requests()[0].task_model, "openai/task");
+    assert_eq!(
+        optimizer.requests()[0].reflection_model,
+        "openai/reflection"
+    );
+    assert_eq!(
+        result.to_value().get("output_dir"),
+        Some(&Value::String(run_dir.to_string_lossy().into_owned()))
+    );
+}
+
+#[test]
+fn holdout_first_arm_matches_seeded_unit_draws() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let holdout: Vec<EvalExample> = (0..8)
+        .map(|index| {
+            let mut row = EvalExample::new(format!("groupedtask{index}"), RUBRIC);
+            row.group = format!("conversation-{}", index / 2);
+            row
+        })
+        .collect();
+    let dataset = DatasetSplit {
+        train: heuristic_rows(0..2),
+        val: heuristic_rows(2..3),
+        holdout: holdout.clone(),
+    };
+    let mut options = base_options(&skill, root);
+    options.metric = MetricKind::Heuristic;
+    let predictor = heuristic_predictor(&holdout);
+    let provider = StaticDatasetProvider::new(dataset);
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::NotImproved);
+    assert_eq!(result.metrics["holdout_examples"], json!(8));
+    assert_eq!(result.metrics["holdout_units"], json!(4));
+
+    let mut rng = PyRandom::from_seed_str("holdout-order:0");
+    let mut expected_bits = Vec::new();
+    for _ in 0..4 {
+        expected_bits.push(rng.getrandbits_u32(1).unwrap());
+    }
+    let expected_arm: Vec<u64> = (0..8)
+        .map(|index| u64::from(expected_bits[index / 2]))
+        .collect();
+    assert_eq!(
+        result.metrics["holdout_first_arm"],
+        serde_json::to_value(&expected_arm).unwrap()
+    );
+
+    let calls = predictor.calls();
+    assert_eq!(calls.len(), 16);
+    for (index, row) in holdout.iter().enumerate() {
+        let first = &calls[2 * index];
+        let second = &calls[2 * index + 1];
+        assert_eq!(first.1, row.task_input);
+        assert_eq!(second.1, row.task_input);
+        let expected_first = if expected_arm[index] == 0 {
+            BASELINE_BODY
+        } else {
+            EVOLVED_BODY
+        };
+        let expected_second = if expected_arm[index] == 0 {
+            EVOLVED_BODY
+        } else {
+            BASELINE_BODY
+        };
+        assert_eq!(first.0.as_str(), expected_first);
+        assert_eq!(second.0.as_str(), expected_second);
+    }
+    assert!(result.metrics["p_value"].as_f64().unwrap() > 0.05);
+}
+
+#[test]
+fn heuristic_gain_is_proxy_only() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let original = fs::read_to_string(&skill).unwrap();
+    let holdout = heuristic_rows(3..11);
+    let dataset = heuristic_split(holdout.clone());
+    let mut options = base_options(&skill, root);
+    options.metric = MetricKind::Heuristic;
+    let predictor = heuristic_predictor(&holdout);
+    let provider = StaticDatasetProvider::new(dataset);
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::ProxyGain);
+    assert_eq!(result.exit_code(), EXIT_NO_IMPROVEMENT);
+    assert_eq!(result.metrics["status"], json!("proxy_gain"));
+    assert_eq!(
+        result.metrics["baseline_scores"],
+        Value::Array(vec![json!(0.3); 8])
+    );
+    let baseline_score = result.metrics["baseline_score"].as_f64().unwrap();
+    assert!((baseline_score - 0.3).abs() < 1e-12);
+    assert_eq!(result.metrics["evolved_score"], json!(1.0));
+    let p_value = result.metrics["p_value"].as_f64().unwrap();
+    assert!((p_value - 1.0 / 256.0).abs() < 1e-12);
+    assert_eq!(fs::read_to_string(&skill).unwrap(), original);
+}
+
+#[test]
+fn not_improved_when_candidate_scores_do_not_beat_baseline() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let holdout = heuristic_rows(3..11);
+    let dataset = heuristic_split(holdout);
+    let mut options = base_options(&skill, root);
+    options.metric = MetricKind::Heuristic;
+    let predictor = ScriptedPredictor::new().with_fallback(GOOD_OUTPUT);
+    let provider = StaticDatasetProvider::new(dataset);
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::NotImproved);
+    assert_eq!(result.exit_code(), EXIT_NO_IMPROVEMENT);
+    assert_eq!(result.metrics["improvement"], json!(0.0));
+    assert_eq!(result.metrics["p_value"], json!(1.0));
+    assert_eq!(result.metrics["constraints_passed"], Value::Bool(true));
+}
+
+#[test]
+fn no_change_skips_constraints_and_holdout() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let holdout = heuristic_rows(3..11);
+    let dataset = heuristic_split(holdout.clone());
+    let options = base_options(&skill, root);
+    let predictor = heuristic_predictor(&holdout);
+    let provider = StaticDatasetProvider::new(dataset);
+    let mut optimizer = StaticOptimizer::unchanged();
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::NoChange);
+    assert_eq!(result.exit_code(), EXIT_NO_IMPROVEMENT);
+    assert_eq!(result.metrics["constraints_passed"], Value::Null);
+    assert!(result.metric("constraints").is_none());
+    assert_eq!(result.metrics["status"], json!("no_change"));
+    assert_eq!(predictor.calls(), [] as [(String, String); 0]);
+    let run_dir = result.output_dir.unwrap();
+    assert_eq!(fs::read_to_string(run_dir.join("skill.diff")).unwrap(), "");
+    assert_eq!(
+        fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap(),
+        skill_doc("addition", BASELINE_BODY)
+    );
+}
+
+#[test]
+fn constraints_failed_when_candidate_loses_code_spans() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let holdout = heuristic_rows(3..11);
+    let dataset = heuristic_split(holdout.clone());
+    let options = base_options(&skill, root);
+    let predictor = heuristic_predictor(&holdout);
+    let provider = StaticDatasetProvider::new(dataset);
+    let mut optimizer =
+        StaticOptimizer::new("# Checklist\n\nFollow the checklist and state the final answer.");
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::ConstraintsFailed);
+    assert_eq!(result.exit_code(), EXIT_NO_IMPROVEMENT);
+    assert_eq!(result.metrics["constraints_passed"], Value::Bool(false));
+    let constraints = result.metrics["constraints"].as_array().unwrap();
+    assert!(constraints.iter().any(|entry| {
+        entry.get("name") == Some(&json!("content_retention"))
+            && entry.get("passed") == Some(&Value::Bool(false))
+    }));
+    assert!(result.metric("baseline_score").is_none());
+    assert_eq!(predictor.calls(), [] as [(String, String); 0]);
+}
+
+/// Write a valid probe sidecar anchoring the lesson paragraph in the baseline.
+fn write_lesson_sidecar(skill: &Path) {
+    let header = json!({"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": 6}});
+    let probe = json!({
+        "lesson_id": "backup",
+        "anchor": "Always take a backup",
+        "scenario": "Should migrations run now?",
+        "must_include": ["backup"],
+    });
+    let sidecar = skill.parent().unwrap().join(SIDECAR_NAME);
+    fs::write(sidecar, format!("{header}\n{probe}\n")).unwrap();
+}
+
+#[test]
+fn lesson_probe_regression_fails_constraints_and_writes_report() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "operations", LESSON_BASELINE_BODY);
+    write_lesson_sidecar(&skill);
+    let holdout = heuristic_rows(3..11);
+    let dataset = heuristic_split(holdout.clone());
+    let mut options = base_options(&skill, root);
+    options.lesson_probes = true;
+    let predictor = heuristic_predictor(&holdout);
+    let provider = StaticDatasetProvider::new(dataset);
+    let mut optimizer = StaticOptimizer::new(LESSON_CANDIDATE_BODY);
+    let mut responder =
+        |skill_text: &str, _scenario: &str| -> std::result::Result<String, ResponderError> {
+            if skill_text.contains("Always take a backup") {
+                Ok("Keep a backup before migrations.".to_owned())
+            } else {
+                Ok("Proceed without extra steps.".to_owned())
+            }
+        };
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_timestamp(TIMESTAMP)
+            .with_probe_responder(&mut responder),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::ConstraintsFailed);
+    let constraints = result.metrics["constraints"].as_array().unwrap();
+    let probe_entry = constraints
+        .iter()
+        .find(|entry| entry.get("name") == Some(&json!("lesson_probes")))
+        .unwrap();
+    assert_eq!(probe_entry.get("passed"), Some(&Value::Bool(false)));
+    assert!(
+        probe_entry
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains("backup")
+    );
+    let run_dir = result.output_dir.unwrap();
+    let report: Value =
+        serde_json::from_str(&fs::read_to_string(run_dir.join("lesson_probes.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["passed"], Value::Bool(false));
+    assert_eq!(report["verdict"], json!("regression"));
+    assert_eq!(report["responder_calls"], json!(6));
+    assert_eq!(predictor.calls(), [] as [(String, String); 0]);
+}
+
+#[test]
+fn test_gate_participates_in_constraints() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let dataset = DatasetSplit {
+        train: (0..2).map(exact_row).collect(),
+        val: (2..3).map(exact_row).collect(),
+        holdout: (3..11).map(exact_row).collect(),
+    };
+    let provider = StaticDatasetProvider::new(dataset);
+    let mut gate = StaticTestGate::passing();
+    let mut options = base_options(&skill, root);
+    options.eval_source = EvalSource::Golden;
+    options.metric = MetricKind::Exact;
+    options.run_tests = true;
+    let predictor = exact_predictor();
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_timestamp(TIMESTAMP)
+            .with_test_gate(&mut gate),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::Improved);
+    assert_eq!(gate.calls(), 1);
+    let constraints = result.metrics["constraints"].as_array().unwrap();
+    assert!(constraints.iter().any(|entry| {
+        entry.get("name") == Some(&json!("test_suite"))
+            && entry.get("passed") == Some(&Value::Bool(true))
+    }));
+
+    let mut gate = StaticTestGate::failing("boom");
+    let mut options = base_options(&skill, root);
+    options.eval_source = EvalSource::Golden;
+    options.metric = MetricKind::Exact;
+    options.run_tests = true;
+    options.output_dir = Some(root.join("out-fail"));
+    let predictor = exact_predictor();
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_timestamp(TIMESTAMP)
+            .with_test_gate(&mut gate),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::ConstraintsFailed);
+    assert_eq!(gate.calls(), 1);
+    let constraints = result.metrics["constraints"].as_array().unwrap();
+    assert!(constraints.iter().any(|entry| {
+        entry.get("name") == Some(&json!("test_suite"))
+            && entry.get("passed") == Some(&Value::Bool(false))
+            && entry.get("message") == Some(&json!("boom"))
+    }));
+    assert_eq!(predictor.calls(), [] as [(String, String); 0]);
+}
+
+#[test]
+fn too_few_examples_returns_skipped_without_run_directory() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let dataset = DatasetSplit {
+        train: vec![EvalExample::new("lonelytrain", RUBRIC)],
+        val: Vec::new(),
+        holdout: vec![EvalExample::new("lonelyholdout", RUBRIC)],
+    };
+    let options = base_options(&skill, root);
+    let predictor = ScriptedPredictor::new().with_fallback(GOOD_OUTPUT);
+    let provider = StaticDatasetProvider::new(dataset);
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::TooFewExamples);
+    assert_eq!(result.exit_code(), EXIT_SKIPPED);
+    assert_eq!(result.output_dir, None);
+    assert!(!root.join("out").exists());
+    assert_eq!(optimizer.requests(), &[] as &[OptimizeSummary]);
+    assert_eq!(predictor.calls(), [] as [(String, String); 0]);
+}
+
+#[test]
+fn golden_literal_labels_rejected_for_judge_metric() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let dataset = DatasetSplit {
+        train: heuristic_rows(0..2),
+        val: heuristic_rows(2..3),
+        holdout: vec![EvalExample::new("labeled case", "exact:yes")],
+    };
+    let mut options = base_options(&skill, root);
+    options.eval_source = EvalSource::Golden;
+    options.metric = MetricKind::Judge;
+    options.dataset_path = Some(root.join("unused"));
+    let predictor = ScriptedPredictor::new().with_fallback("draft");
+    let provider = StaticDatasetProvider::new(dataset);
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let judge = Arc::new(ScriptedJudge::new().with_fallback(judge_result(0.5, "ok")));
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_judge(judge)
+            .with_timestamp(TIMESTAMP),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("--metric exact"));
+    assert_eq!(optimizer.requests(), &[] as &[OptimizeSummary]);
+    assert!(!root.join("out").exists());
+}
+
+#[test]
+fn exact_metric_rejects_malformed_labels() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let dataset = DatasetSplit {
+        train: (0..2).map(exact_row).collect(),
+        val: (2..3).map(exact_row).collect(),
+        holdout: vec![exact_row(3), EvalExample::new("tasktoken4", "exact:   ")],
+    };
+    let mut options = base_options(&skill, root);
+    options.eval_source = EvalSource::Golden;
+    options.metric = MetricKind::Exact;
+    let predictor = ScriptedPredictor::new().with_fallback("unknown");
+    let provider = StaticDatasetProvider::new(dataset);
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Expected exact:<nonblank answer> or json:<valid object>")
+    );
+    assert_eq!(optimizer.requests(), &[] as &[OptimizeSummary]);
+    assert!(!root.join("out").exists());
+
+    let mut options = base_options(&skill, root);
+    options.metric = MetricKind::Exact;
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("--eval-source golden"));
+}
+
+#[test]
+fn judge_metric_requires_injected_judge_and_scores_holdout() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let holdout = heuristic_rows(3..11);
+    let dataset = heuristic_split(holdout.clone());
+    let provider = StaticDatasetProvider::new(dataset);
+
+    let mut options = base_options(&skill, root);
+    options.metric = MetricKind::Judge;
+    let predictor = ScriptedPredictor::new().with_fallback("draft");
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("rubric judge"));
+
+    let mut predictor = ScriptedPredictor::new().with_fallback("draft");
+    for row in &holdout {
+        predictor = predictor.with_response(EVOLVED_BODY, row.task_input.as_str(), "final");
+    }
+    let judge = Arc::new(
+        ScriptedJudge::new()
+            .with_output_result("draft", judge_result(0.1, "weak"))
+            .with_output_result("final", judge_result(1.0, "strong"))
+            .with_fallback(judge_result(0.0, "missing")),
+    );
+    options.output_dir = Some(root.join("out-judge"));
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_judge(judge)
+            .with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::Improved);
+    let baseline_score = result.metrics["baseline_score"].as_f64().unwrap();
+    assert!((baseline_score - 0.1).abs() < 1e-9);
+    let evolved_score = result.metrics["evolved_score"].as_f64().unwrap();
+    assert!((evolved_score - 1.0).abs() < 1e-9);
+    let improvement = result.metrics["improvement"].as_f64().unwrap();
+    assert!((improvement - 0.9).abs() < 1e-9);
+}
+
+#[test]
+fn apply_writes_evolved_skill_after_significant_judge_win() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let original = fs::read_to_string(&skill).unwrap();
+    let holdout = heuristic_rows(3..11);
+    let dataset = heuristic_split(holdout.clone());
+    let mut predictor = ScriptedPredictor::new().with_fallback("draft");
+    for row in &holdout {
+        predictor = predictor.with_response(EVOLVED_BODY, row.task_input.as_str(), "final");
+    }
+    let judge = Arc::new(
+        ScriptedJudge::new()
+            .with_output_result("draft", judge_result(0.1, "weak"))
+            .with_output_result("final", judge_result(1.0, "strong")),
+    );
+    let mut options = base_options(&skill, root);
+    options.metric = MetricKind::Judge;
+    options.apply = true;
+    let provider = StaticDatasetProvider::new(dataset);
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_judge(judge)
+            .with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::Improved);
+    assert_eq!(result.exit_code(), EXIT_OK);
+    assert_eq!(
+        fs::read_to_string(&skill).unwrap(),
+        skill_doc("addition", EVOLVED_BODY)
+    );
+    let run_dir = result.output_dir.unwrap();
+    assert_eq!(
+        fs::read_to_string(run_dir.join("baseline_skill.md")).unwrap(),
+        original
+    );
+    assert_no_temp_files(skill.parent().unwrap());
+    assert_no_temp_files(&run_dir);
+}
+
+#[test]
+fn source_change_during_optimization_is_refused() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let holdout = heuristic_rows(3..11);
+    let mut predictor = ScriptedPredictor::new().with_fallback("draft");
+    for row in &holdout {
+        predictor = predictor.with_response(EVOLVED_BODY, row.task_input.as_str(), "final");
+    }
+    let judge = Arc::new(
+        ScriptedJudge::new()
+            .with_output_result("draft", judge_result(0.1, "weak"))
+            .with_output_result("final", judge_result(1.0, "strong")),
+    );
+    let mut options = base_options(&skill, root);
+    options.metric = MetricKind::Judge;
+    options.apply = true;
+    let provider = StaticDatasetProvider::new(heuristic_split(holdout));
+    let mut optimizer = MutatingOptimizer {
+        skill_path: skill.clone(),
+        replacement: "changed while optimizing".to_owned(),
+        body: EVOLVED_BODY.to_owned(),
+    };
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_judge(judge)
+            .with_timestamp(TIMESTAMP),
+    )
+    .unwrap_err();
+    assert!(matches!(error, PipelineError::SourceChanged));
+    assert_eq!(
+        fs::read_to_string(&skill).unwrap(),
+        "changed while optimizing"
+    );
+    let metrics = read_metrics(&root.join("out"), "addition", TIMESTAMP);
+    assert_eq!(metrics["status"], json!("source_changed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_source_change_is_refused() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let target = root.join("other-skill.md");
+    fs::write(&target, skill_doc("addition", BASELINE_BODY)).unwrap();
+    let holdout = heuristic_rows(3..11);
+    let mut predictor = ScriptedPredictor::new().with_fallback("draft");
+    for row in &holdout {
+        predictor = predictor.with_response(EVOLVED_BODY, row.task_input.as_str(), "final");
+    }
+    let judge = Arc::new(
+        ScriptedJudge::new()
+            .with_output_result("draft", judge_result(0.1, "weak"))
+            .with_output_result("final", judge_result(1.0, "strong")),
+    );
+    let mut options = base_options(&skill, root);
+    options.metric = MetricKind::Judge;
+    options.apply = true;
+    let provider = StaticDatasetProvider::new(heuristic_split(holdout));
+    let mut optimizer = TextReplaceWithSymlink {
+        skill_path: skill.clone(),
+        target,
+        body: EVOLVED_BODY.to_owned(),
+    };
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_judge(judge)
+            .with_timestamp(TIMESTAMP),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("symlink"));
+    let metadata = fs::symlink_metadata(&skill).unwrap();
+    assert!(metadata.file_type().is_symlink());
+    assert!(
+        !root
+            .join("out")
+            .join("addition")
+            .join(TIMESTAMP)
+            .join("metrics.json")
+            .exists()
+    );
+}
+
+/// Optimizer that replaces the skill file with a symbolic link.
+#[cfg(unix)]
+struct TextReplaceWithSymlink {
+    skill_path: PathBuf,
+    target: PathBuf,
+    body: String,
+}
+
+#[cfg(unix)]
+impl SkillOptimizer for TextReplaceWithSymlink {
+    fn optimize(
+        &mut self,
+        _request: &mut OptimizeRequest<'_>,
+    ) -> hermes_evolve_pipeline::Result<String> {
+        fs::remove_file(&self.skill_path).unwrap();
+        symlink(&self.target, &self.skill_path).unwrap();
+        Ok(self.body.clone())
+    }
+}
+
+#[test]
+fn dataset_budget_exhaustion_writes_baseline_metrics() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let options = base_options(&skill, root);
+    let predictor = ScriptedPredictor::new();
+    let provider = BudgetDatasetProvider;
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::BudgetExhausted);
+    assert_eq!(result.exit_code(), EXIT_BUDGET);
+    assert_eq!(result.metrics["budget_stage"], json!("dataset"));
+    assert_eq!(result.metrics["candidate_preserved"], Value::Bool(false));
+    assert_eq!(result.metrics["baseline_score"], Value::Null);
+    assert_eq!(result.metrics["improvement"], Value::Null);
+    let run_dir = result.output_dir.unwrap();
+    assert!(run_dir.join("baseline_skill.md").is_file());
+    assert!(!run_dir.join("evolved_skill.md").exists());
+    assert_eq!(
+        read_metrics(&root.join("out"), "addition", TIMESTAMP)["budget_stage"],
+        json!("dataset")
+    );
+}
+
+#[test]
+fn optimizer_budget_exhaustion_writes_baseline_only() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let holdout = heuristic_rows(3..11);
+    let options = base_options(&skill, root);
+    let predictor = heuristic_predictor(&holdout);
+    let provider = StaticDatasetProvider::new(heuristic_split(holdout));
+    let mut optimizer = StaticOptimizer::budget_exhausted("spent");
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::BudgetExhausted);
+    assert_eq!(result.metrics["budget_stage"], json!("optimization"));
+    assert_eq!(result.metrics["candidate_preserved"], Value::Bool(false));
+    let run_dir = result.output_dir.unwrap();
+    assert!(run_dir.join("baseline_skill.md").is_file());
+    assert!(!run_dir.join("evolved_skill.md").exists());
+    assert!(!run_dir.join("evolved_candidate.md").exists());
+}
+
+#[test]
+fn lesson_probe_budget_exhaustion_preserves_candidate() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "operations", LESSON_BASELINE_BODY);
+    let original = fs::read_to_string(&skill).unwrap();
+    write_lesson_sidecar(&skill);
+    let holdout = heuristic_rows(3..11);
+    let dataset = heuristic_split(holdout.clone());
+    let mut options = base_options(&skill, root);
+    options.lesson_probes = true;
+    let factory = budgeted_factory(1);
+    let predictor = ScriptedPredictor::new().with_fallback(GOOD_OUTPUT);
+    let provider = StaticDatasetProvider::new(dataset);
+    let mut optimizer = ChargingOptimizer {
+        body: LESSON_EDITED_BODY.to_owned(),
+        factory: factory.clone(),
+    };
+    let probe_factory = factory.clone();
+    let mut responder =
+        move |_skill_text: &str, _scenario: &str| -> std::result::Result<String, ResponderError> {
+            match probe_factory.budget().charge("task") {
+                Ok(()) => Ok("Keep a backup before migrations.".to_owned()),
+                Err(error) => Err(ResponderError::BudgetExhausted(error.to_string())),
+            }
+        };
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_model_factory(factory)
+            .with_timestamp(TIMESTAMP)
+            .with_probe_responder(&mut responder),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::BudgetExhausted);
+    assert_eq!(result.metrics["budget_stage"], json!("lesson_probes"));
+    assert_eq!(result.metrics["candidate_preserved"], Value::Bool(true));
+    assert_eq!(result.metrics["improvement"], Value::Null);
+    assert_eq!(result.metrics["lm_budget"]["refused_calls"], json!(1));
+    assert_eq!(result.metrics["lm_budget"]["total_calls"], json!(1));
+    let run_dir = result.output_dir.unwrap();
+    assert_eq!(
+        fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap(),
+        original
+    );
+    let candidate = fs::read_to_string(run_dir.join("evolved_candidate.md")).unwrap();
+    assert!(candidate.contains("record every change"));
+    assert!(!run_dir.join("lesson_probes.json").exists());
+}
+
+#[test]
+fn holdout_budget_exhaustion_preserves_candidate() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let holdout = heuristic_rows(3..11);
+    let dataset = heuristic_split(holdout);
+    let options = base_options(&skill, root);
+    let factory = budgeted_factory(1);
+    let predictor = BudgetPredictor {
+        factory: factory.clone(),
+        output: GOOD_OUTPUT.to_owned(),
+    };
+    let provider = StaticDatasetProvider::new(dataset);
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_model_factory(factory)
+            .with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::BudgetExhausted);
+    assert_eq!(result.metrics["budget_stage"], json!("holdout"));
+    assert_eq!(result.metrics["candidate_preserved"], Value::Bool(true));
+    assert_eq!(result.metrics["improvement"], Value::Null);
+    assert_eq!(result.metrics["lm_budget"]["total_calls"], json!(1));
+    let run_dir = result.output_dir.unwrap();
+    assert!(run_dir.join("evolved_candidate.md").is_file());
+    assert_eq!(
+        fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap(),
+        skill_doc("addition", BASELINE_BODY)
+    );
+}
+
+#[test]
+fn blank_holdout_output_fails_without_verdict() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let options = base_options(&skill, root);
+    let predictor = ScriptedPredictor::new().with_fallback("   ");
+    let provider = StaticDatasetProvider::new(heuristic_split(heuristic_rows(3..11)));
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        &error,
+        PipelineError::IncompleteHoldout { type_name }
+            if type_name.as_str() == "EvolutionError"
+    ));
+    assert!(
+        error
+            .to_string()
+            .contains("Incomplete holdout (EvolutionError)")
+    );
+    assert_eq!(error.exit_code(), EXIT_ERROR);
+    let metrics = read_metrics(&root.join("out"), "addition", TIMESTAMP);
+    assert_eq!(metrics["status"], json!("evaluation_failed"));
+    assert_eq!(metrics["failure_type"], json!("EvolutionError"));
+    assert!(metrics.get("baseline_score").is_none());
+}
+
+#[test]
+fn optimization_failures_mark_evaluation_failed() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let holdout = heuristic_rows(3..11);
+    let options = base_options(&skill, root);
+    let factory = unbounded_factory();
+    let predictor = heuristic_predictor(&holdout);
+    let provider = StaticDatasetProvider::new(heuristic_split(holdout));
+    let mut optimizer = FailureRecordingOptimizer {
+        body: EVOLVED_BODY.to_owned(),
+        factory: factory.clone(),
+    };
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_model_factory(factory)
+            .with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::EvaluationFailed);
+    assert_eq!(result.exit_code(), EXIT_ERROR);
+    assert_eq!(result.metrics["failure_stage"], json!("optimization"));
+    assert_eq!(result.metrics["baseline_score"], Value::Null);
+    let run_dir = result.output_dir.unwrap();
+    assert!(run_dir.join("evolved_candidate.md").is_file());
+    assert_eq!(
+        fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap(),
+        skill_doc("addition", BASELINE_BODY)
+    );
+}
+
+#[test]
+fn raw_dataset_provider_splits_examples() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let options = base_options(&skill, root);
+    let predictor = ScriptedPredictor::new().with_fallback("nothing relevant");
+    let provider = RawDatasetProvider::new(heuristic_rows(0..12));
+    let mut optimizer = StaticOptimizer::unchanged();
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::NoChange);
+    let train = result.metrics["train_examples"].as_u64().unwrap();
+    let val = result.metrics["val_examples"].as_u64().unwrap();
+    let holdout = result.metrics["holdout_examples"].as_u64().unwrap();
+    assert_eq!(train + val + holdout, 12);
+    assert!(train >= 2);
+    assert!(val >= 1);
+    assert!(holdout >= 1);
+}
+
+#[test]
+fn session_provider_without_history_skips_without_run_directory() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let importers = Importers {
+        claude_code: ClaudeCodeImporter::new(
+            root.join("missing-history.jsonl"),
+            root.join("missing-projects"),
+        ),
+        copilot: CopilotImporter::new(root.join("missing-copilot")),
+        hermes: HermesSessionImporter::new()
+            .with_state_db(root.join("missing-state.db"))
+            .with_session_dir(root.join("missing-sessions")),
+    };
+    let provider = SessionDatasetProvider::new(importers, Arc::new(DecliningRelevanceJudge))
+        .with_max_examples(8);
+    let mut options = base_options(&skill, root);
+    options.eval_source = EvalSource::SessionDb;
+    options.allow_session_data = true;
+    options.dataset_path = Some(root.join("session-data"));
+    let predictor = ScriptedPredictor::new();
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::TooFewExamples);
+    assert_eq!(result.output_dir, None);
+    assert!(!root.join("out").exists());
+    assert_eq!(optimizer.requests(), &[] as &[OptimizeSummary]);
+}
+
+#[test]
+fn synthetic_dataset_provider_generates_and_saves() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let save_dir = root.join("synth-data");
+    let cases: Vec<Value> = (0..8)
+        .map(|index| {
+            json!({
+                "task_input": format!("synthetic{index}"),
+                "expected_behavior": RUBRIC,
+            })
+        })
+        .collect();
+    let raw = serde_json::to_string(&Value::Array(cases)).unwrap();
+    let mut options = base_options(&skill, root);
+    options.dataset_path = Some(save_dir.clone());
+    let predictor = ScriptedPredictor::new().with_fallback("nothing relevant");
+    let provider = SyntheticDatasetProvider::new(StaticSyntheticGenerator::new(raw));
+    let mut optimizer = StaticOptimizer::unchanged();
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    assert_eq!(result.status, RunStatus::NoChange);
+    assert!(save_dir.join("train.jsonl").is_file());
+    assert!(save_dir.join("val.jsonl").is_file());
+    assert!(save_dir.join("holdout.jsonl").is_file());
+    let train = result.metrics["train_examples"].as_u64().unwrap();
+    let val = result.metrics["val_examples"].as_u64().unwrap();
+    let holdout = result.metrics["holdout_examples"].as_u64().unwrap();
+    assert_eq!(train + val + holdout, 8);
+    assert!(train >= 2);
+    assert!(holdout >= 1);
+}
+
+#[test]
+fn holdout_units_and_unit_means_contracts() {
+    let duplicate = DatasetSplit {
+        train: Vec::new(),
+        val: Vec::new(),
+        holdout: vec![
+            EvalExample::new("Summarize my invoice", "ok"),
+            EvalExample::new("Summarize my invoice!", "ok"),
+        ],
+    };
+    let error = hermes_evolve_pipeline::dataset::holdout_units(&duplicate).unwrap_err();
+    assert!(error.to_string().contains("Repeated"));
+
+    let mut grouped = EvalExample::new("holdout question", "ok");
+    "session".clone_into(&mut grouped.group);
+    let mut train_grouped = EvalExample::new("train question", "ok");
+    "session".clone_into(&mut train_grouped.group);
+    let straddling = DatasetSplit {
+        train: vec![train_grouped],
+        val: Vec::new(),
+        holdout: vec![grouped],
+    };
+    let error = hermes_evolve_pipeline::dataset::holdout_units(&straddling).unwrap_err();
+    assert!(error.to_string().contains("conversation"));
+
+    let blank = DatasetSplit {
+        train: Vec::new(),
+        val: Vec::new(),
+        holdout: vec![EvalExample::new("   ", "ok")],
+    };
+    let error = hermes_evolve_pipeline::dataset::holdout_units(&blank).unwrap_err();
+    assert!(error.to_string().contains("task and rubric"));
+
+    let rows: Vec<EvalExample> = (0..4)
+        .map(|index| {
+            let mut row = EvalExample::new(format!("unit task {index}"), "ok");
+            if index < 2 { "first" } else { "second" }.clone_into(&mut row.group);
+            row
+        })
+        .collect();
+    let dataset = DatasetSplit {
+        train: Vec::new(),
+        val: Vec::new(),
+        holdout: rows,
+    };
+    let units = hermes_evolve_pipeline::dataset::holdout_units(&dataset).unwrap();
+    assert_eq!(units.len(), 4);
+    let means = hermes_evolve_pipeline::dataset::unit_means(&units, &[0.0, 1.0, 1.0, 1.0]).unwrap();
+    assert_eq!(means, vec![0.5, 1.0]);
+
+    let mut referencing = EvalExample::new("review CASE-1234 findings", "ok");
+    referencing.case_id = String::new();
+    let mut source = EvalExample::new("accept the change", "ok");
+    "CASE-1234".clone_into(&mut source.case_id);
+    let leaking = DatasetSplit {
+        train: vec![source],
+        val: Vec::new(),
+        holdout: vec![referencing],
+    };
+    let error = hermes_evolve_pipeline::dataset::audit_dataset(&leaking).unwrap_err();
+    assert!(error.to_string().contains("leak"));
+}
+
+#[test]
+fn fsutil_bounded_read_symlink_and_atomic_write() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let file = root.join("sample.txt");
+    fs::write(&file, "hello").unwrap();
+    assert_eq!(fsutil::read_bounded_utf8(&file, 5).unwrap(), "hello");
+    let error = fsutil::read_bounded_utf8(&file, 4).unwrap_err();
+    assert!(error.to_string().contains("exceeds maximum size"));
+    let directory_error = fsutil::read_bounded_utf8(root, 10).unwrap_err();
+    assert!(directory_error.to_string().contains("not a regular file"));
+    let invalid = root.join("invalid.bin");
+    fs::write(&invalid, [0xff, 0xfe]).unwrap();
+    let utf8_error = fsutil::read_bounded_utf8(&invalid, 10).unwrap_err();
+    assert!(utf8_error.to_string().contains("invalid UTF-8"));
+
+    let target = root.join("atomic.txt");
+    fsutil::write_atomic(&target, b"first").unwrap();
+    fsutil::write_atomic(&target, b"second").unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "second");
+    assert_no_temp_files(root);
+
+    #[cfg(unix)]
+    {
+        let link = root.join("sample-link.txt");
+        symlink(&file, &link).unwrap();
+        let link_error = fsutil::read_bounded_utf8(&link, 100).unwrap_err();
+        assert!(link_error.to_string().contains("refusing symlink"));
+        assert!(fsutil::has_symlink_component(&link));
+        let write_error = fsutil::write_atomic(&link, b"blocked").unwrap_err();
+        assert!(write_error.to_string().contains("refusing symlink"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello");
+    }
+
+    let timestamp = fsutil::current_timestamp().unwrap();
+    assert_eq!(timestamp.len(), 22);
+    assert!(
+        timestamp
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '_')
+    );
+}
+
+#[test]
+fn unified_diff_contracts() {
+    assert_eq!(unified_diff("same\n", "same\n", "a", "b"), "");
+    let replaced = unified_diff("a\nb\nc\n", "a\nB\nc\n", "old", "new");
+    assert!(replaced.starts_with("--- old\n+++ new\n@@ -1,3 +1,3 @@\n"));
+    assert!(replaced.contains(" a\n-b\n+B\n c\n"));
+
+    let inserted = unified_diff("", "x\n", "a", "b");
+    assert_eq!(inserted, "--- a\n+++ b\n@@ -0,0 +1 @@\n+x\n");
+    let deleted = unified_diff("x\n", "", "a", "b");
+    assert_eq!(deleted, "--- a\n+++ b\n@@ -1 +0,0 @@\n-x\n");
+
+    let no_newline = unified_diff("a", "b", "a", "b");
+    assert!(no_newline.ends_with('\n'));
+
+    let baseline = (1..=12).fold(String::new(), |mut output, line| {
+        let _ = writeln!(output, "line {line}");
+        output
+    });
+    let evolved = baseline
+        .replace("line 2\n", "changed 2\n")
+        .replace("line 11\n", "changed 11\n");
+    let separated = unified_diff(&baseline, &evolved, "a", "b");
+    assert_eq!(separated.matches("@@ -").count(), 2);
+    assert!(separated.contains("-line 2\n+changed 2\n"));
+    assert!(separated.contains("-line 11\n+changed 11\n"));
+}
+
+#[test]
+fn status_exit_codes_match_reference_table() {
+    assert_eq!(status_exit_code("improved"), EXIT_OK);
+    assert_eq!(status_exit_code("dry_run"), EXIT_OK);
+    assert_eq!(status_exit_code("no_change"), EXIT_NO_IMPROVEMENT);
+    assert_eq!(status_exit_code("constraints_failed"), EXIT_NO_IMPROVEMENT);
+    assert_eq!(status_exit_code("not_improved"), EXIT_NO_IMPROVEMENT);
+    assert_eq!(status_exit_code("proxy_gain"), EXIT_NO_IMPROVEMENT);
+    assert_eq!(status_exit_code("too_few_examples"), EXIT_SKIPPED);
+    assert_eq!(status_exit_code("budget_exhausted"), EXIT_BUDGET);
+    assert_eq!(status_exit_code("evaluation_failed"), EXIT_ERROR);
+    assert_eq!(status_exit_code("unknown"), EXIT_ERROR);
+    assert_eq!(RunStatus::Improved.exit_code(), EXIT_OK);
+    assert_eq!(RunStatus::ProxyGain.exit_code(), EXIT_NO_IMPROVEMENT);
+    assert_eq!(RunStatus::TooFewExamples.exit_code(), EXIT_SKIPPED);
+    assert_eq!(RunStatus::BudgetExhausted.exit_code(), EXIT_BUDGET);
+    assert_eq!(RunStatus::EvaluationFailed.exit_code(), EXIT_ERROR);
+    assert_eq!(RunStatus::SourceChanged.as_str(), "source_changed");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_output_directory_is_refused() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let real_out = root.join("real-out");
+    fs::create_dir_all(&real_out).unwrap();
+    let link_out = root.join("out-link");
+    symlink(&real_out, &link_out).unwrap();
+    let holdout = heuristic_rows(3..11);
+    let mut options = base_options(&skill, root);
+    options.output_dir = Some(link_out);
+    let predictor = heuristic_predictor(&holdout);
+    let provider = StaticDatasetProvider::new(heuristic_split(holdout));
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("refusing symlink"));
+    assert_eq!(fs::read_dir(&real_out).unwrap().count(), 0);
+}
+
+/// Ensure the reporting crate sees a consistent no-change run as complete.
+#[test]
+fn report_inspection_accepts_no_change_run() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let options = base_options(&skill, root);
+    let predictor = ScriptedPredictor::new();
+    let provider = StaticDatasetProvider::new(heuristic_split(heuristic_rows(3..11)));
+    let mut optimizer = StaticOptimizer::unchanged();
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )
+    .unwrap();
+    let run_dir = result.output_dir.clone().unwrap();
+    let info = inspect_run(&run_dir, false);
+    assert_eq!(info.status, Value::String("no_change".to_owned()));
+    assert_eq!(
+        info.findings,
+        [] as [String; 0],
+        "findings: {:?}",
+        info.findings
+    );
+    assert!(info.artifacts.baseline_skill_md);
+    assert!(info.artifacts.evolved_skill_md);
+    assert!(info.artifacts.skill_diff);
+    assert_eq!(result.status_str(), "no_change");
+    assert_eq!(result.exit_code(), EXIT_NO_IMPROVEMENT);
+}
