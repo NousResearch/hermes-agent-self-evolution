@@ -59,8 +59,16 @@ not authentication of the weights or proof of a new request.
 
 `models.roles.ROLE.expected_served_model` records the requested check, not
 proof that the role ran. Use non-secret IDs. Injected factories set this on
-`RoleSpec` instead. The flags do not cover dataset, relevance or reflection.
-Omitting both keeps existing behavior. Dry runs validate settings only.
+`RoleSpec` instead. The other roles have their own independent pins:
+
+- `--served-dataset-model ID` requires `--eval-source synthetic`.
+- `--served-relevance-model ID` requires `--eval-source sessiondb` and does not
+  grant permission to send session data. Live runs still need `--allow-session-data`.
+- `--served-reflection-model ID` checks optimizer proposals, not task answers.
+
+Use the ID actually returned for each role, including any provider prefix in that
+ID. A shared request route does not share pins. Omitting all pins keeps existing
+behavior. Dry runs validate settings only.
 
 With CLI pins, the first recorded identity failure blocks new model calls across
 roles for the rest of that run. Already dispatched requests may still complete.

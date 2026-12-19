@@ -379,6 +379,30 @@ def test_skill_served_model_pins(tmp_path, monkeypatch, identity):
         assert (tmp_path / "out" / "arith" / metrics["timestamp"] / "baseline_skill.md").read_bytes() == skill.read_bytes()
 
 
+@pytest.mark.parametrize("role", ["dataset", "relevance", "reflection"])
+def test_other_role_pins_fail_before_apply(tmp_path, monkeypatch, role):
+    from evolution.core import external_importers
+
+    extra = [f"--served-{role}-model", "wrong", "--no-response-cache", "--apply"]
+    if role == "dataset":
+        extra += ["--eval-source", "synthetic"]
+    if role == "relevance":
+        def score(**kwargs):
+            scorer = external_importers.RelevanceFilter(model="unused", lm=kwargs["lm"])
+            msgs = [{"source": "hermes", "task_input": "What is seven plus eight?", "session_id": "s"}]
+            return scorer._score_partition(msgs, "arith", "arithmetic", 10, False)
+
+        monkeypatch.setattr(evolve_skill, "build_dataset_from_external", score)
+        extra += ["--eval-source", "sessiondb", "--allow-session-data"]
+    with OpenAIFixture(_pipeline_responder) as fx:
+        result, metrics, skill = _run_cli(tmp_path, fx, *extra)
+    assert metrics and metrics["status"] == "evaluation_failed", result.output
+    assert result.exit_code == evolve_skill.EXIT_ERROR
+    assert metrics["lm_budget"]["failures"][role] == {"ModelIdentityError": 1}
+    assert metrics["baseline_score"] is metrics["evolved_score"] is None
+    assert (tmp_path / "out" / "arith" / metrics["timestamp"] / "baseline_skill.md").read_bytes() == skill.read_bytes()
+
+
 def test_served_model_checks_cached_copies_and_async():
     import asyncio
     from dspy.lm15 import Config, Message, Request
@@ -522,6 +546,8 @@ def test_cli_dead_endpoint_fails_closed_without_a_verdict(tmp_path):
     (["--api-key-env", "NOPE_UNSET_VAR", "--api-base", "http://127.0.0.1:1/v1"], "NOPE_UNSET_VAR"),
     (["--api-key-env", "X"], "needs --api-base"),
     (["--served-task-model", " "], "served model ID"),
+    (["--served-dataset-model", "dataset", "--eval-source", "golden"], "requires --eval-source synthetic"),
+    (["--served-relevance-model", "scorer"], "requires --eval-source sessiondb"),
     (["--served-judge-model", "judge", "--metric", "heuristic"], "requires --metric judge"),
     (["--request-timeout", "0"], "timeout"),
     (["--max-lm-calls", "0"], "positive"),
