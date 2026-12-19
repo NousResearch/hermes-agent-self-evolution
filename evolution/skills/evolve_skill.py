@@ -43,6 +43,7 @@ from evolution.core.models import (
     DEFAULT_TIMEOUT_SECONDS,
     BudgetExhausted,
     Endpoint,
+    IncompleteGeneration,
     ModelConfigError,
     ModelFactory,
     accepts_lm,
@@ -422,14 +423,20 @@ def evolve(
 
     def early_stop(stage, exc):
         # Nothing trustworthy came back; keep the baseline and the budget ledger.
-        console.print(f"[yellow]⚠ {exc} during {stage} — saved baseline only[/yellow]")
+        if isinstance(exc, BudgetExhausted):
+            outcome = {"status": "budget_exhausted", "budget_stage": stage}
+            console.print(f"[yellow]⚠ {exc} during {stage} — saved baseline only[/yellow]")
+        else:
+            # Provider errors may include request data. Persist only the error class.
+            kind = type(exc).__name__
+            outcome = {"status": "evaluation_failed", "failure_stage": stage, "failure_type": kind}
+            console.print(f"[red]Model call failed during {stage} ({kind}) — saved baseline only[/red]")
         metrics = {
             "skill_name": skill["name"], "skill_path": str(skill_path), "timestamp": timestamp,
             "optimizer": optimizer, "fitness": metric, "iterations": iterations,
             "models": factory.describe(), "lm_budget": factory.budget.snapshot(),
             "trial_id": effective_trial, "seed": config.seed,
-            "elapsed_seconds": time.time() - start_time, "status": "budget_exhausted",
-            "budget_stage": stage, "candidate_preserved": False,
+            "elapsed_seconds": time.time() - start_time, "candidate_preserved": False, **outcome,
             "baseline_score": None, "evolved_score": None, "improvement": None, "p_value": None,
         }
         (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
@@ -441,7 +448,7 @@ def evolve(
     try:
         dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config, claude_projects, factory,
                                  score_saved_task=score_saved_task)
-    except BudgetExhausted as exc:
+    except (BudgetExhausted, IncompleteGeneration, dspy.LMError) as exc:
         timestamp, run_dir = open_run()
         return early_stop("dataset", exc)
     if eval_source == "golden" and metric == "judge" and any(
