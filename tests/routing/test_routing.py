@@ -152,6 +152,20 @@ def test_gate_refuses_vacuous_or_unmeasured_edits():
     assert not unseen.accepted and any("maps" in r for r in unseen.reasons)
 
 
+def test_single_catalog_predictions_cannot_certify_an_edit():
+    test = DS.split("test")
+    selector = LexicalSelector()
+    saved = PredictionsSelector({e.query: selector(e.query, CAT).outcome_label for e in test.examples})
+    assert evaluate(test, CAT, saved) == evaluate(test, CAT, selector)
+
+    changed = CAT.with_descriptions({"maps": "Nearby places."})
+    assert not regression_gate(DS, CAT, changed, selector).accepted
+    result = regression_gate(DS, CAT, changed, saved)
+    assert not result.accepted and "prediction" in result.reasons[0]
+    with pytest.raises(ValueError, match="prediction"):
+        compare(test, CAT, changed, saved)
+
+
 def test_gate_rejects_lost_discovery_even_when_execution_offsets_it():
     changed = CAT.with_descriptions({"maps": "Nearby places."})
     def route(q, c):
