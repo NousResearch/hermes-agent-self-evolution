@@ -1458,6 +1458,119 @@ fn cli_instrument_batch1_contracts() -> TestResult {
 }
 
 #[test]
+fn cli_instrument_batch2_contracts() -> TestResult {
+    let collisions = serde_json::to_string(&json!({
+        "cases": [
+            {
+                "id": "a",
+                "outcome": "pass",
+                "control": digest('a'),
+                "candidate": digest('b')
+            },
+            {
+                "id": "b",
+                "outcome": "fail",
+                "control": digest('c'),
+                "candidate": digest('d')
+            }
+        ]
+    }))?;
+    let rogue_cases = serde_json::to_string(&json!({
+        "cases": [
+            {
+                "id": "a",
+                "outcome": "pass",
+                "control": digest('a'),
+                "candidate": digest('b')
+            }
+        ],
+        "rogue_key": true
+    }))?;
+    let rogue_probes = serde_json::to_string(&json!({"rogue_key": true}))?;
+    let lifecycle = serde_json::to_string(&json!({
+        "parent_before": "11",
+        "first_read": "absent",
+        "rotated": "42",
+        "sibling_read": "absent",
+        "child_retry": "41",
+        "sibling_after": "17",
+        "parent_after": "11",
+        "reset": "absent",
+        "live_children": 0,
+        "tracked_children": 0
+    }))?;
+    let plan = serde_json::to_string(&json!({"proposal": ["base", "left", "right", "joint"]}))?;
+    let builds = serde_json::to_string(&json!({
+        "base": {"case": false},
+        "left": {"case": false},
+        "right": {"case": false},
+        "joint": {"case": true}
+    }))?;
+    let transport = MemoryTransport::new(&[
+        ("collisions.json", collisions.as_str()),
+        ("rogue-cases.json", rogue_cases.as_str()),
+        ("rogue-probes.json", rogue_probes.as_str()),
+        ("lifecycle.json", lifecycle.as_str()),
+        ("plan.json", plan.as_str()),
+        ("builds.json", builds.as_str()),
+        ("bad.json", "{"),
+    ]);
+    let outcome = run_with_transport(&arguments(&["route-support", "bad.json"]), &transport);
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.stdout, "");
+    assert!(outcome.stderr.starts_with("integrity failure: ValueError:"));
+    let outcome = run_with_transport(
+        &arguments(&["outcome-collisions", "rogue-cases.json"]),
+        &transport,
+    );
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.stdout, "");
+    assert!(outcome.stderr.starts_with("integrity failure: ValueError:"));
+    let outcome = run_with_transport(
+        &arguments(&["probe-preservation", "rogue-probes.json"]),
+        &transport,
+    );
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.stdout, "");
+    assert!(outcome.stderr.starts_with("integrity failure: ValueError:"));
+    let outcome = run_with_transport(&arguments(&["union-grades", "plan.json"]), &transport);
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.stdout, "");
+    assert!(outcome.stderr.starts_with("integrity failure: ValueError:"));
+    let outcome = run_with_transport(
+        &arguments(&["outcome-collisions", "collisions.json"]),
+        &transport,
+    );
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.stderr, "");
+    let output = parse_unique(&outcome.stdout)?;
+    assert_eq!(
+        output.get("decision").and_then(Value::as_str),
+        Some("screen_only")
+    );
+    let outcome = run_with_transport(
+        &arguments(&["kernel-lifecycle", "lifecycle.json"]),
+        &transport,
+    );
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.stderr, "");
+    let output = parse_unique(&outcome.stdout)?;
+    assert_eq!(
+        output.get("decision").and_then(Value::as_str),
+        Some("probe_only")
+    );
+    let outcome = run_with_transport(
+        &arguments(&["union-grades", "plan.json", "builds.json"]),
+        &transport,
+    );
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.stderr, "");
+    let output = parse_unique(&outcome.stdout)?;
+    assert_eq!(output.get("proposal").and_then(Value::as_bool), Some(true));
+    Ok(())
+}
+
+#[test]
 fn bounded_reads_and_symlink_refusal_contract() -> TestResult {
     let temp = tempdir()?;
     let file = temp.path().join("small.txt");

@@ -1282,39 +1282,49 @@ fn dispatch_ceilings(
     Ok(Some(outcome))
 }
 
+fn run_instrument_plain(
+    transport: &dyn CliTransport,
+    rest: &[String],
+    handler: fn(&Value) -> hermes_evolve_instruments::Result<Value>,
+    rejected: fn(&Value) -> bool,
+) -> Result<CliOutcome> {
+    let args = parse_args(rest, &[], &[])?;
+    let panel = read_doc(transport, positional(&args, 0, 1)?, false)?;
+    let result = handler(&panel).map_err(|error| VerificationError::Value(error.to_string()))?;
+    Ok(CliOutcome {
+        exit_code: exit_flag(rejected(&result)),
+        stdout: pretty_line(&result)?,
+        stderr: String::new(),
+    })
+}
+
+fn run_instrument_kwargs(
+    transport: &dyn CliTransport,
+    rest: &[String],
+    handler: fn(&Value) -> hermes_evolve_instruments::Result<Value>,
+    rejected: fn(&Value) -> bool,
+    fields: &[&str],
+) -> Result<CliOutcome> {
+    let args = parse_args(rest, &[], &[])?;
+    let panel = read_doc(transport, positional(&args, 0, 1)?, false)?;
+    let object = doc_object(&panel, "expected a panel object")?;
+    allow_fields(object, &[], fields)?;
+    let result = handler(&panel).map_err(|error| VerificationError::Value(error.to_string()))?;
+    Ok(CliOutcome {
+        exit_code: exit_flag(rejected(&result)),
+        stdout: pretty_line(&result)?,
+        stderr: String::new(),
+    })
+}
+
 fn dispatch_instruments(
     transport: &dyn CliTransport,
     command: &str,
     rest: &[String],
 ) -> Result<Option<CliOutcome>> {
-    let plain = |handler: fn(&Value) -> hermes_evolve_instruments::Result<Value>,
-                 rejected: fn(&Value) -> bool|
-     -> Result<CliOutcome> {
-        let args = parse_args(rest, &[], &[])?;
-        let panel = read_doc(transport, positional(&args, 0, 1)?, false)?;
-        let result =
-            handler(&panel).map_err(|error| VerificationError::Value(error.to_string()))?;
-        Ok(CliOutcome {
-            exit_code: exit_flag(rejected(&result)),
-            stdout: pretty_line(&result)?,
-            stderr: String::new(),
-        })
-    };
-    let kwargs = |handler: fn(&Value) -> hermes_evolve_instruments::Result<Value>,
-                  rejected: fn(&Value) -> bool,
-                  fields: &[&str]|
-     -> Result<CliOutcome> {
-        let args = parse_args(rest, &[], &[])?;
-        let panel = read_doc(transport, positional(&args, 0, 1)?, false)?;
-        let object = doc_object(&panel, "expected a panel object")?;
-        allow_fields(object, &[], fields)?;
-        let result =
-            handler(&panel).map_err(|error| VerificationError::Value(error.to_string()))?;
-        Ok(CliOutcome {
-            exit_code: exit_flag(rejected(&result)),
-            stdout: pretty_line(&result)?,
-            stderr: String::new(),
-        })
+    let plain = |handler, rejected| run_instrument_plain(transport, rest, handler, rejected);
+    let kwargs = |handler, rejected, fields| {
+        run_instrument_kwargs(transport, rest, handler, rejected, fields)
     };
     let outcome = match command {
         "action-divergence" => kwargs(
@@ -1381,6 +1391,113 @@ fn dispatch_instruments(
         "intent-invariance" => plain(
             hermes_evolve_instruments::intent_invariance::check,
             |result| result.get("failed").is_some_and(crate::json::truthy),
+        )?,
+        _ => return dispatch_instruments_extra(transport, command, rest),
+    };
+    Ok(Some(outcome))
+}
+
+fn dispatch_instruments_extra(
+    transport: &dyn CliTransport,
+    command: &str,
+    rest: &[String],
+) -> Result<Option<CliOutcome>> {
+    let plain = |handler, rejected| run_instrument_plain(transport, rest, handler, rejected);
+    let kwargs = |handler, rejected, fields| {
+        run_instrument_kwargs(transport, rest, handler, rejected, fields)
+    };
+    let outcome = match command {
+        "kernel-lifecycle" => plain(
+            hermes_evolve_instruments::kernel_lifecycle::check,
+            |result| result.get("failed").is_some_and(crate::json::truthy),
+        )?,
+        "mechanism-coverage" => kwargs(
+            hermes_evolve_instruments::transition_coverage::mechanisms_panel,
+            |result| result.get("hold").and_then(Value::as_bool) == Some(true),
+            &["components", "reference", "candidate"],
+        )?,
+        "nested-dispatch" => plain(
+            hermes_evolve_instruments::nested_dispatch::check,
+            |result| result.get("failed").is_some_and(crate::json::truthy),
+        )?,
+        "outcome-collisions" => kwargs(
+            hermes_evolve_instruments::outcome_collisions::compare_panel,
+            |result| result.get("decision").and_then(Value::as_str) == Some("hold"),
+            &["cases"],
+        )?,
+        "page-coverage" => kwargs(
+            hermes_evolve_instruments::page_coverage::check_panel,
+            |result| result.get("decision").and_then(Value::as_str) == Some("hold"),
+            &["snapshot", "required", "cells"],
+        )?,
+        "paired-requests" => kwargs(
+            hermes_evolve_instruments::paired_requests::compare_panel,
+            |result| result.get("decision").and_then(Value::as_str) != Some("prompt_only"),
+            &["model", "provider", "pairs"],
+        )?,
+        "patch-union" => kwargs(
+            hermes_evolve_instruments::patch_union::screen_panel,
+            |result| result.get("hold").and_then(Value::as_bool) == Some(true),
+            &["base", "left", "right", "joint"],
+        )?,
+        "probe-preservation" => {
+            let args = parse_args(rest, &[], &[])?;
+            let panel = read_doc(transport, positional(&args, 0, 1)?, false)?;
+            let object = doc_object(&panel, "expected a panel object")?;
+            allow_fields(object, &[], &["clean", "faults"])?;
+            let clean = object
+                .get("clean")
+                .cloned()
+                .ok_or_else(|| VerificationError::Value("missing panel field: clean".to_owned()))?;
+            let faults = object.get("faults").cloned().ok_or_else(|| {
+                VerificationError::Value("missing panel field: faults".to_owned())
+            })?;
+            let result = hermes_evolve_instruments::probe_preservation::screen(&clean, &faults)
+                .map_err(|error| VerificationError::Value(error.to_string()))?;
+            CliOutcome {
+                exit_code: exit_flag(result.get("hold").and_then(Value::as_bool) == Some(true)),
+                stdout: pretty_line(&result)?,
+                stderr: String::new(),
+            }
+        }
+        "route-support" => kwargs(
+            hermes_evolve_instruments::route_support::screen_panel,
+            |result| result.get("hold").and_then(Value::as_bool) == Some(true),
+            &["routes", "min_coverage_pct"],
+        )?,
+        "shared-decision" => kwargs(
+            hermes_evolve_instruments::shared_decision::reconcile_panel,
+            |result| result.get("decision").and_then(Value::as_str) == Some("hold"),
+            &["receipts", "pairs"],
+        )?,
+        "trace-audit" => kwargs(
+            hermes_evolve_instruments::trace_audit::audit_panel,
+            |result| result.get("decision").and_then(Value::as_str) == Some("hold"),
+            &["profiles", "events", "failed", "selected"],
+        )?,
+        "transition-coverage" => kwargs(
+            hermes_evolve_instruments::transition_coverage::screen_panel,
+            |result| result.get("hold").and_then(Value::as_bool) == Some(true),
+            &["revisions", "reference", "candidate"],
+        )?,
+        "union-grades" => {
+            let args = parse_args(rest, &[], &[])?;
+            let plan_path = positional(&args, 0, 2)?;
+            let builds_path = positional(&args, 1, 2)?;
+            let plan_doc = read_doc(transport, plan_path, false)?;
+            let builds = read_doc(transport, builds_path, false)?;
+            let result = hermes_evolve_instruments::patch_union::grades(&plan_doc, &builds)
+                .map_err(|error| VerificationError::Value(error.to_string()))?;
+            CliOutcome {
+                exit_code: 0,
+                stdout: pretty_line(&result)?,
+                stderr: String::new(),
+            }
+        }
+        "witness-replay" => kwargs(
+            hermes_evolve_instruments::witness_replay::screen_panel,
+            |result| result.get("hold").and_then(Value::as_bool) == Some(true),
+            &["clean", "origins", "replay", "challenges"],
         )?,
         _ => return Ok(None),
     };
