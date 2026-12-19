@@ -49,6 +49,9 @@ def run(phase, direct, hybrid, control):
 
 
 if __name__ == '__main__':
+    import os
+    # Keep this local diagnostic off DSPy's remote price-table path.
+    os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
     parser = argparse.ArgumentParser()
     parser.add_argument('phase', choices=['smoke', 'dev', 'transfer', 'replay'])
     group = parser.add_mutually_exclusive_group()

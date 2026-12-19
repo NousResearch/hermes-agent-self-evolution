@@ -50,6 +50,11 @@ execution, a predeclared regression margin and actual provider cost accounting.
 
 ## Separate experiment: change DSPy execution, not the examples
 
+The local `check_adapter_cost`, `check_judge_calibration` and `check_schema_transfer`
+commands use DSPy's bundled model metadata instead of fetching a price table.
+They still require explicit local model selection for inference. Importing the
+modules leaves the caller's metadata policy unchanged.
+
 `python -m tests.skills.check_adapter_cost PHASE [FLAG]` runs uncached on the same
 local model via DSPy 3.5.0, 384 token cap, temperature zero. Use `smoke` first.
 All arms use the same four demonstrations. Default baseline is the real SkillModule
