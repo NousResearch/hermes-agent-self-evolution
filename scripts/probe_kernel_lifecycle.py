@@ -33,8 +33,13 @@ def measure():
             child_cwd=os.getcwd(), sandbox_tools=frozenset(), timeout=10,
             max_tool_calls=1, reset=reset, is_interrupted=lambda: False,
         )
-        result = json.loads(raw)
-        observed[key] = result["output"].strip() if result["status"] == "success" else "error"
+        try:
+            result = json.loads(raw)
+        except (TypeError, ValueError):
+            result = {}
+        if not isinstance(result, dict):
+            result = {}
+        observed[key] = str(result.get("output", "")).strip() if result.get("status") == "success" else "error"
         if key not in ("parent_before", "parent_after"):
             children.update(k.proc for k in kernel._KERNELS.values() if k.proc is not parent)
 
