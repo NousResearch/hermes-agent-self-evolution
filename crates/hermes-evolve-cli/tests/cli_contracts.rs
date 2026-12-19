@@ -1,0 +1,533 @@
+//! Integration contracts for the offline `evolve` command surface.
+//!
+//! Every fixture uses synthetic placeholders only: no API keys, provider
+//! endpoints, LAN hosts, or real agent transcripts appear in test data.
+
+#![allow(clippy::similar_names, clippy::too_many_lines)]
+
+use std::path::{Path, PathBuf};
+
+use hermes_evolve_cli::{CRATE_VERSION, CliError, Command, ExitCode, parse_args, run};
+use serde_json::Value;
+
+const VALID_SKILL: &str = "---\nname: synthetic-skill\ndescription: Synthetic fixture skill\n---\n\n# Synthetic Skill\n\nFollow the synthetic checklist and report the final answer.\n";
+const PLAIN_SKILL: &str = "Just markdown body without frontmatter.\n";
+const NO_CHANGE_METRICS: &str = "{\"status\":\"no_change\",\"skill_name\":\"synthetic-skill\"}\n";
+const TARGET_SUITE: &str = r#"{
+  "target": {
+    "kind": "tool_description",
+    "name": "synthetic_tool",
+    "label": "target",
+    "text": "Synthetic baseline tool description for validation.",
+    "max_chars": 600,
+    "max_growth": 1.0,
+    "protected": []
+  },
+  "labels": {
+    "target": "Synthetic baseline tool description for validation.",
+    "other": "Synthetic alternative description."
+  },
+  "alternatives": {
+    "other": "Synthetic alternative description."
+  },
+  "examples": [
+    {"id": "synthetic-1", "request": "Synthetic request one", "gold": "target"},
+    {"id": "synthetic-2", "request": "Synthetic request two", "gold": "other"}
+  ],
+  "split": {"seed": 1, "train": 0.5, "val": 0.25}
+}
+"#;
+const WORKLOAD_REACH_PANEL: &str = r#"{
+  "unit": "synthetic_request",
+  "total": 100,
+  "eligible": 100,
+  "matched": 10,
+  "families": 2,
+  "unknown": 0,
+  "min_bps": 100,
+  "min_families": 1
+}
+"#;
+
+struct Outcome {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn invoke(args: &[&str]) -> Outcome {
+    let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = match parse_args(&owned) {
+        Ok(cli) => run(&cli, &mut stdout, &mut stderr),
+        Err(error) => {
+            let exit = error.exit_code();
+            let mut text = error.to_string().into_bytes();
+            if !text.ends_with(b"\n") {
+                text.push(b'\n');
+            }
+            if exit == ExitCode::Success {
+                stdout = text;
+            } else {
+                stderr = text;
+            }
+            exit.code()
+        }
+    };
+    Outcome {
+        code,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    }
+}
+
+fn temp_dir() -> tempfile::TempDir {
+    match tempfile::tempdir() {
+        Ok(directory) => directory,
+        Err(error) => panic!("failed to create temporary directory: {error}"),
+    }
+}
+
+fn fixture_root(temp: &tempfile::TempDir) -> PathBuf {
+    match temp.path().canonicalize() {
+        Ok(path) => path,
+        Err(_) => temp.path().to_path_buf(),
+    }
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn write_fixture(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        assert!(
+            std::fs::create_dir_all(parent).is_ok(),
+            "failed to create fixture parent directory"
+        );
+    }
+    assert!(
+        std::fs::write(path, text).is_ok(),
+        "failed to write fixture file"
+    );
+}
+
+fn parse_json(text: &str) -> Value {
+    match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(error) => panic!("invalid JSON output: {error}\n{text}"),
+    }
+}
+
+#[cfg(unix)]
+fn make_symlink(target: &Path, link: &Path) {
+    assert!(
+        std::os::unix::fs::symlink(target, link).is_ok(),
+        "failed to create fixture symlink"
+    );
+}
+
+#[test]
+fn help_lists_the_command_surface() {
+    let out = invoke(&["--help"]);
+    assert_eq!(out.code, 0);
+    assert_eq!(out.stderr, "");
+    for expected in [
+        "evolve",
+        "skill",
+        "report",
+        "validate",
+        "verify",
+        "continuation",
+        "version",
+    ] {
+        assert!(
+            out.stdout.contains(expected),
+            "help output missing {expected}: {}",
+            out.stdout
+        );
+    }
+}
+
+#[test]
+fn version_flag_and_subcommand_report_status() {
+    let expected = format!("evolve {CRATE_VERSION}");
+
+    let flag = invoke(&["--version"]);
+    assert_eq!(flag.code, 0);
+    assert_eq!(flag.stderr, "");
+    assert_eq!(flag.stdout.trim(), expected.as_str());
+
+    let plain = invoke(&["version"]);
+    assert_eq!(plain.code, 0);
+    assert_eq!(plain.stderr, "");
+    assert_eq!(plain.stdout.lines().next(), Some(expected.as_str()));
+    assert!(plain.stdout.contains("crate_count: 19"));
+    assert!(plain.stdout.contains("status: ok"));
+
+    let json = invoke(&["version", "--json"]);
+    assert_eq!(json.code, 0);
+    assert_eq!(json.stderr, "");
+    let value = parse_json(&json.stdout);
+    assert_eq!(value["binary"].as_str(), Some("evolve"));
+    assert_eq!(value["version"].as_str(), Some(CRATE_VERSION));
+    assert_eq!(value["crate_count"].as_u64(), Some(19));
+    assert_eq!(value["status"].as_str(), Some("ok"));
+    assert_eq!(value["crates"].as_array().map_or(0, Vec::len), 8);
+}
+
+#[test]
+fn unknown_flags_return_exit_code_two() {
+    let top = invoke(&["--definitely-unknown"]);
+    assert_eq!(top.code, 2);
+    assert_eq!(top.stdout, "");
+    assert!(top.stderr.contains("--definitely-unknown"));
+    assert!(top.stderr.contains("error"));
+
+    let nested = invoke(&["skill", "--unknown-skill-flag"]);
+    assert_eq!(nested.code, 2);
+    assert_eq!(nested.stdout, "");
+    assert!(nested.stderr.contains("--unknown-skill-flag"));
+}
+
+#[test]
+fn skill_dry_run_rejects_missing_and_invalid_baseline() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let valid = root.join("skills").join("synthetic-skill").join("SKILL.md");
+    write_fixture(&valid, VALID_SKILL);
+    let plain = root.join("plain.md");
+    write_fixture(&plain, PLAIN_SKILL);
+    let missing_path = root.join("missing").join("SKILL.md");
+    let missing_text = path_text(&missing_path);
+    let plain_text = path_text(&plain);
+
+    let missing = invoke(&[
+        "skill",
+        "--dry-run",
+        "--skill",
+        missing_text.as_str(),
+        "--no-lesson-probes",
+    ]);
+    assert_eq!(missing.code, 1);
+    assert!(missing.stderr.contains("not found"));
+
+    let invalid = invoke(&[
+        "skill",
+        "--dry-run",
+        "--skill",
+        plain_text.as_str(),
+        "--no-lesson-probes",
+    ]);
+    assert_eq!(invalid.code, 1);
+    assert!(invalid.stderr.contains("Invalid baseline"));
+}
+
+#[test]
+fn skill_dry_run_rejects_invalid_metric_and_alpha() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let valid = root.join("skills").join("synthetic-skill").join("SKILL.md");
+    write_fixture(&valid, VALID_SKILL);
+    let valid_text = path_text(&valid);
+
+    let metric = invoke(&[
+        "skill",
+        "--dry-run",
+        "--skill",
+        valid_text.as_str(),
+        "--metric",
+        "bogus",
+    ]);
+    assert_eq!(metric.code, 2);
+    assert!(metric.stderr.contains("bogus"));
+
+    let alpha = invoke(&[
+        "skill",
+        "--dry-run",
+        "--skill",
+        valid_text.as_str(),
+        "--significance-alpha",
+        "1.5",
+    ]);
+    assert_eq!(alpha.code, 1);
+    assert!(alpha.stderr.contains("significance_alpha"));
+
+    let exact = invoke(&[
+        "skill",
+        "--dry-run",
+        "--skill",
+        valid_text.as_str(),
+        "--metric",
+        "exact",
+        "--no-lesson-probes",
+    ]);
+    assert_eq!(exact.code, 1);
+    assert!(exact.stderr.contains("--eval-source golden"));
+}
+
+#[test]
+fn skill_dry_run_valid_path_emits_plain_and_json() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let valid = root.join("skills").join("synthetic-skill").join("SKILL.md");
+    write_fixture(&valid, VALID_SKILL);
+    let valid_text = path_text(&valid);
+
+    let plain = invoke(&[
+        "skill",
+        "--dry-run",
+        "--skill",
+        valid_text.as_str(),
+        "--no-lesson-probes",
+        "--metric",
+        "heuristic",
+        "--max-iterations",
+        "2",
+        "--seed",
+        "7",
+        "--significance-alpha",
+        "0.05",
+    ]);
+    assert_eq!(plain.code, 0);
+    assert_eq!(plain.stderr, "");
+    assert!(plain.stdout.contains("status: dry_run"));
+    assert!(plain.stdout.contains("SKILL.md"));
+
+    let json = invoke(&[
+        "--json",
+        "skill",
+        "--dry-run",
+        "--skill",
+        valid_text.as_str(),
+        "--no-lesson-probes",
+        "--metric",
+        "heuristic",
+    ]);
+    assert_eq!(json.code, 0);
+    assert_eq!(json.stderr, "");
+    let value = parse_json(&json.stdout);
+    assert_eq!(value["status"].as_str(), Some("dry_run"));
+    assert!(
+        value["skill_path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("SKILL.md"))
+    );
+}
+
+#[test]
+fn skill_refuses_live_and_test_command_execution() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let valid = root.join("skills").join("synthetic-skill").join("SKILL.md");
+    write_fixture(&valid, VALID_SKILL);
+    let valid_text = path_text(&valid);
+
+    let live = invoke(&[
+        "skill",
+        "--skill",
+        valid_text.as_str(),
+        "--no-lesson-probes",
+    ]);
+    assert_eq!(live.code, 1);
+    assert!(live.stderr.contains("--dry-run"));
+
+    let test_cmd = invoke(&[
+        "skill",
+        "--dry-run",
+        "--skill",
+        valid_text.as_str(),
+        "--no-lesson-probes",
+        "--test-cmd",
+        "echo synthetic-placeholder",
+    ]);
+    assert_eq!(test_cmd.code, 1);
+    assert!(test_cmd.stderr.contains("--test-cmd"));
+}
+
+#[test]
+fn report_inspects_no_change_run_and_refuses_missing_entries() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let run_dir = root
+        .join("output")
+        .join("synthetic-skill")
+        .join("20260101_000000_000000");
+    write_fixture(&run_dir.join("metrics.json"), NO_CHANGE_METRICS);
+    write_fixture(&run_dir.join("baseline_skill.md"), VALID_SKILL);
+    write_fixture(&run_dir.join("evolved_skill.md"), VALID_SKILL);
+    write_fixture(&run_dir.join("skill.diff"), "synthetic diff\n");
+    let run_text = path_text(&run_dir);
+
+    let plain = invoke(&["report", "--run-dir", run_text.as_str()]);
+    assert_eq!(plain.code, 0);
+    assert_eq!(plain.stderr, "");
+    assert!(plain.stdout.contains("status: no_change"));
+    assert!(plain.stdout.contains("baseline_skill.md=yes"));
+
+    let json = invoke(&["report", "--run-dir", run_text.as_str(), "--json"]);
+    assert_eq!(json.code, 0);
+    assert_eq!(json.stderr, "");
+    let value = parse_json(&json.stdout);
+    assert_eq!(value["status"].as_str(), Some("no_change"));
+    assert_eq!(
+        value["artifacts"]["baseline_skill.md"].as_bool(),
+        Some(true)
+    );
+
+    let missing_path = root.join("missing-run");
+    let missing_text = path_text(&missing_path);
+    let missing = invoke(&["report", "--run-dir", missing_text.as_str()]);
+    assert_eq!(missing.code, 1);
+    assert_eq!(missing.stdout, "");
+    assert!(missing.stderr.contains("not found"));
+
+    #[cfg(unix)]
+    {
+        let link = root.join("linked-run");
+        make_symlink(&run_dir, &link);
+        let link_text = path_text(&link);
+        let linked = invoke(&["report", "--run-dir", link_text.as_str()]);
+        assert_eq!(linked.code, 1);
+        assert!(linked.stderr.contains("refusing symlink"));
+    }
+}
+
+#[test]
+fn validate_checks_skills_and_size_override() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let valid = root.join("skills").join("synthetic-skill").join("SKILL.md");
+    write_fixture(&valid, VALID_SKILL);
+    let valid_text = path_text(&valid);
+
+    let ok = invoke(&["validate", "--file", valid_text.as_str()]);
+    assert_eq!(ok.code, 0);
+    assert_eq!(ok.stderr, "");
+    assert!(ok.stdout.contains("valid: true"));
+    assert!(ok.stdout.contains("kind: skill"));
+
+    let invalid = root.join("plain.md");
+    write_fixture(&invalid, PLAIN_SKILL);
+    let invalid_text = path_text(&invalid);
+    let bad = invoke(&["validate", "--file", invalid_text.as_str()]);
+    assert_eq!(bad.code, 1);
+    assert!(bad.stdout.contains("valid: false"));
+    assert!(bad.stdout.contains("skill_structure"));
+    assert!(bad.stderr.contains("validation failed"));
+
+    let oversized = invoke(&[
+        "validate",
+        "--file",
+        valid_text.as_str(),
+        "--max-skill-size",
+        "10",
+    ]);
+    assert_eq!(oversized.code, 1);
+    assert!(oversized.stdout.contains("size_limit"));
+}
+
+#[test]
+fn validate_handles_target_suites_and_symlinks() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let suite = root.join("suite.json");
+    write_fixture(&suite, TARGET_SUITE);
+    let suite_text = path_text(&suite);
+    let target = invoke(&["validate", "--file", suite_text.as_str()]);
+    assert_eq!(target.code, 0);
+    assert_eq!(target.stderr, "");
+    assert!(target.stdout.contains("valid: true"));
+    assert!(target.stdout.contains("kind: target"));
+
+    #[cfg(unix)]
+    {
+        let skill = root.join("skills").join("synthetic-skill").join("SKILL.md");
+        write_fixture(&skill, VALID_SKILL);
+        let link = root.join("linked-skill.md");
+        make_symlink(&skill, &link);
+        let link_text = path_text(&link);
+        let refused = invoke(&["validate", "--file", link_text.as_str()]);
+        assert_eq!(refused.code, 1);
+        assert!(refused.stderr.contains("refusing symlink"));
+    }
+}
+
+#[test]
+fn continuation_reports_manifest_plain_and_json() {
+    let plain = invoke(&["continuation"]);
+    assert_eq!(plain.code, 0);
+    assert_eq!(plain.stderr, "");
+    assert!(plain.stdout.contains("status: ok"));
+    assert!(plain.stdout.contains("generator: continuation-v1"));
+    assert!(plain.stdout.contains("instances: 72"));
+    assert!(plain.stdout.contains("dev: 36"));
+    assert!(plain.stdout.contains("test: 36"));
+
+    let json = invoke(&["continuation", "--json"]);
+    assert_eq!(json.code, 0);
+    assert_eq!(json.stderr, "");
+    let value = parse_json(&json.stdout);
+    assert_eq!(value["status"].as_str(), Some("ok"));
+    assert_eq!(value["generator"].as_str(), Some("continuation-v1"));
+    assert_eq!(value["instances"].as_u64(), Some(72));
+    assert_eq!(value["dev"].as_u64(), Some(36));
+    assert_eq!(value["test"].as_u64(), Some(36));
+    assert_eq!(value["families"].as_array().map_or(0, Vec::len), 3);
+}
+
+#[test]
+fn verify_delegates_offline_and_refuses_bad_usage() {
+    let missing = invoke(&["verify"]);
+    assert_eq!(missing.code, 2);
+    assert_ne!(missing.stderr, "");
+
+    let unknown = invoke(&["verify", "synthetic-unknown-command"]);
+    assert_eq!(unknown.code, 2);
+    assert!(unknown.stderr.contains("unknown command"));
+
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let panel = root.join("workload-reach.json");
+    write_fixture(&panel, WORKLOAD_REACH_PANEL);
+    let panel_text = path_text(&panel);
+    let ok = invoke(&["verify", "workload-reach", panel_text.as_str()]);
+    assert_eq!(ok.code, 0);
+    assert_eq!(ok.stderr, "");
+    assert!(ok.stdout.contains("trial_candidate"));
+
+    #[cfg(unix)]
+    {
+        let link = root.join("linked-panel.json");
+        make_symlink(&panel, &link);
+        let link_text = path_text(&link);
+        let refused = invoke(&["verify", "workload-reach", link_text.as_str()]);
+        assert_eq!(refused.code, 2);
+        assert!(refused.stderr.contains("refusing symlink"));
+    }
+}
+
+#[test]
+fn parse_args_keeps_help_and_version_successful() {
+    match parse_args(&["--help".to_owned()]) {
+        Err(error) => {
+            assert_eq!(error.exit_code(), ExitCode::Success);
+            assert_ne!(error.to_string(), "");
+        }
+        Ok(_) => panic!("--help should short-circuit parsing"),
+    }
+
+    match parse_args(&["--version".to_owned()]) {
+        Err(CliError::Version(text)) => assert!(text.contains("evolve")),
+        Ok(_) | Err(_) => panic!("--version should produce version text"),
+    }
+
+    match parse_args(&["version".to_owned(), "--json".to_owned()]) {
+        Ok(cli) => {
+            assert!(cli.json);
+            assert!(matches!(cli.command, Command::Version));
+        }
+        Err(error) => panic!("version --json should parse: {error}"),
+    }
+}

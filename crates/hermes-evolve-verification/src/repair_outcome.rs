@@ -1,0 +1,429 @@
+//! Compare trusted, isolated pytest runs against a predeclared repair contract.
+
+use std::collections::BTreeSet;
+
+use serde_json::{Value, json};
+
+use crate::error::{Result, VerificationError};
+use crate::json::is_sha256_str;
+use crate::order_equivalence::{check_fixtures, skipped_nodes};
+use crate::scope_evidence;
+use crate::util::StringList;
+
+const RUNTIME_FIELDS: [&str; 5] = ["implementation", "python", "platform", "machine", "pytest"];
+
+fn call_event(outcome: &str) -> Value {
+    Value::Array(vec![Value::Array(vec![
+        Value::String("call".to_owned()),
+        Value::String(outcome.to_owned()),
+    ])])
+}
+
+fn passed_event() -> Value {
+    call_event("passed")
+}
+
+fn failed_event() -> Value {
+    call_event("failed")
+}
+
+fn is_failed(events: &Value) -> bool {
+    events == &failed_event()
+}
+
+fn report_of<'a>(run: &'a Value, message: &str) -> Result<&'a Value> {
+    run.get("report")
+        .ok_or_else(|| VerificationError::Value(message.to_owned()))
+}
+
+fn check_runtime(before: &Value, after: &Value) -> Result<()> {
+    let error = || {
+        VerificationError::Value(
+            "missing or mismatched runtime; recollect both reports on the same runner".to_owned(),
+        )
+    };
+    let Some(runtime) = before.get("runtime").and_then(Value::as_object) else {
+        return Err(error());
+    };
+    let fields_ok = runtime.len() == RUNTIME_FIELDS.len()
+        && RUNTIME_FIELDS
+            .iter()
+            .all(|field| runtime.contains_key(*field))
+        && runtime
+            .values()
+            .all(|value| value.as_str().is_some_and(|text| !text.trim().is_empty()));
+    if !fields_ok || before.get("runtime") != after.get("runtime") {
+        return Err(error());
+    }
+    Ok(())
+}
+
+fn check_inputs(before: &Value, after: &Value) -> Result<()> {
+    if before.get("inputs_sha256").is_none() && after.get("inputs_sha256").is_none() {
+        return Ok(());
+    }
+    let error = || {
+        VerificationError::Value(
+            "missing, invalid or mismatched evidence inputs; freeze the same files on both sides"
+                .to_owned(),
+        )
+    };
+    let digest = before
+        .get("inputs_sha256")
+        .and_then(Value::as_str)
+        .filter(|text| is_sha256_str(text))
+        .ok_or_else(error)?;
+    if after.get("inputs_sha256").and_then(Value::as_str) != Some(digest) {
+        return Err(error());
+    }
+    Ok(())
+}
+
+fn check_orders(report: &Value) -> Result<Vec<String>> {
+    let error = || {
+        VerificationError::Value(
+            "missing or invalid test file digests; recollect both reports".to_owned(),
+        )
+    };
+    let Some(order) = report.get("execution_order").and_then(Value::as_array) else {
+        return Err(VerificationError::Value(
+            "inconsistent execution order".to_owned(),
+        ));
+    };
+    let Some(nodes) = report.get("nodes").and_then(Value::as_object) else {
+        return Err(VerificationError::Value(
+            "inconsistent execution order".to_owned(),
+        ));
+    };
+    let mut ordered = Vec::with_capacity(order.len());
+    for item in order {
+        let Some(name) = item.as_str() else {
+            return Err(VerificationError::Value(
+                "inconsistent execution order".to_owned(),
+            ));
+        };
+        ordered.push(name.to_owned());
+    }
+    let mut sorted_order = ordered.clone();
+    sorted_order.sort();
+    let mut sorted_nodes: Vec<String> = nodes.keys().cloned().collect();
+    sorted_nodes.sort();
+    if sorted_order != sorted_nodes {
+        return Err(VerificationError::Value(
+            "inconsistent execution order".to_owned(),
+        ));
+    }
+    let Some(files) = report.get("test_files").and_then(Value::as_object) else {
+        return Err(error());
+    };
+    for node in &ordered {
+        let valid = files
+            .get(node)
+            .and_then(Value::as_str)
+            .is_some_and(is_sha256_str);
+        if !valid {
+            return Err(error());
+        }
+    }
+    Ok(ordered)
+}
+
+fn pair_scope(required: &[String], baseline: &Value, candidate: &Value) -> Result<Value> {
+    let before = report_of(baseline, "missing report")?;
+    let after = report_of(candidate, "missing report")?;
+    check_runtime(before, after)?;
+    check_inputs(before, after)?;
+    check_fixtures(before, after)?;
+    let skipped = if before.get("nodes").and_then(Value::as_object).is_some() {
+        skipped_nodes(before)
+    } else {
+        BTreeSet::new()
+    };
+    if after.get("nodes").and_then(Value::as_object).is_some() && skipped_nodes(after) != skipped {
+        return Err(VerificationError::Value(
+            "skipped nodes differ between runs".to_owned(),
+        ));
+    }
+    let filtered: Vec<String> = required
+        .iter()
+        .filter(|name| !skipped.contains(*name))
+        .cloned()
+        .collect();
+    let mut scopes = Vec::new();
+    for run in [baseline, candidate] {
+        let report = report_of(run, "missing report")?;
+        let Some(source) = report.get("source_sha256").and_then(Value::as_str) else {
+            return Err(VerificationError::Value(
+                "source changed across verification".to_owned(),
+            ));
+        };
+        let runs_value = Value::Array(vec![run.clone()]);
+        let scope = scope_evidence::check(source, &filtered, &runs_value, true)?;
+        check_orders(report)?;
+        scopes.push(scope);
+    }
+    let before_nodes = before
+        .get("nodes")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let after_nodes = after
+        .get("nodes")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let before_files = before.get("test_files").and_then(Value::as_object);
+    let after_files = after.get("test_files").and_then(Value::as_object);
+    for node in before_nodes.keys() {
+        if !after_nodes.contains_key(node) {
+            continue;
+        }
+        let left = before_files.and_then(|files| files.get(node));
+        let right = after_files.and_then(|files| files.get(node));
+        if left != right {
+            return Err(VerificationError::Value(
+                "test file changed; compare both sources against the same frozen tests".to_owned(),
+            ));
+        }
+    }
+    scopes
+        .get(1)
+        .cloned()
+        .ok_or_else(|| VerificationError::Value("missing candidate scope".to_owned()))
+}
+
+fn targets_set(targets: &[String], inventory: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+    if targets.is_empty() {
+        return Err(VerificationError::Value(
+            "expected distinct target IDs from required inventory".to_owned(),
+        ));
+    }
+    let mut output = BTreeSet::new();
+    for target in targets {
+        if !inventory.contains(target) || !output.insert(target.clone()) {
+            return Err(VerificationError::Value(
+                "expected distinct target IDs from required inventory".to_owned(),
+            ));
+        }
+    }
+    Ok(output)
+}
+
+fn string_set(value: Option<&Value>) -> BTreeSet<String> {
+    value.and_then(Value::as_array).map_or_default(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+/// Compare a red baseline and proposed repair against a predeclared contract.
+pub fn compare<S1, S2>(
+    required: &S1,
+    targets: &S2,
+    baseline: &Value,
+    candidate: &Value,
+) -> Result<Value>
+where
+    S1: StringList + ?Sized,
+    S2: StringList + ?Sized,
+{
+    let required_list = required.strings()?;
+    let target_list = targets.strings()?;
+    let scope = pair_scope(&required_list, baseline, candidate)?;
+    let before = report_of(baseline, "missing report")?;
+    let after = report_of(candidate, "missing report")?;
+    let required_set: BTreeSet<String> = required_list.iter().cloned().collect();
+    let skipped = skipped_nodes(before);
+    let inventory: BTreeSet<String> = required_set.difference(&skipped).cloned().collect();
+    let red = targets_set(&target_list, &inventory)?;
+    let Some(before_nodes) = before.get("nodes").and_then(Value::as_object) else {
+        return Err(VerificationError::Value(
+            "baseline must reproduce only the covered targets with clean downstream stages"
+                .to_owned(),
+        ));
+    };
+    let nodes_match = before_nodes.len() == required_set.len()
+        && required_set
+            .iter()
+            .all(|name| before_nodes.contains_key(name));
+    let before_failed = string_set(before.get("failed"));
+    let passed_events = passed_event();
+    let non_target_clean = inventory
+        .difference(&red)
+        .all(|node| before_nodes.get(node) == Some(&passed_events));
+    let baseline_stages = baseline
+        .get("stages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let clean_stages = baseline_stages
+        .iter()
+        .skip(1)
+        .all(|code| code.as_i64() == Some(0));
+    if !nodes_match || before_failed != red || !non_target_clean || !clean_stages {
+        return Err(VerificationError::Value(
+            "baseline must reproduce only the covered targets with clean downstream stages"
+                .to_owned(),
+        ));
+    }
+    let Some(after_nodes) = after.get("nodes").and_then(Value::as_object) else {
+        return Err(VerificationError::Value("missing node results".to_owned()));
+    };
+    let failed: BTreeSet<String> = after_nodes
+        .iter()
+        .filter_map(|(name, events)| {
+            if is_failed(events) {
+                Some(name.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let order_changed = before.get("execution_order") != after.get("execution_order");
+    let unresolved = red.intersection(&failed).count();
+    let regressions = inventory
+        .difference(&red)
+        .filter(|name| failed.contains(*name))
+        .count();
+    let extra = after_nodes
+        .keys()
+        .filter(|name| !required_set.contains(*name))
+        .count();
+    let before_covered = string_set(before.get("covered"));
+    let after_covered = string_set(after.get("covered"));
+    let lost_coverage = before_covered.difference(&after_covered).count();
+    let same_source = before.get("source_sha256") == after.get("source_sha256");
+    let mut result = scope.as_object().cloned().unwrap_or_default();
+    result.insert("order_changed".to_owned(), Value::Bool(order_changed));
+    result.insert("unresolved".to_owned(), json!(unresolved));
+    result.insert("regressions".to_owned(), json!(regressions));
+    result.insert("extra".to_owned(), json!(extra));
+    result.insert("lost_coverage".to_owned(), json!(lost_coverage));
+    result.insert("same_source".to_owned(), Value::Bool(same_source));
+    let scope_only = result.get("decision").and_then(Value::as_str) == Some("scope_only");
+    let decision = if scope_only && !order_changed && lost_coverage == 0 && !same_source {
+        "repair_only"
+    } else {
+        "hold"
+    };
+    result.insert("decision".to_owned(), Value::String(decision.to_owned()));
+    Ok(Value::Object(result))
+}
+
+/// Screen a proposed suite, not a proposed repair, against frozen faults.
+pub fn fault_panel<S>(
+    required: &S,
+    reference_sha256: &str,
+    runtime: &Value,
+    faults: &Value,
+    reference: &Value,
+    runs: &Value,
+) -> Result<Value>
+where
+    S: StringList + ?Sized,
+{
+    let required_list = required.strings()?;
+    let reference_runs = Value::Array(vec![reference.clone()]);
+    let clean = scope_evidence::check(reference_sha256, &required_list, &reference_runs, false)?;
+    let gold = report_of(reference, "missing report")?;
+    if gold.get("runtime") != Some(runtime) {
+        return Err(VerificationError::Value(
+            "runtime differs from calibrated fault panel".to_owned(),
+        ));
+    }
+    let expected_order = Value::Array(required_list.iter().cloned().map(Value::String).collect());
+    let clean_ok = clean.get("decision").and_then(Value::as_str) == Some("scope_only");
+    let ordered = gold.get("execution_order") == Some(&expected_order);
+    if !clean_ok || !ordered {
+        return Err(VerificationError::Value(
+            "reference must pass the complete ordered suite".to_owned(),
+        ));
+    }
+    let Some(fault_map) = faults.as_object().filter(|map| !map.is_empty()) else {
+        return Err(VerificationError::Value(
+            "expected one run per distinct frozen fault".to_owned(),
+        ));
+    };
+    let Some(run_items) = runs.as_array() else {
+        return Err(VerificationError::Value(
+            "expected one run per distinct frozen fault".to_owned(),
+        ));
+    };
+    if fault_map.contains_key(reference_sha256) || run_items.len() != fault_map.len() {
+        return Err(VerificationError::Value(
+            "expected one run per distinct frozen fault".to_owned(),
+        ));
+    }
+    let required_set: BTreeSet<String> = required_list.iter().cloned().collect();
+    let gold_covered = string_set(gold.get("covered"));
+    let mut seen = BTreeSet::new();
+    let mut missed = 0_u64;
+    let mut off_target = 0_u64;
+    for run in run_items {
+        pair_scope(&required_list, run, reference)?;
+        let report = report_of(run, "missing report")?;
+        let Some(digest) = report.get("source_sha256").and_then(Value::as_str) else {
+            return Err(VerificationError::Value(
+                "unexpected fault, duplicate, order change or pipeline failure".to_owned(),
+            ));
+        };
+        let stages = run
+            .get("stages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let downstream_clean = stages.iter().skip(1).all(|code| code.as_i64() == Some(0));
+        let unexpected = !fault_map.contains_key(digest)
+            || !seen.insert(digest.to_owned())
+            || report.get("execution_order") != Some(&expected_order)
+            || !downstream_clean;
+        if unexpected {
+            return Err(VerificationError::Value(
+                "unexpected fault, duplicate, order change or pipeline failure".to_owned(),
+            ));
+        }
+        let Some(target_value) = fault_map.get(digest) else {
+            return Err(VerificationError::Value(
+                "expected distinct target IDs from required inventory".to_owned(),
+            ));
+        };
+        let expected_targets = target_value.strings()?;
+        let expected = targets_set(&expected_targets, &required_set)?;
+        let failed: BTreeSet<String> = report
+            .get("nodes")
+            .and_then(Value::as_object)
+            .map_or_default(|nodes| {
+                nodes
+                    .iter()
+                    .filter_map(|(name, events)| {
+                        if is_failed(events) {
+                            Some(name.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            });
+        if failed.is_empty() {
+            missed += 1;
+        } else {
+            let report_failed = string_set(report.get("failed"));
+            if failed != expected || report_failed != expected || !expected.is_subset(&gold_covered)
+            {
+                off_target += 1;
+            }
+        }
+    }
+    let total = u64::try_from(run_items.len()).unwrap_or(u64::MAX);
+    let detected = total.saturating_sub(missed).saturating_sub(off_target);
+    let hold = missed > 0 || off_target > 0;
+    Ok(json!({
+        "decision": if hold { "hold" } else { "panel_only" },
+        "detected": detected,
+        "missed": missed,
+        "off_target": off_target,
+    }))
+}

@@ -1,0 +1,1546 @@
+//! End-to-end execution for one skill evolution run.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use hermes_evolve_core::config::EvolutionConfig;
+use hermes_evolve_core::digest::{sha256_str, slugify};
+use hermes_evolve_dataset::types::{DatasetSplit, Split};
+use hermes_evolve_gates::{
+    ConstraintResult, ConstraintValidator, GatesError, JudgeRequest, JudgeResult, LLMJudge,
+    RubricJudge, SkillMetric, exact_target, make_skill_metric,
+};
+use hermes_evolve_lm::LmError;
+use hermes_evolve_lm::budget::CallBudget;
+use hermes_evolve_lm::roles::{Endpoint, EvolutionSpec, FactoryOptions, ModelFactory, Role};
+use hermes_evolve_optimize::lesson_probes::{
+    PredictorResponder, ProbeReport, ProbeRunError, ProbeSet, Responder, gate as lesson_gate,
+    load_probes, sidecar_for,
+};
+use hermes_evolve_optimize::proposer::SkillEditProposer;
+use hermes_evolve_optimize::skill_module::{
+    MAX_SKILL_FILE_BYTES, SkillDocument, SkillPredictor, find_skill, load_skill, reassemble_skill,
+    skill_search_dirs,
+};
+use hermes_evolve_stats::permutation::{PairedPermutationOptions, paired_permutation_pvalue};
+use hermes_evolve_text::constraints::char_count;
+use serde_json::{Map, Value};
+
+use crate::artifacts::RunDirectory;
+use crate::dataset::{
+    DatasetProvider, DatasetRequest, HoldoutUnit, audit_dataset, holdout_units, unit_means,
+    validate_dataset_limits,
+};
+use crate::diff::unified_diff;
+use crate::error::{PipelineError, Result};
+use crate::fsutil;
+use crate::optimizer::{OptimizeRequest, SkillOptimizer, body_char_budget};
+use crate::options::{EvalSource, MetricKind, PipelineOptions};
+use crate::scoring::{ScoreFailure, ScoredHoldout, score_pairs};
+use crate::util::{elapsed_seconds, ensure_finite, json_count, json_f64, mean_finite, seed_i64};
+use crate::{
+    EXIT_BUDGET, EXIT_ERROR, EXIT_NO_IMPROVEMENT, EXIT_OK, EXIT_SKIPPED, MAX_CANDIDATE_BYTES,
+    MAX_DATASET_EXAMPLES, MAX_FROZEN_SKILL_SIZE, MIN_HOLDOUT_EXAMPLES, MIN_TRAIN_EXAMPLES,
+};
+
+/// Fatal message reported when the baseline skill cannot be parsed or validated.
+const INVALID_BASELINE_SKILL: &str = "Invalid baseline skill; repair it before optimization";
+
+/// Final status of one evolution run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RunStatus {
+    /// A significant holdout improvement was verified.
+    Improved,
+    /// Setup validation completed without running optimization.
+    DryRun,
+    /// The optimizer returned the baseline body unchanged.
+    NoChange,
+    /// The evolved skill failed one or more guardrail checks.
+    ConstraintsFailed,
+    /// No significant holdout gain was observed.
+    NotImproved,
+    /// A significant keyword-overlap gain was observed, not a quality verdict.
+    ProxyGain,
+    /// Too few training or holdout examples were available.
+    TooFewExamples,
+    /// The shared call or wall-clock budget was exhausted.
+    BudgetExhausted,
+    /// Optimization or holdout evaluation failed without a verdict.
+    EvaluationFailed,
+    /// The source skill changed during optimization before an apply.
+    SourceChanged,
+}
+
+impl RunStatus {
+    /// Return the lowercase reference name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Improved => "improved",
+            Self::DryRun => "dry_run",
+            Self::NoChange => "no_change",
+            Self::ConstraintsFailed => "constraints_failed",
+            Self::NotImproved => "not_improved",
+            Self::ProxyGain => "proxy_gain",
+            Self::TooFewExamples => "too_few_examples",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::EvaluationFailed => "evaluation_failed",
+            Self::SourceChanged => "source_changed",
+        }
+    }
+
+    /// Return the process exit status associated with this run status.
+    pub const fn exit_code(self) -> u8 {
+        match self {
+            Self::Improved | Self::DryRun => EXIT_OK,
+            Self::NoChange | Self::ConstraintsFailed | Self::NotImproved | Self::ProxyGain => {
+                EXIT_NO_IMPROVEMENT
+            }
+            Self::TooFewExamples => EXIT_SKIPPED,
+            Self::BudgetExhausted => EXIT_BUDGET,
+            Self::EvaluationFailed | Self::SourceChanged => EXIT_ERROR,
+        }
+    }
+}
+
+impl fmt::Display for RunStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Map a reference status string to its process exit status.
+///
+/// Unknown statuses map to [`EXIT_ERROR`].
+pub fn status_exit_code(status: &str) -> u8 {
+    match status {
+        "improved" | "dry_run" => EXIT_OK,
+        "no_change" | "constraints_failed" | "not_improved" | "proxy_gain" => EXIT_NO_IMPROVEMENT,
+        "too_few_examples" => EXIT_SKIPPED,
+        "budget_exhausted" => EXIT_BUDGET,
+        _ => EXIT_ERROR,
+    }
+}
+
+/// Result of one pipeline invocation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvolveResult {
+    /// Final run status.
+    pub status: RunStatus,
+    /// Resolved path of the skill document.
+    pub skill_path: PathBuf,
+    /// Run directory holding saved artifacts, when one was created.
+    pub output_dir: Option<PathBuf>,
+    /// Metrics document written to `metrics.json`, when a run directory exists.
+    pub metrics: Map<String, Value>,
+}
+
+impl EvolveResult {
+    /// Return the lowercase status name.
+    pub fn status_str(&self) -> &'static str {
+        self.status.as_str()
+    }
+
+    /// Return the process exit status for this result.
+    pub const fn exit_code(&self) -> u8 {
+        self.status.exit_code()
+    }
+
+    /// Return one metrics field by key.
+    pub fn metric(&self, key: &str) -> Option<&Value> {
+        self.metrics.get(key)
+    }
+
+    /// Render the result as one JSON object, including `output_dir` when present.
+    pub fn to_value(&self) -> Value {
+        let mut map = self.metrics.clone();
+        if let Some(output_dir) = &self.output_dir {
+            map.insert(
+                "output_dir".to_owned(),
+                Value::String(path_string(output_dir)),
+            );
+        }
+        Value::Object(map)
+    }
+}
+
+/// Optional test-suite gate applied after structural constraints pass.
+pub trait CandidateTestGate {
+    /// Exercise the candidate skill and return the resulting constraint.
+    fn test_candidate(
+        &mut self,
+        validator: &ConstraintValidator,
+        skill_path: &Path,
+        baseline_full: &str,
+        evolved_full: &str,
+    ) -> ConstraintResult;
+}
+
+/// Injected effects and instrumentation for one run.
+pub struct PipelineDependencies<'a> {
+    /// Task predictor shared by holdout scoring and default probe responses.
+    pub predictor: &'a dyn SkillPredictor,
+    /// Provider returning the evaluation dataset.
+    pub dataset: &'a dyn DatasetProvider,
+    /// Optimizer producing a candidate skill body.
+    pub optimizer: &'a mut dyn SkillOptimizer,
+    /// Optional rubric judge required for judge-metric runs.
+    pub judge: Option<Arc<dyn RubricJudge>>,
+    /// Optional responder used by the lesson-probe gate.
+    pub probe_responder: Option<&'a mut dyn Responder>,
+    /// Optional test-suite gate used when tests are enabled.
+    pub test_gate: Option<&'a mut dyn CandidateTestGate>,
+    /// Pre-built model factory. When absent, one is built from options.
+    pub model_factory: Option<ModelFactory>,
+    /// Fixed run timestamp, overriding the system clock for deterministic runs.
+    pub timestamp: Option<String>,
+}
+
+impl<'a> PipelineDependencies<'a> {
+    /// Create dependencies with no optional hooks.
+    pub fn new(
+        predictor: &'a dyn SkillPredictor,
+        dataset: &'a dyn DatasetProvider,
+        optimizer: &'a mut dyn SkillOptimizer,
+    ) -> Self {
+        Self {
+            predictor,
+            dataset,
+            optimizer,
+            judge: None,
+            probe_responder: None,
+            test_gate: None,
+            model_factory: None,
+            timestamp: None,
+        }
+    }
+
+    /// Attach a rubric judge.
+    pub fn with_judge(mut self, judge: Arc<dyn RubricJudge>) -> Self {
+        self.judge = Some(judge);
+        self
+    }
+
+    /// Attach a pre-built model factory.
+    pub fn with_model_factory(mut self, factory: ModelFactory) -> Self {
+        self.model_factory = Some(factory);
+        self
+    }
+
+    /// Attach a fixed run timestamp.
+    pub fn with_timestamp(mut self, timestamp: impl Into<String>) -> Self {
+        self.timestamp = Some(timestamp.into());
+        self
+    }
+
+    /// Attach a custom lesson-probe responder.
+    pub fn with_probe_responder(mut self, responder: &'a mut dyn Responder) -> Self {
+        self.probe_responder = Some(responder);
+        self
+    }
+
+    /// Attach a candidate test-suite gate.
+    pub fn with_test_gate(mut self, test_gate: &'a mut dyn CandidateTestGate) -> Self {
+        self.test_gate = Some(test_gate);
+        self
+    }
+}
+
+/// Run the full skill evolution pipeline.
+///
+/// Validates the skill, probes, options, and model configuration before any
+/// dataset or model work. Dry runs return after preflight. Live runs build the
+/// dataset, optimize under guardrails, write run artifacts, score the holdout
+/// with paired unit-level statistics, and optionally apply a verified result.
+pub fn evolve(
+    options: &PipelineOptions,
+    dependencies: PipelineDependencies<'_>,
+) -> Result<EvolveResult> {
+    let prepared = prepare_run(options, &dependencies)?;
+    if options.dry_run {
+        return Ok(status_only_result(RunStatus::DryRun, &prepared.skill_path));
+    }
+    execute_run(&prepared, dependencies)
+}
+
+/// Validated inputs shared by all live pipeline stages.
+struct PreparedRun {
+    options: PipelineOptions,
+    config: EvolutionConfig,
+    factory: ModelFactory,
+    skill: SkillDocument,
+    skill_path: PathBuf,
+    skill_identity: fsutil::FileIdentity,
+    skill_slug: String,
+    baseline_full: String,
+    baseline_body: String,
+    dataset_path: Option<PathBuf>,
+    probes: Option<ProbeSet>,
+    validator: ConstraintValidator,
+}
+
+/// Perform every preflight check that must happen before dataset or model work.
+fn prepare_run(
+    options: &PipelineOptions,
+    dependencies: &PipelineDependencies<'_>,
+) -> Result<PreparedRun> {
+    let hermes_path = resolve_hermes_path(options);
+    let skill_path = find_skill_path(options, hermes_path.as_deref())?;
+    let skill_identity = fsutil::file_identity(&skill_path)?;
+    let skill = load_skill(&skill_path).map_err(|error| {
+        let message = error.to_string();
+        if message.contains("frontmatter") || message.contains("delimiter") {
+            PipelineError::Value(INVALID_BASELINE_SKILL.to_owned())
+        } else {
+            PipelineError::Value(format!("cannot load skill: {message}"))
+        }
+    })?;
+    let skill_slug = safe_skill_slug(&skill);
+    let probes = load_probe_sidecar(options, &skill)?;
+    validate_pre_baseline(options, hermes_path.is_none())?;
+    let mut config = effective_config(options, hermes_path)?;
+    let frozen = char_count(&skill.raw).min(MAX_FROZEN_SKILL_SIZE);
+    config.max_skill_size = config.max_skill_size.max(frozen);
+    let validator = ConstraintValidator::new(config.clone());
+    let baseline_results = validator.validate_all_named(&skill.raw, "skill", None);
+    if baseline_results.iter().any(|result| !result.passed) {
+        return Err(PipelineError::Value(INVALID_BASELINE_SKILL.to_owned()));
+    }
+    validate_after_baseline(options, dependencies)?;
+    let factory = resolve_factory(options, dependencies.model_factory.as_ref())?;
+    let baseline_full = skill.raw.clone();
+    let baseline_body = skill.body.clone();
+    let resolved_skill_path = skill.path.clone();
+    let dataset_path = options
+        .dataset_path
+        .as_deref()
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(fsutil::expand_tilde);
+    Ok(PreparedRun {
+        options: options.clone(),
+        config,
+        factory,
+        skill,
+        skill_path: resolved_skill_path,
+        skill_identity,
+        skill_slug,
+        baseline_full,
+        baseline_body,
+        dataset_path,
+        probes,
+        validator,
+    })
+}
+
+/// Resolve the target repository override or use the configured location.
+fn resolve_hermes_path(options: &PipelineOptions) -> Option<PathBuf> {
+    if let Some(repo) = &options.hermes_repo
+        && !repo.as_os_str().is_empty()
+    {
+        return Some(fsutil::expand_tilde(repo));
+    }
+    options.config.hermes_agent_path.clone()
+}
+
+/// Find the skill path or report the directories that were searched.
+fn find_skill_path(options: &PipelineOptions, hermes_path: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = find_skill(&options.skill_name, hermes_path, None) {
+        return Ok(path);
+    }
+    let explicit = fsutil::expand_tilde(Path::new(&options.skill_name));
+    if std::fs::symlink_metadata(&explicit)
+        .is_ok_and(|metadata| metadata.file_type().is_file() || metadata.file_type().is_symlink())
+    {
+        return Ok(explicit);
+    }
+    let searched = skill_search_dirs(hermes_path)
+        .iter()
+        .map(|directory| directory.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(PipelineError::SkillNotFound(format!(
+        "Skill '{}' not found (searched: {searched})",
+        options.skill_name
+    )))
+}
+
+/// Derive a filesystem-safe slug from the skill name or parent directory.
+fn safe_skill_slug(skill: &SkillDocument) -> String {
+    let raw = if skill.name.is_empty() {
+        skill.path.parent().and_then(Path::file_name).map_or_else(
+            || "skill".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        )
+    } else {
+        skill.name.clone()
+    };
+    let slug = slugify(&raw);
+    if slug == "." || slug == ".." {
+        "skill".to_owned()
+    } else {
+        slug
+    }
+}
+
+/// Load and validate the lesson-probe sidecar when probes are enabled.
+fn load_probe_sidecar(
+    options: &PipelineOptions,
+    skill: &SkillDocument,
+) -> Result<Option<ProbeSet>> {
+    if !options.lesson_probes {
+        return Ok(None);
+    }
+    load_probes(&sidecar_for(&skill.path), Some(skill.body.as_str()))
+        .map_err(|error| PipelineError::InvalidLessonProbes(error.to_string()))
+}
+
+/// Validate repository, metric, and apply flags before baseline checks.
+fn validate_pre_baseline(options: &PipelineOptions, missing_repo: bool) -> Result<()> {
+    if options.run_tests && missing_repo {
+        return Err(PipelineError::Value(
+            "--run-tests needs a hermes-agent repo (--hermes-repo or HERMES_AGENT_REPO)".to_owned(),
+        ));
+    }
+    if options.apply && options.metric != MetricKind::Judge {
+        return Err(PipelineError::Value(
+            "Choose judge, heuristic or exact; --apply requires judge".to_owned(),
+        ));
+    }
+    if options.metric == MetricKind::Exact && options.eval_source != EvalSource::Golden {
+        return Err(PipelineError::Value(
+            "--metric exact requires --eval-source golden".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Build the effective configuration and validate its numeric fields.
+fn effective_config(
+    options: &PipelineOptions,
+    hermes_path: Option<PathBuf>,
+) -> Result<EvolutionConfig> {
+    let mut config = options.config.clone();
+    config.hermes_agent_path = hermes_path;
+    config.iterations = options.iterations;
+    config.optimizer_model.clone_from(&options.optimizer_model);
+    config.eval_model.clone_from(&options.eval_model);
+    config.judge_model = options
+        .judge_model
+        .clone()
+        .filter(|model| !model.is_empty())
+        .unwrap_or_else(|| options.eval_model.clone());
+    config.run_pytest = options.run_tests;
+    if let Some(output_dir) = &options.output_dir
+        && !output_dir.as_os_str().is_empty()
+    {
+        config.output_dir = fsutil::expand_tilde(output_dir);
+    }
+    validate_config(&config)?;
+    Ok(config)
+}
+
+/// Reject non-finite configuration floats and out-of-range thresholds.
+fn validate_config(config: &EvolutionConfig) -> Result<()> {
+    for (label, value) in [
+        ("max_prompt_growth", config.max_prompt_growth),
+        ("min_content_retention", config.min_content_retention),
+        ("train_ratio", config.train_ratio),
+        ("val_ratio", config.val_ratio),
+        ("holdout_ratio", config.holdout_ratio),
+        ("significance_alpha", config.significance_alpha),
+        (
+            "tblite_regression_threshold",
+            config.tblite_regression_threshold,
+        ),
+    ] {
+        ensure_finite(value, label)?;
+    }
+    if config.significance_alpha <= 0.0 || config.significance_alpha >= 1.0 {
+        return Err(PipelineError::Value(
+            "significance_alpha must be strictly between 0 and 1".to_owned(),
+        ));
+    }
+    if !(0.0..=1.0).contains(&config.min_content_retention) {
+        return Err(PipelineError::Value(
+            "min_content_retention must be in [0, 1]".to_owned(),
+        ));
+    }
+    if config.max_prompt_growth < 0.0 {
+        return Err(PipelineError::Value(
+            "max_prompt_growth must be non-negative".to_owned(),
+        ));
+    }
+    for (label, ratio) in [
+        ("train_ratio", config.train_ratio),
+        ("val_ratio", config.val_ratio),
+        ("holdout_ratio", config.holdout_ratio),
+    ] {
+        if !(0.0..=1.0).contains(&ratio) {
+            return Err(PipelineError::Value(format!("{label} must be in [0, 1]")));
+        }
+    }
+    if !(0.0..=1.0).contains(&config.tblite_regression_threshold) {
+        return Err(PipelineError::Value(
+            "tblite_regression_threshold must be in [0, 1]".to_owned(),
+        ));
+    }
+    if config.eval_dataset_size > MAX_DATASET_EXAMPLES {
+        return Err(PipelineError::Value(format!(
+            "eval_dataset_size exceeds maximum of {MAX_DATASET_EXAMPLES} examples"
+        )));
+    }
+    seed_i64(config.seed)?;
+    Ok(())
+}
+
+/// Validate iteration, session-consent, and test-gate flags after baseline checks.
+fn validate_after_baseline(
+    options: &PipelineOptions,
+    dependencies: &PipelineDependencies<'_>,
+) -> Result<()> {
+    if options.iterations < 1 {
+        return Err(PipelineError::Value(
+            "Iterations must be positive".to_owned(),
+        ));
+    }
+    if options.score_saved_task
+        && (options.eval_source != EvalSource::SessionDb || !options.allow_session_data)
+    {
+        return Err(PipelineError::Value(
+            "--score-saved-task requires --eval-source sessiondb and --allow-session-data"
+                .to_owned(),
+        ));
+    }
+    if options.claude_projects
+        && (options.eval_source != EvalSource::SessionDb || !options.allow_session_data)
+    {
+        return Err(PipelineError::Value(
+            "--claude-projects requires --eval-source sessiondb and --allow-session-data"
+                .to_owned(),
+        ));
+    }
+    if !options.dry_run
+        && options.eval_source == EvalSource::SessionDb
+        && !options.allow_session_data
+    {
+        return Err(PipelineError::Value(
+            "Session scoring sends history to model providers. Pass --allow-session-data to proceed."
+                .to_owned(),
+        ));
+    }
+    if options.run_tests && dependencies.test_gate.is_none() {
+        return Err(PipelineError::Value(
+            "run_tests requires an injected candidate test gate".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve the model factory and verify credentials for every active role.
+fn resolve_factory(
+    options: &PipelineOptions,
+    provided: Option<&ModelFactory>,
+) -> Result<ModelFactory> {
+    let reflection_key = options
+        .reflection_api_key_env
+        .as_deref()
+        .filter(|value| !value.is_empty());
+    let reflection_base = options
+        .reflection_api_base
+        .as_deref()
+        .filter(|value| !value.is_empty());
+    if reflection_key.is_some() && reflection_base.is_none() {
+        return Err(PipelineError::Value(
+            "--reflection-api-key-env needs --reflection-api-base".to_owned(),
+        ));
+    }
+    let api_key = options
+        .api_key_env
+        .as_deref()
+        .filter(|value| !value.is_empty());
+    let api_base = options
+        .api_base
+        .as_deref()
+        .filter(|value| !value.is_empty());
+    if api_key.is_some() && api_base.is_none() {
+        return Err(PipelineError::Value(
+            "--api-key-env needs --api-base".to_owned(),
+        ));
+    }
+    let factory = match provided {
+        Some(factory) => factory.clone(),
+        None => build_factory(options)?,
+    };
+    for role in [Role::Task, Role::Judge, Role::Reflection] {
+        factory
+            .kwargs_for(role)
+            .map_err(|error| map_lm_config(&error))?;
+    }
+    Ok(factory)
+}
+
+/// Build a role factory from explicit endpoint, timeout, retry, and budget options.
+fn build_factory(options: &PipelineOptions) -> Result<ModelFactory> {
+    if !options.dry_run
+        && (options.optimizer_model.trim().is_empty() || options.eval_model.trim().is_empty())
+    {
+        return Err(PipelineError::Value(
+            "Choose --eval-model and --optimizer-model explicitly for live evolution.".to_owned(),
+        ));
+    }
+    let mut spec = EvolutionSpec::new(
+        non_empty_or(&options.optimizer_model, "offline/reflection"),
+        non_empty_or(&options.eval_model, "offline/task"),
+    );
+    if let Some(judge_model) = options
+        .judge_model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+    {
+        spec = spec.with_judge_model(judge_model);
+    }
+    let budget = CallBudget::new(options.max_lm_calls, options.max_wall_seconds)
+        .map_err(|error| map_lm_config(&error))?;
+    let mut factory_options = FactoryOptions::new()
+        .with_timeout_seconds(options.request_timeout)
+        .with_num_retries(options.lm_retries)
+        .with_budget(budget);
+    if let Some(api_base) = options
+        .api_base
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        let api_key_env = options
+            .api_key_env
+            .as_deref()
+            .filter(|value| !value.is_empty());
+        let endpoint = Endpoint::new(api_base, api_key_env, options.allow_remote_endpoint)
+            .map_err(|error| map_lm_config(&error))?;
+        factory_options = factory_options.with_endpoint(endpoint);
+    }
+    if let Some(reflection_api_base) = options
+        .reflection_api_base
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        let api_key_env = options
+            .reflection_api_key_env
+            .as_deref()
+            .filter(|value| !value.is_empty());
+        let endpoint = Endpoint::new(
+            reflection_api_base,
+            api_key_env,
+            options.allow_remote_endpoint,
+        )
+        .map_err(|error| map_lm_config(&error))?;
+        spec = spec.with_reflection_endpoint(endpoint);
+    }
+    ModelFactory::evolution(&spec, factory_options).map_err(|error| map_lm_config(&error))
+}
+
+/// Return `value` when non-empty, otherwise `fallback`.
+fn non_empty_or(value: &str, fallback: &str) -> String {
+    if value.is_empty() {
+        fallback.to_owned()
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Map model configuration failures to fatal pipeline errors.
+fn map_lm_config(error: &LmError) -> PipelineError {
+    PipelineError::Value(error.to_string())
+}
+
+/// Execute a live run after preflight validation has completed.
+fn execute_run(
+    prepared: &PreparedRun,
+    dependencies: PipelineDependencies<'_>,
+) -> Result<EvolveResult> {
+    let PipelineDependencies {
+        predictor,
+        dataset: dataset_provider,
+        optimizer,
+        judge,
+        probe_responder,
+        test_gate,
+        model_factory: _,
+        timestamp,
+    } = dependencies;
+    let dataset_start = Instant::now();
+    let dataset = match dataset_provider.load(&dataset_request(prepared)) {
+        Ok(dataset) => dataset,
+        Err(PipelineError::BudgetExhausted(_)) => {
+            let run = open_run(prepared, timestamp.as_deref())?;
+            return early_budget_result(prepared, &run, "dataset", elapsed_seconds(dataset_start)?);
+        }
+        Err(error) => return Err(error),
+    };
+    let units = match validate_dataset(prepared, &dataset)? {
+        DatasetSelection::Ready(units) => units,
+        DatasetSelection::TooFew => {
+            return Ok(status_only_result(
+                RunStatus::TooFewExamples,
+                &prepared.skill_path,
+            ));
+        }
+    };
+    let metric = build_metric(prepared, judge.as_ref())?;
+    let run = open_run(prepared, timestamp.as_deref())?;
+    let optimize_start = Instant::now();
+    let evolved_body = match optimize_candidate(prepared, optimizer)? {
+        OptimizeOutcome::Completed(body) => {
+            validate_candidate_body(prepared, &body)?;
+            body.trim().to_owned()
+        }
+        OptimizeOutcome::BudgetExhausted => {
+            return early_budget_result(
+                prepared,
+                &run,
+                "optimization",
+                elapsed_seconds(optimize_start)?,
+            );
+        }
+    };
+    let elapsed = elapsed_seconds(optimize_start)?;
+    let evolved_full = reassemble_skill(&prepared.skill.frontmatter, &evolved_body);
+    run.write_evolved(&evolved_full)?;
+    let diff = unified_diff(
+        &prepared.baseline_full,
+        &evolved_full,
+        "baseline/SKILL.md",
+        "evolved/SKILL.md",
+    );
+    run.write_diff(&diff)?;
+    let base = base_metrics(
+        prepared,
+        &run,
+        &dataset,
+        elapsed,
+        &evolved_body,
+        &evolved_full,
+    )?;
+    let state = RunState {
+        prepared,
+        run: &run,
+        base_metrics: base,
+    };
+    if let Some(result) = state.early_after_optimization(&evolved_full)? {
+        return Ok(result);
+    }
+    if evolved_body == prepared.baseline_body.trim() {
+        return state.finish(
+            RunStatus::NoChange,
+            value_map([("constraints_passed", Value::Null)]),
+        );
+    }
+    let context = FinishContext {
+        prepared,
+        run: &run,
+        dataset: &dataset,
+        units: &units,
+        metric: &metric,
+        evolved_body: &evolved_body,
+        evolved_full: &evolved_full,
+    };
+    verify_and_finish(&context, &state, predictor, test_gate, probe_responder)
+}
+
+/// Bound the optimizer-returned body before reassembly, artifacts, or diffing.
+fn validate_candidate_body(prepared: &PreparedRun, body: &str) -> Result<()> {
+    if body.len() > MAX_CANDIDATE_BYTES {
+        return Err(PipelineError::Value(format!(
+            "candidate body exceeds maximum size of {MAX_CANDIDATE_BYTES} bytes"
+        )));
+    }
+    let max_chars = body_char_budget(&prepared.skill, &prepared.config)?;
+    if char_count(body) > max_chars {
+        return Err(PipelineError::Value(format!(
+            "candidate body exceeds maximum size of {max_chars} characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Context for constraint validation, holdout scoring, and final artifacts.
+struct FinishContext<'a> {
+    prepared: &'a PreparedRun,
+    run: &'a RunDirectory,
+    dataset: &'a DatasetSplit,
+    units: &'a [HoldoutUnit],
+    metric: &'a SkillMetric,
+    evolved_body: &'a str,
+    evolved_full: &'a str,
+}
+
+/// Run constraints, paired holdout scoring, and the optional source apply.
+fn verify_and_finish(
+    context: &FinishContext<'_>,
+    state: &RunState<'_>,
+    predictor: &dyn SkillPredictor,
+    test_gate: Option<&mut dyn CandidateTestGate>,
+    probe_responder: Option<&mut dyn Responder>,
+) -> Result<EvolveResult> {
+    let prepared = context.prepared;
+    let constraints = match collect_constraints(
+        prepared,
+        context.evolved_body,
+        context.evolved_full,
+        context.run,
+        predictor,
+        test_gate,
+        probe_responder,
+    )? {
+        ConstraintOutcome::ProbeBudgetExhausted => {
+            return state.budget_stop("lesson_probes", context.evolved_full);
+        }
+        ConstraintOutcome::Ready(results) => results,
+    };
+    if !constraints.iter().all(|result| result.passed) {
+        let extras = value_map([
+            ("constraints_passed", Value::Bool(false)),
+            ("constraints", constraint_report(&constraints)),
+        ]);
+        return state.finish(RunStatus::ConstraintsFailed, extras);
+    }
+    let scored = match score_pairs(
+        &prepared.baseline_body,
+        context.evolved_body,
+        &context.dataset.holdout,
+        context.metric,
+        context.units,
+        prepared.config.seed,
+        predictor,
+    ) {
+        Ok(scored) => scored,
+        Err(ScoreFailure::BudgetExhausted) => {
+            return state.budget_stop("holdout", context.evolved_full);
+        }
+        Err(ScoreFailure::Failed(type_name)) => return state.holdout_failed(&type_name),
+    };
+    let eval_stats = compute_stats(prepared, context.units, &scored)?;
+    if source_changed(prepared, &eval_stats)? {
+        state.finish(RunStatus::SourceChanged, Map::new())?;
+        return Err(PipelineError::SourceChanged);
+    }
+    let status = verdict_status(prepared.options.metric, eval_stats.significant);
+    let extras = success_extras(&constraints, &eval_stats)?;
+    let result = state.finish(status, extras)?;
+    if prepared.options.apply && eval_stats.significant {
+        if source_changed(prepared, &eval_stats)? {
+            return Err(PipelineError::SourceChanged);
+        }
+        fsutil::write_atomic(&prepared.skill_path, context.evolved_full.as_bytes())?;
+    }
+    Ok(result)
+}
+
+/// Build the dataset request view for the current run.
+fn dataset_request(prepared: &PreparedRun) -> DatasetRequest<'_> {
+    DatasetRequest {
+        skill: &prepared.skill,
+        skill_slug: &prepared.skill_slug,
+        config: &prepared.config,
+        eval_source: prepared.options.eval_source,
+        dataset_path: prepared.dataset_path.as_deref(),
+        claude_projects: prepared.options.claude_projects,
+        score_saved_task: prepared.options.score_saved_task,
+        allow_session_data: prepared.options.allow_session_data,
+    }
+}
+
+/// Dataset validation outcome before the run directory is created.
+enum DatasetSelection {
+    Ready(Vec<HoldoutUnit>),
+    TooFew,
+}
+
+/// Validate labels, unit independence, leakage, and minimum split sizes.
+fn validate_dataset(prepared: &PreparedRun, dataset: &DatasetSplit) -> Result<DatasetSelection> {
+    validate_dataset_limits(dataset)?;
+    if prepared.options.eval_source == EvalSource::Golden
+        && prepared.options.metric == MetricKind::Judge
+        && has_literal_label(dataset)
+    {
+        return Err(PipelineError::Value(
+            "Golden exact: or json: labels require --metric exact, not a model judge. Separate prose rubrics from exact labels and omit --apply."
+                .to_owned(),
+        ));
+    }
+    let units = holdout_units(dataset)?;
+    audit_dataset(dataset)?;
+    if prepared.options.metric == MetricKind::Exact {
+        validate_exact_labels(dataset)?;
+    }
+    if dataset.train.len() < MIN_TRAIN_EXAMPLES || dataset.holdout.len() < MIN_HOLDOUT_EXAMPLES {
+        return Ok(DatasetSelection::TooFew);
+    }
+    Ok(DatasetSelection::Ready(units))
+}
+
+/// Report whether any example uses a literal label rejected by a model judge.
+fn has_literal_label(dataset: &DatasetSplit) -> bool {
+    for split in Split::ALL {
+        for row in dataset.split(split) {
+            if row.expected_behavior.starts_with("exact:")
+                || row.expected_behavior.starts_with("json:")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Reject malformed or missing literal labels in exact mode.
+fn validate_exact_labels(dataset: &DatasetSplit) -> Result<()> {
+    for split in Split::ALL {
+        for row in dataset.split(split) {
+            exact_target(&row.expected_behavior).map_err(|_| {
+                PipelineError::Value(
+                    "Expected exact:<nonblank answer> or json:<valid object>".to_owned(),
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Adapter that lets a shared judge object back an owned rubric evaluator.
+struct SharedJudge(Arc<dyn RubricJudge>);
+
+impl RubricJudge for SharedJudge {
+    fn evaluate(&self, request: &JudgeRequest<'_>) -> std::result::Result<JudgeResult, GatesError> {
+        self.0.evaluate(request)
+    }
+}
+
+/// Build the fitness metric and require an injected judge for judge runs.
+fn build_metric(
+    prepared: &PreparedRun,
+    judge: Option<&Arc<dyn RubricJudge>>,
+) -> Result<SkillMetric> {
+    let exact = prepared.options.metric == MetricKind::Exact;
+    let judge_object = if prepared.options.metric == MetricKind::Judge {
+        let Some(judge) = judge else {
+            return Err(PipelineError::Value(
+                "judge metric requires an injected rubric judge".to_owned(),
+            ));
+        };
+        Some(LLMJudge::from_boxed(
+            prepared.config.clone(),
+            Box::new(SharedJudge(Arc::clone(judge))),
+        ))
+    } else {
+        None
+    };
+    Ok(make_skill_metric(judge_object, None, None, exact))
+}
+
+/// Optimizer outcome before the candidate body is trimmed and assembled.
+enum OptimizeOutcome {
+    Completed(String),
+    BudgetExhausted,
+}
+
+/// Construct the constrained proposer and run the injected optimizer.
+fn optimize_candidate(
+    prepared: &PreparedRun,
+    optimizer: &mut dyn SkillOptimizer,
+) -> Result<OptimizeOutcome> {
+    let budget = body_char_budget(&prepared.skill, &prepared.config)?;
+    let mut proposer = SkillEditProposer::new(
+        prepared.baseline_body.as_str(),
+        budget,
+        prepared.config.min_content_retention,
+    )?;
+    let task_model = role_model(&prepared.factory, Role::Task);
+    let reflection_model = role_model(&prepared.factory, Role::Reflection);
+    let mut request = OptimizeRequest {
+        optimizer: prepared.options.optimizer,
+        iterations: prepared.config.iterations,
+        baseline_body: &prepared.baseline_body,
+        frontmatter: &prepared.skill.frontmatter,
+        proposer: &mut proposer,
+        config: &prepared.config,
+        task_model: &task_model,
+        reflection_model: &reflection_model,
+    };
+    match optimizer.optimize(&mut request) {
+        Ok(body) => Ok(OptimizeOutcome::Completed(body)),
+        Err(PipelineError::BudgetExhausted(_)) => Ok(OptimizeOutcome::BudgetExhausted),
+        Err(error) => Err(error),
+    }
+}
+
+/// Return the configured model identifier for one role.
+fn role_model(factory: &ModelFactory, role: Role) -> String {
+    factory
+        .roles()
+        .get(&role)
+        .map_or_else(String::new, |spec| spec.model.clone())
+}
+
+/// Create the run directory and persist the baseline skill artifact.
+fn open_run(prepared: &PreparedRun, timestamp: Option<&str>) -> Result<RunDirectory> {
+    let timestamp = match timestamp {
+        Some(value) => value.to_owned(),
+        None => fsutil::current_timestamp()?,
+    };
+    let run = RunDirectory::open(
+        &prepared.config.output_dir,
+        &prepared.skill_slug,
+        &timestamp,
+    )?;
+    run.write_baseline(&prepared.baseline_full)?;
+    Ok(run)
+}
+
+/// Metrics and artifact context shared by post-optimization finish paths.
+struct RunState<'a> {
+    prepared: &'a PreparedRun,
+    run: &'a RunDirectory,
+    base_metrics: Map<String, Value>,
+}
+
+impl RunState<'_> {
+    /// Write the final metrics document and return the result.
+    fn finish(&self, status: RunStatus, extra: Map<String, Value>) -> Result<EvolveResult> {
+        let mut metrics = self.base_metrics.clone();
+        for (key, value) in extra {
+            metrics.insert(key, value);
+        }
+        metrics.insert(
+            "lm_budget".to_owned(),
+            serde_json::to_value(self.prepared.factory.budget().snapshot())?,
+        );
+        metrics.insert(
+            "status".to_owned(),
+            Value::String(status.as_str().to_owned()),
+        );
+        let document = Value::Object(metrics.clone());
+        validate_metric_numbers(&document, 0)?;
+        let text = serde_json::to_string_pretty(&document)?;
+        self.run.write_metrics(&text)?;
+        Ok(EvolveResult {
+            status,
+            skill_path: self.prepared.skill_path.clone(),
+            output_dir: Some(self.run.path().to_path_buf()),
+            metrics,
+        })
+    }
+
+    /// Stop on budget exhaustion, preserving the candidate for inspection.
+    fn budget_stop(&self, stage: &str, evolved_full: &str) -> Result<EvolveResult> {
+        self.run.write_candidate(evolved_full)?;
+        self.run.write_evolved(&self.prepared.baseline_full)?;
+        let mut extra = value_map([
+            ("budget_stage", Value::String(stage.to_owned())),
+            ("candidate_preserved", Value::Bool(true)),
+        ]);
+        insert_null_scores(&mut extra);
+        self.finish(RunStatus::BudgetExhausted, extra)
+    }
+
+    /// Stop after recorded model failures, preserving the candidate artifact.
+    fn optimization_failed(&self, evolved_full: &str) -> Result<EvolveResult> {
+        self.run.write_candidate(evolved_full)?;
+        self.run.write_evolved(&self.prepared.baseline_full)?;
+        let mut extra = value_map([("failure_stage", Value::String("optimization".to_owned()))]);
+        insert_null_scores(&mut extra);
+        self.finish(RunStatus::EvaluationFailed, extra)
+    }
+
+    /// Record a failed holdout evaluation and return the fatal error.
+    fn holdout_failed(&self, type_name: &str) -> Result<EvolveResult> {
+        self.finish(
+            RunStatus::EvaluationFailed,
+            value_map([("failure_type", Value::String(type_name.to_owned()))]),
+        )?;
+        Err(PipelineError::IncompleteHoldout {
+            type_name: type_name.to_owned(),
+        })
+    }
+
+    /// Return an early result when the factory recorded exhaustion or failures.
+    fn early_after_optimization(&self, evolved_full: &str) -> Result<Option<EvolveResult>> {
+        if self.prepared.factory.budget().exhausted() {
+            return self.budget_stop("optimization", evolved_full).map(Some);
+        }
+        if !self
+            .prepared
+            .factory
+            .budget()
+            .snapshot()
+            .failures
+            .is_empty()
+        {
+            return self.optimization_failed(evolved_full).map(Some);
+        }
+        Ok(None)
+    }
+}
+
+/// Write metrics for a budget stop that occurred before base metrics existed.
+fn early_budget_result(
+    prepared: &PreparedRun,
+    run: &RunDirectory,
+    stage: &str,
+    elapsed: f64,
+) -> Result<EvolveResult> {
+    let mut metrics = Map::new();
+    metrics.insert(
+        "skill_name".to_owned(),
+        Value::String(prepared.skill.name.clone()),
+    );
+    metrics.insert(
+        "skill_path".to_owned(),
+        Value::String(path_string(&prepared.skill_path)),
+    );
+    metrics.insert(
+        "timestamp".to_owned(),
+        Value::String(run.timestamp().to_owned()),
+    );
+    metrics.insert(
+        "optimizer".to_owned(),
+        Value::String(prepared.options.optimizer.as_str().to_owned()),
+    );
+    metrics.insert(
+        "fitness".to_owned(),
+        Value::String(prepared.options.metric.as_str().to_owned()),
+    );
+    metrics.insert(
+        "iterations".to_owned(),
+        json_count(prepared.config.iterations)?,
+    );
+    metrics.insert(
+        "models".to_owned(),
+        serde_json::to_value(prepared.factory.describe())?,
+    );
+    metrics.insert(
+        "lm_budget".to_owned(),
+        serde_json::to_value(prepared.factory.budget().snapshot())?,
+    );
+    metrics.insert(
+        "elapsed_seconds".to_owned(),
+        json_f64(elapsed, "elapsed_seconds")?,
+    );
+    metrics.insert(
+        "status".to_owned(),
+        Value::String(RunStatus::BudgetExhausted.as_str().to_owned()),
+    );
+    metrics.insert("budget_stage".to_owned(), Value::String(stage.to_owned()));
+    metrics.insert("candidate_preserved".to_owned(), Value::Bool(false));
+    let mut extras = Map::new();
+    insert_null_scores(&mut extras);
+    for (key, value) in extras {
+        metrics.insert(key, value);
+    }
+    let document = Value::Object(metrics.clone());
+    validate_metric_numbers(&document, 0)?;
+    let text = serde_json::to_string_pretty(&document)?;
+    run.write_metrics(&text)?;
+    Ok(EvolveResult {
+        status: RunStatus::BudgetExhausted,
+        skill_path: prepared.skill_path.clone(),
+        output_dir: Some(run.path().to_path_buf()),
+        metrics,
+    })
+}
+
+/// Build the common metrics fields recorded after optimization completes.
+fn base_metrics(
+    prepared: &PreparedRun,
+    run: &RunDirectory,
+    dataset: &DatasetSplit,
+    elapsed: f64,
+    evolved_body: &str,
+    evolved_full: &str,
+) -> Result<Map<String, Value>> {
+    let mut metrics = Map::new();
+    metrics.insert(
+        "skill_name".to_owned(),
+        Value::String(prepared.skill.name.clone()),
+    );
+    metrics.insert(
+        "skill_path".to_owned(),
+        Value::String(path_string(&prepared.skill_path)),
+    );
+    metrics.insert(
+        "timestamp".to_owned(),
+        Value::String(run.timestamp().to_owned()),
+    );
+    metrics.insert(
+        "optimizer".to_owned(),
+        Value::String(prepared.options.optimizer.as_str().to_owned()),
+    );
+    metrics.insert(
+        "fitness".to_owned(),
+        Value::String(prepared.options.metric.as_str().to_owned()),
+    );
+    metrics.insert(
+        "iterations".to_owned(),
+        json_count(prepared.config.iterations)?,
+    );
+    metrics.insert(
+        "optimizer_model".to_owned(),
+        Value::String(role_model(&prepared.factory, Role::Reflection)),
+    );
+    metrics.insert(
+        "eval_model".to_owned(),
+        Value::String(role_model(&prepared.factory, Role::Task)),
+    );
+    metrics.insert(
+        "models".to_owned(),
+        serde_json::to_value(prepared.factory.describe())?,
+    );
+    metrics.insert(
+        "train_examples".to_owned(),
+        json_count(dataset.train.len())?,
+    );
+    metrics.insert("val_examples".to_owned(), json_count(dataset.val.len())?);
+    metrics.insert(
+        "holdout_examples".to_owned(),
+        json_count(dataset.holdout.len())?,
+    );
+    metrics.insert(
+        "elapsed_seconds".to_owned(),
+        json_f64(elapsed, "elapsed_seconds")?,
+    );
+    metrics.insert(
+        "baseline_sha256".to_owned(),
+        Value::String(sha256_str(prepared.baseline_body.trim())),
+    );
+    metrics.insert(
+        "evolved_sha256".to_owned(),
+        Value::String(sha256_str(evolved_body)),
+    );
+    metrics.insert(
+        "baseline_size".to_owned(),
+        json_count(char_count(&prepared.baseline_full))?,
+    );
+    metrics.insert(
+        "evolved_size".to_owned(),
+        json_count(char_count(evolved_full))?,
+    );
+    Ok(metrics)
+}
+
+/// Outcome of structural, test-suite, and lesson-probe constraints.
+enum ConstraintOutcome {
+    Ready(Vec<ConstraintResult>),
+    ProbeBudgetExhausted,
+}
+
+/// Run every constraint gate in reference order.
+fn collect_constraints(
+    prepared: &PreparedRun,
+    evolved_body: &str,
+    evolved_full: &str,
+    run: &RunDirectory,
+    predictor: &dyn SkillPredictor,
+    test_gate: Option<&mut dyn CandidateTestGate>,
+    probe_responder: Option<&mut dyn Responder>,
+) -> Result<ConstraintOutcome> {
+    let mut results = prepared.validator.validate_all_named(
+        evolved_full,
+        "skill",
+        Some(prepared.baseline_full.as_str()),
+    );
+    let mut all_pass = results.iter().all(|result| result.passed);
+    if prepared.options.run_tests && all_pass {
+        let Some(gate) = test_gate else {
+            return Err(PipelineError::Value(
+                "run_tests requires an injected candidate test gate".to_owned(),
+            ));
+        };
+        results.push(gate.test_candidate(
+            &prepared.validator,
+            &prepared.skill_path,
+            &prepared.baseline_full,
+            evolved_full,
+        ));
+        all_pass = results.iter().all(|result| result.passed);
+    }
+    if prepared.probes.is_some() && all_pass {
+        match run_probe_gate(
+            prepared.probes.as_ref(),
+            &prepared.baseline_body,
+            evolved_body,
+            predictor,
+            probe_responder,
+        )? {
+            ProbeGateOutcome::BudgetExhausted => {
+                return Ok(ConstraintOutcome::ProbeBudgetExhausted);
+            }
+            ProbeGateOutcome::Done(Some((result, report))) => {
+                run.write_lesson_probes(&report.to_json_pretty())?;
+                results.push(result);
+            }
+            ProbeGateOutcome::Done(None) => {}
+        }
+    }
+    Ok(ConstraintOutcome::Ready(results))
+}
+
+/// Outcome of the lesson-probe gate call.
+enum ProbeGateOutcome {
+    Done(Option<(ConstraintResult, ProbeReport)>),
+    BudgetExhausted,
+}
+
+/// Run lesion-validated probes with an injected or predictor-backed responder.
+fn run_probe_gate(
+    probes: Option<&ProbeSet>,
+    baseline: &str,
+    candidate: &str,
+    predictor: &dyn SkillPredictor,
+    custom: Option<&mut dyn Responder>,
+) -> Result<ProbeGateOutcome> {
+    let Some(probes) = probes else {
+        return Ok(ProbeGateOutcome::Done(None));
+    };
+    let mut default_responder = PredictorResponder::new(predictor);
+    let responder: &mut dyn Responder = match custom {
+        Some(responder) => responder,
+        None => &mut default_responder,
+    };
+    match lesson_gate(Some(probes), baseline, candidate, responder) {
+        Ok(result) => Ok(ProbeGateOutcome::Done(result)),
+        Err(ProbeRunError::BudgetExhausted(_)) => Ok(ProbeGateOutcome::BudgetExhausted),
+        Err(error) => Err(PipelineError::InvalidLessonProbes(error.to_string())),
+    }
+}
+
+/// Render constraint results into the metrics list shape.
+fn constraint_report(results: &[ConstraintResult]) -> Value {
+    let entries = results
+        .iter()
+        .map(|result| {
+            let mut entry = Map::new();
+            entry.insert(
+                "name".to_owned(),
+                Value::String(result.constraint_name.to_owned()),
+            );
+            entry.insert("passed".to_owned(), Value::Bool(result.passed));
+            entry.insert("message".to_owned(), Value::String(result.message.clone()));
+            Value::Object(entry)
+        })
+        .collect();
+    Value::Array(entries)
+}
+
+/// Paired holdout statistics computed from per-unit means.
+struct HoldoutStats {
+    baseline_scores: Vec<f64>,
+    evolved_scores: Vec<f64>,
+    first_arm: Vec<u8>,
+    baseline_units: Vec<f64>,
+    evolved_units: Vec<f64>,
+    avg_baseline: f64,
+    avg_evolved: f64,
+    improvement: f64,
+    p_value: f64,
+    significant: bool,
+}
+
+/// Compute unit means, paired p-value, and significance verdict.
+fn compute_stats(
+    prepared: &PreparedRun,
+    units: &[HoldoutUnit],
+    scored: &ScoredHoldout,
+) -> Result<HoldoutStats> {
+    if units.len() > MAX_DATASET_EXAMPLES {
+        return Err(PipelineError::Value(format!(
+            "dataset exceeds maximum of {MAX_DATASET_EXAMPLES} examples"
+        )));
+    }
+    let baseline_units = unit_means(units, &scored.baseline_scores)?;
+    let evolved_units = unit_means(units, &scored.evolved_scores)?;
+    let avg_baseline = mean_finite(&baseline_units)?;
+    let avg_evolved = mean_finite(&evolved_units)?;
+    let improvement = ensure_finite(avg_evolved - avg_baseline, "improvement")?;
+    let options = PairedPermutationOptions {
+        seed: seed_i64(prepared.config.seed)?,
+        ..PairedPermutationOptions::default()
+    };
+    let p_value = paired_permutation_pvalue(&baseline_units, &evolved_units, options)?;
+    let p_value = ensure_finite(p_value, "p_value")?;
+    let significant = improvement > 0.0 && p_value < prepared.config.significance_alpha;
+    Ok(HoldoutStats {
+        baseline_scores: scored.baseline_scores.clone(),
+        evolved_scores: scored.evolved_scores.clone(),
+        first_arm: scored.first_arm.clone(),
+        baseline_units,
+        evolved_units,
+        avg_baseline,
+        avg_evolved,
+        improvement,
+        p_value,
+        significant,
+    })
+}
+
+/// Map a significant gain to a quality or proxy verdict.
+fn verdict_status(metric: MetricKind, significant: bool) -> RunStatus {
+    if !significant {
+        return RunStatus::NotImproved;
+    }
+    if metric == MetricKind::Heuristic {
+        RunStatus::ProxyGain
+    } else {
+        RunStatus::Improved
+    }
+}
+
+/// Report whether an apply run must stop because the source skill changed.
+fn source_changed(prepared: &PreparedRun, stats: &HoldoutStats) -> Result<bool> {
+    if !(prepared.options.apply && stats.significant) {
+        return Ok(false);
+    }
+    let (current, identity) =
+        fsutil::read_bounded_utf8_with_identity(&prepared.skill_path, MAX_SKILL_FILE_BYTES)?;
+    Ok(current != prepared.baseline_full || !identity.same_as(prepared.skill_identity))
+}
+
+/// Build the metrics fields recorded for a verified holdout comparison.
+fn success_extras(
+    constraints: &[ConstraintResult],
+    stats: &HoldoutStats,
+) -> Result<Map<String, Value>> {
+    let mut extras = Map::new();
+    extras.insert("constraints_passed".to_owned(), Value::Bool(true));
+    extras.insert("constraints".to_owned(), constraint_report(constraints));
+    extras.insert(
+        "baseline_score".to_owned(),
+        json_f64(stats.avg_baseline, "baseline_score")?,
+    );
+    extras.insert(
+        "evolved_score".to_owned(),
+        json_f64(stats.avg_evolved, "evolved_score")?,
+    );
+    extras.insert(
+        "improvement".to_owned(),
+        json_f64(stats.improvement, "improvement")?,
+    );
+    extras.insert("p_value".to_owned(), json_f64(stats.p_value, "p_value")?);
+    extras.insert(
+        "holdout_units".to_owned(),
+        json_count(stats.baseline_units.len())?,
+    );
+    extras.insert(
+        "holdout_first_arm".to_owned(),
+        Value::Array(
+            stats
+                .first_arm
+                .iter()
+                .map(|arm| Value::from(u64::from(*arm)))
+                .collect(),
+        ),
+    );
+    extras.insert(
+        "baseline_unit_scores".to_owned(),
+        float_array(&stats.baseline_units, "baseline_unit_scores")?,
+    );
+    extras.insert(
+        "evolved_unit_scores".to_owned(),
+        float_array(&stats.evolved_units, "evolved_unit_scores")?,
+    );
+    extras.insert(
+        "baseline_scores".to_owned(),
+        float_array(&stats.baseline_scores, "baseline_scores")?,
+    );
+    extras.insert(
+        "evolved_scores".to_owned(),
+        float_array(&stats.evolved_scores, "evolved_scores")?,
+    );
+    Ok(extras)
+}
+
+/// Convert a finite float slice into a JSON array.
+fn float_array(values: &[f64], label: &str) -> Result<Value> {
+    let mut items = Vec::with_capacity(values.len());
+    for value in values {
+        items.push(json_f64(*value, label)?);
+    }
+    Ok(Value::Array(items))
+}
+
+/// Build a metrics map from a fixed list of entries.
+fn value_map<const N: usize>(entries: [(&str, Value); N]) -> Map<String, Value> {
+    let mut map = Map::new();
+    for (key, value) in entries {
+        map.insert(key.to_owned(), value);
+    }
+    map
+}
+
+/// Insert the null score fields used when no holdout verdict exists.
+fn insert_null_scores(map: &mut Map<String, Value>) {
+    for key in ["baseline_score", "evolved_score", "improvement", "p_value"] {
+        map.insert(key.to_owned(), Value::Null);
+    }
+}
+
+/// Build the minimal result used for dry runs and skipped datasets.
+fn status_only_result(status: RunStatus, skill_path: &Path) -> EvolveResult {
+    let mut metrics = Map::new();
+    metrics.insert(
+        "status".to_owned(),
+        Value::String(status.as_str().to_owned()),
+    );
+    metrics.insert(
+        "skill_path".to_owned(),
+        Value::String(path_string(skill_path)),
+    );
+    EvolveResult {
+        status,
+        skill_path: skill_path.to_path_buf(),
+        output_dir: None,
+        metrics,
+    }
+}
+
+/// Render a path lossily for metrics documents.
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Reject non-finite numbers and excessive nesting before writing metrics.
+fn validate_metric_numbers(value: &Value, depth: usize) -> Result<()> {
+    if depth > 128 {
+        return Err(PipelineError::Value(
+            "metrics nesting exceeds limit".to_owned(),
+        ));
+    }
+    match value {
+        Value::Number(number) => {
+            if let Some(parsed) = number.as_f64()
+                && !parsed.is_finite()
+            {
+                return Err(PipelineError::Value(
+                    "non-finite number in metrics".to_owned(),
+                ));
+            }
+        }
+        Value::Array(items) => {
+            let next = depth
+                .checked_add(1)
+                .ok_or_else(|| PipelineError::Value("metrics depth overflow".to_owned()))?;
+            for item in items {
+                validate_metric_numbers(item, next)?;
+            }
+        }
+        Value::Object(map) => {
+            let next = depth
+                .checked_add(1)
+                .ok_or_else(|| PipelineError::Value("metrics depth overflow".to_owned()))?;
+            for item in map.values() {
+                validate_metric_numbers(item, next)?;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::String(_) => {}
+    }
+    Ok(())
+}

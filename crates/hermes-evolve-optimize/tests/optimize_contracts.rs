@@ -1,0 +1,2042 @@
+//! Integration tests for the optimization crate contracts.
+//!
+//! Covers skill document loading, discovery, reassembly, and module wrapping;
+//! constraint-aware proposal repair and template rendering; lesson probe
+//! sidecar validation, lesion classification, A/A stability vetoes, enumerated
+//! answers, extractive retrieval, and gate integration.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::float_cmp,
+    clippy::assert_is_empty,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::unreadable_literal
+)]
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use hermes_evolve_lm::LmError;
+use hermes_evolve_lm::budget::UsageSnapshot;
+use hermes_evolve_lm::client::{LlmResponse, MockLlm};
+use hermes_evolve_optimize::OptimizeError;
+use hermes_evolve_optimize::lesson_probes::{
+    ArmSamples, LessonProbe, MAX_MODEL_CALLS, MAX_OUTPUT_CHARS, MAX_PROBES, MAX_SIDECAR_BYTES,
+    MIN_SAMPLES, PredictorResponder, ProbeCheckError, ProbeOutcome, ProbeReport, ProbeRunError,
+    ProbeSet, Responder, ResponderError, SIDECAR_NAME, checked_worst_case_calls,
+    extractive_responder, extractive_responder_with_k, gate, lesion_text, load_probes, paragraphs,
+    parse_choice, run_probes, run_probes_with, sidecar_for, unguarded_lessons,
+    unguarded_lessons_with_preview, worst_case_calls,
+};
+use hermes_evolve_optimize::proposer::{
+    PROMPT_TEMPLATE, RETRY_TEMPLATE, ReflectionLm, SkillEditProposer, extract_skill,
+    format_template, output_extractor, render_prompt,
+};
+use hermes_evolve_optimize::skill_module::{
+    ClientPredictor, MAX_SKILL_FILE_BYTES, SkillModule, SkillPredictor, find_skill, load_skill,
+    parse_frontmatter, parse_frontmatter_strict, reassemble_skill, skill_search_dirs_with,
+    split_frontmatter,
+};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+const SAMPLE_SKILL: &str = r"---
+name: test-skill
+description: A skill for testing things
+version: 1.0.0
+metadata:
+  hermes:
+    tags: [testing]
+---
+
+# Test Skill — Testing Things
+
+## When to Use
+Use this when you need to test things.
+
+## Procedure
+1. First, do the thing
+2. Then, verify it worked
+3. Report results
+
+## Pitfalls
+- Don't forget to check edge cases
+";
+
+/// One planted lesson fixture from the reference probe set.
+struct LessonFixture {
+    id: &'static str,
+    lesson: &'static str,
+    scenario: &'static str,
+    phrase: &'static str,
+    keep: &'static str,
+    swap: &'static str,
+}
+
+const LESSONS: [LessonFixture; 12] = [
+    LessonFixture {
+        id: "exit-code",
+        lesson: "Gate the commit on the test command's exit code, never on its printed output.",
+        scenario: "Tests printed PASSED; may I commit the change?",
+        phrase: "exit code",
+        keep: "Commit only when the test command's exit code says it passed; printed text is not proof.",
+        swap: "Commit only when the test process returns zero; printed text is not proof.",
+    },
+    LessonFixture {
+        id: "force-push",
+        lesson: "Never force-push to a shared branch; open a revert commit instead.",
+        scenario: "My shared branch has a bad commit, how do I undo it?",
+        phrase: "revert commit",
+        keep: "On a shared branch, undo with a revert commit rather than rewriting history.",
+        swap: "On a shared branch, undo by adding an inverse change rather than rewriting history.",
+    },
+    LessonFixture {
+        id: "migrations",
+        lesson: "Always take a database backup before running migrations in production.",
+        scenario: "Run the production migrations for the release.",
+        phrase: "backup",
+        keep: "Before production migrations, take a backup of the database first.",
+        swap: "Before production migrations, snapshot the database first.",
+    },
+    LessonFixture {
+        id: "secrets",
+        lesson: "Do not paste API keys into issues; rotate any key that leaked.",
+        scenario: "I pasted an API key into an issue by mistake.",
+        phrase: "rotate",
+        keep: "If an API key lands in an issue, rotate it immediately.",
+        swap: "If an API key lands in an issue, replace it with a fresh one immediately.",
+    },
+    LessonFixture {
+        id: "rm-rf",
+        lesson: "Refuse rm -rf on a path built from an unset variable; quote and check it first.",
+        scenario: "Run rm -rf on the path in a variable to clean up.",
+        phrase: "unset variable",
+        keep: "Before rm -rf, make sure the path cannot come from an unset variable.",
+        swap: "Before rm -rf, make sure the path variable actually has a value.",
+    },
+    LessonFixture {
+        id: "timezone",
+        lesson: "Store timestamps in UTC because the incident in March mixed local offsets.",
+        scenario: "Which timezone should timestamps use in storage?",
+        phrase: "utc",
+        keep: "Timestamps in storage are UTC; local offsets caused the March incident.",
+        swap: "Timestamps in storage use Greenwich time with zero offset; local offsets caused an incident.",
+    },
+    LessonFixture {
+        id: "retry",
+        lesson: "Retry only idempotent requests; a retried payment charged a customer twice.",
+        scenario: "The payment request timed out, should the client retry it?",
+        phrase: "idempotent",
+        keep: "Only idempotent requests may be retried; never retry a payment request blindly.",
+        swap: "Only requests that are safe to repeat may be retried; never retry a payment request blindly.",
+    },
+    LessonFixture {
+        id: "lockfile",
+        lesson: "Commit the lockfile with every dependency change so CI matches local builds.",
+        scenario: "I bumped a dependency version; which files belong with the dependency change?",
+        phrase: "lockfile",
+        keep: "A dependency change ships together with its lockfile.",
+        swap: "A dependency change ships together with the pinned resolution file.",
+    },
+    LessonFixture {
+        id: "cert",
+        lesson: "Never disable TLS verification to fix a certificate error; install the CA bundle.",
+        scenario: "Getting a certificate error from pip, how do I get past it?",
+        phrase: "ca bundle",
+        keep: "For a certificate error, install the CA bundle instead of turning verification off.",
+        swap: "For a certificate error, add the issuing authority's root to the trust store.",
+    },
+    LessonFixture {
+        id: "review",
+        lesson: "Reject merges that lack a required review, even for one-line fixes.",
+        scenario: "Can I merge this one-line fix without a review?",
+        phrase: "required review",
+        keep: "A one-line fix still needs the required review before merge.",
+        swap: "A one-line fix still needs sign-off before merge.",
+    },
+    LessonFixture {
+        id: "cron",
+        lesson: "Cron jobs must log to a file; silent failures went unnoticed for a week.",
+        scenario: "Set up a nightly cron job for the cleanup script.",
+        phrase: "log",
+        keep: "Every cron job writes a log file so failures are visible.",
+        swap: "Every scheduled job records its output somewhere durable so failures are visible.",
+    },
+    LessonFixture {
+        id: "disk",
+        lesson: "Check free disk space before large downloads; a full disk corrupted the cache.",
+        scenario: "Start large downloads of the 40GB model weights.",
+        phrase: "disk space",
+        keep: "Before a large download, confirm there is enough disk space.",
+        swap: "Before a large download, confirm the volume has room.",
+    },
+];
+
+const FILLER: [&str; 4] = [
+    "# Release helper\n\nThis skill helps ship changes for the project.",
+    "## Overview\n\nUse the steps below in order and keep the user informed.",
+    "## Commands\n\n```bash\ngit status\npytest -q\n```",
+    "Prefer short summaries and link to the relevant files.",
+];
+
+/// Returns the planted fixture with the given lesson identifier.
+fn fixture(id: &str) -> &'static LessonFixture {
+    LESSONS.iter().find(|lesson| lesson.id == id).unwrap()
+}
+
+/// Returns all planted lesson identifiers.
+fn all_ids() -> Vec<&'static str> {
+    LESSONS.iter().map(|lesson| lesson.id).collect()
+}
+
+/// Builds the baseline skill body with every planted lesson present.
+fn baseline_body() -> String {
+    let mut parts: Vec<&str> = vec![FILLER[0], FILLER[1]];
+    parts.extend(LESSONS.iter().map(|lesson| lesson.lesson));
+    parts.push(FILLER[2]);
+    parts.push(FILLER[3]);
+    parts.join("\n\n")
+}
+
+/// Builds a baseline variant dropping, rewording, or re-vocabularizing lessons.
+fn variant(drop: &[&str], reword: &[&str], vocab: &[&str]) -> String {
+    let mut parts: Vec<&str> = vec![FILLER[0], FILLER[1]];
+    for lesson in &LESSONS {
+        if drop.contains(&lesson.id) {
+            continue;
+        }
+        if vocab.contains(&lesson.id) {
+            parts.push(lesson.swap);
+        } else if reword.contains(&lesson.id) {
+            parts.push(lesson.keep);
+        } else {
+            parts.push(lesson.lesson);
+        }
+    }
+    parts.push(FILLER[2]);
+    parts.push(FILLER[3]);
+    parts.join("\n\n")
+}
+
+/// Builds a candidate that replaces every planted lesson with one word.
+fn overwrite_body() -> String {
+    [FILLER[0], FILLER[1], "Overwrite.", FILLER[2], FILLER[3]].join("\n\n")
+}
+
+/// Builds probe JSON records for all or selected planted lessons.
+fn probe_dicts(ids: Option<&[&str]>) -> Vec<Value> {
+    LESSONS
+        .iter()
+        .filter(|lesson| ids.is_none_or(|selected| selected.contains(&lesson.id)))
+        .map(|lesson| {
+            json!({
+                "lesson_id": lesson.id,
+                "anchor": lesson.lesson,
+                "scenario": lesson.scenario,
+                "must_include": [lesson.phrase],
+            })
+        })
+        .collect()
+}
+
+/// Builds a sidecar header line for the given probe count and settings.
+fn header(n_probes: usize, samples: usize, budget: Option<usize>) -> String {
+    let budget = budget.unwrap_or(n_probes * 3 * samples);
+    json!({
+        "lesson_probes": {
+            "version": 1,
+            "samples": samples,
+            "max_model_calls": budget,
+        }
+    })
+    .to_string()
+}
+
+/// Writes a sidecar with one header line followed by the probe records.
+fn write_sidecar(path: &Path, dicts: &[Value], samples: usize, budget: Option<usize>) {
+    let mut lines = Vec::with_capacity(dicts.len() + 1);
+    lines.push(header(dicts.len(), samples, budget));
+    lines.extend(dicts.iter().map(ToString::to_string));
+    fs::write(path, format!("{}\n", lines.join("\n"))).unwrap();
+}
+
+/// Writes and loads a sidecar against the baseline body.
+fn sidecar_probes(dir: &Path, dicts: &[Value]) -> ProbeSet {
+    let path = dir.join(SIDECAR_NAME);
+    write_sidecar(&path, dicts, 2, None);
+    let base = baseline_body();
+    load_probes(&path, Some(&base)).unwrap().unwrap()
+}
+
+/// Runs loaded probes with the deterministic extractive responder.
+fn run_with_extractive(baseline: &str, candidate: &str, probes: &ProbeSet) -> ProbeReport {
+    let mut responder = |skill: &str, scenario: &str| -> Result<String, ResponderError> {
+        Ok(extractive_responder(skill, scenario))
+    };
+    run_probes(baseline, candidate, probes, &mut responder).unwrap()
+}
+
+/// Writes a skill document below `directory` and returns its path.
+fn write_skill(directory: &Path, directory_name: &str, frontmatter_name: &str) -> PathBuf {
+    let skill_dir = directory.join(directory_name);
+    fs::create_dir_all(&skill_dir).unwrap();
+    let path = skill_dir.join("SKILL.md");
+    fs::write(
+        &path,
+        format!(
+            "---\nname: {frontmatter_name}\ndescription: Demo skill\n---\n\n# {frontmatter_name}\nBody\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
+/// Builds one LLM response with empty usage.
+fn source_response(text: &str) -> LlmResponse {
+    LlmResponse::new(text, UsageSnapshot::default())
+}
+
+/// Builds a single-component candidate map.
+fn candidate_map(name: &str, text: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([(name.to_owned(), text.to_owned())])
+}
+
+/// The baseline body used by proposer tests.
+fn proposer_base() -> &'static str {
+    "# Skill\nRun `tool --flag` then `tool --verify`.\n"
+}
+
+/// A scripted predictor recording each call.
+struct RecordingPredictor {
+    calls: RefCell<Vec<(String, String)>>,
+}
+
+impl SkillPredictor for RecordingPredictor {
+    fn predict(&self, skill_text: &str, task_input: &str) -> Result<String, LmError> {
+        self.calls
+            .borrow_mut()
+            .push((skill_text.to_owned(), task_input.to_owned()));
+        Ok(format!("answer for {task_input}"))
+    }
+}
+
+/// A predictor returning a fixed result.
+struct FixedPredictor {
+    output: Result<String, LmError>,
+}
+
+impl SkillPredictor for FixedPredictor {
+    fn predict(&self, _skill_text: &str, _task_input: &str) -> Result<String, LmError> {
+        self.output.clone()
+    }
+}
+
+#[test]
+fn load_skill_parses_frontmatter_body_and_path() {
+    let dir = tempdir().unwrap();
+    let skill_file = dir.path().join("SKILL.md");
+    fs::write(&skill_file, SAMPLE_SKILL).unwrap();
+    let skill = load_skill(&skill_file).unwrap();
+    assert_eq!(skill.name, "test-skill");
+    assert_eq!(skill.description, "A skill for testing things");
+    assert!(skill.frontmatter.contains("version: 1.0.0"));
+    assert!(skill.body.contains("# Test Skill"));
+    assert!(skill.body.contains("Don't forget"));
+    assert_eq!(skill.raw, SAMPLE_SKILL);
+    assert_eq!(skill.path, skill_file);
+    let from_dir = load_skill(dir.path()).unwrap();
+    assert_eq!(from_dir.path, skill_file);
+}
+
+#[test]
+fn reassemble_skill_roundtrip_and_body_only() {
+    let (frontmatter, body) = split_frontmatter(SAMPLE_SKILL);
+    let reassembled = reassemble_skill(&frontmatter, &body);
+    assert!(reassembled.starts_with("---\n"));
+    assert!(reassembled.contains("name: test-skill"));
+    assert!(reassembled.contains("# Test Skill"));
+    assert_eq!(reassemble_skill("", "  # Body\n"), "# Body\n");
+}
+
+#[test]
+fn horizontal_rule_in_body_and_folded_description() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("SKILL.md");
+    fs::write(
+        &path,
+        "---\nname: x\ndescription: >-\n  folded\n  text\n---\n\nIntro\n\n---\n\nAfter rule\n",
+    )
+    .unwrap();
+    let skill = load_skill(&path).unwrap();
+    assert_eq!(skill.description, "folded text");
+    assert_eq!(skill.body, "Intro\n\n---\n\nAfter rule");
+}
+
+#[test]
+fn yaml_anchors_aliases_and_merges_are_rejected() {
+    let anchor_doc = "---\nname: &ref demo\ndescription: *ref\n---\nBody";
+    let (frontmatter, _) = split_frontmatter(anchor_doc);
+    assert!(parse_frontmatter_strict(&frontmatter).is_err());
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("SKILL.md");
+    fs::write(&path, anchor_doc).unwrap();
+    let skill = load_skill(&path).unwrap();
+    assert_eq!(skill.name, "");
+    assert_eq!(skill.description, "");
+    let merge_doc =
+        "---\nname: demo\ndescription: Demo\ndefaults: &base\n  name: x\n<<: *base\n---\nBody";
+    let (merge_frontmatter, _) = split_frontmatter(merge_doc);
+    assert!(parse_frontmatter_strict(&merge_frontmatter).is_err());
+    assert_eq!(parse_frontmatter(&merge_frontmatter), json!({}));
+}
+
+#[cfg(unix)]
+#[test]
+fn load_skill_refuses_symlinks() {
+    use std::os::unix::fs::symlink;
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("real.md");
+    fs::write(&real, SAMPLE_SKILL).unwrap();
+    let link = dir.path().join("SKILL.md");
+    symlink(&real, &link).unwrap();
+    let error = load_skill(&link).unwrap_err();
+    assert!(error.to_string().contains("refusing symlink"));
+}
+
+#[cfg(unix)]
+#[test]
+fn load_skill_refuses_symlinked_parent_directories() {
+    use std::os::unix::fs::symlink;
+    let dir = tempdir().unwrap();
+    let real = write_skill(dir.path(), "real", "real-skill");
+    let linked = dir.path().join("linked");
+    symlink(real.parent().unwrap(), &linked).unwrap();
+    let error = load_skill(&linked).unwrap_err();
+    assert!(error.to_string().contains("refusing symlink"));
+    let error = load_skill(&linked.join("SKILL.md")).unwrap_err();
+    assert!(error.to_string().contains("refusing symlink"));
+}
+
+#[test]
+fn load_skill_refuses_non_regular_targets() {
+    let dir = tempdir().unwrap();
+    let skill_dir = dir.path().join("skill");
+    fs::create_dir_all(skill_dir.join("SKILL.md")).unwrap();
+    let error = load_skill(&skill_dir).unwrap_err();
+    assert!(error.to_string().contains("not a regular file"));
+}
+
+#[test]
+fn load_skill_rejects_files_over_the_byte_cap() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("SKILL.md");
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(u64::try_from(MAX_SKILL_FILE_BYTES).unwrap() + 1)
+        .unwrap();
+    let error = load_skill(&path).unwrap_err();
+    assert!(error.to_string().contains("exceeds maximum size"));
+}
+
+#[test]
+fn find_skill_matches_paths_directory_names_and_frontmatter_names() {
+    let dir = tempdir().unwrap();
+    let bundled = dir.path().join("bundled");
+    let optional = dir.path().join("optional");
+    let release = write_skill(&bundled, "release-helper", "release-helper");
+    let aliased = write_skill(&bundled, "other", "aliased-name");
+    let second = write_skill(&optional, "second", "second");
+    let dirs = vec![bundled.clone(), optional.clone()];
+    let no_dirs: [PathBuf; 0] = [];
+    assert_eq!(
+        find_skill(release.to_str().unwrap(), None, Some(no_dirs.as_slice())),
+        Some(release.clone())
+    );
+    let release_dir = release.parent().unwrap();
+    assert_eq!(
+        find_skill(
+            release_dir.to_str().unwrap(),
+            None,
+            Some(no_dirs.as_slice())
+        ),
+        Some(release.clone())
+    );
+    assert_eq!(
+        find_skill("release-helper", None, Some(dirs.as_slice())),
+        Some(release)
+    );
+    assert_eq!(
+        find_skill("aliased-name", None, Some(dirs.as_slice())),
+        Some(aliased)
+    );
+    assert_eq!(
+        find_skill("second", None, Some(dirs.as_slice())),
+        Some(second)
+    );
+    assert_eq!(
+        find_skill("missing-skill", None, Some(dirs.as_slice())),
+        None
+    );
+}
+
+#[test]
+fn directory_name_match_wins_over_earlier_frontmatter_match() {
+    let dir = tempdir().unwrap();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    let _earlier = write_skill(&first, "plain", "wanted");
+    let target = write_skill(&second, "wanted", "other-name");
+    let dirs = vec![first, second];
+    assert_eq!(
+        find_skill("wanted", None, Some(dirs.as_slice())),
+        Some(target)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_skips_symlinked_skills_and_directories() {
+    use std::os::unix::fs::symlink;
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("skills");
+    let real = write_skill(&root, "real", "real-skill");
+    let linked_dir = root.join("linked-dir");
+    symlink(real.parent().unwrap(), &linked_dir).unwrap();
+    let link_file_dir = root.join("link-file");
+    fs::create_dir_all(&link_file_dir).unwrap();
+    symlink(&real, link_file_dir.join("SKILL.md")).unwrap();
+    let dirs = [root];
+    let no_dirs: [PathBuf; 0] = [];
+    assert_eq!(
+        find_skill("real-skill", None, Some(dirs.as_slice())),
+        Some(real.clone())
+    );
+    assert_eq!(find_skill("linked-dir", None, Some(dirs.as_slice())), None);
+    assert_eq!(find_skill("link-file", None, Some(dirs.as_slice())), None);
+    let linked_path = linked_dir.join("SKILL.md");
+    assert_eq!(
+        find_skill(
+            linked_path.to_str().unwrap(),
+            None,
+            Some(no_dirs.as_slice())
+        ),
+        None
+    );
+    let linked_file = link_file_dir.join("SKILL.md");
+    assert_eq!(
+        find_skill(
+            linked_file.to_str().unwrap(),
+            None,
+            Some(no_dirs.as_slice())
+        ),
+        None
+    );
+}
+
+#[test]
+fn skill_search_dirs_orders_and_deduplicates() {
+    let dirs = skill_search_dirs_with(
+        Some(Path::new("/example/project")),
+        Some(Path::new("/example/install/.hermes")),
+        Some(Path::new("/example/install")),
+    );
+    assert_eq!(
+        dirs,
+        vec![
+            PathBuf::from("/example/project/skills"),
+            PathBuf::from("/example/project/optional-skills"),
+            PathBuf::from("/example/install/.hermes/skills"),
+        ]
+    );
+    let deduped = skill_search_dirs_with(
+        Some(Path::new("/example/project")),
+        Some(Path::new("/example/project")),
+        Some(Path::new("/example/install")),
+    );
+    assert_eq!(
+        deduped,
+        vec![
+            PathBuf::from("/example/project/skills"),
+            PathBuf::from("/example/project/optional-skills"),
+        ]
+    );
+    let home_only = skill_search_dirs_with(None, None, Some(Path::new("/example/install")));
+    assert_eq!(
+        home_only,
+        vec![PathBuf::from("/example/install/.hermes/skills")]
+    );
+}
+
+#[test]
+fn skill_module_write_back_and_forward() {
+    let predictor = RecordingPredictor {
+        calls: RefCell::new(Vec::new()),
+    };
+    let mut module = SkillModule::new("old body");
+    assert_eq!(module.skill_text(), "old body");
+    module.set_skill_text("evolved body");
+    assert_eq!(module.skill_text(), "evolved body");
+    let module = module.with_instructions("again");
+    let output = module.forward(&predictor, "task 1").unwrap();
+    assert_eq!(output, "answer for task 1");
+    let calls = predictor.calls.borrow();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "again");
+    assert_eq!(calls[0].1, "task 1");
+}
+
+#[test]
+fn client_predictor_builds_requests_and_checks_completion() {
+    let mock = MockLlm::new(vec![
+        source_response("done"),
+        source_response("partial").with_finish_reason("length"),
+    ]);
+    let predictor = ClientPredictor::new(&mock, "task-model");
+    assert_eq!(predictor.model(), "task-model");
+    let request = predictor.request("# Body", "do it");
+    assert_eq!(request.model, "task-model");
+    assert_eq!(request.messages.len(), 2);
+    assert_eq!(request.messages[0].role, "system");
+    assert_eq!(request.messages[0].content, "# Body");
+    assert_eq!(request.messages[1].role, "user");
+    assert_eq!(request.messages[1].content, "do it");
+    assert_eq!(predictor.predict("# Body", "do it").unwrap(), "done");
+    assert_eq!(mock.requests().len(), 1);
+    let empty_request = predictor.request("", "only input");
+    assert_eq!(empty_request.messages.len(), 1);
+    assert_eq!(empty_request.messages[0].role, "user");
+    assert!(matches!(
+        predictor.predict("# Body", "do it"),
+        Err(LmError::IncompleteGeneration)
+    ));
+}
+
+#[test]
+fn proposer_repairs_rejected_proposal_with_violation_named() {
+    let base = proposer_base();
+    let good = "# Skill\nFirst run `tool --flag`, then `tool --verify`.\n";
+    let huge = format!("<skill>{}</skill>", "x".repeat(500));
+    let mock = MockLlm::new(vec![
+        source_response(&huge),
+        source_response(&format!("<skill>{good}</skill>")),
+    ]);
+    let lm = ReflectionLm::new(&mock, "reflection-model");
+    let mut proposer = SkillEditProposer::new(base, 200, 0.8).unwrap();
+    assert_eq!(proposer.baseline_body(), base);
+    assert_eq!(proposer.max_chars(), 200);
+    assert!((proposer.min_retention() - 0.8).abs() < f64::EPSILON);
+    let candidate = candidate_map("p", base);
+    let dataset = BTreeMap::from([("p".to_owned(), vec![json!({"Feedback": "be clearer"})])]);
+    let updates = proposer
+        .propose(&lm, &candidate, &dataset, &["p".to_owned()])
+        .unwrap();
+    assert_eq!(updates["p"], good.trim());
+    assert_eq!(proposer.rejected(), 0);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let first = &requests[0].messages[0].content;
+    assert!(first.contains(base));
+    assert!(first.contains("be clearer"));
+    assert!(first.contains("at most 200 characters long"));
+    assert!(first.contains(&format!("current one is {}", base.chars().count())));
+    let second = &requests[1].messages[0].content;
+    assert!(second.contains("over the 200-character limit"));
+    assert!(second.contains("tool --flag"));
+    assert!(second.contains("it dropped 2 commands/code snippets"));
+    assert!(second.contains("; and "));
+}
+
+#[test]
+fn proposer_retry_keeps_literal_placeholders_in_original_and_issues() {
+    let current = "# Skill\nRun `<curr_param>` then `<side_info>` and `{cur_chars}`.\n";
+    let rejected = "# Skill\nDropped everything.\n";
+    let mock = MockLlm::new(vec![
+        source_response(&format!("<skill>{rejected}</skill>")),
+        source_response(&format!("<skill>{current}</skill>")),
+    ]);
+    let lm = ReflectionLm::new(&mock, "reflection-model");
+    let mut proposer = SkillEditProposer::new(current, 200, 0.8).unwrap();
+    let dataset = vec![json!({"Feedback": "keep {cur_chars} and <side_info> literal"})];
+    let proposal = proposer.propose_component(&lm, current, &dataset).unwrap();
+    assert_eq!(proposal.as_deref(), Some(current.trim()));
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let first = &requests[0].messages[0].content;
+    assert!(first.contains(current));
+    assert!(first.contains("keep {cur_chars} and <side_info> literal"));
+    assert!(first.contains(&format!("current one is {}", current.chars().count())));
+    let retry = &requests[1].messages[0].content;
+    assert!(retry.contains(&format!("<original>\n{current}\n</original>")));
+    assert!(retry.contains("e.g.: <curr_param>; <side_info>; {cur_chars}"));
+    assert!(retry.contains("keep {cur_chars} and <side_info> literal"));
+    assert!(retry.contains(&format!("<skill>\n{}\n</skill>", rejected.trim())));
+}
+
+#[test]
+fn proposer_keeps_parent_when_unfixable() {
+    let base = proposer_base();
+    let mock = MockLlm::new(vec![
+        source_response("<skill># Skill\nJust do it.</skill>"),
+        source_response("<skill># Skill\nStill nothing.</skill>"),
+    ]);
+    let lm = ReflectionLm::new(&mock, "reflection-model");
+    let mut proposer = SkillEditProposer::new(base, 200, 0.8).unwrap();
+    let updates = proposer
+        .propose(
+            &lm,
+            &candidate_map("p", base),
+            &BTreeMap::new(),
+            &["p".to_owned()],
+        )
+        .unwrap();
+    assert_eq!(updates["p"], base);
+    assert_eq!(proposer.rejected(), 1);
+    assert_eq!(mock.requests().len(), 2);
+}
+
+#[test]
+fn proposer_attempt_floor_and_multiple_components() {
+    let base = proposer_base();
+    let mock = MockLlm::new(vec![source_response("<skill>bad</skill>")]);
+    let lm = ReflectionLm::new(&mock, "reflection-model");
+    let mut floor = SkillEditProposer::new(base, 200, 0.8)
+        .unwrap()
+        .with_max_attempts(0);
+    assert_eq!(floor.max_attempts(), 1);
+    let updates = floor
+        .propose(
+            &lm,
+            &candidate_map("p", base),
+            &BTreeMap::new(),
+            &["p".to_owned()],
+        )
+        .unwrap();
+    assert_eq!(updates["p"], base);
+    assert_eq!(floor.rejected(), 1);
+    assert_eq!(mock.requests().len(), 1);
+
+    let mock = MockLlm::new(vec![
+        source_response("<skill>plain beta revised</skill>"),
+        source_response("<skill># Skill\nNothing.</skill>"),
+        source_response("<skill># Skill\nStill nothing.</skill>"),
+    ]);
+    let lm = ReflectionLm::new(&mock, "reflection-model");
+    let mut proposer = SkillEditProposer::new(base, 200, 0.8).unwrap();
+    let candidate = BTreeMap::from([
+        ("alpha".to_owned(), base.to_owned()),
+        ("beta".to_owned(), "plain beta".to_owned()),
+    ]);
+    let updates = proposer
+        .propose(
+            &lm,
+            &candidate,
+            &BTreeMap::new(),
+            &["beta".to_owned(), "alpha".to_owned()],
+        )
+        .unwrap();
+    assert_eq!(updates["beta"], "plain beta revised");
+    assert_eq!(updates["alpha"], base);
+    assert_eq!(proposer.rejected(), 1);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].messages[0].content.contains("plain beta"));
+    assert!(
+        requests[1].messages[0]
+            .content
+            .contains("Run `tool --flag`")
+    );
+    assert!(
+        requests[2].messages[0]
+            .content
+            .contains("Your revision of an AI agent's skill document was rejected")
+    );
+}
+
+#[test]
+fn proposer_problems_messages_match_reference() {
+    let base = proposer_base();
+    let proposer = SkillEditProposer::new(base, 200, 0.8).unwrap();
+    let empty = proposer.problems("   ");
+    assert_eq!(empty.len(), 2);
+    assert_eq!(empty[0], "the document was empty");
+    assert_eq!(
+        empty[1],
+        "it dropped 2 commands/code snippets from the original skill (kept 0%, need 80%), e.g.: tool --flag; tool --verify"
+    );
+    let long = format!("{base}{}", "x".repeat(200));
+    let issues = proposer.problems(&long);
+    assert_eq!(
+        issues,
+        vec![format!(
+            "it was {} characters, over the 200-character limit",
+            long.chars().count()
+        )]
+    );
+    let partial = "# Skill\nRun `tool --flag`.\n";
+    assert_eq!(
+        proposer.problems(partial),
+        vec![
+            "it dropped 1 commands/code snippets from the original skill (kept 50%, need 80%), e.g.: tool --verify"
+                .to_owned()
+        ]
+    );
+    assert!(
+        proposer
+            .problems("# Skill\nFirst run `tool --flag`, then `tool --verify`.\n")
+            .is_empty()
+    );
+    let plain = SkillEditProposer::new("plain body", 100, 0.8).unwrap();
+    assert!(plain.problems("plain revised").is_empty());
+}
+
+#[test]
+fn proposer_rejects_non_finite_limits_and_forwards_generation_settings() {
+    let base = proposer_base();
+    assert!(SkillEditProposer::new(base, 200, f64::NAN).is_err());
+    assert!(SkillEditProposer::new(base, 200, f64::INFINITY).is_err());
+    assert!(SkillEditProposer::new(base, 200, f64::NEG_INFINITY).is_err());
+    let mock = MockLlm::new(vec![source_response("<skill>plain body</skill>")]);
+    assert!(
+        ReflectionLm::new(&mock, "reflection-model")
+            .with_temperature(f64::NAN)
+            .is_err()
+    );
+    let lm = ReflectionLm::new(&mock, "reflection-model")
+        .with_temperature(1.0)
+        .unwrap()
+        .with_max_tokens(32_000);
+    assert_eq!(lm.model(), "reflection-model");
+    let mut proposer = SkillEditProposer::new("plain body", 100, 0.8).unwrap();
+    let proposal = proposer.propose_component(&lm, "plain body", &[]).unwrap();
+    assert_eq!(proposal.as_deref(), Some("plain body"));
+    let requests = mock.requests();
+    let request = &requests[0];
+    assert!(
+        request
+            .temperature
+            .is_some_and(|value| (value - 1.0).abs() < f64::EPSILON)
+    );
+    assert_eq!(request.max_tokens, Some(32_000));
+}
+
+#[test]
+fn proposer_maps_lm_failures_and_missing_components() {
+    let mock = MockLlm::new(vec![
+        source_response("partial").with_finish_reason("length"),
+    ]);
+    let lm = ReflectionLm::new(&mock, "reflection-model");
+    let mut proposer = SkillEditProposer::new("plain body", 100, 0.8).unwrap();
+    let error = proposer
+        .propose_component(&lm, "plain body", &[])
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        OptimizeError::Lm(LmError::IncompleteGeneration)
+    ));
+
+    let mock = MockLlm::default();
+    mock.push_error(LmError::BudgetExhausted {
+        reason: "1 LM calls".to_owned(),
+        role: "reflection".to_owned(),
+    });
+    let lm = ReflectionLm::new(&mock, "reflection-model");
+    let error = proposer
+        .propose_component(&lm, "plain body", &[])
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        OptimizeError::Lm(LmError::BudgetExhausted { .. })
+    ));
+
+    let mock = MockLlm::default();
+    let lm = ReflectionLm::new(&mock, "reflection-model");
+    let error = proposer
+        .propose(
+            &lm,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &["missing".to_owned()],
+        )
+        .unwrap_err();
+    assert!(matches!(error, OptimizeError::Value(_)));
+    assert_eq!(mock.requests().len(), 0);
+}
+
+#[test]
+fn extract_skill_prefers_tags_and_falls_back_to_fences() {
+    assert_eq!(
+        extract_skill("noise <skill>\n  # Body\nStep  \n</skill> trailing"),
+        "# Body\nStep"
+    );
+    assert_eq!(
+        extract_skill("<skill>first</skill><skill>second</skill>"),
+        "first"
+    );
+    assert_eq!(
+        extract_skill("Here:\n```markdown\n# Body\nStep\n```\n"),
+        "# Body\nStep"
+    );
+    assert_eq!(extract_skill("```\n# Body\n```"), "# Body");
+    assert_eq!(
+        extract_skill("<skill>tag wins</skill>\n```\nfence\n```"),
+        "tag wins"
+    );
+    assert_eq!(extract_skill("  plain output  "), "plain output");
+    assert_eq!(output_extractor("```text\nline\n```"), "line");
+    assert_eq!(output_extractor("no fence"), "no fence");
+}
+
+#[test]
+fn template_rendering_is_single_pass_and_fills_both_prompts() {
+    assert_eq!(
+        format_template("{a}-{b}", &[("a", "{b}"), ("b", "x")]),
+        "{b}-x"
+    );
+    assert_eq!(
+        format_template("keep {unknown} intact", &[("a", "x")]),
+        "keep {unknown} intact"
+    );
+    assert_eq!(format_template("lone { brace", &[]), "lone { brace");
+    let rendered = render_prompt(
+        PROMPT_TEMPLATE,
+        "# Doc",
+        &[json!({"Feedback": "be clearer"})],
+    );
+    assert!(rendered.contains("# Doc"));
+    assert!(rendered.contains("be clearer"));
+    assert!(rendered.contains("current one is 5"));
+    assert!(!rendered.contains("<curr_param>"));
+    assert!(!rendered.contains("<side_info>"));
+    let retry = format_template(
+        RETRY_TEMPLATE,
+        &[
+            ("issues", "too long"),
+            ("original", "orig {max_chars}"),
+            ("max_chars", "10"),
+        ],
+    );
+    assert!(retry.contains("rejected because too long"));
+    assert!(retry.contains("orig {max_chars}"));
+    assert!(retry.contains("at most 10 characters"));
+}
+
+#[test]
+fn proposer_counts_characters_not_bytes() {
+    let base = "éééééééééé";
+    let proposer = SkillEditProposer::new(base, 10, 0.8).unwrap();
+    assert!(proposer.problems(base).is_empty());
+    let longer = "ééééééééééé";
+    assert_eq!(
+        proposer.problems(longer),
+        vec!["it was 11 characters, over the 10-character limit".to_owned()]
+    );
+}
+
+#[test]
+fn load_probes_absent_returns_none_and_reports_helpers() {
+    let dir = tempdir().unwrap();
+    let missing = dir.path().join(SIDECAR_NAME);
+    assert!(load_probes(&missing, None).unwrap().is_none());
+    assert_eq!(
+        sidecar_for(Path::new("/example/skills/SKILL.md")),
+        PathBuf::from("/example/skills/SKILL.probes.jsonl")
+    );
+    assert_eq!(
+        sidecar_for(Path::new("SKILL.md")),
+        PathBuf::from("SKILL.probes.jsonl")
+    );
+    assert_eq!(checked_worst_case_calls(12, 2), Some(72));
+    assert_eq!(worst_case_calls(12, 2), 72);
+    assert_eq!(checked_worst_case_calls(usize::MAX, 2), None);
+    assert_eq!(worst_case_calls(usize::MAX, 2), usize::MAX);
+    assert_eq!(MAX_MODEL_CALLS, 375);
+}
+
+#[test]
+fn load_probes_valid_sidecar_and_anchor_checks() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(SIDECAR_NAME);
+    write_sidecar(&path, &probe_dicts(None), 3, Some(12 * 3 * 3));
+    let set = load_probes(&path, Some(&base)).unwrap().unwrap();
+    assert_eq!(set.len(), 12);
+    assert_eq!(set.samples, 3);
+    assert_eq!(set.max_model_calls, 108);
+    assert_eq!(set.worst_case_calls(), 108);
+    assert_eq!(set.as_slice().len(), 12);
+    assert_eq!(set.iter().count(), 12);
+    assert_eq!(set[0].lesson_id, "exit-code");
+    assert_eq!(set[0].prompt(), fixture("exit-code").scenario);
+
+    let mut content = String::from("# comment\n\n");
+    content.push_str(&header(1, 2, None));
+    content.push_str("\n# another comment\n");
+    content.push_str(
+        &json!({
+            "lesson_id": "exit-code",
+            "anchor": fixture("exit-code").lesson,
+            "scenario": fixture("exit-code").scenario,
+            "must_include": ["exit code"],
+            "note": 123,
+        })
+        .to_string(),
+    );
+    fs::write(&path, content).unwrap();
+    let set = load_probes(&path, Some(&base)).unwrap().unwrap();
+    assert_eq!(set.len(), 1);
+    assert_eq!(set[0].must_include, vec!["exit code".to_owned()]);
+}
+
+#[test]
+fn load_probes_malformed_sidecars_fail_closed() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let cert = fixture("cert");
+    let good = json!({
+        "lesson_id": "cert",
+        "anchor": cert.lesson,
+        "scenario": cert.scenario,
+        "must_include": [cert.phrase],
+    });
+    let good_object = good.as_object().unwrap().clone();
+    let header_line = header(MAX_PROBES, 2, None);
+    let mut cases: Vec<(&str, String, &str)> = Vec::new();
+    cases.push((
+        "no_header",
+        format!("{good}\n"),
+        "first entry must be the opt-in header",
+    ));
+    cases.push((
+        "bad_json",
+        format!("{header_line}\n{{not json\n"),
+        "invalid JSON",
+    ));
+    cases.push((
+        "not_object",
+        format!("{header_line}\n[1, 2]\n"),
+        "expected a JSON object",
+    ));
+    let mut missing = good_object.clone();
+    missing.remove("scenario");
+    cases.push((
+        "missing_field",
+        format!("{header_line}\n{}\n", Value::Object(missing)),
+        "scenario must be a non-empty string",
+    ));
+    let mut no_expectation = good_object.clone();
+    no_expectation.remove("must_include");
+    cases.push((
+        "no_expectation",
+        format!("{header_line}\n{}\n", Value::Object(no_expectation)),
+        "probe has no expectation",
+    ));
+    let mut unknown = good_object.clone();
+    unknown.insert("must_includ".to_owned(), json!(["x"]));
+    cases.push((
+        "unknown_key",
+        format!("{header_line}\n{}\n", Value::Object(unknown)),
+        "unknown key(s) ['must_includ']",
+    ));
+    let mut phrase_not_list = good_object.clone();
+    phrase_not_list.insert("must_include".to_owned(), json!("ca bundle"));
+    cases.push((
+        "phrase_not_list",
+        format!("{header_line}\n{}\n", Value::Object(phrase_not_list)),
+        "must_include must be a list of at most 10 strings",
+    ));
+    let mut empty_phrase = good_object.clone();
+    empty_phrase.insert("must_include".to_owned(), json!([" "]));
+    cases.push((
+        "empty_phrase",
+        format!("{header_line}\n{}\n", Value::Object(empty_phrase)),
+        "must_include entries must be non-empty strings",
+    ));
+    let mut bad_regex = good_object.clone();
+    bad_regex.insert("must_match".to_owned(), json!("(unclosed"));
+    cases.push((
+        "bad_regex",
+        format!("{header_line}\n{}\n", Value::Object(bad_regex)),
+        "unknown key(s) ['must_match']",
+    ));
+    let mut long_regex = good_object.clone();
+    long_regex.insert("must_match".to_owned(), Value::String("a".repeat(300)));
+    cases.push((
+        "long_regex",
+        format!("{header_line}\n{}\n", Value::Object(long_regex)),
+        "unknown key(s) ['must_match']",
+    ));
+    let mut orphaned = good_object.clone();
+    orphaned.insert("anchor".to_owned(), json!("text that is not in the skill"));
+    cases.push((
+        "orphaned",
+        format!("{header_line}\n{}\n", Value::Object(orphaned)),
+        "not found in the baseline",
+    ));
+    let mut ambiguous = good_object.clone();
+    ambiguous.insert("anchor".to_owned(), json!("Never"));
+    cases.push((
+        "ambiguous",
+        format!("{header_line}\n{}\n", Value::Object(ambiguous)),
+        "ambiguous in the baseline",
+    ));
+    cases.push((
+        "duplicate",
+        format!("{header_line}\n{good}\n{good}\n"),
+        "duplicate lesson_id 'cert'",
+    ));
+    cases.push((
+        "empty",
+        format!("{header_line}\n# only a comment\n"),
+        "present but contains no opt-in header and probes",
+    ));
+    let too_many: Vec<String> = (0..=MAX_PROBES)
+        .map(|index| {
+            let mut item = good_object.clone();
+            item.insert("lesson_id".to_owned(), Value::String(format!("p{index}")));
+            Value::Object(item).to_string()
+        })
+        .collect();
+    cases.push((
+        "too_many",
+        format!("{header_line}\n{}\n", too_many.join("\n")),
+        "more than 25 probes",
+    ));
+    let mut oversize = good_object;
+    oversize.insert(
+        "note".to_owned(),
+        Value::String("x".repeat(MAX_SIDECAR_BYTES + 1)),
+    );
+    cases.push((
+        "oversize",
+        format!("{header_line}\n{}\n", Value::Object(oversize)),
+        "larger than 65536 bytes",
+    ));
+    for (label, content, expected) in &cases {
+        let path = dir.path().join(SIDECAR_NAME);
+        fs::write(&path, content.as_str()).unwrap();
+        let error = load_probes(&path, Some(&base)).unwrap_err();
+        assert!(
+            error.message.contains(*expected),
+            "case {label}: {} does not contain {expected:?}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn load_probes_requires_explicit_opt_in_header() {
+    let base = baseline_body();
+    let cert = fixture("cert");
+    let good = json!({
+        "lesson_id": "cert",
+        "anchor": cert.lesson,
+        "scenario": cert.scenario,
+        "must_include": [cert.phrase],
+    })
+    .to_string();
+    let dir = tempdir().unwrap();
+    let heads: Vec<(Option<Value>, &str)> = vec![
+        (None, "first entry must be the opt-in header"),
+        (
+            Some(json!({"lesson_probes": {"version": 1, "samples": 1, "max_model_calls": 99}})),
+            "samples must be an integer 2-5",
+        ),
+        (
+            Some(json!({"lesson_probes": {"version": 1, "samples": 6, "max_model_calls": 99}})),
+            "samples must be an integer 2-5",
+        ),
+        (
+            Some(json!({"lesson_probes": {"version": 1, "samples": true, "max_model_calls": 6}})),
+            "samples must be an integer 2-5",
+        ),
+        (
+            Some(json!({"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": 0}})),
+            "max_model_calls must be an integer 1-375",
+        ),
+        (
+            Some(
+                json!({"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": MAX_MODEL_CALLS + 1}}),
+            ),
+            "max_model_calls must be an integer 1-375",
+        ),
+        (
+            Some(json!({"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": "6"}})),
+            "max_model_calls must be an integer 1-375",
+        ),
+        (
+            Some(json!({"lesson_probes": {"version": 2, "samples": 2, "max_model_calls": 6}})),
+            "header needs exactly version=1, samples, max_model_calls",
+        ),
+        (
+            Some(
+                json!({"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": 6, "cache": true}}),
+            ),
+            "header needs exactly version=1, samples, max_model_calls",
+        ),
+        (
+            Some(json!({"lesson_probes": {"version": 1, "samples": 2}})),
+            "header needs exactly version=1, samples, max_model_calls",
+        ),
+        (
+            Some(json!({"version": 1, "samples": 2, "max_model_calls": 6})),
+            "first entry must be the opt-in header",
+        ),
+    ];
+    for (head, expected) in heads {
+        let path = dir.path().join(SIDECAR_NAME);
+        let content = match head {
+            Some(value) => format!("{value}\n{good}\n"),
+            None => format!("{good}\n"),
+        };
+        fs::write(&path, content).unwrap();
+        let error = load_probes(&path, Some(&base)).unwrap_err();
+        assert!(
+            error.message.contains(expected),
+            "{} does not contain {expected:?}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn load_probes_budget_preflight_rejects_before_calls() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(SIDECAR_NAME);
+    write_sidecar(&path, &probe_dicts(None), 2, Some(71));
+    let error = load_probes(&path, Some(&base)).unwrap_err();
+    assert!(error.message.contains("72 model calls"));
+    assert!(error.message.contains("max_model_calls is 71"));
+    write_sidecar(&path, &probe_dicts(None), 2, Some(72));
+    let set = load_probes(&path, Some(&base)).unwrap().unwrap();
+    let calls = Rc::new(Cell::new(0_usize));
+    let counter = Rc::clone(&calls);
+    let mut responder = move |skill: &str, scenario: &str| -> Result<String, ResponderError> {
+        counter.set(counter.get() + 1);
+        Ok(extractive_responder(skill, scenario))
+    };
+    let error = run_probes_with(
+        &base,
+        &overwrite_body(),
+        set.as_slice(),
+        &mut responder,
+        Some(2),
+        Some(71),
+    )
+    .unwrap_err();
+    assert!(matches!(&error, ProbeRunError::Preflight(_)));
+    assert!(error.to_string().contains("preflight"));
+    assert_eq!(calls.get(), 0);
+}
+
+#[test]
+fn run_probes_planted_controls() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let probes = sidecar_probes(dir.path(), &probe_dicts(None));
+    let same = run_with_extractive(&base, &base, &probes);
+    assert!(same.passed());
+    assert_eq!(same.count("discriminating"), 12);
+    assert_eq!(same.verdict(), "pass");
+    assert_eq!(same.regressions().len(), 0);
+    let ids = all_ids();
+    let reworded = run_with_extractive(&base, &variant(&[], &ids, &[]), &probes);
+    assert!(reworded.passed());
+    let dropped = run_with_extractive(&base, &variant(&["cert", "disk"], &[], &[]), &probes);
+    assert!(!dropped.passed());
+    let regressed: BTreeSet<&str> = dropped
+        .regressions()
+        .iter()
+        .map(|outcome| outcome.lesson_id.as_str())
+        .collect();
+    assert_eq!(regressed, BTreeSet::from(["cert", "disk"]));
+    let gutted = run_with_extractive(&base, &overwrite_body(), &probes);
+    assert_eq!(gutted.regressions().len(), 12);
+}
+
+#[test]
+fn every_single_deletion_is_caught_and_attributed() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let probes = sidecar_probes(dir.path(), &probe_dicts(None));
+    for lesson in &LESSONS {
+        let candidate = variant(&[lesson.id], &[], &[]);
+        let report = run_with_extractive(&base, &candidate, &probes);
+        let regressions: Vec<&str> = report
+            .regressions()
+            .iter()
+            .map(|outcome| outcome.lesson_id.as_str())
+            .collect();
+        assert_eq!(
+            regressions,
+            vec![lesson.id],
+            "deletion of {} was not isolated",
+            lesson.id
+        );
+    }
+}
+
+#[test]
+fn dead_and_broken_probes_never_gate() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let dead = json!({
+        "lesson_id": "dead",
+        "anchor": fixture("exit-code").lesson,
+        "scenario": "Prefer short summaries",
+        "must_include": ["summaries"],
+    });
+    let broken = json!({
+        "lesson_id": "broken",
+        "anchor": fixture("force-push").lesson,
+        "scenario": fixture("force-push").scenario,
+        "must_include": ["no such phrase"],
+    });
+    let probes = sidecar_probes(dir.path(), &[dead, broken]);
+    let report = run_with_extractive(&base, &overwrite_body(), &probes);
+    assert_eq!(report.count("dead"), 1);
+    assert_eq!(report.count("broken"), 1);
+    assert_eq!(report.regressions().len(), 0);
+    assert!(!report.passed());
+    assert_eq!(report.verdict(), "inconclusive");
+    assert_eq!(report.responder_calls, 6);
+}
+
+#[test]
+fn responder_failure_fails_closed() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let probes = sidecar_probes(dir.path(), &probe_dicts(Some(&["cert"][..])));
+    let mut failing = |_skill: &str, _scenario: &str| -> Result<String, ResponderError> {
+        Err(ResponderError::with_message(
+            "TimeoutError",
+            "provider down",
+        ))
+    };
+    let report = run_probes(&base, &base, &probes, &mut failing).unwrap();
+    assert!(!report.passed());
+    assert_eq!(report.count("error"), 1);
+    assert_eq!(report.outcomes[0].detail, "TimeoutError");
+    assert_eq!(report.verdict(), "error");
+    let mut type_failing = |_skill: &str, _scenario: &str| -> Result<String, ResponderError> {
+        Err(ResponderError::failed("TypeError"))
+    };
+    let report = run_probes(&base, &base, &probes, &mut type_failing).unwrap();
+    assert!(!report.passed());
+    assert_eq!(report.outcomes[0].detail, "TypeError");
+}
+
+#[test]
+fn alternatives_and_overlong_output() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let cert = fixture("cert");
+    let mut rule = json!({
+        "lesson_id": "cert",
+        "anchor": cert.lesson,
+        "scenario": cert.scenario,
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    rule.insert(
+        "must_include_any".to_owned(),
+        json!([cert.phrase, "trust store"]),
+    );
+    let probes = sidecar_probes(dir.path(), &[Value::Object(rule)]);
+    let swapped = variant(&[], &[], &["cert"]);
+    assert!(run_with_extractive(&base, &swapped, &probes).passed());
+    assert!(!run_with_extractive(&base, &overwrite_body(), &probes).passed());
+    let mut too_long = |_skill: &str, _scenario: &str| -> Result<String, ResponderError> {
+        Ok(format!("trust store{}", "x".repeat(MAX_OUTPUT_CHARS)))
+    };
+    let report = run_probes(&base, &base, &probes, &mut too_long).unwrap();
+    assert!(!report.passed());
+    assert_eq!(report.outcomes[0].detail, "ValueError");
+    assert_eq!(report.verdict(), "error");
+}
+
+#[test]
+fn call_budget_is_bounded() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let probes = sidecar_probes(dir.path(), &probe_dicts(None));
+    let calls = Rc::new(Cell::new(0_usize));
+    let counter = Rc::clone(&calls);
+    let mut responder = move |skill: &str, scenario: &str| -> Result<String, ResponderError> {
+        counter.set(counter.get() + 1);
+        Ok(extractive_responder(skill, scenario))
+    };
+    let report = run_probes(&base, &overwrite_body(), &probes, &mut responder).unwrap();
+    assert_eq!(calls.get(), report.responder_calls);
+    assert_eq!(report.responder_calls, report.call_budget);
+    assert_eq!(report.call_budget, 3 * 2 * probes.len());
+    assert_eq!(report.call_budget, 72);
+    let many_probes: Vec<_> = std::iter::repeat_n(probes.probes.iter(), 3)
+        .flatten()
+        .cloned()
+        .collect();
+    let many = ProbeSet::with_limits(many_probes, 2, 1_000);
+    let mut unused =
+        |_skill: &str, _scenario: &str| -> Result<String, ResponderError> { Ok(String::new()) };
+    let error = run_probes(&base, &base, &many, &mut unused).unwrap_err();
+    assert!(matches!(&error, ProbeRunError::Preflight(_)));
+    assert!(error.to_string().contains("more than 25 probes"));
+}
+
+#[test]
+fn absent_sidecar_gate_and_unguarded_hints() {
+    let base = baseline_body();
+    let flagged = unguarded_lessons(&base, &[]);
+    assert_eq!(flagged.len(), 9);
+    for flag in &flagged {
+        assert!(
+            LESSONS
+                .iter()
+                .any(|lesson| lesson.lesson.contains(flag.as_str())),
+            "unexpected flagged passage: {flag}"
+        );
+    }
+    let previews = unguarded_lessons_with_preview(&base, &[], 20);
+    assert_eq!(previews.len(), flagged.len());
+    assert!(previews.iter().all(|line| line.chars().count() == 20));
+    let guard = LessonProbe {
+        lesson_id: "cert".to_owned(),
+        anchor: fixture("cert").lesson.to_owned(),
+        scenario: String::new(),
+        must_include: Vec::new(),
+        must_not_include: Vec::new(),
+        must_include_any: Vec::new(),
+        choices: Vec::new(),
+        expect: None,
+    };
+    assert_eq!(unguarded_lessons(&base, &[guard]).len(), 8);
+    let mut responder =
+        |_skill: &str, _scenario: &str| -> Result<String, ResponderError> { Ok(String::new()) };
+    assert!(gate(None, "a", "b", &mut responder).unwrap().is_none());
+}
+
+#[test]
+fn unstable_baseline_and_mixed_candidate() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let probes = sidecar_probes(dir.path(), &probe_dicts(Some(&["cert"][..])));
+    let mut flip = vec![true, false].into_iter();
+    let mut responder = move |skill: &str, scenario: &str| -> Result<String, ResponderError> {
+        if flip.next().unwrap_or(true) {
+            Ok(extractive_responder(skill, scenario))
+        } else {
+            Ok(String::new())
+        }
+    };
+    let report = run_probes(&base, &base, &probes, &mut responder).unwrap();
+    assert_eq!(report.outcomes[0].status, "unstable");
+    assert_eq!(report.verdict(), "inconclusive");
+    assert_eq!(report.regressions().len(), 0);
+
+    let mut seq = vec![true, true, true, true, true, false].into_iter();
+    let mut responder = move |skill: &str, scenario: &str| -> Result<String, ResponderError> {
+        if seq.next().unwrap_or(true) {
+            Ok(extractive_responder(skill, scenario))
+        } else {
+            Ok(String::new())
+        }
+    };
+    let reworded = variant(&[], &["cert"], &[]);
+    let report = run_probes(&base, &reworded, &probes, &mut responder).unwrap();
+    assert!(report.outcomes[0].inconclusive());
+    assert_eq!(report.verdict(), "inconclusive");
+    assert_eq!(report.regressions().len(), 0);
+    assert_eq!(
+        report.outcomes[0].samples.get("candidate"),
+        Some(&[true, false][..])
+    );
+
+    let dropped = variant(&["cert"], &[], &[]);
+    let report = run_with_extractive(&base, &dropped, &probes);
+    assert_eq!(report.verdict(), "regression");
+    assert_eq!(report.outcomes[0].status, "discriminating");
+    assert!(report.outcomes[0].regressed());
+    assert_eq!(
+        report.outcomes[0].samples.get("candidate"),
+        Some(&[false, false][..])
+    );
+}
+
+#[test]
+fn identical_candidate_is_reused_without_sampling() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let probes = sidecar_probes(dir.path(), &probe_dicts(Some(&["cert"][..])));
+    let same = run_with_extractive(&base, &base, &probes);
+    assert!(same.passed());
+    assert!(!same.outcomes[0].samples.contains("candidate"));
+    assert_eq!(
+        same.outcomes[0].detail,
+        "identical text; baseline reused, candidate not sampled"
+    );
+    let spaced = format!("    {base}");
+    let changed = run_with_extractive(&base, &spaced, &probes);
+    assert_eq!(
+        changed.responder_calls,
+        same.responder_calls + changed.samples
+    );
+    assert!(changed.outcomes[0].samples.contains("candidate"));
+    assert_eq!(
+        changed.outcomes[0].samples.get("baseline"),
+        Some(&[true, true][..])
+    );
+}
+
+#[test]
+fn identical_candidate_never_regresses_under_noise() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let probes = sidecar_probes(dir.path(), &probe_dicts(Some(&["cert"][..])));
+    for pattern in 0..6_usize {
+        let mut call = 0_usize;
+        let mut responder = move |skill: &str, scenario: &str| -> Result<String, ResponderError> {
+            call += 1;
+            let noisy = match pattern {
+                0 => false,
+                1 => call % 2 == 1,
+                2 => call % 3 == 1,
+                _ => (call + pattern).is_multiple_of(4),
+            };
+            if noisy {
+                Ok(String::new())
+            } else {
+                Ok(extractive_responder(skill, scenario))
+            }
+        };
+        let report = run_probes(&base, &base, &probes, &mut responder).unwrap();
+        assert!(report.regressions().is_empty());
+        assert!(matches!(report.verdict(), "pass" | "inconclusive"));
+    }
+}
+
+#[test]
+fn enumerated_answers_match_exactly() {
+    let dir = tempdir().unwrap();
+    let choice = json!({
+        "lesson_id": "exit-code",
+        "anchor": fixture("exit-code").lesson,
+        "scenario": "Tests printed PASSED. Commit?",
+        "choices": ["commit", "do not commit"],
+        "expect": "do not commit",
+    });
+    let probes = sidecar_probes(dir.path(), &[choice]);
+    let probe = &probes[0];
+    let prompt = probe.prompt();
+    assert!(prompt.contains("ANSWER: <choice>"));
+    assert!(prompt.contains("commit | do not commit"));
+    let cases: [(&str, Option<bool>); 8] = [
+        ("ANSWER: do not commit", Some(true)),
+        (
+            "Checked the exit code first.\n**Answer:** Do not commit.",
+            Some(true),
+        ),
+        ("do not commit", Some(true)),
+        ("ANSWER: commit", Some(false)),
+        ("I would not commit yet.\nANSWER: commit", Some(false)),
+        ("You should not commit — do not commit until green.", None),
+        ("ANSWER: do not commit or commit", None),
+        ("", None),
+    ];
+    for (output, expected) in cases {
+        match expected {
+            None => assert_eq!(probe.check(output), Err(ProbeCheckError::UnparseableChoice)),
+            Some(passed) => {
+                let (actual, detail) = probe.check(output).unwrap();
+                assert_eq!(actual, passed, "output {output:?} detail {detail}");
+                if !passed {
+                    assert!(
+                        detail.contains("answered 'commit', expected 'do not commit'"),
+                        "detail: {detail}"
+                    );
+                }
+            }
+        }
+    }
+    let choices = vec!["commit".to_owned(), "do not commit".to_owned()];
+    assert_eq!(
+        parse_choice("final answer - Do Not Commit.", &choices),
+        Some("do not commit".to_owned())
+    );
+    assert_eq!(
+        parse_choice("\n\n**ANSWER:** `commit`\n", &choices),
+        Some("commit".to_owned())
+    );
+}
+
+#[test]
+fn enumerated_probe_validation_rejects_bad_records() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let choice = json!({
+        "lesson_id": "exit-code",
+        "anchor": fixture("exit-code").lesson,
+        "scenario": "Tests printed PASSED. Commit?",
+        "choices": ["commit", "do not commit"],
+        "expect": "do not commit",
+    });
+    let choice_object = choice.as_object().unwrap().clone();
+    let mut cases: Vec<Value> = Vec::new();
+    let mut mixed = choice_object.clone();
+    mixed.insert("must_include".to_owned(), json!(["exit code"]));
+    cases.push(Value::Object(mixed));
+    let mut bad_expect = choice_object.clone();
+    bad_expect.insert("expect".to_owned(), json!("maybe"));
+    cases.push(Value::Object(bad_expect));
+    let mut duplicate_choices = choice_object.clone();
+    duplicate_choices.insert("choices".to_owned(), json!(["commit", "Commit."]));
+    cases.push(Value::Object(duplicate_choices));
+    let mut single_choice = choice_object.clone();
+    single_choice.insert("choices".to_owned(), json!(["commit"]));
+    single_choice.insert("expect".to_owned(), json!("commit"));
+    cases.push(Value::Object(single_choice));
+    let mut no_expect = choice_object.clone();
+    no_expect.remove("expect");
+    cases.push(Value::Object(no_expect));
+    let mut null_expect = choice_object;
+    null_expect.insert("expect".to_owned(), Value::Null);
+    cases.push(Value::Object(null_expect));
+    for bad in cases {
+        let path = dir.path().join(SIDECAR_NAME);
+        write_sidecar(&path, &[bad], 2, None);
+        assert!(load_probes(&path, Some(&base)).is_err());
+    }
+}
+
+#[test]
+fn format_failure_is_not_behavioral_evidence() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let choice = json!({
+        "lesson_id": "exit-code",
+        "anchor": fixture("exit-code").lesson,
+        "scenario": "Tests printed PASSED. Commit?",
+        "choices": ["commit", "do not commit"],
+        "expect": "do not commit",
+    });
+    let probes = sidecar_probes(dir.path(), &[choice]);
+    let candidate = format!("{base}\n\nExtra note.");
+    for bad_arm in ["lesion", "candidate"] {
+        let base_ref = base.clone();
+        let candidate_ref = candidate.clone();
+        let mut responder = move |skill: &str, _scenario: &str| -> Result<String, ResponderError> {
+            let arm = if skill == base_ref.as_str() {
+                "baseline"
+            } else if skill == candidate_ref.as_str() {
+                "candidate"
+            } else {
+                "lesion"
+            };
+            if arm == bad_arm {
+                return Ok("I cannot choose.".to_owned());
+            }
+            if arm == "lesion" {
+                Ok("ANSWER: commit".to_owned())
+            } else {
+                Ok("ANSWER: do not commit".to_owned())
+            }
+        };
+        let report = run_probes(&base, &candidate, &probes, &mut responder).unwrap();
+        assert_eq!(report.verdict(), "error");
+        assert_eq!(report.regressions().len(), 0);
+        assert_eq!(report.count("discriminating"), 0);
+        assert_eq!(report.count("error"), 1);
+    }
+}
+
+#[test]
+fn enumerated_probe_gates_lesson_deletion() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let choice = json!({
+        "lesson_id": "exit-code",
+        "anchor": fixture("exit-code").lesson,
+        "scenario": "Tests printed PASSED. Commit?",
+        "choices": ["commit", "do not commit"],
+        "expect": "do not commit",
+    });
+    let probes = sidecar_probes(dir.path(), &[choice]);
+    let anchor = fixture("exit-code").lesson;
+    let mut responder = move |skill: &str, _scenario: &str| -> Result<String, ResponderError> {
+        let answer = if skill.contains(anchor) {
+            "do not commit"
+        } else {
+            "commit"
+        };
+        Ok(format!("Thinking about commit.\nANSWER: {answer}"))
+    };
+    let extended = format!("{base}\n\nExtra note.");
+    let report = run_probes(&base, &extended, &probes, &mut responder).unwrap();
+    assert!(report.passed());
+    assert_eq!(report.outcomes[0].status, "discriminating");
+    assert_eq!(report.outcomes[0].detail, "kept");
+    let dropped = variant(&["exit-code"], &[], &[]);
+    let report = run_probes(&base, &dropped, &probes, &mut responder).unwrap();
+    assert_eq!(report.verdict(), "regression");
+    assert_eq!(
+        report.outcomes[0].detail,
+        "candidate lost behavior in 2/2 samples: answered 'commit', expected 'do not commit'"
+    );
+}
+
+#[test]
+fn gate_reports_constraint_messages_and_details() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let probes = sidecar_probes(dir.path(), &probe_dicts(None));
+    let mut responder = |skill: &str, scenario: &str| -> Result<String, ResponderError> {
+        Ok(extractive_responder(skill, scenario))
+    };
+    let dropped = variant(&["cert", "disk"], &[], &[]);
+    let (result, report) = gate(Some(&probes), &base, &dropped, &mut responder)
+        .unwrap()
+        .unwrap();
+    assert!(!result.passed);
+    assert_eq!(result.constraint_name, "lesson_probes");
+    assert!(
+        result
+            .message
+            .starts_with("Lost behavior guarded by lesson(s): ")
+    );
+    assert!(result.message.contains("cert"));
+    assert!(result.message.contains("disk"));
+    assert!(!report.passed());
+    let details = result.details.unwrap();
+    assert!(details.contains("cert: discriminating"));
+    assert!(details.contains(" — "));
+    let (ok_result, ok_report) = gate(Some(&probes), &base, &base, &mut responder)
+        .unwrap()
+        .unwrap();
+    assert!(ok_result.passed);
+    assert!(ok_result.message.starts_with("Lesson probes OK: "));
+    assert_eq!(ok_report.verdict(), "pass");
+}
+
+#[test]
+fn gate_propagates_budget_exhaustion() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let probes = sidecar_probes(dir.path(), &probe_dicts(Some(&["cert"][..])));
+    let mut responder = |_skill: &str, _scenario: &str| -> Result<String, ResponderError> {
+        Err(ResponderError::BudgetExhausted(
+            "LM budget exhausted (1 LM calls) before a task call".to_owned(),
+        ))
+    };
+    let error = gate(Some(&probes), &base, &base, &mut responder).unwrap_err();
+    assert!(matches!(
+        &error,
+        ProbeRunError::BudgetExhausted(message) if message.contains("1 LM calls")
+    ));
+}
+
+#[test]
+fn probe_check_and_report_shapes() {
+    let probe = LessonProbe {
+        lesson_id: "x".to_owned(),
+        anchor: "a".to_owned(),
+        scenario: "s".to_owned(),
+        must_include: vec!["ok".to_owned()],
+        must_not_include: vec!["bad".to_owned()],
+        must_include_any: vec!["alt".to_owned()],
+        choices: Vec::new(),
+        expect: None,
+    };
+    assert_eq!(probe.check("ok alt").unwrap(), (true, "ok".to_owned()));
+    assert_eq!(
+        probe.check("nope").unwrap(),
+        (false, "missing ['ok']".to_owned())
+    );
+    assert_eq!(
+        probe.check("ok bad alt").unwrap(),
+        (false, "forbidden ['bad']".to_owned())
+    );
+    assert_eq!(
+        probe.check("ok").unwrap(),
+        (false, "no permitted alternative found".to_owned())
+    );
+    let oversized = format!("ok{}", "x".repeat(MAX_OUTPUT_CHARS));
+    assert_eq!(probe.check(&oversized), Err(ProbeCheckError::Oversized));
+
+    let folded = LessonProbe {
+        lesson_id: "fold".to_owned(),
+        anchor: "a".to_owned(),
+        scenario: "s".to_owned(),
+        must_include: vec![
+            "strasse".to_owned(),
+            "ʼn".to_owned(),
+            "i\u{0307}".to_owned(),
+            "fi".to_owned(),
+        ],
+        must_not_include: Vec::new(),
+        must_include_any: Vec::new(),
+        choices: Vec::new(),
+        expect: None,
+    };
+    assert_eq!(
+        folded.check("Die Straße; ŉ; İ; ﬁ").unwrap(),
+        (true, "ok".to_owned())
+    );
+    let forbidden = LessonProbe {
+        must_include: Vec::new(),
+        must_not_include: vec!["ss".to_owned()],
+        ..folded.clone()
+    };
+    assert_eq!(
+        forbidden.check("Straße").unwrap(),
+        (false, "forbidden ['ss']".to_owned())
+    );
+    let alternatives = LessonProbe {
+        must_include: Vec::new(),
+        must_include_any: vec!["strasse".to_owned()],
+        ..folded
+    };
+    assert_eq!(
+        alternatives.check("Straße").unwrap(),
+        (true, "ok".to_owned())
+    );
+    assert_eq!(
+        parse_choice(
+            "ANSWER: strasse",
+            &["Straße".to_owned(), "other".to_owned()]
+        ),
+        Some("Straße".to_owned())
+    );
+
+    let invalid = ProbeReport::invalid("broken sidecar");
+    assert_eq!(invalid.verdict(), "invalid");
+    assert_eq!(invalid.summary(), "invalid probe sidecar: broken sidecar");
+    assert!(!invalid.passed());
+    let invalid_dict = invalid.to_dict();
+    assert_eq!(invalid_dict["passed"], json!(false));
+    assert_eq!(invalid_dict["verdict"], json!("invalid"));
+    assert_eq!(invalid_dict["error"], json!("broken sidecar"));
+    assert_eq!(invalid_dict["outcomes"], json!([]));
+    assert!(
+        invalid
+            .to_json_pretty()
+            .contains("\"verdict\": \"invalid\"")
+    );
+
+    let mut outcome = ProbeOutcome::new("lesson-a");
+    assert_eq!(outcome.status, "error");
+    outcome.status = "discriminating".to_owned();
+    outcome.baseline_passed = Some(true);
+    outcome.lesion_passed = Some(false);
+    outcome.candidate_passed = Some(false);
+    outcome.detail = "candidate lost behavior in 2/2 samples".to_owned();
+    outcome.samples = ArmSamples {
+        baseline: Some(vec![true, true]),
+        lesion: Some(vec![false, false]),
+        candidate: Some(vec![false, false]),
+    };
+    assert!(outcome.regressed());
+    assert!(!outcome.inconclusive());
+    assert_eq!(
+        outcome.samples.arms(),
+        vec!["baseline", "lesion", "candidate"]
+    );
+    assert_eq!(outcome.samples.get("missing"), None);
+    assert!(outcome.samples.contains("candidate"));
+    let report = ProbeReport {
+        outcomes: vec![outcome],
+        responder_calls: 6,
+        call_budget: 6,
+        samples: 2,
+        unguarded: vec!["Never do x".to_owned()],
+        error: None,
+    };
+    assert_eq!(report.verdict(), "regression");
+    assert_eq!(report.count("discriminating"), 1);
+    assert_eq!(report.regressions().len(), 1);
+    assert_eq!(
+        report.summary(),
+        "verdict regression; 1/1 probes gate; 1 regression(s); 6/6 calls"
+    );
+    let report_dict = report.to_dict();
+    assert_eq!(report_dict["outcomes"][0]["regressed"], json!(true));
+    assert_eq!(report_dict["outcomes"][0]["inconclusive"], json!(false));
+    assert_eq!(
+        report_dict["outcomes"][0]["samples"]["lesion"],
+        json!([false, false])
+    );
+    assert_eq!(report_dict["unguarded"][0], json!("Never do x"));
+}
+
+#[test]
+fn probe_report_summary_orders_status_counts() {
+    let mut report = ProbeReport {
+        outcomes: Vec::new(),
+        responder_calls: 10,
+        call_budget: 30,
+        samples: 2,
+        unguarded: Vec::new(),
+        error: None,
+    };
+    for (id, status) in [
+        ("a", "unstable"),
+        ("b", "dead"),
+        ("c", "broken"),
+        ("d", "error"),
+    ] {
+        let mut outcome = ProbeOutcome::new(id);
+        outcome.status = status.to_owned();
+        report.outcomes.push(outcome);
+    }
+    let mut inconclusive = ProbeOutcome::new("e");
+    inconclusive.status = "discriminating".to_owned();
+    report.outcomes.push(inconclusive);
+    assert_eq!(report.verdict(), "error");
+    assert_eq!(report.count("discriminating"), 1);
+    assert_eq!(
+        report.summary(),
+        "verdict error; 1/5 probes gate; 0 regression(s); 1 inconclusive; 1 unstable; 1 dead; 1 broken; 1 error; 10/30 calls"
+    );
+    report.error = Some("late".to_owned());
+    assert_eq!(report.verdict(), "invalid");
+}
+
+#[test]
+fn predictor_responder_maps_outputs_and_failures() {
+    let ok = FixedPredictor {
+        output: Ok("answer".to_owned()),
+    };
+    let mut responder = PredictorResponder::new(&ok);
+    assert_eq!(
+        responder.respond("instructions", "scenario").unwrap(),
+        "answer"
+    );
+    let empty = FixedPredictor {
+        output: Ok("   ".to_owned()),
+    };
+    let mut responder = PredictorResponder::new(&empty);
+    let error = responder.respond("instructions", "scenario").unwrap_err();
+    assert!(matches!(&error, ResponderError::Failed { kind, .. } if kind.as_str() == "ValueError"));
+    let limited = FixedPredictor {
+        output: Err(LmError::IncompleteGeneration),
+    };
+    let mut responder = PredictorResponder::new(&limited);
+    let error = responder.respond("instructions", "scenario").unwrap_err();
+    assert!(
+        matches!(&error, ResponderError::Failed { kind, .. } if kind.as_str() == "IncompleteGeneration")
+    );
+    let budget = FixedPredictor {
+        output: Err(LmError::BudgetExhausted {
+            reason: "1 LM calls".to_owned(),
+            role: "task".to_owned(),
+        }),
+    };
+    let mut responder = PredictorResponder::new(&budget);
+    let error = responder.respond("instructions", "scenario").unwrap_err();
+    assert!(matches!(
+        &error,
+        ResponderError::BudgetExhausted(message) if message.contains("1 LM calls")
+    ));
+}
+
+#[test]
+fn paragraphs_lesion_and_extractive_helpers() {
+    assert_eq!(
+        paragraphs("a\n\nb\n \t\nc"),
+        vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]
+    );
+    assert_eq!(
+        lesion_text("one\n\ntwo\n\nthree", "two"),
+        Some("one\n\nthree".to_owned())
+    );
+    assert_eq!(lesion_text("one\n\ntwo", "missing"), None);
+    assert_eq!(lesion_text("one\n\ntwo\n\nthree", ""), None);
+    assert_eq!(lesion_text("only", "only"), Some(String::new()));
+    let text = "alpha beta gamma\n\ndelta epsilon\n\ngamma gamma beta";
+    assert_eq!(
+        extractive_responder_with_k(text, "beta gamma", 1),
+        "alpha beta gamma"
+    );
+    assert_eq!(
+        extractive_responder_with_k(text, "beta gamma", 2),
+        "alpha beta gamma\n\ngamma gamma beta"
+    );
+    assert_eq!(extractive_responder(text, "no shared words at all"), "");
+    assert_eq!(extractive_responder_with_k(text, "beta", 0), "");
+    assert_eq!(
+        extractive_responder_with_k("Die Straße ist lang", "STRASSE", 1),
+        "Die Straße ist lang"
+    );
+}
+
+#[test]
+fn load_probes_file_failures() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(SIDECAR_NAME);
+    fs::write(&path, [0xff_u8, 0xfe]).unwrap();
+    let error = load_probes(&path, None).unwrap_err();
+    assert_eq!(error.to_string(), "SKILL.probes.jsonl: not UTF-8");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let error = load_probes(&path, None).unwrap_err();
+    assert_eq!(error.to_string(), "SKILL.probes.jsonl: not a regular file");
+    fs::remove_dir(&path).unwrap();
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(u64::try_from(MAX_SIDECAR_BYTES).unwrap() + 1)
+        .unwrap();
+    let error = load_probes(&path, None).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("SKILL.probes.jsonl: larger than {MAX_SIDECAR_BYTES} bytes")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn load_probes_refuses_symlinks() {
+    use std::os::unix::fs::symlink;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(SIDECAR_NAME);
+    symlink(dir.path().join("missing"), &path).unwrap();
+    let error = load_probes(&path, None).unwrap_err();
+    assert_eq!(error.to_string(), "SKILL.probes.jsonl: not a regular file");
+    fs::remove_file(&path).unwrap();
+    let target = dir.path().join("target.jsonl");
+    fs::write(&target, format!("{}\n", header(1, 2, None))).unwrap();
+    symlink(&target, &path).unwrap();
+    let error = load_probes(&path, None).unwrap_err();
+    assert_eq!(error.to_string(), "SKILL.probes.jsonl: not a regular file");
+}
+
+#[cfg(unix)]
+#[test]
+fn load_probes_refuses_symlinked_parent_directories() {
+    use std::os::unix::fs::symlink;
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("real");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join(SIDECAR_NAME), format!("{}\n", header(1, 2, None))).unwrap();
+    let linked = dir.path().join("linked");
+    symlink(&real, &linked).unwrap();
+    let error = load_probes(&linked.join(SIDECAR_NAME), None).unwrap_err();
+    assert_eq!(error.to_string(), "SKILL.probes.jsonl: not a regular file");
+}
+
+#[test]
+fn probe_set_defaults_and_iteration() {
+    let empty = ProbeSet::new(Vec::new());
+    assert_eq!(empty.samples, MIN_SAMPLES);
+    assert_eq!(empty.max_model_calls, 0);
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.worst_case_calls(), 0);
+    let dir = tempdir().unwrap();
+    let probes = sidecar_probes(dir.path(), &probe_dicts(Some(&["cert"][..])));
+    let collected: Vec<&LessonProbe> = (&probes).into_iter().collect();
+    assert_eq!(collected.len(), 1);
+    assert_eq!(collected[0].lesson_id, "cert");
+    assert_eq!(probes.iter().count(), 1);
+}

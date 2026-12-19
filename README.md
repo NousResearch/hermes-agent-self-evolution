@@ -1,10 +1,13 @@
-# 🧬 Hermes Agent Self-Evolution
+![Unsafe Code: forbidden](https://img.shields.io/badge/Unsafe%20Code-forbidden-6D28D9?style=flat-square)
+![Zero Runtime Python](https://img.shields.io/badge/Runtime%20Python-0%20files-3B0764?style=flat-square)
 
-> **Research scope:** Historical local probe results are diagnostic controls, not evidence of current Hermes performance. Routing collection and local skill probes require an explicit `EVOLUTION_LOCAL_MODEL` (`qwen4:35b` or `nemotron-3-super:latest`); continuation requires `--model`. These are local tags, not Portal model IDs. Verify installed weights and record the digest before interpreting a run. Offline replay needs no inference.
+# Hermes Agent Self-Evolution
+
+> **Research scope:** Historical local probe results are diagnostic controls, not evidence of current Hermes performance. Routing collection and local skill probes require an explicit `EVOLUTION_LOCAL_MODEL` (for example `<local-model-tag>`); continuation requires `--model`. These are local tags, not Portal model IDs. Verify installed weights and record the digest before interpreting a run. Offline replay needs no inference.
 
 **Evolutionary self-improvement for [Hermes Agent](https://github.com/NousResearch/hermes-agent).**
 
-Hermes Agent Self-Evolution uses DSPy + GEPA (Genetic-Pareto Prompt Evolution) to automatically evolve and optimize Hermes Agent's skills, tool descriptions, system prompts, and code — producing measurably better versions through reflective evolutionary search.
+Hermes Agent Self-Evolution uses GEPA (Genetic-Pareto Prompt Evolution) to automatically evolve and optimize Hermes Agent's skills, tool descriptions, system prompts, and code — producing measurably better versions through reflective evolutionary search.
 
 **No GPU training required.** Everything operates via API calls — mutating text, evaluating results, and selecting the best variants. ~$2-10 per optimization run.
 
@@ -30,34 +33,58 @@ GEPA reads execution traces to understand *why* things fail (not just that they 
 ## Quick Start
 
 ```bash
-# Install
+# Build the pure-Rust evolve binary
 git clone https://github.com/NousResearch/hermes-agent-self-evolution.git
 cd hermes-agent-self-evolution
-pip install -e ".[dev]"
+cargo build --release
 
 # Point at your hermes-agent repo (auto-discovered at ~/.hermes/hermes-agent otherwise)
 export HERMES_AGENT_REPO=~/.hermes/hermes-agent
 
-# Evolve a skill (synthetic eval data)
-python -m evolution.skills.evolve_skill \
+# Run an offline skill preflight (synthetic eval data)
+./target/release/evolve skill --skill github-code-review \
     --eval-model "${EVAL_MODEL:?choose the task model}" --optimizer-model "${OPTIMIZER_MODEL:?choose the reflection model}" \
-    --skill github-code-review \
-    --iterations 10 \
-    --eval-source synthetic
+    --dataset-mode synthetic \
+    --max-iterations 10 \
+    --dry-run
 
 # Only for approved data: sends session text to model providers and stores local artifacts.
-# Includes Claude Code, Copilot and Hermes. Secret filtering is NOT anonymization.
-python -m evolution.skills.evolve_skill \
+# Includes supported coding-agent and Hermes session data. Secret filtering is NOT anonymization.
+./target/release/evolve skill --skill github-code-review \
     --eval-model "${EVAL_MODEL:?choose the task model}" --optimizer-model "${OPTIMIZER_MODEL:?choose the reflection model}" \
-    --skill github-code-review \
-    --iterations 10 \
-    --eval-source sessiondb --allow-session-data
+    --dataset-mode sessiondb --consent-sessions \
+    --max-iterations 10 \
+    --dry-run
 
 # Re-use a saved dataset, or a hand-written golden set
-python -m evolution.skills.evolve_skill \
+./target/release/evolve skill --skill github-code-review \
     --eval-model "${EVAL_MODEL:?choose the task model}" --optimizer-model "${OPTIMIZER_MODEL:?choose the reflection model}" \
-    --skill github-code-review \
-    --eval-source golden --dataset-path datasets/skills/github-code-review
+    --dataset-mode golden --dataset datasets/skills/github-code-review \
+    --max-iterations 10 \
+    --dry-run
+
+# Convenience wrapper: skill name, optional iteration count, then flags
+./evolve.sh github-code-review 10 --dry-run
+```
+
+The offline `evolve` command surface validates setup with `--dry-run`; live
+optimization is wired through the pipeline API. Other subcommands:
+
+```bash
+# Inspect a saved run directory
+./target/release/evolve report --run-dir output/github-code-review/<timestamp>
+
+# Validate a skill document or target suite JSON file
+./target/release/evolve validate --file path/to/SKILL.md
+
+# Run a verification instrument (for example workload-reach)
+./target/release/evolve verify workload-reach panel.json
+
+# Verify the embedded continuation manifest
+./target/release/evolve continuation
+
+# Print binary version and workspace crate status
+./target/release/evolve version
 ```
 
 `--skill` takes a skill name (searched in the hermes-agent `skills/` and
@@ -66,26 +93,28 @@ python -m evolution.skills.evolve_skill \
 
 ### Models and providers
 
-Models are [LiteLLM model strings](https://docs.litellm.ai/docs/providers).
-Live runs require both model flags. `--dry-run` needs neither and does not check model availability. Set `EVAL_MODEL` and `OPTIMIZER_MODEL` in the quick start to provider-qualified IDs you have provisioned. The separate external importer also requires `--model` for scoring, independently of session consent.
+Models are provider-qualified identifiers (for example `<provider>/<model>`).
+Live runs require both model flags. `--dry-run` needs neither and does not check model availability. Set `EVAL_MODEL` and `OPTIMIZER_MODEL` in the quick start to provider-qualified IDs you have provisioned.
 
 `--eval-model` runs the skill and supplies the default judge and dataset model;
 `--optimizer-model` writes GEPA's reflective edits and should be the stronger
-model. Any OpenAI-compatible endpoint works through LiteLLM's standard
-environment variables:
+model. The model factory accepts explicit OpenAI-compatible chat-completions
+endpoints and key environment variable names; offline preflight resolves
+configuration without contacting a provider:
 
 ```bash
-export OPENAI_BASE_URL=https://inference-api.nousresearch.com/v1
-export OPENAI_API_KEY=...
-python -m evolution.skills.evolve_skill --skill arxiv \
-    --eval-model openai/qwen/qwen4-35b-a3b --optimizer-model openai/qwen/qwen4-max
+./target/release/evolve skill --skill arxiv \
+    --eval-model "<provider/eval-model>" --optimizer-model "<provider/optimizer-model>" \
+    --dry-run
 ```
+
+Replace the placeholders with the provider-qualified model IDs you provisioned.
 
 ### What a run does
 
 1. Builds a train/val/holdout dataset (`synthetic`, `sessiondb`, or `golden`).
-2. Installs the skill body as the instructions of a DSPy module and runs
-   **GEPA** (default) or **MIPROv2** (`--optimizer mipro`) on it. Fitness is
+2. Wraps the skill body as the instructions of a skill module and runs
+   **GEPA** (default) or **MIPROv2** on it. Fitness is
    an LLM judge scoring each response against the example's rubric, and its
    written feedback is what GEPA reflects on (`--metric heuristic` is a free,
    much weaker keyword-overlap proxy). GEPA's proposals are checked against the
@@ -103,8 +132,8 @@ python -m evolution.skills.evolve_skill --skill arxiv \
    An incomplete holdout gives no verdict. A heuristic run cannot `--apply`.
    Significant keyword gains record `proxy_gain` and exit 3, not `improved`:
    adding words like “decimal sum” can raise overlap while breaking a numeric-only
-   contract. Reproduce with `python -m tests.skills.check_proxy` (32 local Ollama
-   calls, `qwen2.5:3b-instruct`). This is a contrastive control, not an estimate of
+   contract. A historical local proxy check used 32 requests against a small
+   local model. This is a contrastive control, not an estimate of
    how often optimizers game a metric. A judge score is also not ground truth.
 5. Writes `baseline_skill.md`, `evolved_skill.md`, `skill.diff`, `metrics.json`
    and the optimizer logs to `output/<skill>/<timestamp>/`. `--apply`
@@ -117,8 +146,8 @@ python -m evolution.skills.evolve_skill --skill arxiv \
 | 3 | No deployable improvement: unchanged, failed constraints, or gain not significant |
 | 4 | Skipped: too few examples (needs ≥2 train and ≥1 holdout) |
 
-`python -m evolution.core.dataset_builder audit PATH` exits nonzero for repeated
-skill tasks even within one split. `repeated_tasks` gives one-based positions
+The dataset audit API exits nonzero for repeated skill tasks even within one
+split. `repeated_tasks` gives one-based positions
 in the loaded splits, not source line numbers. The optimizer ignores case and
 punctuation around words when identifying repeats. If different answers share
 one visible task, include the missing evidence or remove the ambiguity; changing
@@ -126,7 +155,7 @@ case IDs alone cannot distinguish the inputs.
 
 ### Literal answers without a model judge
 
-For tasks with one canonical answer, use `--eval-source golden --metric exact`.
+For tasks with one canonical answer, use `--dataset-mode golden --metric exact`.
 The default judge rejects golden datasets containing `exact:` or `json:` labels
 in any split before inference. Separate prose rubrics from these contracts;
 do not remove the prefixes to bypass the check. An empty `judge` field does
@@ -141,13 +170,13 @@ nonblank malformed responses score zero. No tools are executed. This measures
 an explicit argument contract, not runtime equivalence under tool defaults.
 
 **Four demonstrations did not improve file argument accuracy on either modern
-route tested.** On the 12 existing `tests.skills.check_file_contract.transfer()`
-requests, the same `BASE` vs `DEMOS` comparison gave:
+route tested.** On the 12 existing file-contract transfer requests, the same
+`BASE` vs `DEMOS` comparison gave:
 
-| Nous API model | JSON matches (base → demos) | Prompt tokens | Output tokens | Billed USD |
+| API model | JSON matches (base → demos) | Prompt tokens | Output tokens | Billed USD |
 | --- | --- | --- | --- | --- |
-| `anthropic/claude-opus-5.5` | 11 → 11 | 1,356 → 3,744 | 480 → 346 | 0.015024 → 0.021896 |
-| `openai/gpt-6.3-astra` | 11 → 11 | 1,006 → 2,638 | 252 → 258 | 0.018128 → 0.031424 |
+| `<provider>/<model-a>` | 11 → 11 | 1,356 → 3,744 | 480 → 346 | 0.015024 → 0.021896 |
+| `<provider>/<model-b>` | 11 → 11 | 1,006 → 2,638 | 252 → 258 | 0.018128 → 0.031424 |
 
 At `e130f22`, send each prompt as system and the request as user, no tools,
 medium reasoning, 1,536 output cap, one draw per arm. Alternate the first arm
@@ -156,10 +185,10 @@ reads/writes. The only structural miss in every arm was explicit `offset: 1`
 for the first 17 lines. Keep this a miss under the omit-unspecified contract.
 Separately, replaying the arguments on a controlled fixture through Hermes
 `read_file` and `search_files` returned the requested lines or matches in all
-48 cases. Compact sorted string comparison alone scored Opus 0 → 3 and Astra
-3 → 3: it rewards serialization even when behavior does not change.
+48 cases. Compact sorted string comparison alone scored `<model-a>` 0 → 3 and
+`<model-b>` 3 → 3: it rewards serialization even when behavior does not change.
 
-The earlier 2 → 6 JSON result on Qwen 2.5 3B (`9a861b2`) is historical, not
+The earlier 2 → 6 JSON result on `<local-model-tag>` (`9a861b2`) is historical, not
 an estimate for current agents. The original script uses a different local
 transport and generation settings. This small replication compares prompts
 within each route, not vendors, native tool selection or end-to-end tasks.
@@ -172,38 +201,38 @@ label. This is not a secrecy boundary: use only shareable training examples.
 `--apply` remains disabled for this mode. Check labels independently; passing
 one fixed dataset does not establish generalization.
 
-Calibration: `python -m tests.skills.check_judge_calibration` sends 32 judgments
-through the real DSPy judge to local Ollama, cache off. DSPy adapter fallbacks
-can issue additional requests. On Qwen 2.5 3B Instruct, both the correct sum and
+Calibration: a 32-judgment check sends judgments through the judge to a local
+endpoint with cache off. Adapter fallbacks can issue additional requests. On
+a small local model, both the correct sum and
 an off-by-one answer received maximum correctness on all 16 inputs. Exact scoring
 accepted 16/16 correct strings and 0/16 distractors. Synthetic arithmetic only;
 this is not an estimate for other judges or open-ended tasks.
 
 ## Verified code search (experimental, offline)
 
-With Lean 4.36.0 on PATH run `python -m evolution.code.summary`. No model, session history, or target checkout is used. The output is a JSON report, not an automatic patch. `--budget 100` demonstrates an inconclusive search (exit 3).
+With Lean 4.36.0 on PATH, the `hermes-evolve-code` crate provides offline summary synthesis and paired replay. No model, session history, or target checkout is used. The synthesis output is a JSON report, not an automatic patch; a budget of 100 demonstrates an inconclusive search.
 
-The example asks: given positive summary lengths and an equal character share, find the greatest common cap up to a ceiling whose sum of clipped lengths fits the original batch allowance. Equal sharing wastes space on (1,3) at share 2. Even a single redistribution fails on (1,1,4,6) at share 3. Search enumerates two baselines and 32 binary-search variants; it replays previous counterexamples before the full fixture set. Each rejection names its obligation and a replayable witness. Adapt `evolution.code.search.synthesize` with a new finite grammar and a trusted checker for other small pure decisions.
+The example asks: given positive summary lengths and an equal character share, find the greatest common cap up to a ceiling whose sum of clipped lengths fits the original batch allowance. Equal sharing wastes space on (1,3) at share 2. Even a single redistribution fails on (1,1,4,6) at share 3. Search enumerates two baselines and 32 binary-search variants; it replays previous counterexamples before the full fixture set. Each rejection names its obligation and a replayable witness. Adapt the search crate's `synthesize` API with a new finite grammar and a trusted checker for other small pure decisions.
 
-To measure the frozen winner separately, save the command output to `report.json` then run `python -m evolution.code.replay report.json`. This uses 1,000 deterministic synthetic batches, or pass `--lengths path.json` for a trusted local array of arrays of positive lengths (not transcripts). It checks the winner against the pinned search, not a cryptographic signature, and reports paired rescues, regressions, ties and characters retained before formatting. Scores are counterfactual at each share; not measured fleet traffic or a claim about task success.
+To measure the frozen winner separately, save the report as `report.json` and use the replay API. This uses 1,000 deterministic synthetic batches, or accepts a trusted local array of arrays of positive lengths (not transcripts). It checks the winner against the pinned search, not a cryptographic signature, and reports paired rescues, regressions, ties and characters retained before formatting. Scores are counterfactual at each share; not measured fleet traffic or a claim about task success.
 
-The hand-written Lean reference proves termination, bounds, feasibility and maximality for any list of natural lengths, given share <= ceiling. The CLI also compares its executable output to the selected Python program on the finite grid. **The proof is about Lean, not Python, token counts, formatting, redaction or end-user quality.** The digest binds the reviewed sources, candidate order and cases; after reviewing intentional changes compare `--fingerprint` and update `challenge.sha256` separately. Use LF checkouts. This is drift detection in a trusted workspace, not a hostile-code sandbox or independent proof of the spec. No generated source is executed.
+The hand-written Lean reference proves termination, bounds, feasibility and maximality for any list of natural lengths, given share <= ceiling. The crate also compares the selected Rust program's output to the Lean reference on the finite grid. **The proof is about Lean, not Rust, token counts, formatting, redaction or end-user quality.** The digest binds the reviewed sources, candidate order and cases; after reviewing intentional changes compare the reported fingerprint and update `challenge.sha256` separately. Use LF checkouts. This is drift detection in a trusted workspace, not a hostile-code sandbox or independent proof of the spec. No generated source is executed.
 
 ## What It Optimizes
 
 | Phase | Target | Engine | Status |
 |-------|--------|--------|--------|
-| **Phase 1** | Skill files (SKILL.md) | DSPy + GEPA | ✅ Implemented |
-| **Phase 2** | Tool descriptions | DSPy + GEPA | 🔲 Planned |
-| **Phase 3** | System prompt sections | DSPy + GEPA | 🔲 Planned |
-| **Phase 4** | Tool implementation code | Darwinian Evolver | 🔲 Planned |
-| **Phase 5** | Continuous improvement loop | Automated pipeline | 🔲 Planned |
+| **Phase 1** | Skill files (SKILL.md) | GEPA | Implemented |
+| **Phase 2** | Tool descriptions | GEPA | Planned |
+| **Phase 3** | System prompt sections | GEPA | Planned |
+| **Phase 4** | Tool implementation code | Darwinian Evolver | Planned |
+| **Phase 5** | Continuous improvement loop | Guided pipeline | Planned |
 
 ## Engines
 
 | Engine | What It Does | License |
 |--------|-------------|---------|
-| **[DSPy](https://github.com/stanfordnlp/dspy) + [GEPA](https://github.com/gepa-ai/gepa)** | Reflective prompt evolution — reads execution traces, proposes targeted mutations | MIT |
+| **[GEPA](https://github.com/gepa-ai/gepa)** | Reflective prompt evolution — reads execution traces, proposes targeted mutations | MIT |
 | **[Darwinian Evolver](https://github.com/imbue-ai/darwinian_evolver)** | Code evolution with Git-based organisms | AGPL v3 (external CLI only) |
 
 ## Guardrails
@@ -213,7 +242,7 @@ Every evolved variant must pass:
 2. **Growth limit** — At most +20% over the baseline skill
 3. **Content retention** — Keeps ≥80% of the baseline's commands, flags, paths and code snippets (an LLM judge can't see why a hard-won detail exists, so deletions are otherwise free)
 4. **Valid structure** — YAML frontmatter with `name` + `description`, non-empty body
-5. **Full test suite** (`--run-tests`) — run `pytest tests/ -q` in a disposable local clone of HEAD with the evolved skill in place. Only use trusted repositories; this is not sandboxing. The source skill must match a tracked file. Uses the original venv or current interpreter. Tests may not exercise skill semantics.
+5. **Full test suite** — run `cargo test --workspace --locked` in a disposable local clone of HEAD with the evolved skill in place. Only use trusted repositories; this is not sandboxing. The source skill must match a tracked file. Tests may not exercise skill semantics.
    Nested skill headers, removal of over half the body and edits to lines starting with Warning, Important, Caution, Incident or Never also fail. Review other prose manually.
 6. **Significant holdout gain** — see above
 7. **Human review** — evolved skills are written to `output/` for review; nothing is committed upstream automatically

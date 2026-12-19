@@ -1,0 +1,20 @@
+//! Optimization: constrained instruction search, skill document loading, and
+//! lesion-validated lesson probes.
+
+#![forbid(unsafe_code)]
+
+/// Shared error types for optimization operations.
+pub mod error;
+/// Lesion-validated lesson probes and gate integration.
+pub mod lesson_probes;
+/// Constraint-aware instruction propositions for skill evolution.
+pub mod proposer;
+/// Skill document loading, discovery, and module wrapping.
+pub mod skill_module;
+
+mod util;
+
+pub use error::{OptimizeError, Result};
+
+/// Version of this crate at compile time, mirroring `CARGO_PKG_VERSION`.
+pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

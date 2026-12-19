@@ -2,11 +2,21 @@
 # Keep relative skill, dataset and output paths relative to the caller.
 set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-python=${PYTHON:-python3}
-if [ -z "${PYTHON:-}" ]; then
-    for exe in "$root/.venv/bin/python" "$root/.venv/Scripts/python.exe"; do
-        if [ -x "$exe" ]; then python=$exe; break; fi
+binary=${HERMES_EVOLVE_BIN:-}
+if [ -z "$binary" ]; then
+    for candidate in "$root/target/release/evolve" "$root/target/debug/evolve"; do
+        if [ -x "$candidate" ]; then
+            binary=$candidate
+            break
+        fi
     done
+fi
+if [ -z "$binary" ]; then
+    binary=$(command -v evolve 2>/dev/null) || binary=
+fi
+if [ -z "$binary" ]; then
+    printf '%s\n' 'evolve binary not found; build with cargo build --release' >&2
+    exit 127
 fi
 case ${1:-} in
     '') set -- --help ;;
@@ -15,8 +25,9 @@ case ${1:-} in
        case ${1:-} in
            ''|-*) ;;
            *[!0-9]*) printf '%s\n' 'Expected an iteration count or a flag' >&2; exit 2 ;;
-           *) count=$1; shift; set -- --iterations "$count" "$@" ;;
+           *) count=$1; shift; set -- --max-iterations "$count" "$@" ;;
        esac
-       set -- --skill "$skill" "$@" ;;
+       set -- skill --skill "$skill" "$@"
+       ;;
 esac
-exec "$python" -I -c 'import sys; sys.path.insert(0,sys.argv.pop(1)); from evolution.skills.evolve_skill import main; main(prog_name="evolve.sh")' "$root" "$@"
+exec "$binary" "$@"
