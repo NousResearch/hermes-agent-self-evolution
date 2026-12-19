@@ -193,6 +193,17 @@ version = "0.1.0"
 [[package]]
 name = "hermes-evolve-code"
 version = "0.1.0"
+dependencies = [
+ "hermes-evolve-core",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "hermes-evolve-continuation"
@@ -228,6 +239,17 @@ dependencies = [
 [[package]]
 name = "hermes-evolve-factory"
 version = "0.1.0"
+dependencies = [
+ "hermes-evolve-core",
+ "hermes-evolve-text",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "hermes-evolve-gates"
@@ -275,6 +297,14 @@ dependencies = [
 [[package]]
 name = "hermes-evolve-optimize"
 version = "0.1.0"
+dependencies = [
+ "hermes-evolve-lm",
+ "hermes-evolve-text",
+ "regex",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "hermes-evolve-pipeline"

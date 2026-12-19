@@ -548,19 +548,18 @@ impl Converter {
         Ok(Value::Array(values))
     }
 
-    /// Converts a YAML mapping into a JSON object and expands merge keys.
+    /// Converts a YAML mapping into a JSON object, rejecting merge keys.
     fn convert_mapping(&mut self, entries: &Mapping, depth: usize) -> Result<Value> {
         let mut object = serde_json::Map::new();
-        let mut merges = Vec::new();
         for (key, value) in entries {
             if is_merge_key(key) {
-                merges.push(self.convert(value, depth + 1)?);
-            } else if let Some(name) = key_to_string(key) {
+                return Err(TextError::InvalidYaml(
+                    "YAML merge keys are forbidden".to_owned(),
+                ));
+            }
+            if let Some(name) = key_to_string(key) {
                 object.insert(name, self.convert(value, depth + 1)?);
             }
-        }
-        for merge in &merges {
-            merge_into(&mut object, merge)?;
         }
         Ok(Value::Object(object))
     }
@@ -610,47 +609,6 @@ fn number_text(number: &Number) -> Option<String> {
         return Some(format!("{value}"));
     }
     number.as_f64().map(|value| format!("{value}"))
-}
-
-/// Inserts missing entries from one merge source, keeping existing values.
-fn merge_into(object: &mut serde_json::Map<String, Value>, merge: &Value) -> Result<()> {
-    match merge {
-        Value::Object(source) => {
-            insert_missing(object, source);
-            Ok(())
-        }
-        Value::Array(sources) => {
-            let mut pending = Vec::with_capacity(sources.len());
-            for source in sources {
-                let Value::Object(source) = source else {
-                    return Err(merge_target_error());
-                };
-                pending.push(source);
-            }
-            for source in pending {
-                insert_missing(object, source);
-            }
-            Ok(())
-        }
-        _ => Err(merge_target_error()),
-    }
-}
-
-/// Copies every key that is not already present in `object`.
-fn insert_missing(
-    object: &mut serde_json::Map<String, Value>,
-    source: &serde_json::Map<String, Value>,
-) {
-    for (key, value) in source {
-        if let serde_json::map::Entry::Vacant(slot) = object.entry(key.clone()) {
-            slot.insert(value.clone());
-        }
-    }
-}
-
-/// Error used for merge keys whose target is not a mapping.
-fn merge_target_error() -> TextError {
-    TextError::InvalidYaml("expected a mapping for merging".to_owned())
 }
 
 /// Reports whether a JSON number is exactly zero.
