@@ -1,4 +1,4 @@
-![forbid unsafe_code: enforced](https://img.shields.io/badge/%23%21%5Bforbid%28unsafe__code%29%5D-enforced-6D28D9?style=flat-square)
+![Unsafe Code: forbidden](https://img.shields.io/badge/Unsafe%20Code-forbidden-6D28D9?style=flat-square)
 ![Zero Runtime Python](https://img.shields.io/badge/Runtime%20Python-0%20files-3B0764?style=flat-square)
 
 # Hermes Agent Self-Evolution
