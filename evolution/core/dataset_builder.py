@@ -8,6 +8,7 @@ C) Golden sets — hand-curated JSONL files (native or structured input/expected
 Offline CLI: ``python -m evolution.core.dataset_builder audit|compare-sampling PATH``
 """
 
+from array import array
 from collections import Counter, defaultdict
 import json
 import math
@@ -586,14 +587,39 @@ def dedupe_near_duplicates(examples: list[EvalExample], threshold: float = NEAR_
 
 def diversity_report(examples: list[EvalExample]) -> dict:
     """Cheap, model-free diversity metrics for a set of cases."""
+    return _diversity_report(examples, _pair_distance(examples))
+
+
+def _pair_distance(examples, *, reuse=False):
+    tokens = {ex.task_input: _tokens(ex.task_input) for ex in examples}
+    # At most 256 * 255 / 2 doubles per comparison. Larger pools still reuse tokens.
+    if not reuse or len(examples) > 256:
+        return lambda a, b: 1 - _similarity(tokens[a.task_input], tokens[b.task_input])
+
+    indices = {text: i for i, text in enumerate(tokens)}
+    table = [array("d", [-1.0]) * i for i in range(len(tokens))]
+
+    def distance(a, b):
+        i, j = indices[a.task_input], indices[b.task_input]
+        if i == j:
+            return 0.0
+        if i < j:
+            i, j = j, i
+        if table[i][j] < 0:
+            table[i][j] = 1 - _similarity(tokens[a.task_input], tokens[b.task_input])
+        return table[i][j]
+
+    return distance
+
+
+def _diversity_report(examples, distance):
     n = len(examples)
     cats: dict[str, int] = {}
     for ex in examples:
         cats[ex.category] = cats.get(ex.category, 0) + 1
     entropy = -sum((c / n) * math.log(c / n) for c in cats.values()) if n else 0.0
     norm_entropy = entropy / math.log(len(cats)) if len(cats) > 1 else 0.0
-    toks = [_tokens(ex.task_input) for ex in examples]
-    dists = [1 - _similarity(toks[i], toks[j]) for i in range(n) for j in range(i + 1, n)]
+    dists = [distance(examples[i], examples[j]) for i in range(n) for j in range(i + 1, n)]
     return {
         "n": n,
         "categories": len(cats),
@@ -616,6 +642,10 @@ def select_diverse(examples: list[EvalExample], k: int, seed: int = 0) -> list[E
     """
     if k <= 0 or not examples:
         return []
+    return _select_diverse(examples, k, seed, _pair_distance(examples))
+
+
+def _select_diverse(examples, k, seed, distance):
     rng = random.Random(seed)
     order = list(range(len(examples)))
     rng.shuffle(order)
@@ -623,7 +653,6 @@ def select_diverse(examples: list[EvalExample], k: int, seed: int = 0) -> list[E
     for i in order:
         buckets.setdefault(examples[i].category, []).append(i)
     cat_order = list(buckets)
-    toks = [_tokens(ex.task_input) for ex in examples]
     chosen: list[int] = []
     min_dist = {i: 1.0 for i in order}
     while len(chosen) < min(k, len(examples)):
@@ -634,7 +663,7 @@ def select_diverse(examples: list[EvalExample], k: int, seed: int = 0) -> list[E
             buckets[cat].remove(best)
             chosen.append(best)
             for i in min_dist:
-                min_dist[i] = min(min_dist[i], 1 - _similarity(toks[i], toks[best]))
+                min_dist[i] = min(min_dist[i], distance(examples[i], examples[best]))
     return [examples[i] for i in chosen]
 
 
@@ -646,8 +675,9 @@ def compare_sampling(examples: list[EvalExample], k: int, trials: int = 50) -> d
     def avg(reports):
         return {key: round(sum(r[key] for r in reports) / len(reports), 4) for key in keys}
 
-    diverse = [diversity_report(select_diverse(examples, k, seed)) for seed in range(trials)]
-    baseline = [diversity_report(random.Random(seed).sample(examples, k)) for seed in range(trials)]
+    distance = _pair_distance(examples if k > 0 else [], reuse=trials > 1)
+    diverse = [_diversity_report(_select_diverse(examples, k, seed, distance), distance) for seed in range(trials)]
+    baseline = [_diversity_report(random.Random(seed).sample(examples, k), distance) for seed in range(trials)]
     return {"k": k, "trials": trials, "pool": len(examples), "diverse": avg(diverse), "random": avg(baseline)}
 
 
