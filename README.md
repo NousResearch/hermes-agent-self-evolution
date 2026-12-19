@@ -211,7 +211,7 @@ The hand-written Lean reference proves termination, bounds, feasibility and maxi
 Every evolved variant must pass:
 1. **Size limits** — Skills ≤15KB, tool descriptions ≤500 chars
 2. **Growth limit** — At most +20% over the baseline skill
-3. **Content retention** — Keeps ≥80% of the baseline's commands, flags, paths and code snippets (an LLM judge can't see why a hard-won detail exists, so deletions are otherwise free)
+3. **Content retention** — Keeps ≥80% of the baseline's commands, flags, paths and code snippets, at least half the body, and marked warning lines. GEPA asks for a repair before scoring a proposal that violates these checks or embeds a second skill header. The full file is still checked before holdout.
 4. **Valid structure** — YAML frontmatter with `name` + `description`, non-empty body
 5. **Full test suite** (`--run-tests`) — run `pytest tests/ -q` in a disposable local clone of HEAD with the evolved skill in place. Only use trusted repositories; this is not sandboxing. The source skill must match a tracked file. Uses the original venv or current interpreter. Tests may not exercise skill semantics.
    Nested skill headers, removal of over half the body and edits to lines starting with Warning, Important, Caution, Incident or Never also fail. Review other prose manually.
