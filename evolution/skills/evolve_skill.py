@@ -512,7 +512,7 @@ def evolve(
     try:
         with dspy.context(lm=task_lm):
             optimized_module = opt.compile(baseline_module, **compile_kwargs)
-    except BudgetExhausted as exc:
+    except (BudgetExhausted, IncompleteGeneration, dspy.LMError, dspy.AdapterParseError) as exc:
         return early_stop("optimization", exc)
     elapsed = time.time() - start_time
     console.print(f"\n  Optimization completed in {elapsed:.1f}s")

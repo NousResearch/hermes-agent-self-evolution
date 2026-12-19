@@ -38,6 +38,7 @@ import math
 import os
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
@@ -243,6 +244,18 @@ def _caller_rollout(rollout_id):
 
 
 _ENDPOINT_SCOPE = "evolution.endpoint"
+
+
+@contextmanager
+def track_prediction_errors():
+    """Count final adapter failures, not intermediate attempts or LM errors already charged."""
+    lm = dspy.settings.lm
+    try:
+        yield
+    except dspy.AdapterParseError as exc:
+        if isinstance(lm, BudgetedLM):
+            lm.budget.record_failure(lm.role, exc)
+        raise
 
 
 class BudgetedLM(dspy.LM):

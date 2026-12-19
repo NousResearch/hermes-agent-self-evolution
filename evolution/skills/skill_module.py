@@ -15,6 +15,8 @@ from typing import Iterable, Optional
 import dspy
 import yaml
 
+from evolution.core.models import track_prediction_errors
+
 
 def split_frontmatter(raw: str) -> tuple[str, str]:
     """Split a SKILL.md into (frontmatter, body).
@@ -191,7 +193,8 @@ class SkillModule(dspy.Module):
         return self.predictor.predict.signature.instructions
 
     def forward(self, task_input: str) -> dspy.Prediction:
-        result = self.predictor(task_input=task_input)
+        with track_prediction_errors():
+            result = self.predictor(task_input=task_input)
         return dspy.Prediction(output=result.output)
 
 

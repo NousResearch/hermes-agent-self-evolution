@@ -96,7 +96,11 @@ construct it with `cache=False` instead of passing the flag to `evolve()`.
 
 ## Dataset generation and scoring
 
-The evolution CLI injects dataset and relevance LMs into synthetic generation and session scoring. The standalone import command is separate. Session scoring still requires consent. If a task, reflection or judge LM raises during search, even if GEPA swallows the exception, the run fails without promotion. If a model error, truncated generation, DSPy adapter parse failure or invalid synthetic output
+The evolution CLI injects dataset and relevance LMs into synthetic generation and session scoring. The standalone import command is separate. Session scoring still requires consent. If a task, reflection or judge LM raises during search, even if GEPA swallows the exception, the run fails without promotion.
+
+A successful HTTP response can still fail to produce a task prediction or judge score. If DSPy raises `AdapterParseError` after its fallback attempts, the role ledger records one failed prediction, not one failure per request. The optimizer cannot report `no_change` or promote a candidate on that evidence. A successful fallback does not count as a failure.
+
+If a model error, truncated generation, DSPy adapter parse failure or invalid synthetic output
 propagates out of dataset construction, the CLI exits 1
 and saves the baseline and `metrics.json` with `status: evaluation_failed`, `failure_stage: dataset`,
 the error class, the call budget and null scores. Budget exhaustion remains a separate exit (5).

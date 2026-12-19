@@ -22,6 +22,7 @@ from typing import Callable, Optional
 import dspy
 
 from evolution.core.config import EvolutionConfig
+from evolution.core.models import track_prediction_errors
 
 
 @dataclass
@@ -91,7 +92,7 @@ class LLMJudge:
         max_size: Optional[int] = None,
     ) -> FitnessScore:
         """Score an agent output using LLM-as-judge."""
-        with dspy.context(lm=self.lm):
+        with dspy.context(lm=self.lm), track_prediction_errors():
             result = self.judge(
                 task_input=task_input,
                 expected_behavior=expected_behavior,

@@ -290,6 +290,24 @@ def _run_cli(tmp_path, fx, *extra):
     return result, (json.loads(runs[0].read_text()) if runs else None), skill
 
 
+@pytest.mark.parametrize("role", ["task", "judge"])
+def test_gepa_invalid_predictions_cannot_produce_a_verdict(tmp_path, role):
+    def answer(body):
+        if body["model"].startswith(role + "-"):
+            return "no fields here"
+        return _pipeline_responder(body)
+
+    with OpenAIFixture(answer) as fx:
+        result, metrics, skill = _run_cli(tmp_path, fx, "--judge-model", _uid("judge"),
+                                          "--no-response-cache", "--apply")
+    assert metrics and metrics["status"] == "evaluation_failed"
+    assert result.exit_code == evolve_skill.EXIT_ERROR and metrics["failure_stage"] == "optimization"
+    assert metrics["lm_budget"]["failures"][role]["AdapterParseError"] > 0
+    assert all(metrics[k] is None for k in ("baseline_score", "evolved_score", "improvement", "p_value"))
+    run = tmp_path / "out" / "arith" / metrics["timestamp"]
+    assert (run / "baseline_skill.md").read_bytes() == skill.read_bytes()
+
+
 def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-ambient-must-not-leak")
     with OpenAIFixture(_pipeline_responder) as fx:
