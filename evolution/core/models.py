@@ -413,6 +413,7 @@ class ModelFactory:
                 "endpoint": endpoint.describe() if endpoint else None,
             }
         return {"roles": out, "timeout_seconds": self.timeout, "num_retries": self.num_retries,
+                "response_cache_enabled": self.cache,
                 "trial_id": self.trial_id, "trial_roles": list(TRIAL_ROLES) if self.trial_id is not None else []}
 
 
@@ -426,6 +427,7 @@ def evolution_factory(
     reflection_endpoint: Optional[Endpoint] = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     num_retries: int = DEFAULT_NUM_RETRIES,
+    cache: bool = True,
     max_calls: Optional[int] = None,
     max_seconds: Optional[float] = None,
     reflection_max_tokens: int = 32_000,
@@ -447,7 +449,7 @@ def evolution_factory(
         "dataset": RoleSpec(dataset_model or judge),
         "relevance": RoleSpec(eval_model, temperature=0.0),
     }
-    return ModelFactory(roles=roles, endpoint=endpoint, timeout=timeout, num_retries=num_retries,
+    return ModelFactory(roles=roles, endpoint=endpoint, timeout=timeout, num_retries=num_retries, cache=cache,
                         budget=CallBudget(max_calls=max_calls, max_seconds=max_seconds), environ=environ,
                         trial_id=trial_id)
 
