@@ -1,0 +1,234 @@
+//! Internal helpers shared by the ingestion modules.
+
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Component, Path};
+
+use num_traits::ToPrimitive;
+use serde_json::Value;
+
+use crate::error::{IngestError, Result};
+use crate::pyjson;
+
+/// Number of code points kept when a prompt is saved.
+pub(crate) const SAVED_TASK_LIMIT: usize = 2000;
+
+/// Maximum bytes accepted when reading a whole ingested file (64 MiB).
+pub(crate) const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum bytes accepted when reading a skill file (16 MiB).
+pub(crate) const MAX_SKILL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum directory entries examined in one bounded directory scan.
+pub(crate) const MAX_DIR_FILES: usize = 10_000;
+
+/// Maximum directory nesting depth examined during bounded discovery.
+pub(crate) const MAX_DIR_DEPTH: usize = 32;
+
+fn too_large_error(path: &Path, max_bytes: usize) -> IngestError {
+    IngestError::Io(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{} exceeds the {max_bytes}-byte limit", path.display()),
+    ))
+}
+
+/// Opens `path` after rejecting files whose metadata length exceeds `max_bytes`.
+pub(crate) fn open_bounded_file(path: &Path, max_bytes: usize) -> Result<File> {
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > u64_like(max_bytes) {
+        return Err(too_large_error(path, max_bytes));
+    }
+    Ok(file)
+}
+
+/// Reads a whole file into memory, failing once it grows past `max_bytes`.
+pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = open_bounded_file(path, max_bytes)?;
+    let mut bytes = Vec::new();
+    let mut reader = file.take(u64_like(max_bytes).saturating_add(1));
+    reader.read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(too_large_error(path, max_bytes));
+    }
+    Ok(bytes)
+}
+
+/// Reads a whole UTF-8 file into memory, failing when it exceeds `max_bytes`.
+pub(crate) fn read_bounded_string(path: &Path, max_bytes: usize) -> Result<String> {
+    let bytes = read_bounded_bytes(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|error| IngestError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))
+}
+
+/// Reports whether `path` is a directory without following symlinks.
+pub(crate) fn is_directory_no_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        let file_type = metadata.file_type();
+        file_type.is_dir() && !file_type.is_symlink()
+    })
+}
+
+/// Reports whether `path` is a regular file without following symlinks.
+pub(crate) fn is_regular_file_no_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        let file_type = metadata.file_type();
+        file_type.is_file() && !file_type.is_symlink()
+    })
+}
+
+/// Lists directory entries without following symlinks, capped by [`MAX_DIR_FILES`].
+pub(crate) fn read_dir_entries_bounded(directory: &Path) -> Vec<fs::DirEntry> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    entries.flatten().take(MAX_DIR_FILES).collect()
+}
+
+/// Reports whether `path` is inside `root` and no deeper than `max_depth`.
+pub(crate) fn within_depth(root: &Path, path: &Path, max_depth: usize) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    for component in relative.components() {
+        match component {
+            Component::Normal(_) => {
+                depth += 1;
+                if depth > max_depth {
+                    return false;
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+/// Counts Unicode scalar values, matching Python `len(str)`.
+pub(crate) fn char_count(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// Returns the first `max_chars` code points of `text`, matching `text[:max_chars]`.
+pub(crate) fn char_prefix(text: &str, max_chars: usize) -> &str {
+    text.char_indices()
+        .nth(max_chars)
+        .map_or(text, |(index, _)| &text[..index])
+}
+
+/// Returns a new string containing the first `max_chars` code points.
+pub(crate) fn prefix_string(text: &str, max_chars: usize) -> String {
+    char_prefix(text, max_chars).to_owned()
+}
+
+/// Returns the longest UTF-8 prefix of `text` containing at most `max_bytes` bytes.
+pub(crate) fn byte_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Converts a count into a float without a lossy cast.
+pub(crate) fn count_to_f64(value: usize) -> f64 {
+    value.to_f64().unwrap_or(f64::MAX)
+}
+
+/// Converts an integral non-negative float into a count.
+pub(crate) fn f64_to_count(value: f64) -> usize {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    value.to_usize().unwrap_or(usize::MAX)
+}
+
+/// Converts a signed integer score into a float without a lossy cast.
+pub(crate) fn i64_to_f64(value: i64) -> f64 {
+    value.to_f64().unwrap_or(0.0)
+}
+
+/// Converts a count into an unsigned 64-bit integer.
+pub(crate) fn u64_like(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+/// Encodes a count as a JSON integer.
+pub(crate) fn json_usize(value: usize) -> Value {
+    Value::from(u64_like(value))
+}
+
+/// Encodes a finite float as a JSON number, or null when non-finite.
+pub(crate) fn json_f64(value: f64) -> Value {
+    serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number)
+}
+
+/// Rounds a float to `decimals` decimal places using ties-to-even on the exact
+/// binary value, matching Python `round(float, decimals)`.
+pub(crate) fn round_decimals(value: f64, decimals: i32) -> f64 {
+    if !value.is_finite() {
+        return value;
+    }
+    if decimals < 0 {
+        let shift = decimals.unsigned_abs();
+        let Ok(shift) = i32::try_from(shift) else {
+            return 0.0;
+        };
+        if shift > 308 {
+            return 0.0;
+        }
+        let factor = 10_f64.powi(shift);
+        let scaled = round_decimals(value / factor, 0);
+        return scaled * factor;
+    }
+    let Ok(precision) = usize::try_from(decimals) else {
+        return value;
+    };
+    if precision > 100 {
+        return value;
+    }
+    let formatted = format!("{value:.precision$}");
+    formatted.parse::<f64>().unwrap_or(value)
+}
+
+/// Returns the next representable float toward zero, like `math.nextafter(x, 0.0)`.
+pub(crate) fn next_after_toward_zero(value: f64) -> f64 {
+    if value == 0.0 || !value.is_finite() {
+        return value;
+    }
+    f64::from_bits(value.to_bits() - 1)
+}
+
+/// Applies Python truthiness rules to a JSON value.
+pub(crate) fn is_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+/// Renders a JSON value the way Python `str(value)` does for the common cases.
+pub(crate) fn python_str_value(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.clone(),
+        other => pyjson::dumps(other, true, false),
+    }
+}
+
+/// Reports whether a character counts as a word character for ID boundaries.
+pub(crate) fn is_word_or_hyphen(character: char) -> bool {
+    character == '-' || character == '_' || character.is_alphanumeric()
+}
