@@ -190,6 +190,9 @@ class PairedComparison:
         return d
 
 
+_SINGLE_REPLAY_ERROR = "a single set of predictions cannot represent both catalogs; use evaluate for replay"
+
+
 def compare(dataset: RoutingDataset, baseline: SkillCatalog, candidate: SkillCatalog,
             selector: Selector) -> PairedComparison:
     """Paired competitive routing: same queries, same selector, whole catalog.
@@ -197,6 +200,8 @@ def compare(dataset: RoutingDataset, baseline: SkillCatalog, candidate: SkillCat
     Every description competes with every other, so a candidate that broadens
     one skill shows up here as ``captured`` traffic and ``victims``.
     """
+    if isinstance(selector, PredictionsSelector):
+        raise ValueError(_SINGLE_REPLAY_ERROR)
     bd = run(dataset, baseline, selector)
     cd = run(dataset, candidate, selector)
     changed = sorted(e.name for e, f in zip(baseline.entries, candidate.entries) if e.description != f.description)
@@ -271,6 +276,8 @@ def regression_gate(dataset: RoutingDataset, baseline: SkillCatalog, candidate: 
     contract = validate_candidate(baseline, candidate, policy.max_description_chars)
     if contract:
         return GateResult(False, contract, {})
+    if isinstance(selector, PredictionsSelector):
+        return GateResult(False, [_SINGLE_REPLAY_ERROR], {})
     cmp_ = compare(held, baseline, candidate, selector)
     b, c = cmp_.baseline, cmp_.candidate
     victim_losses = sum(len(v) for v in cmp_.victims.values())
