@@ -36,7 +36,7 @@ from evolution.core.constraints import ConstraintResult, ConstraintValidator
 from evolution.core.dataset_builder import (
     EvalDataset, GoldenCaseError, GoldenDatasetLoader, SyntheticDatasetBuilder, SyntheticDatasetError, task_vote_key,
 )
-from evolution.core.external_importers import build_dataset_from_external
+from evolution.core.external_importers import RelevanceScoreError, build_dataset_from_external
 from evolution.core.fitness import LLMJudge, exact_target, make_skill_metric
 from evolution.core.models import (
     DEFAULT_NUM_RETRIES,
@@ -449,7 +449,8 @@ def evolve(
     try:
         dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config, claude_projects, factory,
                                  score_saved_task=score_saved_task)
-    except (BudgetExhausted, IncompleteGeneration, SyntheticDatasetError, dspy.LMError, dspy.AdapterParseError) as exc:
+    except (BudgetExhausted, IncompleteGeneration, SyntheticDatasetError, RelevanceScoreError,
+            dspy.LMError, dspy.AdapterParseError) as exc:
         timestamp, run_dir = open_run()
         return early_stop("dataset", exc)
     if eval_source == "golden" and metric == "judge" and any(
