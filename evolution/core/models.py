@@ -155,6 +155,8 @@ class CallBudget:
         self.failures: dict[str, dict[str, int]] = {}
         self.exhausted_reason: Optional[str] = None
         self.refused = 0
+        self.stop_on_identity_error = False
+        self._identity_failed = False
 
     def __deepcopy__(self, memo):
         return self
@@ -175,6 +177,9 @@ class CallBudget:
 
     def charge(self, role: str) -> None:
         with self._lock:
+            # Optimizers may catch an identity error and continue the same invalid run.
+            if self._identity_failed:
+                raise ModelIdentityError("Model identity check already failed for this run")
             if self.exhausted_reason is None:
                 if self.max_seconds is not None and self.elapsed >= self.max_seconds:
                     self.exhausted_reason = f"wall clock {self.max_seconds:g}s"
@@ -187,6 +192,8 @@ class CallBudget:
 
     def record_failure(self, role: str, exc: BaseException) -> None:
         with self._lock:
+            if self.stop_on_identity_error and isinstance(exc, ModelIdentityError):
+                self._identity_failed = True
             per_role = self.failures.setdefault(role, {})
             name = type(exc).__name__
             per_role[name] = per_role.get(name, 0) + 1

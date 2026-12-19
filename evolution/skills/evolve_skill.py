@@ -44,6 +44,7 @@ from evolution.core.models import (
     BudgetExhausted,
     Endpoint,
     IncompleteGeneration,
+    ModelIdentityError,
     ModelConfigError,
     ModelFactory,
     accepts_lm,
@@ -402,6 +403,7 @@ def evolve(
                 if model_factory is not None:
                     raise ModelConfigError("For an injected factory set expected_served_model on its RoleSpec")
                 factory = with_role(factory, role, expected_served_model=pin)
+                factory.budget.stop_on_identity_error = True
         effective_trial = validate_trial_id(getattr(factory, "trial_id", None))
         if trial_id is not None and effective_trial != trial_id:
             # Never rewrite a caller's factory (its LMs may already be built); tag it there.
@@ -523,7 +525,7 @@ def evolve(
     try:
         with dspy.context(lm=task_lm):
             optimized_module = opt.compile(baseline_module, **compile_kwargs)
-    except (BudgetExhausted, IncompleteGeneration, dspy.LMError, dspy.AdapterParseError) as exc:
+    except (BudgetExhausted, IncompleteGeneration, ModelIdentityError, dspy.LMError, dspy.AdapterParseError) as exc:
         return early_stop("optimization", exc)
     elapsed = time.time() - start_time
     console.print(f"\n  Optimization completed in {elapsed:.1f}s")

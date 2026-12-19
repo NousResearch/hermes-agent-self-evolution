@@ -62,6 +62,13 @@ proof that the role ran. Use non-secret IDs. Injected factories set this on
 `RoleSpec` instead. The flags do not cover dataset, relevance or reflection.
 Omitting both keeps existing behavior. Dry runs validate settings only.
 
+With CLI pins, the first recorded identity failure blocks new model calls across
+roles for the rest of that run. Already dispatched requests may still complete.
+For Python callers, use DSPy `Predict` or a normalized `Request`: legacy string
+calls return lists without provider metadata and therefore fail even for a matching
+model. Reusable factories check each response independently unless you set
+`factory.budget.stop_on_identity_error = True` on a dedicated run budget.
+
 ## Repeating a skill evaluation
 
 By default, identical requests can reuse DSPy responses across runs. To compare

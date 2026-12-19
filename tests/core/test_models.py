@@ -369,7 +369,11 @@ def test_skill_served_model_pins(tmp_path, monkeypatch, identity):
         assert metrics["lm_budget"]["calls"]["judge"] > 0
     else:
         assert result.exit_code == evolve_skill.EXIT_ERROR and metrics["status"] == "evaluation_failed"
-        assert metrics["lm_budget"]["failures"]["judge"]["ModelIdentityError"] > 0
+        # Already admitted parallel rollouts can finish, but no second wave may start.
+        failures = metrics["lm_budget"]["failures"]["judge"]["ModelIdentityError"]
+        assert 1 <= failures <= evolve_skill.EvolutionConfig().num_threads
+        assert failures == metrics["lm_budget"]["calls"]["judge"]
+        assert not metrics["lm_budget"]["calls"].get("reflection")
         assert metrics["baseline_score"] is metrics["evolved_score"] is None
         assert "private-unexpected-id" not in result.output + json.dumps(metrics)
         assert (tmp_path / "out" / "arith" / metrics["timestamp"] / "baseline_skill.md").read_bytes() == skill.read_bytes()
