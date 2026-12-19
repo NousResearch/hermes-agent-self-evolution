@@ -338,6 +338,17 @@ def test_test_set_is_not_spent_on_val_loser_and_pairs_are_clustered():
     s = parse_suite(raw())
     assert not gate(s, make_splits(s), LexicalPolicy(), s.target.text).test
 
+def test_cli_requires_room_for_one_search_iteration(tmp_path, capsys):
+    out = tmp_path / "run"
+    args = [str(EXAMPLE), "--out", str(out), "--max-metric-calls"]
+    assert cli.run(args + ["43"]) == INVALID
+    refusal = json.loads(capsys.readouterr().out)
+    assert refusal["decision"] == "invalid" and "--max-metric-calls 44" in refusal["error"]
+    assert not out.exists()
+    assert cli.run(args + ["44"]) != INVALID
+    assert json.loads((out / "report.json").read_text())["search"]["metric_limit"] == 44
+
+
 @pytest.mark.parametrize("limit", [1, 18, 19, 43, 44, 50, 71, 200])
 def test_search_budget_counts_actual_decisions_before_dispatch(limit):
     suite = parse_suite(raw())
