@@ -24,7 +24,14 @@ def _unique(pairs):
 
 
 def _read(path) -> dict:
-    return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique)
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+    except ValueError as exc:
+        raise ValueError(f"invalid JSON in {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"JSON in {path} must be an object")
+    return data
 
 
 def _write(path, value, *, exclusive=False) -> None:
