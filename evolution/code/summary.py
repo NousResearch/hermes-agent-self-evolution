@@ -98,7 +98,7 @@ def main():
     if args.fingerprint:
         print(digest([frozen, PROGRAMS, CASES]))
         return
-    pinned = Path(__file__).with_name("challenge.sha256").read_text().strip()
+    pinned = Path(__file__).with_name("challenge.sha256").read_text(encoding="utf-8").strip()
     report = synthesize(PROGRAMS, CASES, check, contract=frozen, expected=pinned, budget=args.budget)
     if report["status"] != "candidate":
         print(json.dumps(report))
