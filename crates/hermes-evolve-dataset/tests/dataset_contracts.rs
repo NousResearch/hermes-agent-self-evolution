@@ -1,0 +1,591 @@
+//! Integration tests for dataset loading, splitting, and auditing contracts.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::assert_is_empty,
+    clippy::assigning_clones,
+    clippy::type_complexity
+)]
+
+use std::fs;
+
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+use hermes_evolve_dataset::audit::{
+    audit_dataset, audit_leakage_default, balance_summary, compare_sampling,
+    dedupe_near_duplicates_default, diversity_report, label_coverage, leakage_errors,
+    repeated_tasks, select_diverse, straddling_groups, task_vote_key, validate_dataset,
+    validate_exact_labels, validate_no_straddling_groups,
+};
+use hermes_evolve_dataset::error::DatasetError;
+use hermes_evolve_dataset::io::{
+    JsonlLoadOptions, JsonlWriteOptions, MAX_LINE_BYTES, load_dataset_dir, load_jsonl,
+    load_jsonl_with_options, load_split, load_split_named, save_dataset, write_jsonl,
+    write_jsonl_with_options,
+};
+use hermes_evolve_dataset::split::link_related_default;
+use hermes_evolve_dataset::split::split_examples;
+use hermes_evolve_dataset::types::{
+    DatasetSplit, EvalExample, Split, SplitCounts, exact_target, normalize_case,
+};
+
+fn sample(task: &str) -> EvalExample {
+    EvalExample::new(task, "expected behavior")
+}
+
+fn grouped_example(task: &str, group: &str) -> EvalExample {
+    let mut example = sample(task);
+    example.group = group.to_owned();
+    example
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| String::from(*value)).collect()
+}
+
+fn assert_split(dataset: &DatasetSplit, train: &[&str], val: &[&str], holdout: &[&str]) {
+    let names = |examples: &[EvalExample]| {
+        examples
+            .iter()
+            .map(|example| example.task_input.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&dataset.train), strings(train));
+    assert_eq!(names(&dataset.val), strings(val));
+    assert_eq!(names(&dataset.holdout), strings(holdout));
+}
+
+#[test]
+fn jsonl_round_trip_preserves_fields() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("golden.jsonl");
+    let examples = vec![
+        EvalExample {
+            task_input: "Explain disk usage".to_owned(),
+            expected_behavior: "Mentions df -h".to_owned(),
+            difficulty: "easy".to_owned(),
+            category: "ops".to_owned(),
+            source: "golden".to_owned(),
+            group: "g1".to_owned(),
+            case_id: "case-1".to_owned(),
+            skill: "demo".to_owned(),
+        },
+        EvalExample::new("Summarize the log", "Names the failing service"),
+    ];
+    write_jsonl(&path, &examples).unwrap();
+    assert_eq!(load_jsonl(&path).unwrap(), examples);
+
+    let text = fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let first: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(first["task_input"], "Explain disk usage");
+    assert_eq!(first["expected_behavior"], "Mentions df -h");
+    assert_eq!(first["difficulty"], "easy");
+    assert_eq!(first["category"], "ops");
+    assert_eq!(first["source"], "golden");
+    assert_eq!(first["group"], "g1");
+    assert_eq!(first["case_id"], "case-1");
+    assert_eq!(first["skill"], "demo");
+    let second: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(second["difficulty"], "medium");
+    assert_eq!(second["category"], "general");
+    assert_eq!(second["source"], "synthetic");
+    assert!(second.get("group").is_none());
+    assert!(second.get("case_id").is_none());
+    assert!(second.get("skill").is_none());
+}
+
+#[test]
+fn malformed_lines_report_their_location() {
+    let dir = tempdir().unwrap();
+    let invalid = dir.path().join("invalid.jsonl");
+    fs::write(&invalid, "{not json\n").unwrap();
+    let error = load_jsonl(&invalid).unwrap_err();
+    assert!(matches!(&error, DatasetError::MalformedLine(_)));
+    assert!(error.to_string().contains(":1:"));
+    assert!(error.to_string().contains("invalid JSON"));
+
+    let missing = dir.path().join("missing.jsonl");
+    fs::write(
+        &missing,
+        "{\"task_input\":\"ok\",\"expected_behavior\":\"fine\"}\n\n{\"id\":\"x\",\"input\":\"a\"}\n",
+    )
+    .unwrap();
+    let error = load_jsonl(&missing).unwrap_err();
+    assert!(matches!(&error, DatasetError::Validation(_)));
+    assert!(error.to_string().contains(":3:"));
+    assert!(error.to_string().contains("missing expected"));
+
+    let wrong_type = dir.path().join("array.jsonl");
+    fs::write(&wrong_type, "[1,2]\n").unwrap();
+    let error = load_jsonl(&wrong_type).unwrap_err();
+    assert!(error.to_string().contains("JSON object"));
+}
+
+#[test]
+fn oversized_lines_are_rejected() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("oversized.jsonl");
+    let padding = "a".repeat(MAX_LINE_BYTES);
+    fs::write(
+        &path,
+        format!("{{\"task_input\":\"{padding}\",\"expected_behavior\":\"b\"}}\n"),
+    )
+    .unwrap();
+    let error = load_jsonl(&path).unwrap_err();
+    assert!(matches!(&error, DatasetError::OversizedLine(_)));
+    assert!(error.to_string().contains("exceeds"));
+
+    let example = sample("task");
+    let options = JsonlWriteOptions {
+        allow_empty: false,
+        max_line_bytes: 32,
+    };
+    let error = write_jsonl_with_options(&path, &[example], &options).unwrap_err();
+    assert!(matches!(&error, DatasetError::OversizedLine(_)));
+}
+
+#[test]
+fn duplicate_ids_are_rejected() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("dupes.jsonl");
+    fs::write(
+        &path,
+        "{\"id\":\"a1\",\"input\":\"x\",\"expected\":\"y\"}\n\n{\"id\":\"a1\",\"input\":\"z\",\"expected\":\"y\"}\n",
+    )
+    .unwrap();
+    let error = load_jsonl(&path).unwrap_err();
+    assert!(matches!(&error, DatasetError::DuplicateId(_)));
+    assert!(
+        error
+            .to_string()
+            .contains(":3: duplicate id 'a1' (first on line 1)")
+    );
+
+    let mut first = sample("one");
+    first.case_id = "dup".to_owned();
+    let mut second = sample("two");
+    second.case_id = "dup".to_owned();
+    let out = dir.path().join("out.jsonl");
+    let error = write_jsonl(&out, &[first, second]).unwrap_err();
+    assert!(matches!(&error, DatasetError::DuplicateId(_)));
+}
+
+#[test]
+fn empty_inputs_are_rejected_unless_allowed() {
+    let dir = tempdir().unwrap();
+    let empty = dir.path().join("empty.jsonl");
+    fs::write(&empty, "\n  \n").unwrap();
+    let error = load_jsonl(&empty).unwrap_err();
+    assert!(matches!(&error, DatasetError::EmptyInput(_)));
+    let options = JsonlLoadOptions {
+        allow_empty: true,
+        ..JsonlLoadOptions::default()
+    };
+    assert!(
+        load_jsonl_with_options(&empty, &options)
+            .unwrap()
+            .is_empty()
+    );
+
+    let out = dir.path().join("out.jsonl");
+    let error = write_jsonl(&out, &[]).unwrap_err();
+    assert!(matches!(&error, DatasetError::EmptyInput(_)));
+}
+
+#[test]
+fn split_matches_reference_seeded_order() {
+    let ungrouped: Vec<EvalExample> = (0..20).map(|i| sample(&format!("task {i}"))).collect();
+    let split = split_examples(&ungrouped, 0.5, 0.25, 0);
+    assert_split(
+        &split,
+        &[
+            "task 18", "task 4", "task 0", "task 7", "task 19", "task 10", "task 11", "task 15",
+            "task 14", "task 1",
+        ],
+        &["task 8", "task 17", "task 12", "task 5", "task 3"],
+        &["task 6", "task 13", "task 9", "task 16", "task 2"],
+    );
+
+    let seven: Vec<EvalExample> = (0..7).map(|i| sample(&format!("task {i}"))).collect();
+    let cases: [(i64, [&str; 3], [&str; 2], [&str; 2]); 4] = [
+        (
+            0,
+            ["task 4", "task 0", "task 5"],
+            ["task 2", "task 3"],
+            ["task 1", "task 6"],
+        ),
+        (
+            1,
+            ["task 3", "task 2", "task 0"],
+            ["task 6", "task 4"],
+            ["task 5", "task 1"],
+        ),
+        (
+            2,
+            ["task 2", "task 4", "task 5"],
+            ["task 3", "task 0"],
+            ["task 1", "task 6"],
+        ),
+        (
+            42,
+            ["task 1", "task 2", "task 6"],
+            ["task 3", "task 0"],
+            ["task 4", "task 5"],
+        ),
+    ];
+    for (seed, train, val, holdout) in cases {
+        let dataset = split_examples(&seven, 0.5, 0.25, seed);
+        assert_split(&dataset, &train, &val, &holdout);
+        assert_eq!(dataset, split_examples(&seven, 0.5, 0.25, seed));
+    }
+}
+
+#[test]
+fn split_keeps_groups_together_and_breaks_ties_in_order() {
+    let grouped: Vec<EvalExample> = (0..12)
+        .map(|i| grouped_example(&format!("task {i}"), &format!("s{}", i % 4)))
+        .collect();
+    let split = split_examples(&grouped, 0.5, 0.25, 0);
+    assert_split(
+        &split,
+        &["task 2", "task 6", "task 10", "task 3", "task 7", "task 11"],
+        &["task 0", "task 4", "task 8"],
+        &["task 1", "task 5", "task 9"],
+    );
+    assert_eq!(split, split_examples(&grouped, 0.5, 0.25, 0));
+    assert!(straddling_groups(&split).is_empty());
+
+    let mut mixed = Vec::new();
+    for i in 0..6 {
+        let group = format!("g{i}");
+        mixed.push(grouped_example(&format!("g{i}-0"), &group));
+        if i % 2 == 0 {
+            mixed.push(grouped_example(&format!("g{i}-1"), &group));
+        }
+        if i == 0 || i == 3 {
+            mixed.push(grouped_example(&format!("g{i}-2"), &group));
+        }
+    }
+    mixed.extend((0..5).map(|i| sample(&format!("u{i}"))));
+    let split = split_examples(&mixed, 0.5, 0.25, 0);
+    assert_split(
+        &split,
+        &["g0-0", "g0-1", "g0-2", "g2-0", "g2-1", "u1", "u2", "u0"],
+        &["g3-0", "g3-2", "u3", "g5-0"],
+        &["g4-0", "g4-1", "u4", "g1-0"],
+    );
+    assert!(straddling_groups(&split).is_empty());
+}
+
+#[test]
+fn straddling_groups_are_detected() {
+    let dataset = DatasetSplit {
+        train: vec![grouped_example("alpha one", "shared")],
+        val: vec![grouped_example("beta two", "other")],
+        holdout: vec![grouped_example("gamma three", "shared")],
+    };
+    assert_eq!(straddling_groups(&dataset), vec!["shared".to_owned()]);
+    let report = audit_dataset(&dataset);
+    assert!(!report.ok);
+    let finding = report
+        .leakage
+        .iter()
+        .find(|finding| finding.kind == "shared_group")
+        .unwrap();
+    assert_eq!(finding.key, "train:1 / holdout:1");
+    assert_eq!(
+        finding.splits,
+        vec!["holdout".to_owned(), "train".to_owned()]
+    );
+    assert!(matches!(
+        validate_no_straddling_groups(&dataset),
+        Err(DatasetError::StraddlingGroup(_))
+    ));
+    assert!(validate_dataset(&dataset).is_err());
+
+    let clean = DatasetSplit {
+        train: vec![grouped_example("alpha one", "g1")],
+        val: vec![grouped_example("beta two", "g2")],
+        holdout: vec![grouped_example("gamma three", "g3")],
+    };
+    assert!(straddling_groups(&clean).is_empty());
+    assert!(validate_dataset(&clean).is_ok());
+}
+
+#[test]
+fn audit_reports_summary_counts_and_label_coverage() {
+    let mut first = EvalExample::new("alpha one", "exact:17");
+    first.difficulty = "easy".to_owned();
+    first.category = "math".to_owned();
+    first.source = "golden".to_owned();
+    first.group = "g1".to_owned();
+    first.case_id = "c1".to_owned();
+    let mut second = EvalExample::new("beta two", "json:{\"limit\":17}");
+    second.difficulty = "hard".to_owned();
+    second.category = "ops".to_owned();
+    second.source = "golden".to_owned();
+    second.group = "g2".to_owned();
+    second.case_id = "c2".to_owned();
+    let mut third = EvalExample::new("gamma three", "prose rubric");
+    third.category = "math".to_owned();
+    third.group = "g3".to_owned();
+    let mut fourth = EvalExample::new("delta four", "another rubric");
+    fourth.category = "ops".to_owned();
+    fourth.group = "g4".to_owned();
+    let dataset = DatasetSplit {
+        train: vec![first, second],
+        val: vec![third],
+        holdout: vec![fourth],
+    };
+
+    let report = audit_dataset(&dataset);
+    assert!(report.ok);
+    assert_eq!(
+        report.splits,
+        SplitCounts {
+            train: 2,
+            val: 1,
+            holdout: 1,
+        }
+    );
+    assert_eq!(report.linked_groups, 4);
+    assert!(report.repeated_tasks.is_empty());
+    assert!(report.leakage.is_empty());
+    assert_eq!(report.diversity.n, 4);
+    assert_eq!(report.diversity.categories, 2);
+    assert_eq!(
+        report.diversity.difficulties,
+        vec!["easy".to_owned(), "hard".to_owned(), "medium".to_owned()]
+    );
+
+    let coverage = label_coverage(&dataset);
+    assert_eq!(coverage.total, 4);
+    assert_eq!(coverage.exact_labels, 1);
+    assert_eq!(coverage.json_labels, 1);
+    assert_eq!(coverage.difficulties.get("easy"), Some(&1));
+    assert_eq!(coverage.difficulties.get("hard"), Some(&1));
+    assert_eq!(coverage.difficulties.get("medium"), Some(&2));
+    assert_eq!(coverage.categories.get("math"), Some(&2));
+    assert_eq!(coverage.categories.get("ops"), Some(&2));
+    assert_eq!(coverage.sources.get("golden"), Some(&2));
+    assert_eq!(coverage.sources.get("synthetic"), Some(&2));
+
+    let balance = balance_summary(&dataset);
+    assert_eq!(balance.train, 2);
+    assert_eq!(balance.val, 1);
+    assert_eq!(balance.holdout, 1);
+    assert_eq!(balance.total, 4);
+    assert!((balance.train_ratio - 0.5).abs() < 1e-12);
+    assert!((balance.val_ratio - 0.25).abs() < 1e-12);
+    assert!((balance.holdout_ratio - 0.25).abs() < 1e-12);
+    assert!(validate_exact_labels(&dataset).is_ok());
+}
+
+#[test]
+fn duplicate_inputs_and_near_duplicates_are_audited() {
+    let duplicate = DatasetSplit {
+        train: vec![grouped_example("Distinct topic number three", "g1")],
+        holdout: vec![grouped_example("distinct   TOPIC number three!", "g2")],
+        ..DatasetSplit::default()
+    };
+    let findings = audit_leakage_default(&duplicate);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, "duplicate_input");
+    assert_eq!(findings[0].key, "train:1 / holdout:1");
+    assert_eq!(
+        findings[0].splits,
+        vec!["holdout".to_owned(), "train".to_owned()]
+    );
+    assert_eq!(leakage_errors(&findings).len(), 1);
+    assert!(!audit_dataset(&duplicate).ok);
+
+    let base = (0..20)
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let near = DatasetSplit {
+        train: vec![sample(&base)],
+        holdout: vec![sample(&format!("{base} extra"))],
+        ..DatasetSplit::default()
+    };
+    let findings = audit_leakage_default(&near);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, "near_duplicate");
+    assert_eq!(findings[0].key, "train:1 / holdout:1");
+    assert_eq!(
+        findings[0].splits,
+        vec!["holdout".to_owned(), "train".to_owned()]
+    );
+    assert!(findings[0].similarity.is_some());
+    assert!(leakage_errors(&findings).is_empty());
+    assert!(audit_dataset(&near).ok);
+}
+
+#[test]
+fn repeated_tasks_use_case_folded_identity() {
+    let dataset = DatasetSplit {
+        val: vec![
+            EvalExample::new("Private result from Straße!", "exact:7"),
+            EvalExample::new("PRIVATE result from STRASSE", "exact:0"),
+        ],
+        ..DatasetSplit::default()
+    };
+    let repeats = repeated_tasks(&dataset);
+    assert_eq!(repeats.len(), 1);
+    assert_eq!(repeats[0].first_split, "val");
+    assert_eq!(repeats[0].first, 1);
+    assert_eq!(repeats[0].split, "val");
+    assert_eq!(repeats[0].repeat, 2);
+    assert!(!audit_dataset(&dataset).ok);
+    assert_eq!(task_vote_key("!"), "!");
+    assert_eq!(task_vote_key("?"), "?");
+}
+
+#[test]
+fn structured_rows_and_exact_labels_validate() {
+    let row = json!({
+        "id": "c1",
+        "skill": "s",
+        "input": {"scenario": "disk full", "question": "severity?"},
+        "expected": {
+            "severity": "high",
+            "must_include": ["free space"],
+            "must_avoid": ["rm -rf /"]
+        },
+        "judge": {"criteria": ["names severity"]}
+    });
+    let example = normalize_case(&row, "golden.jsonl:1").unwrap();
+    assert_eq!(example.case_id, "c1");
+    assert_eq!(example.skill, "s");
+    assert_eq!(example.source, "golden");
+    let parsed: Value = serde_json::from_str(&example.task_input).unwrap();
+    assert_eq!(parsed["scenario"], "disk full");
+    for needle in [
+        "severity: high",
+        "Must include:",
+        "free space",
+        "Must avoid:",
+        "rm -rf /",
+        "Judge:",
+        "Criteria:",
+        "names severity",
+    ] {
+        assert!(
+            example.expected_behavior.contains(needle),
+            "missing {needle}"
+        );
+    }
+    let fallback = normalize_case(
+        &json!({"id": "i", "input": "x", "expected": {"category": "edge"}, "judge": "ok"}),
+        "row",
+    )
+    .unwrap();
+    assert_eq!(fallback.category, "edge");
+
+    let contradiction = normalize_case(
+        &json!({"input": "x", "expected": {"must_include": ["A"], "must_avoid": ["a"]}}),
+        "row",
+    );
+    assert!(
+        contradiction
+            .unwrap_err()
+            .to_string()
+            .contains("contradict")
+    );
+    let mixed = normalize_case(
+        &json!({"input": "x", "expected": "exact:17", "judge": "use prose"}),
+        "cases:7",
+    );
+    assert!(mixed.unwrap_err().to_string().contains("separate exact:"));
+    let exact = normalize_case(
+        &json!({"input": "x", "expected": " exact:17 ", "judge": ""}),
+        "row",
+    )
+    .unwrap();
+    assert_eq!(exact.expected_behavior, "exact:17");
+
+    assert_eq!(exact_target("exact: 17 ").unwrap(), "17");
+    assert_eq!(
+        exact_target("json: {\"b\": 2, \"a\": 1}").unwrap(),
+        "{\"a\":1,\"b\":2}"
+    );
+    assert!(exact_target("exact:   ").is_err());
+    assert!(exact_target("json: {\"a\": 1.5}").is_err());
+    let valid = DatasetSplit {
+        train: vec![EvalExample::new("q", "exact:7")],
+        ..DatasetSplit::default()
+    };
+    assert!(validate_exact_labels(&valid).is_ok());
+    let invalid = DatasetSplit {
+        holdout: vec![EvalExample::new("q", "json: not-json")],
+        ..DatasetSplit::default()
+    };
+    assert!(validate_exact_labels(&invalid).is_err());
+}
+
+#[test]
+fn linking_dedupe_and_diverse_selection_are_deterministic() {
+    let base = (0..20)
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let rows = vec![
+        EvalExample::new(base.clone(), "b"),
+        EvalExample::new(format!("{base} w0"), "b"),
+        EvalExample::new("something else entirely", "b"),
+    ];
+    let deduped = dedupe_near_duplicates_default(&rows);
+    assert_eq!(deduped.len(), 2);
+    assert_eq!(deduped[0].task_input, base);
+    assert_eq!(deduped[1].task_input, "something else entirely");
+    assert_eq!(diversity_report(&rows).near_duplicate_pairs, 1);
+
+    let linked = link_related_default(&rows);
+    assert!(!linked[0].group.is_empty());
+    assert_eq!(linked[0].group, linked[1].group);
+
+    let pool: Vec<EvalExample> = (0..12)
+        .map(|i| {
+            let mut example = EvalExample::new(format!("unique task {i} alpha{i}"), "b");
+            example.category = if i % 2 == 0 {
+                "even".to_owned()
+            } else {
+                "odd".to_owned()
+            };
+            example
+        })
+        .collect();
+    let first = select_diverse(&pool, 5, 3);
+    let second = select_diverse(&pool, 5, 3);
+    assert_eq!(first, second);
+    assert_eq!(first.len(), 5);
+    let comparison = compare_sampling(&pool, 5, 4);
+    assert_eq!(comparison.k, 5);
+    assert_eq!(comparison.trials, 4);
+    assert_eq!(comparison.pool, 12);
+}
+
+#[test]
+fn split_names_and_dataset_directory_round_trip() {
+    assert_eq!(Split::parse("train").unwrap(), Split::Train);
+    assert!(matches!(
+        Split::parse("test"),
+        Err(DatasetError::InvalidSplit(_))
+    ));
+    assert_eq!("holdout".parse::<Split>().unwrap(), Split::Holdout);
+
+    let dir = tempdir().unwrap();
+    let dataset = DatasetSplit {
+        train: vec![sample("one")],
+        val: vec![sample("two")],
+        holdout: vec![sample("three")],
+    };
+    save_dataset(dir.path(), &dataset).unwrap();
+    assert_eq!(load_dataset_dir(dir.path()).unwrap(), dataset);
+    assert_eq!(load_split(dir.path(), Split::Val).unwrap().len(), 1);
+    assert!(load_split_named(dir.path(), "bogus").is_err());
+}
