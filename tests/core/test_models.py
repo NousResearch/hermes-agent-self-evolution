@@ -444,6 +444,20 @@ def test_budgeted_relevance_refuses_missing_scores(adapter_error):
     assert factory.budget.failures == {"relevance": {type(error.value).__name__: 1}}
 
 
+def test_relevance_error_preserves_dataset_failure_metrics(tmp_path, monkeypatch):
+    from evolution.core.external_importers import RelevanceScoreError
+
+    def fail(*args, **kwargs):
+        raise RelevanceScoreError("missing scoring object")
+
+    monkeypatch.setattr(evolve_skill, "_build_dataset", fail)
+    with OpenAIFixture(_pipeline_responder) as fx:
+        result, metrics, _ = _run_cli(tmp_path, fx)
+    assert result.exit_code == evolve_skill.EXIT_ERROR and not fx.requests
+    assert metrics and metrics["failure_type"] == "RelevanceScoreError"
+    assert metrics["failure_stage"] == "dataset" and metrics["baseline_score"] is None
+
+
 def test_dataset_budget_refusal_is_not_an_optimizer_error(tmp_path):
     with OpenAIFixture(_pipeline_responder) as fx:
         result, metrics, _ = _run_cli(tmp_path, fx, "--eval-source", "synthetic",
