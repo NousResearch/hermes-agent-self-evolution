@@ -91,9 +91,9 @@ class LLMJudge:
     JudgeSignature = JudgeSignature
 
     def __init__(self, config: EvolutionConfig, lm: Optional[dspy.LM] = None):
+        self.failed = False
         self.config = config
         self.judge = dspy.ChainOfThought(JudgeSignature)
-        self.failed = False
         # Build the LM once; temperature 0 keeps repeat judgments of the same
         # output stable (DSPy's cache then makes them identical).
         self.lm = lm if lm is not None else dspy.LM(config.judge_model or config.eval_model, temperature=0.0)
