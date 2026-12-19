@@ -99,6 +99,8 @@ class OllamaLocal:
             data = json.loads(response.read())
         finally:
             conn.close()
+        if not isinstance(data, dict):
+            raise ValueError("Ollama response must be a JSON object")
         if data.get("model") != self.name:
             raise ValueError("Ollama response model does not match the requested tag")
         if data.get("done") is not True or data.get("done_reason") not in ("stop", "length"):
