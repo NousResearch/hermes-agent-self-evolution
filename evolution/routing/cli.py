@@ -128,7 +128,7 @@ def main(argv=None) -> int:
         return 0
     # compare
     try:
-        descs = json.loads(args.candidate.read_text())
+        descs = json.loads(args.candidate.read_text(encoding="utf-8"))
         if not isinstance(descs, dict) or not all(isinstance(v, str) for v in descs.values()):
             raise ValueError("candidate must be a JSON object of {skill: description}")
         candidate = catalog.with_descriptions(descs)
