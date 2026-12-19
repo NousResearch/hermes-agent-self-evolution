@@ -1,0 +1,324 @@
+//! Fitness scores, score parsing, heuristic overlap, and literal targets.
+
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{GatesError, Result};
+use crate::pycompat::{i64_to_f64, trim_python, u64_to_f64, usize_to_f64};
+
+/// Weight of the correctness dimension in the composite score.
+const CORRECTNESS_WEIGHT: f64 = 0.5;
+/// Weight of the procedure-following dimension in the composite score.
+const PROCEDURE_WEIGHT: f64 = 0.3;
+/// Weight of the conciseness dimension in the composite score.
+const CONCISENESS_WEIGHT: f64 = 0.2;
+/// Maximum number of missing rubric terms included in feedback.
+const MAX_MISSING_TERMS: usize = 15;
+/// Neutral score returned when text has no parseable number.
+const NEUTRAL_SCORE: f64 = 0.5;
+
+/// Lowercase words ignored when comparing rubric keywords.
+const STOPWORDS: [&str; 56] = [
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have", "in", "is",
+    "it", "its", "of", "on", "or", "that", "the", "this", "to", "was", "were", "will", "with",
+    "should", "would", "could", "must", "may", "can", "do", "does", "not", "no", "if", "then",
+    "than", "so", "such", "into", "about", "over", "under", "what", "when", "where", "which",
+    "who", "how", "response", "good", "agent", "user",
+];
+
+/// Fraction score pattern anchored at the start of trimmed text.
+static FRACTION_PATTERN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^\s*(-?[0-9]+(?:\.[0-9]+)?)\s*/\s*([0-9]+(?:\.[0-9]+)?)").ok());
+
+/// Percentage score pattern anchored at the start of trimmed text.
+static PERCENT_PATTERN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^\s*(-?[0-9]+(?:\.[0-9]+)?)\s*%").ok());
+
+/// First number pattern searched anywhere in trimmed text.
+static NUMBER_PATTERN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"-?[0-9]+(?:\.[0-9]+)?").ok());
+
+/// Multi-dimensional fitness score.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FitnessScore {
+    /// Whether the agent produced correct output, in `[0, 1]`.
+    pub correctness: f64,
+    /// Whether the agent followed the expected procedure, in `[0, 1]`.
+    pub procedure_following: f64,
+    /// Whether the output was appropriately concise, in `[0, 1]`.
+    pub conciseness: f64,
+    /// Penalty for verbosity approaching or exceeding the size budget.
+    pub length_penalty: f64,
+    /// Textual feedback for reflective mutation.
+    pub feedback: String,
+}
+
+/// Reference `max(0.0, value)`: negatives, negative zero, and NaN become
+/// positive zero.
+pub(crate) fn at_least_zero(value: f64) -> f64 {
+    if value > 0.0 { value } else { 0.0 }
+}
+
+/// Reference `min(limit, value)`: NaN and values above `limit` become `limit`.
+pub(crate) fn at_most(value: f64, limit: f64) -> f64 {
+    if value < limit { value } else { limit }
+}
+
+impl FitnessScore {
+    /// Weighted composite score, never below zero.
+    ///
+    /// The raw value is `0.5 * correctness + 0.3 * procedure_following +
+    /// 0.2 * conciseness`, minus `length_penalty`.
+    pub fn composite(&self) -> f64 {
+        let raw = CORRECTNESS_WEIGHT * self.correctness
+            + PROCEDURE_WEIGHT * self.procedure_following
+            + CONCISENESS_WEIGHT * self.conciseness;
+        at_least_zero(raw - self.length_penalty)
+    }
+}
+
+/// A score value in any format a judge or model may return.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScoreValue {
+    /// A boolean answer, mapped to `1.0` or `0.0`.
+    Bool(bool),
+    /// A numeric answer.
+    Number(f64),
+    /// A textual answer, which may contain a fraction, percentage, or decimal.
+    Text(String),
+}
+
+impl From<bool> for ScoreValue {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<f64> for ScoreValue {
+    fn from(value: f64) -> Self {
+        Self::Number(value)
+    }
+}
+
+impl From<f32> for ScoreValue {
+    fn from(value: f32) -> Self {
+        Self::Number(f64::from(value))
+    }
+}
+
+impl From<i32> for ScoreValue {
+    fn from(value: i32) -> Self {
+        Self::Number(f64::from(value))
+    }
+}
+
+impl From<u32> for ScoreValue {
+    fn from(value: u32) -> Self {
+        Self::Number(f64::from(value))
+    }
+}
+
+impl From<i64> for ScoreValue {
+    fn from(value: i64) -> Self {
+        Self::Number(i64_to_f64(value))
+    }
+}
+
+impl From<u64> for ScoreValue {
+    fn from(value: u64) -> Self {
+        Self::Number(u64_to_f64(value))
+    }
+}
+
+impl From<usize> for ScoreValue {
+    fn from(value: usize) -> Self {
+        Self::Number(usize_to_f64(value))
+    }
+}
+
+impl From<&str> for ScoreValue {
+    fn from(value: &str) -> Self {
+        Self::Text(value.to_owned())
+    }
+}
+
+impl From<String> for ScoreValue {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
+
+impl From<&String> for ScoreValue {
+    fn from(value: &String) -> Self {
+        Self::Text(value.as_str().to_owned())
+    }
+}
+
+/// Parse and normalize a score value.
+///
+/// Booleans map to `1.0` and `0.0`. Numbers above one are scaled down from a
+/// ten-point or hundred-point range. Text accepts a leading fraction, a
+/// leading percentage, or the first decimal number it contains. Unparseable
+/// text yields the neutral `0.5`.
+pub fn parse_score(value: impl Into<ScoreValue>) -> f64 {
+    score_value_ref(&value.into())
+}
+
+/// Normalize a score value by reference without cloning text.
+pub(crate) fn score_value_ref(value: &ScoreValue) -> f64 {
+    match value {
+        ScoreValue::Bool(flag) => {
+            if *flag {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        ScoreValue::Number(number) => normalize_score(*number),
+        ScoreValue::Text(text) => parse_text_score(text),
+    }
+}
+
+/// Scale and clamp a numeric score into `[0, 1]`.
+fn normalize_score(mut number: f64) -> f64 {
+    if number > 1.0 {
+        number = if number <= 10.0 {
+            number / 10.0
+        } else {
+            number / 100.0
+        };
+    }
+    at_most(at_least_zero(number), 1.0)
+}
+
+/// Parse a textual score using the reference precedence of fraction,
+/// percentage, then first decimal number.
+fn parse_text_score(text: &str) -> f64 {
+    let trimmed = trim_python(text);
+    if let Some((numerator, denominator)) = fraction_values(trimmed)
+        && denominator > 0.0
+    {
+        return normalize_score(numerator / denominator);
+    }
+    if let Some(percent) = percent_value(trimmed) {
+        return normalize_score(percent / 100.0);
+    }
+    if let Some(number) = searched_number(trimmed) {
+        return normalize_score(number);
+    }
+    NEUTRAL_SCORE
+}
+
+/// Extract the numerator and denominator of a leading fraction.
+fn fraction_values(text: &str) -> Option<(f64, f64)> {
+    let regex = FRACTION_PATTERN.as_ref()?;
+    let captures = regex.captures(text)?;
+    let numerator = captures.get(1)?.as_str().parse::<f64>().ok()?;
+    let denominator = captures.get(2)?.as_str().parse::<f64>().ok()?;
+    Some((numerator, denominator))
+}
+
+/// Extract the value of a leading percentage.
+fn percent_value(text: &str) -> Option<f64> {
+    let regex = PERCENT_PATTERN.as_ref()?;
+    let captures = regex.captures(text)?;
+    captures.get(1)?.as_str().parse::<f64>().ok()
+}
+
+/// Extract the first decimal number anywhere in text.
+fn searched_number(text: &str) -> Option<f64> {
+    let regex = NUMBER_PATTERN.as_ref()?;
+    regex.find(text)?.as_str().parse::<f64>().ok()
+}
+
+/// Score an output against a rubric using offline keyword overlap.
+///
+/// Returns a score in `[0, 1]` together with feedback naming the missing
+/// rubric terms. A blank output scores `0.0`; a rubric without keywords
+/// scores the neutral `0.5`.
+pub fn heuristic_score(expected_behavior: &str, agent_output: &str) -> (f64, String) {
+    if trim_python(agent_output).is_empty() {
+        return (0.0, "The response was empty.".to_owned());
+    }
+    let rubric_terms = keywords(expected_behavior);
+    if rubric_terms.is_empty() {
+        return (0.5, "No rubric keywords to compare against.".to_owned());
+    }
+    let output_terms = keywords(agent_output);
+    let matched = rubric_terms.intersection(&output_terms).count();
+    let overlap = usize_to_f64(matched) / usize_to_f64(rubric_terms.len());
+    let missing: Vec<&str> = rubric_terms
+        .difference(&output_terms)
+        .map(String::as_str)
+        .collect();
+    let feedback = if missing.is_empty() {
+        "Response covers the rubric's key terms.".to_owned()
+    } else {
+        let listed: Vec<&str> = missing.into_iter().take(MAX_MISSING_TERMS).collect();
+        format!(
+            "Response did not address these rubric terms: {}",
+            listed.join(", ")
+        )
+    };
+    let score = at_most(0.3 + 0.7 * overlap, 1.0);
+    (score, feedback)
+}
+
+/// Extract sorted, meaningful lowercase keywords from text.
+fn keywords(text: &str) -> BTreeSet<String> {
+    let lowered = text.to_lowercase();
+    let mut tokens = BTreeSet::new();
+    let mut current = String::new();
+    for character in lowered.chars() {
+        if character.is_ascii_lowercase()
+            || character.is_ascii_digit()
+            || (matches!(character, '_' | '-') && !current.is_empty())
+        {
+            current.push(character);
+        } else if !current.is_empty() {
+            push_keyword(&mut tokens, std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        push_keyword(&mut tokens, current);
+    }
+    tokens
+}
+
+/// Record one keyword when it is long enough and not a stopword.
+fn push_keyword(tokens: &mut BTreeSet<String>, token: String) {
+    if token.len() > 2 && !STOPWORDS.contains(&token.as_str()) {
+        tokens.insert(token);
+    }
+}
+
+/// Canonically encode a JSON object with sorted keys and integer numbers only.
+///
+/// Delegates to the shared core encoder so whitespace, key order, duplicate
+/// keys, and number handling match the reference implementation.
+pub fn canonical_object(raw: &str) -> Result<String> {
+    hermes_evolve_core::digest::canonical_object(raw).map_err(GatesError::from)
+}
+
+/// Resolve a literal answer label into its comparison target.
+///
+/// `json:` labels return the canonical JSON object text and `exact:` labels
+/// return the trimmed literal answer. Any other label, a blank literal, or
+/// invalid JSON is rejected.
+pub fn exact_target(expected: &str) -> Result<String> {
+    if let Some(payload) = expected.strip_prefix("json:") {
+        return canonical_object(payload);
+    }
+    let Some(payload) = expected.strip_prefix("exact:") else {
+        return Err(GatesError::Value("Missing exact answer".to_owned()));
+    };
+    let trimmed = trim_python(payload);
+    if trimmed.is_empty() {
+        return Err(GatesError::Value("Missing exact answer".to_owned()));
+    }
+    Ok(trimmed.to_owned())
+}

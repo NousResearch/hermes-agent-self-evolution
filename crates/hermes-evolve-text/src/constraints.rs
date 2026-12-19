@@ -239,9 +239,49 @@ pub fn check_growth(text: &str, baseline: &str, limits: &ConstraintLimits) -> Co
     )
 }
 
+/// Trims whitespace matching Python's `str.strip()` (including U+001C..=U+001F).
+fn trim_py(text: &str) -> &str {
+    text.trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '\u{001C}'..='\u{001F}'))
+}
+
+/// Returns true when a YAML frontmatter scalar is falsey in YAML 1.1 (PyYAML).
+fn is_yaml11_false_scalar(raw: &str) -> bool {
+    let trimmed = trim_py(raw);
+    matches!(
+        trimmed,
+        "no" | "No" | "NO" | "off" | "Off" | "OFF" | "n" | "N" | "false" | "False" | "FALSE"
+    )
+}
+
+/// Strips an unquoted YAML `# comment` from a scalar line tail.
+fn strip_yaml_comment(raw: &str) -> &str {
+    let mut prev_ws = true;
+    for (idx, ch) in raw.char_indices() {
+        if ch == '#' && prev_ws {
+            return &raw[..idx];
+        }
+        prev_ws = ch.is_whitespace() || matches!(ch, '\u{001C}'..='\u{001F}');
+    }
+    raw
+}
+
+/// Checks whether an unquoted YAML 1.1 falsey value was assigned to `key`.
+fn key_has_unquoted_yaml11_false(frontmatter: &str, key: &str) -> bool {
+    for line in frontmatter.lines() {
+        let trimmed = trim_py(line);
+        if let Some(rest) = trimmed.strip_prefix(key)
+            && let Some(val) = trim_py(rest).strip_prefix(':')
+            && is_yaml11_false_scalar(strip_yaml_comment(val))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Checks that a skill document is non-empty after trimming.
 pub fn check_non_empty(text: &str) -> ConstraintResult {
-    if text.trim().is_empty() {
+    if trim_py(text).is_empty() {
         return ConstraintResult::fail(NON_EMPTY, "Artifact is empty");
     }
     ConstraintResult::pass(NON_EMPTY, "Artifact is non-empty")
@@ -316,11 +356,11 @@ pub fn check_skill_structure(text: &str) -> ConstraintResult {
             Err(error) => yaml_error = Some(error.to_string()),
         }
     }
-    let has_name = !frontmatter_field_text(meta.get("name")).trim().is_empty();
-    let has_description = !frontmatter_field_text(meta.get("description"))
-        .trim()
-        .is_empty();
-    let has_body = !body.trim().is_empty();
+    let has_name = !trim_py(&frontmatter_field_text(meta.get("name"))).is_empty()
+        && !key_has_unquoted_yaml11_false(&frontmatter, "name");
+    let has_description = !trim_py(&frontmatter_field_text(meta.get("description"))).is_empty()
+        && !key_has_unquoted_yaml11_false(&frontmatter, "description");
+    let has_body = !trim_py(&body).is_empty();
     let (nested, _) = split_frontmatter(&body);
     if !nested.is_empty() {
         let nested_meta = parse_frontmatter(&nested);

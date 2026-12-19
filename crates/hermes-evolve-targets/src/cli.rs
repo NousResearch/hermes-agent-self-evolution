@@ -1,0 +1,700 @@
+//! Command line: evolve one tool description or prompt section against a frozen suite.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::contract::{Splits, Suite, load_suite, make_splits, validate_suite};
+use crate::error::{Result, TargetsError};
+use crate::gate::{GateReport, INVALID, gate};
+use crate::policy::{CheckedLm, DSPyPolicy, DirectPolicy, LexicalPolicy, Lm, Policy};
+use crate::search::{
+    LMProposer, Proposer, SearchOptions, SearchResult, TermFeedbackProposer, run_gepa,
+};
+use crate::source::extract_text;
+use crate::util::{parse_py_float, parse_py_int, trim_py};
+
+/// Program name shown in usage output.
+pub const PROGRAM: &str = "evolution.targets.cli";
+
+/// One-line command description.
+pub const DESCRIPTION: &str =
+    "CLI: evolve one tool description or prompt section against a frozen suite.";
+
+/// Execution mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Deterministic lexical policy and term proposer.
+    Offline,
+    /// Backend-backed prediction and reflection.
+    Live,
+}
+
+impl Mode {
+    /// Return the lowercase mode name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::Live => "live",
+        }
+    }
+}
+
+/// Parsed command-line arguments.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CliArgs {
+    /// Suite JSON path.
+    pub suite: PathBuf,
+    /// Execution mode.
+    pub mode: Mode,
+    /// Optional `PATH:SYMBOL` baseline override.
+    pub from_source: Option<String>,
+    /// Hard search decision budget.
+    pub max_metric_calls: i64,
+    /// Optional override of the suite split/search seed.
+    pub seed: Option<i64>,
+    /// Significance threshold.
+    pub alpha: f64,
+    /// Optional fresh output directory.
+    pub out: Option<PathBuf>,
+    /// Live task backend model identifier.
+    pub task_model: Option<String>,
+    /// Use one exact-label invocation per decision.
+    pub direct: bool,
+    /// Direct-policy output token cap.
+    pub direct_max_tokens: Option<i64>,
+    /// Exact task model identifier expected in every response.
+    pub served_task_model: Option<String>,
+    /// Exact reflection model identifier expected in every response.
+    pub served_reflection_model: Option<String>,
+    /// Live reflection backend model identifier.
+    pub reflection_model: Option<String>,
+    /// Reflection proposal output token cap.
+    pub reflection_max_tokens: Option<i64>,
+}
+
+/// Command-line parser mirroring the reference options.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CliParser;
+
+const USAGE: &str = "usage: evolution.targets.cli [-h] [--mode {offline,live}]\n\
+               [--from-source PATH:SYMBOL] [--max-metric-calls MAX_METRIC_CALLS]\n\
+               [--seed SEED] [--alpha ALPHA] [--out OUT] [--task-model TASK_MODEL]\n\
+               [--direct] [--direct-max-tokens DIRECT_MAX_TOKENS]\n\
+               [--served-task-model SERVED_TASK_MODEL]\n\
+               [--served-reflection-model SERVED_REFLECTION_MODEL]\n\
+               [--reflection-model REFLECTION_MODEL]\n\
+               [--reflection-max-tokens REFLECTION_MAX_TOKENS]\n\
+               suite";
+
+impl CliParser {
+    /// Parse an argument vector, excluding the program name.
+    pub fn parse_args(&self, argv: &[String]) -> std::result::Result<CliArgs, String> {
+        parse_cli(argv)
+    }
+
+    /// Return the one-line usage text.
+    pub const fn usage(&self) -> &'static str {
+        USAGE
+    }
+
+    /// Return the full help text.
+    pub fn help(&self) -> String {
+        format!(
+            "{DESCRIPTION}\n\n{USAGE}\n\n\
+             positional arguments:\n  suite\n\n\
+             options:\n  -h, --help            show this help message and exit\n  \
+             --mode {{offline,live}}  execution mode (default: offline)\n  \
+             --from-source PATH:SYMBOL\n  \
+             --max-metric-calls MAX_METRIC_CALLS\n  \
+             --seed SEED\n  \
+             --alpha ALPHA\n  \
+             --out OUT\n  \
+             --task-model TASK_MODEL\n  \
+             --direct\n  \
+             --direct-max-tokens DIRECT_MAX_TOKENS\n  \
+             --served-task-model SERVED_TASK_MODEL\n  \
+             --served-reflection-model SERVED_REFLECTION_MODEL\n  \
+             --reflection-model REFLECTION_MODEL\n  \
+             --reflection-max-tokens REFLECTION_MAX_TOKENS"
+        )
+    }
+}
+
+/// Build the command-line parser.
+pub fn build_parser() -> CliParser {
+    CliParser
+}
+
+fn take_option_value(
+    name: &str,
+    inline: Option<String>,
+    argv: &[String],
+    index: &mut usize,
+) -> std::result::Result<String, String> {
+    if let Some(value) = inline {
+        return Ok(value);
+    }
+    let next = *index + 1;
+    if next >= argv.len() {
+        return Err(format!("argument {name}: expected one argument"));
+    }
+    *index = next;
+    Ok(argv[next].clone())
+}
+
+fn parse_int_option(
+    name: &str,
+    inline: Option<String>,
+    argv: &[String],
+    index: &mut usize,
+) -> std::result::Result<i64, String> {
+    let raw = take_option_value(name, inline, argv, index)?;
+    parse_py_int(&raw).ok_or_else(|| format!("argument {name}: invalid int value: '{raw}'"))
+}
+
+fn parse_float_option(
+    name: &str,
+    inline: Option<String>,
+    argv: &[String],
+    index: &mut usize,
+) -> std::result::Result<f64, String> {
+    let raw = take_option_value(name, inline, argv, index)?;
+    parse_py_float(&raw).ok_or_else(|| format!("argument {name}: invalid float value: '{raw}'"))
+}
+
+fn parse_cli(argv: &[String]) -> std::result::Result<CliArgs, String> {
+    let mut suite: Option<PathBuf> = None;
+    let mut parsed = CliArgs {
+        suite: PathBuf::new(),
+        mode: Mode::Offline,
+        from_source: None,
+        max_metric_calls: 200,
+        seed: None,
+        alpha: 0.05,
+        out: None,
+        task_model: None,
+        direct: false,
+        direct_max_tokens: None,
+        served_task_model: None,
+        served_reflection_model: None,
+        reflection_model: None,
+        reflection_max_tokens: None,
+    };
+    let mut index = 0_usize;
+    let mut positional_only = false;
+    while index < argv.len() {
+        let argument = &argv[index];
+        if !positional_only && argument == "--" {
+            positional_only = true;
+            index += 1;
+            continue;
+        }
+        if !positional_only && argument.starts_with("--") {
+            let (name, inline) = match argument.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_owned())),
+                None => (argument.as_str(), None),
+            };
+            match name {
+                "--mode" => {
+                    let value = take_option_value(name, inline, argv, &mut index)?;
+                    parsed.mode = match value.as_str() {
+                        "offline" => Mode::Offline,
+                        "live" => Mode::Live,
+                        other => {
+                            return Err(format!(
+                                "argument --mode: invalid choice: '{other}' (choose from 'offline', 'live')"
+                            ));
+                        }
+                    };
+                }
+                "--from-source" => {
+                    parsed.from_source = Some(take_option_value(name, inline, argv, &mut index)?);
+                }
+                "--max-metric-calls" => {
+                    parsed.max_metric_calls = parse_int_option(name, inline, argv, &mut index)?;
+                }
+                "--seed" => {
+                    parsed.seed = Some(parse_int_option(name, inline, argv, &mut index)?);
+                }
+                "--alpha" => {
+                    parsed.alpha = parse_float_option(name, inline, argv, &mut index)?;
+                }
+                "--out" => {
+                    parsed.out = Some(PathBuf::from(take_option_value(
+                        name, inline, argv, &mut index,
+                    )?));
+                }
+                "--task-model" => {
+                    parsed.task_model = Some(take_option_value(name, inline, argv, &mut index)?);
+                }
+                "--direct" => {
+                    if inline.is_some() {
+                        return Err("argument --direct: ignored explicit argument".to_owned());
+                    }
+                    parsed.direct = true;
+                }
+                "--direct-max-tokens" => {
+                    parsed.direct_max_tokens =
+                        Some(parse_int_option(name, inline, argv, &mut index)?);
+                }
+                "--served-task-model" => {
+                    parsed.served_task_model =
+                        Some(take_option_value(name, inline, argv, &mut index)?);
+                }
+                "--served-reflection-model" => {
+                    parsed.served_reflection_model =
+                        Some(take_option_value(name, inline, argv, &mut index)?);
+                }
+                "--reflection-model" => {
+                    parsed.reflection_model =
+                        Some(take_option_value(name, inline, argv, &mut index)?);
+                }
+                "--reflection-max-tokens" => {
+                    parsed.reflection_max_tokens =
+                        Some(parse_int_option(name, inline, argv, &mut index)?);
+                }
+                _ => return Err(format!("unrecognized arguments: {argument}")),
+            }
+            index += 1;
+            continue;
+        }
+        if !positional_only && argument.starts_with('-') && argument.len() > 1 {
+            return Err(format!("unrecognized arguments: {argument}"));
+        }
+        if suite.is_none() {
+            suite = Some(PathBuf::from(argument));
+        } else {
+            return Err(format!("unrecognized arguments: {argument}"));
+        }
+        index += 1;
+    }
+    let Some(suite) = suite else {
+        return Err("the following arguments are required: suite".to_owned());
+    };
+    parsed.suite = suite;
+    Ok(parsed)
+}
+
+/// Backend factory used by live command execution.
+pub trait LiveBackend {
+    /// Build an unchecked task backend for the model identifier.
+    fn base_task_lm(&self, model: &str, direct: bool) -> Result<Box<dyn Lm>>;
+    /// Build an unchecked reflection backend for the model identifier.
+    fn base_reflection_lm(&self, model: &str) -> Result<Box<dyn Lm>>;
+}
+
+#[derive(Serialize)]
+struct SearchSummary {
+    num_candidates: usize,
+    val_scores: Vec<f64>,
+    metric_calls: usize,
+    metric_limit: usize,
+    proposer_rejections: usize,
+}
+
+#[derive(Serialize)]
+struct RequestedModels {
+    task: String,
+    reflection: String,
+}
+
+#[derive(Serialize)]
+#[serde(transparent)]
+struct VerifiedReflectionModel(Option<String>);
+
+#[derive(Serialize)]
+struct ReportDocument<'a> {
+    target: &'a str,
+    kind: &'a str,
+    mode: &'a str,
+    policy: &'a str,
+    search: SearchSummary,
+    decision: &'a str,
+    exit_code: i32,
+    reasons: &'a [String],
+    selected_on_val: &'a str,
+    val: &'a std::collections::BTreeMap<String, f64>,
+    test: &'a std::collections::BTreeMap<String, f64>,
+    p_vs_baseline: f64,
+    p_vs_alternatives: &'a std::collections::BTreeMap<String, f64>,
+    n_train: usize,
+    n_val: usize,
+    n_test: usize,
+    evolved_text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reflection_max_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_models: Option<RequestedModels>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_task_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_reflection_model: Option<VerifiedReflectionModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_max_tokens: Option<i64>,
+}
+
+fn error_json(decision: &str, message: &str) -> Value {
+    json!({"decision": decision, "error": message})
+}
+
+fn write_compact(writer: &mut dyn Write, value: &Value) -> bool {
+    match serde_json::to_string(value) {
+        Ok(text) => writeln!(writer, "{text}").is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn invalid(writer: &mut dyn Write, message: &str) -> i32 {
+    let value = error_json("invalid", message);
+    let _ = write_compact(writer, &value);
+    INVALID
+}
+
+fn incomplete(writer: &mut dyn Write, message: &str) -> i32 {
+    let value = error_json("incomplete", message);
+    let _ = write_compact(writer, &value);
+    INVALID
+}
+
+fn prepare_suite(args: &CliArgs) -> Result<(Suite, Splits)> {
+    if !(args.alpha > 0.0 && args.alpha < 1.0) || args.max_metric_calls <= 0 {
+        return Err(TargetsError::Contract("invalid alpha or budget".to_owned()));
+    }
+    let mut suite = load_suite(&args.suite)?;
+    if let Some(source) = &args.from_source {
+        let (path, symbol) = source
+            .rsplit_once(':')
+            .map_or(("", source.as_str()), |(path, symbol)| (path, symbol));
+        suite.target.text = extract_text(Path::new(path), symbol)?;
+        validate_suite(&suite)?;
+    }
+    if let Some(seed) = args.seed {
+        suite.seed = seed;
+    }
+    let splits = make_splits(&suite)?;
+    Ok((suite, splits))
+}
+
+fn validate_options(writer: &mut dyn Write, args: &CliArgs) -> Option<i32> {
+    if let Some(out) = &args.out {
+        let raw = out.as_os_str().to_string_lossy();
+        if trim_py(raw.as_ref()).is_empty() {
+            return Some(invalid(writer, "--out requires a non-empty path"));
+        }
+    }
+    for pin in [&args.served_task_model, &args.served_reflection_model] {
+        if let Some(pin) = pin
+            && (args.mode != Mode::Live || trim_py(pin).is_empty())
+        {
+            return Some(invalid(
+                writer,
+                "model pins require live mode and a model ID",
+            ));
+        }
+    }
+    if args.direct && args.mode != Mode::Live {
+        return Some(invalid(writer, "--direct requires --mode live"));
+    }
+    if let Some(limit) = args.direct_max_tokens
+        && (!args.direct || limit < 1)
+    {
+        return Some(invalid(
+            writer,
+            "--direct-max-tokens requires --direct and a positive count",
+        ));
+    }
+    if let Some(limit) = args.reflection_max_tokens
+        && (args.mode != Mode::Live || limit < 1)
+    {
+        return Some(invalid(
+            writer,
+            "--reflection-max-tokens requires live mode and a positive count",
+        ));
+    }
+    None
+}
+
+struct LiveSetup {
+    policy: Box<dyn Policy>,
+    proposer: Box<dyn Proposer>,
+    reflection_limit: Option<i64>,
+    requested_models: Option<RequestedModels>,
+    verified_task_model: Option<String>,
+    reflection_audit: Option<Rc<CheckedLm>>,
+    direct_max_tokens: Option<i64>,
+}
+
+fn setup_offline() -> LiveSetup {
+    LiveSetup {
+        policy: Box::new(LexicalPolicy::new()),
+        proposer: Box::new(TermFeedbackProposer::default()),
+        reflection_limit: None,
+        requested_models: None,
+        verified_task_model: None,
+        reflection_audit: None,
+        direct_max_tokens: None,
+    }
+}
+
+fn setup_live(
+    writer: &mut dyn Write,
+    args: &CliArgs,
+    backend: Option<&dyn LiveBackend>,
+) -> std::result::Result<LiveSetup, i32> {
+    let (Some(task_model), Some(reflection_model)) =
+        (args.task_model.clone(), args.reflection_model.clone())
+    else {
+        return Err(invalid(
+            writer,
+            "live mode needs --task-model and --reflection-model",
+        ));
+    };
+    if task_model.is_empty() || reflection_model.is_empty() {
+        return Err(invalid(
+            writer,
+            "live mode needs --task-model and --reflection-model",
+        ));
+    }
+    let Some(backend) = backend else {
+        return Err(incomplete(writer, "live mode requires an LM backend"));
+    };
+    let task_raw = match backend.base_task_lm(&task_model, args.direct) {
+        Ok(lm) => lm,
+        Err(error) => return Err(incomplete(writer, &error.to_string())),
+    };
+    let reflection_raw = match backend.base_reflection_lm(&reflection_model) {
+        Ok(lm) => lm,
+        Err(error) => return Err(incomplete(writer, &error.to_string())),
+    };
+    let (policy, verified_task_model, direct_max_tokens): (
+        Box<dyn Policy>,
+        Option<String>,
+        Option<i64>,
+    ) = if args.direct {
+        let max_tokens = args
+            .direct_max_tokens
+            .unwrap_or(DirectPolicy::DEFAULT_MAX_TOKENS);
+        let direct = DirectPolicy::new(task_raw, max_tokens, args.served_task_model.clone());
+        let verified = Some(direct.served_model().to_owned());
+        (Box::new(direct), verified, Some(max_tokens))
+    } else {
+        let checked = Rc::new(CheckedLm::new(
+            task_raw,
+            "task",
+            args.served_task_model.clone(),
+        ));
+        let verified = Some(checked.expected().to_owned());
+        (
+            Box::new(DSPyPolicy::new(Box::new(Rc::clone(&checked)), None)),
+            verified,
+            None,
+        )
+    };
+    let reflection_checked = Rc::new(CheckedLm::new(
+        reflection_raw,
+        "reflection",
+        args.served_reflection_model.clone(),
+    ));
+    let limit = args
+        .reflection_max_tokens
+        .unwrap_or(LMProposer::DEFAULT_MAX_TOKENS);
+    let reflection_proposer =
+        match LMProposer::with_options(Box::new(Rc::clone(&reflection_checked)), 2, limit) {
+            Ok(proposer) => proposer,
+            Err(error) => return Err(incomplete(writer, &error.to_string())),
+        };
+    Ok(LiveSetup {
+        policy,
+        proposer: Box::new(reflection_proposer),
+        reflection_limit: Some(limit),
+        requested_models: Some(RequestedModels {
+            task: task_model,
+            reflection: reflection_model,
+        }),
+        verified_task_model,
+        reflection_audit: Some(reflection_checked),
+        direct_max_tokens,
+    })
+}
+
+fn execute_search(
+    args: &CliArgs,
+    suite: &Suite,
+    splits: &Splits,
+    setup: &mut LiveSetup,
+    out_dir: Option<&Path>,
+) -> Result<(SearchResult, GateReport)> {
+    if let Some(out) = out_dir
+        && let Err(error) = std::fs::create_dir(out)
+    {
+        return Err(TargetsError::Io(
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("[Errno 17] File exists: '{}'", out.display()),
+                )
+            } else {
+                error
+            },
+        ));
+    }
+    let max_calls = usize::try_from(args.max_metric_calls)
+        .map_err(|_| TargetsError::Contract("invalid alpha or budget".to_owned()))?;
+    let options = SearchOptions {
+        max_metric_calls: max_calls,
+        seed: suite.seed,
+        run_dir: out_dir.map(|out| out.join("gepa")),
+        minibatch: 4,
+    };
+    let search = run_gepa(
+        suite,
+        &*setup.policy,
+        &mut *setup.proposer,
+        &splits.train,
+        &splits.val,
+        &options,
+    )?;
+    let report = gate(suite, splits, &*setup.policy, &search.best_text, args.alpha)?;
+    Ok((search, report))
+}
+
+fn run_internal(argv: &[String], backend: Option<&dyn LiveBackend>, writer: &mut dyn Write) -> i32 {
+    if argv
+        .iter()
+        .take_while(|argument| argument.as_str() != "--")
+        .any(|argument| argument.as_str() == "-h" || argument.as_str() == "--help")
+    {
+        let text = build_parser().help();
+        if writeln!(writer, "{text}").is_err() {
+            return INVALID;
+        }
+        return 0;
+    }
+    let parsed = match build_parser().parse_args(argv) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("{message}");
+            return INVALID;
+        }
+    };
+    let (suite, splits) = match prepare_suite(&parsed) {
+        Ok(value) => value,
+        Err(error) => return invalid(writer, &error.to_string()),
+    };
+    if let Some(code) = validate_options(writer, &parsed) {
+        return code;
+    }
+    let mut setup = if parsed.mode == Mode::Live {
+        match setup_live(writer, &parsed, backend) {
+            Ok(setup) => setup,
+            Err(code) => return code,
+        }
+    } else {
+        setup_offline()
+    };
+    let out_dir = parsed.out.clone();
+    let execution = execute_search(&parsed, &suite, &splits, &mut setup, out_dir.as_deref());
+    let (search, report) = match execution {
+        Ok(value) => value,
+        Err(error) => return incomplete(writer, &error.to_string()),
+    };
+    let LiveSetup {
+        policy,
+        proposer: _,
+        reflection_limit,
+        requested_models,
+        verified_task_model,
+        reflection_audit,
+        direct_max_tokens,
+    } = setup;
+    let verified_reflection_model = reflection_audit.as_ref().map(|checked| {
+        VerifiedReflectionModel(if checked.checked() > 0 {
+            Some(checked.expected().to_owned())
+        } else {
+            None
+        })
+    });
+    let search_summary = SearchSummary {
+        num_candidates: search.num_candidates,
+        val_scores: search.val_scores,
+        metric_calls: search.metric_calls,
+        metric_limit: search.metric_limit,
+        proposer_rejections: search.proposer_rejections,
+    };
+    let document = ReportDocument {
+        target: &suite.target.name,
+        kind: &suite.target.kind,
+        mode: parsed.mode.as_str(),
+        policy: policy.name(),
+        search: search_summary,
+        decision: &report.decision,
+        exit_code: report.exit_code,
+        reasons: &report.reasons,
+        selected_on_val: &report.selected_on_val,
+        val: &report.val,
+        test: &report.test,
+        p_vs_baseline: report.p_vs_baseline,
+        p_vs_alternatives: &report.p_vs_alternatives,
+        n_train: report.n_train,
+        n_val: report.n_val,
+        n_test: report.n_test,
+        evolved_text: &report.evolved_text,
+        reflection_max_tokens: reflection_limit,
+        requested_models,
+        verified_task_model,
+        verified_reflection_model,
+        direct_max_tokens,
+    };
+    let pretty = match serde_json::to_string_pretty(&document) {
+        Ok(text) => text,
+        Err(error) => return incomplete(writer, &error.to_string()),
+    };
+    if let Some(out) = &out_dir {
+        if let Err(error) = std::fs::write(out.join("report.json"), format!("{pretty}\n")) {
+            return incomplete(writer, &error.to_string());
+        }
+        if report.decision == "improved"
+            && let Err(error) = std::fs::write(
+                out.join("candidate.txt"),
+                format!("{}\n", report.evolved_text),
+            )
+        {
+            return incomplete(writer, &error.to_string());
+        }
+    }
+    if writeln!(writer, "{pretty}").is_err() {
+        return INVALID;
+    }
+    report.exit_code
+}
+
+/// Execute one command with output written to `writer`.
+pub fn run_with_writer(argv: &[String], writer: &mut dyn Write) -> i32 {
+    run_internal(argv, None, writer)
+}
+
+/// Execute one live command with an explicit backend factory.
+pub fn run_with_live_backend(
+    argv: &[String],
+    backend: &dyn LiveBackend,
+    writer: &mut dyn Write,
+) -> i32 {
+    run_internal(argv, Some(backend), writer)
+}
+
+/// Execute one command, writing output to standard output.
+pub fn run(argv: &[String]) -> i32 {
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    run_with_writer(argv, &mut handle)
+}
+
+/// Run the command-line entry point from process arguments.
+pub fn main() -> i32 {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    run(&arguments)
+}

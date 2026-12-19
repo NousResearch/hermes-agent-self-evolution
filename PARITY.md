@@ -23,7 +23,7 @@ instead of being silently accepted.
 | PAR-12 | statistics | paired permutation, sign flip and exact ratios | todo |
 | PAR-13 | statistics | cost, usage and cache summaries | todo |
 | PAR-14 | source analysis | lexical scanning and block spans | todo |
-| PAR-15 | source analysis | restricted expression and statement parsing | todo |
+| PAR-15 | source analysis | restricted expression and statement parsing | diverged | Literal target extraction intentionally uses a bounded pure-Rust lexical parser rather than full CPython `ast.parse`; source is never imported or executed. |
 | PAR-16 | datasets | example records, splits, grouping and audit | todo |
 | PAR-17 | datasets | literal answer labels and duplicate rejection | todo |
 | PAR-18 | datasets | synthesised example generation | todo |
