@@ -416,8 +416,32 @@ def test_invalid_generated_cases_have_a_record_without_model_text(tmp_path, payl
         result, metrics, _ = _run_cli(tmp_path, fx, "--eval-source", "synthetic")
     assert result.exit_code == evolve_skill.EXIT_ERROR
     assert metrics and metrics["failure_type"] == "SyntheticDatasetError"
+    assert metrics["lm_budget"]["failures"] == {"dataset": {"SyntheticDatasetError": 1}}
     assert metrics["failure_stage"] == "dataset" and metrics["p_value"] is None
     assert payload not in result.output + json.dumps(metrics)
+
+
+def test_dataset_adapter_failure_is_counted_once_after_fallback(tmp_path):
+    with OpenAIFixture(lambda body: "private-invalid-reply") as fx:
+        result, metrics, _ = _run_cli(tmp_path, fx, "--eval-source", "synthetic", "--no-response-cache")
+    assert len(fx.requests) == 2 and result.exit_code == evolve_skill.EXIT_ERROR
+    assert metrics["lm_budget"]["failures"] == {"dataset": {"AdapterParseError": 1}}
+    assert "private-invalid-reply" not in result.output + json.dumps(metrics)
+
+
+@pytest.mark.parametrize("adapter_error", [True, False])
+def test_budgeted_relevance_refuses_missing_scores(adapter_error):
+    from evolution.core.external_importers import RelevanceFilter
+
+    reply = "private-invalid-reply" if adapter_error else fields_answer(plan="r", scoring="not JSON")
+    with OpenAIFixture(lambda body: reply) as fx:
+        factory = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url))
+        scorer = RelevanceFilter(model="unused", lm=factory.lm("relevance"))
+        msgs = [{"source": "hermes", "task_input": "What is seven plus eight?", "session_id": "s"}]
+        with pytest.raises(dspy.AdapterParseError if adapter_error else ValueError) as error:
+            scorer._score_partition(msgs, "arith", "arithmetic", 10, False)
+    assert "private-invalid-reply" not in str(error.value)
+    assert factory.budget.failures == {"relevance": {type(error.value).__name__: 1}}
 
 
 def test_dataset_budget_refusal_is_not_an_optimizer_error(tmp_path):
