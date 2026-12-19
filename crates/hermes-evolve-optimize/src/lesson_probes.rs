@@ -22,7 +22,7 @@ use regex::Regex;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::skill_module::{SkillModule, SkillPredictor, has_symlink_component};
+use crate::skill_module::{SkillModule, SkillPredictor, has_symlink_component, same_file_identity};
 use crate::util::{bool_array, count_value, option_bool_value, python_list_repr, python_repr};
 
 /// File name of the probe sidecar stored next to `SKILL.md`.
@@ -1075,11 +1075,17 @@ fn parse_header(
 
 /// Reads a sidecar with a hard byte cap enforced before and after reading.
 ///
-/// The path is refused when any component is a symbolic link, and the opened
-/// handle must report a regular file. These checks are a check-then-open
-/// boundary that is sound on non-mutating trees.
+/// The path is refused when any component is a symbolic link, and both the
+/// pre-open metadata and the opened handle must report a regular file. On Unix
+/// their device and inode identities must also match before any bytes are
+/// read; a mismatch fails closed.
 fn read_sidecar_text(path: &Path, name: &str) -> std::result::Result<String, ProbeFileError> {
     if has_symlink_component(path) {
+        return Err(ProbeFileError::new(format!("{name}: not a regular file")));
+    }
+    let pre_open = std::fs::symlink_metadata(path)
+        .map_err(|error| ProbeFileError::new(format!("{name}: {error}")))?;
+    if !pre_open.file_type().is_file() {
         return Err(ProbeFileError::new(format!("{name}: not a regular file")));
     }
     let file = File::open(path).map_err(|error| ProbeFileError::new(format!("{name}: {error}")))?;
@@ -1088,6 +1094,11 @@ fn read_sidecar_text(path: &Path, name: &str) -> std::result::Result<String, Pro
         .map_err(|error| ProbeFileError::new(format!("{name}: {error}")))?;
     if !metadata.is_file() {
         return Err(ProbeFileError::new(format!("{name}: not a regular file")));
+    }
+    if !same_file_identity(&pre_open, &metadata) {
+        return Err(ProbeFileError::new(format!(
+            "{name}: file identity changed or symlink followed during open"
+        )));
     }
     let limit = u64::try_from(MAX_SIDECAR_BYTES).unwrap_or(u64::MAX);
     if metadata.len() > limit {
@@ -1140,9 +1151,8 @@ fn validate_anchors(
 /// With `baseline_body` the anchors are checked too: each must occur in
 /// exactly one paragraph of the baseline. The sidecar and every ancestor
 /// component are inspected with `symlink_metadata`, so symlinked parent
-/// directories are refused, and the opened handle must report a regular file.
-/// That is a check-then-open boundary: it is reliable on non-mutating trees
-/// and does not claim to close a concurrent path-swap race.
+/// directories are refused, and the opened handle must report a regular file
+/// matching the pre-open Unix device and inode before any bytes are read.
 pub fn load_probes(
     path: &Path,
     baseline_body: Option<&str>,

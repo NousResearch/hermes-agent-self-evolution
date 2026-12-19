@@ -105,3 +105,6 @@ path = "src/main.rs"
 
 [lints]
 workspace = true
+
+[dependencies]
+hermes-evolve-cli.workspace = true

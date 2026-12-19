@@ -261,9 +261,9 @@ pub fn inventory_with(
 
 /// Read and describe one discovered skill file.
 ///
-/// The path was classified by the walker before this call; the file is opened
-/// by path without re-checking symlink metadata, relying on the module-level
-/// trusted-non-mutating-tree assumption (see the TOCTOU note above).
+/// The path was classified by the walker before this call. A validated
+/// symlink is resolved to its canonical target before opening, and every read
+/// compares pre-open and post-open file identity inside `read_capped`.
 fn load_skill_entry(
     root: &Path,
     order: usize,
@@ -271,7 +271,13 @@ fn load_skill_entry(
     datasets_root: Option<&Path>,
     max_bytes: usize,
 ) -> std::result::Result<SkillEntry, String> {
-    let raw = read_capped(&file.path, max_bytes).map_err(|error| format!("unreadable: {error}"))?;
+    let resolved = if file.symlink {
+        Some(std::fs::canonicalize(&file.path).map_err(|error| format!("unreadable: {error}"))?)
+    } else {
+        None
+    };
+    let read_path = resolved.as_deref().unwrap_or(file.path.as_path());
+    let raw = read_capped(read_path, max_bytes).map_err(|error| format!("unreadable: {error}"))?;
     let (frontmatter, body) = split_frontmatter(&raw);
     let meta = parse_frontmatter(&frontmatter);
     let meta_present = meta.as_object().is_some_and(|object| !object.is_empty());

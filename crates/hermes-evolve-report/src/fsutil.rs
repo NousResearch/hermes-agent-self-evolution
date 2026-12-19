@@ -21,21 +21,34 @@ pub(crate) fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// Read at most `cap` bytes from a file.
+/// Read at most `cap` bytes from a regular non-symlink file.
 ///
-/// The size is checked both from the opened file metadata and from a bounded
-/// read of `cap + 1` bytes, so a growing file cannot exceed the limit.
+/// The pre-open metadata identity is compared against the opened file handle
+/// on Unix after verifying `is_file()`, and mismatches fail closed before any
+/// read. The size is checked both from the opened file metadata and from a
+/// bounded read of `cap + 1` bytes, so a growing file cannot exceed the limit.
 pub(crate) fn read_capped_bytes(path: &Path, cap: usize) -> Result<Vec<u8>> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(not_regular_file(path));
+    }
     let file = File::open(path)?;
-    let metadata = file.metadata()?;
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(not_regular_file(path));
+    }
+    if !same_file_identity(&metadata, &opened) {
+        return Err(ReportError::Value(format!(
+            "{}: file identity changed or symlink followed during open",
+            path.display()
+        )));
+    }
     let cap_u64 =
         u64::try_from(cap).map_err(|_| ReportError::Value("size limit out of range".to_owned()))?;
-    if metadata.len() > cap_u64 {
+    if opened.len() > cap_u64 {
         return Err(ReportError::Value(format!("larger than {cap} bytes")));
     }
-    let read_limit = cap_u64
-        .checked_add(1)
-        .ok_or_else(|| ReportError::Value("size limit out of range".to_owned()))?;
+    let read_limit = cap_u64.saturating_add(1);
     let mut buffer = Vec::new();
     let mut reader = file.take(read_limit);
     reader.read_to_end(&mut buffer)?;
@@ -43,6 +56,25 @@ pub(crate) fn read_capped_bytes(path: &Path, cap: usize) -> Result<Vec<u8>> {
         return Err(ReportError::Value(format!("larger than {cap} bytes")));
     }
     Ok(buffer)
+}
+
+/// Return whether two metadata records describe the same Unix file.
+fn same_file_identity(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        left.dev() == right.dev() && left.ino() == right.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (left, right);
+        true
+    }
+}
+
+/// Build the error reported when a path is not a regular file.
+fn not_regular_file(path: &Path) -> ReportError {
+    ReportError::Value(format!("{}: not a regular file", path.display()))
 }
 
 /// Read a UTF-8 file with a hard byte limit.

@@ -27,6 +27,10 @@ pub const SKILL_FILE: &str = "SKILL.md";
 pub const MAX_SKILL_FILE_BYTES: usize = 1_048_576;
 /// Maximum directory depth visited during skill discovery.
 pub const MAX_DIRECTORY_DEPTH: usize = 64;
+/// Maximum directory entries scanned during recursive skill discovery.
+pub const MAX_SKILL_SCAN_ENTRIES: usize = 10_000;
+/// Maximum `SKILL.md` candidates collected during recursive skill discovery.
+pub const MAX_SKILL_CANDIDATES: usize = 500;
 
 /// Loads a skill from a `SKILL.md` path or its containing directory.
 ///
@@ -36,9 +40,8 @@ pub const MAX_DIRECTORY_DEPTH: usize = 64;
 /// non-mapping frontmatter yields empty `name` and `description` fields,
 /// matching the reference loader.
 ///
-/// Symlink and regular-file guards are a check-then-open boundary: they are
-/// enforced on non-mutating trees, while a path component replaced between
-/// the check and the open is outside their guarantee.
+/// Symlink and regular-file guards are re-checked against the opened handle on
+/// Unix via device and inode identity before reading; a mismatch fails closed.
 pub fn load_skill(skill_path: &Path) -> Result<SkillDocument> {
     if has_symlink_component(skill_path) {
         return Err(refuse_symlink(skill_path));
@@ -76,7 +79,8 @@ pub fn load_skill(skill_path: &Path) -> Result<SkillDocument> {
 /// made only of real files. Otherwise each search directory is scanned in
 /// order for a matching directory name, then the collected catalog is scanned
 /// for a matching frontmatter `name`. Symbolic links encountered during
-/// discovery are skipped and reads are bounded.
+/// discovery are skipped, reads are bounded, and exceeding the depth, scan
+/// entry, or candidate caps fails closed by returning `None`.
 pub fn find_skill(
     skill_name: &str,
     hermes_agent_path: Option<&Path>,
@@ -101,7 +105,10 @@ pub fn find_skill(
         .iter()
         .filter(|directory| is_directory(directory.as_path()))
     {
-        for skill_md in skill_files(directory) {
+        let Ok(files) = skill_files(directory) else {
+            return None;
+        };
+        for skill_md in files {
             if skill_md.parent().and_then(Path::file_name) == Some(OsStr::new(skill_name)) {
                 return Some(skill_md);
             }
@@ -135,6 +142,22 @@ fn is_regular_file(path: &Path) -> bool {
         && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
 }
 
+/// Return whether two metadata records describe the same Unix file.
+///
+/// Other platforms use a total fallback after the surrounding type checks.
+pub(crate) fn same_file_identity(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        left.dev() == right.dev() && left.ino() == right.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (left, right);
+        true
+    }
+}
+
 /// Reports whether `path` is a directory reached without symbolic links.
 fn is_directory(path: &Path) -> bool {
     !has_symlink_component(path)
@@ -159,23 +182,45 @@ fn expand_tilde(path: &Path) -> PathBuf {
 /// Collects regular `SKILL.md` files below `root`, sorted by path.
 ///
 /// Symbolic links are never followed and symbolic `SKILL.md` entries are never
-/// collected.
-fn skill_files(root: &Path) -> Vec<PathBuf> {
+/// collected. Discovery fails closed with an error when the directory depth,
+/// scanned entry, or candidate caps are exceeded.
+fn skill_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    collect_skill_files(root, 0, &mut files);
+    let mut scanned_entries = 0usize;
+    collect_skill_files(root, 0, &mut scanned_entries, &mut files)?;
     files.sort();
-    files
+    Ok(files)
 }
 
 /// Recursively collects `SKILL.md` files without following links.
-fn collect_skill_files(directory: &Path, depth: usize, files: &mut Vec<PathBuf>) {
+fn collect_skill_files(
+    directory: &Path,
+    depth: usize,
+    scanned_entries: &mut usize,
+    files: &mut Vec<PathBuf>,
+) -> Result<()> {
     if depth > MAX_DIRECTORY_DEPTH {
-        return;
+        return Err(OptimizeError::value(format!(
+            "skill discovery exceeds maximum directory depth {MAX_DIRECTORY_DEPTH}: {}",
+            directory.display()
+        )));
     }
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
+    let Ok(read_entries) = std::fs::read_dir(directory) else {
+        return Ok(());
     };
-    let mut entries: Vec<std::fs::DirEntry> = entries.filter_map(std::result::Result::ok).collect();
+    let mut entries: Vec<std::fs::DirEntry> = Vec::new();
+    for entry in read_entries.filter_map(std::result::Result::ok) {
+        let next_scanned = (*scanned_entries)
+            .checked_add(1)
+            .filter(|next| *next <= MAX_SKILL_SCAN_ENTRIES)
+            .ok_or_else(|| {
+                OptimizeError::value(format!(
+                    "skill discovery exceeds {MAX_SKILL_SCAN_ENTRIES} scanned entries"
+                ))
+            })?;
+        *scanned_entries = next_scanned;
+        entries.push(entry);
+    }
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
         let path = entry.path();
@@ -187,14 +232,23 @@ fn collect_skill_files(directory: &Path, depth: usize, files: &mut Vec<PathBuf>)
             continue;
         }
         if file_type.is_file() && entry.file_name().as_os_str() == OsStr::new(SKILL_FILE) {
+            if files.len() >= MAX_SKILL_CANDIDATES {
+                return Err(OptimizeError::value(format!(
+                    "skill discovery exceeds {MAX_SKILL_CANDIDATES} candidates"
+                )));
+            }
             files.push(path);
         } else if file_type.is_dir() {
             let Some(next_depth) = depth.checked_add(1) else {
-                return;
+                return Err(OptimizeError::value(format!(
+                    "skill discovery exceeds maximum directory depth {MAX_DIRECTORY_DEPTH}: {}",
+                    path.display()
+                )));
             };
-            collect_skill_files(&path, next_depth, files);
+            collect_skill_files(&path, next_depth, scanned_entries, files)?;
         }
     }
+    Ok(())
 }
 
 /// Checks whether a skill document's frontmatter name equals `skill_name`.
@@ -209,9 +263,9 @@ fn frontmatter_name_matches(skill_md: &Path, skill_name: &str) -> bool {
 /// Reads a UTF-8 file with a hard byte cap enforced before and after reading.
 ///
 /// The path is refused when any component is a symbolic link, and both the
-/// pre-open metadata and the opened handle must report a regular file. These
-/// checks form a check-then-open boundary that is sound on non-mutating trees;
-/// a concurrent path swap between check and open is not covered.
+/// pre-open metadata and the opened handle must report a regular file. On Unix
+/// their device and inode identities must also match before any bytes are
+/// read; a mismatch fails closed.
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String> {
     if has_symlink_component(path) {
         return Err(refuse_symlink(path));
@@ -224,6 +278,12 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String> {
     let opened = file.metadata()?;
     if !opened.is_file() {
         return Err(not_regular_file(path));
+    }
+    if !same_file_identity(&metadata, &opened) {
+        return Err(OptimizeError::value(format!(
+            "{}: file identity changed or symlink followed during open",
+            path.display()
+        )));
     }
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     if opened.len() > limit {

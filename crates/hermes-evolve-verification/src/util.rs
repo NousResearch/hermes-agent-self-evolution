@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -23,6 +24,9 @@ pub const MAX_DIR_DEPTH: usize = 32;
 pub const MAX_DIR_ENTRIES: usize = 10_000;
 /// Maximum total bytes inspected during workspace walks.
 pub const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Counter used to build unique temporary names for atomic writes.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Read a regular file without following symlinks and with a hard byte bound.
 pub fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
@@ -90,6 +94,14 @@ fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     left.dev() == right.dev() && left.ino() == right.ino()
 }
 
+/// On non-Unix platforms identity checks fall back to the surrounding type
+/// checks because no device or inode numbers are available.
+#[cfg(not(unix))]
+fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    let _ = (left, right);
+    true
+}
+
 /// Read a bounded UTF-8 text file without following symlinks.
 pub fn read_text(path: &Path, max: u64) -> Result<String> {
     let bytes = read_bounded(path, max)?;
@@ -98,28 +110,256 @@ pub fn read_text(path: &Path, max: u64) -> Result<String> {
     })
 }
 
-/// Write bytes to a path, optionally refusing to overwrite an existing file.
+/// Write bytes to a path atomically, optionally refusing to overwrite.
+///
+/// Parent directories are created without following symbolic links, and every
+/// existing ancestor is rejected when it is a symbolic link. The target must
+/// be absent or a regular non-symlink file. Bytes are written to a sibling
+/// temporary file created exclusively with mode `0o600` on Unix, flushed and
+/// synced with [`File::sync_all`], then renamed into place. On Unix the parent
+/// directory's device and inode are verified before and after temporary file
+/// creation and again immediately before the rename; the target and temporary
+/// file are re-verified before the rename.
 pub fn write_bytes(path: &Path, bytes: &[u8], exclusive: bool) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    ensure_no_symlink_components(path)?;
+    create_dir_all_checked(parent)?;
+    ensure_no_symlink_components(parent)?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    verify_directory(parent, &parent_metadata)?;
+    validate_target_path(path, exclusive)?;
+    let base_name = path.file_name().map_or_else(
+        || "output".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let process = std::process::id();
+    let mut last_error: Option<std::io::Error> = None;
+    for _ in 0..100 {
+        let counter = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = parent.join(format!(".{base_name}.{process}.{counter}.tmp"));
+        ensure_no_symlink_components(&temporary)?;
+        verify_parent(parent, &parent_metadata)?;
+        match temporary_open_options().open(&temporary) {
+            Ok(file) => {
+                let outcome = finish_atomic_write(
+                    file,
+                    &temporary,
+                    path,
+                    parent,
+                    &parent_metadata,
+                    bytes,
+                    exclusive,
+                );
+                if let Err(error) = outcome {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(error);
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(VerificationError::Io(error)),
+        }
     }
+    let error = last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "temporary file collision",
+        )
+    });
+    Err(VerificationError::Io(error))
+}
+
+/// Open options that create an exclusive owner-only temporary file on Unix.
+fn temporary_open_options() -> OpenOptions {
     let mut options = OpenOptions::new();
-    if exclusive {
-        options.write(true).create_new(true);
-    } else {
-        options.write(true).create(true).truncate(true);
-    }
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
+    options
+}
+
+/// Write, flush, sync, re-verify, and rename a temporary file into place.
+fn finish_atomic_write(
+    mut file: File,
+    temporary: &Path,
+    target: &Path,
+    parent: &Path,
+    parent_metadata: &fs::Metadata,
+    bytes: &[u8],
+    exclusive: bool,
+) -> Result<()> {
+    verify_parent(parent, parent_metadata)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(expected_regular_file(temporary));
+    }
+    verify_temporary(temporary, &opened)?;
     file.write_all(bytes)?;
     file.flush()?;
+    file.sync_all()?;
+    drop(file);
+    verify_parent(parent, parent_metadata)?;
+    ensure_no_symlink_components(target)?;
+    validate_target_path(target, exclusive)?;
+    verify_temporary(temporary, &opened)?;
+    fs::rename(temporary, target).map_err(VerificationError::Io)?;
+    if let Ok(directory) = File::open(parent) {
+        let _ = directory.sync_all();
+    }
     Ok(())
+}
+
+/// Refuse a path when any existing component is a symbolic link.
+fn ensure_no_symlink_components(path: &Path) -> Result<()> {
+    for ancestor in path
+        .ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+    {
+        if fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Err(refuse_symlink(ancestor));
+        }
+    }
+    Ok(())
+}
+
+/// Create `path` and its parents, refusing symlinks at every component.
+fn create_dir_all_checked(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    ensure_no_symlink_components(path)?;
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        ensure_directory_component(&current)?;
+    }
+    ensure_no_symlink_components(path)?;
+    Ok(())
+}
+
+/// Verify one directory component, creating it privately when absent.
+fn ensure_directory_component(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => verify_directory(path, &metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure_no_symlink_components(path)?;
+            match private_dir_builder().create(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(VerificationError::Io(error)),
+            }
+            let metadata = fs::symlink_metadata(path)?;
+            verify_directory(path, &metadata)
+        }
+        Err(error) => Err(VerificationError::Io(error)),
+    }
+}
+
+/// Create a private directory builder using `0o700` on Unix.
+fn private_dir_builder() -> fs::DirBuilder {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    }
+    #[cfg(not(unix))]
+    {
+        fs::DirBuilder::new()
+    }
+}
+
+/// Reject symbolic links and non-directories for an existing component.
+fn verify_directory(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    if metadata.file_type().is_symlink() {
+        return Err(refuse_symlink(path));
+    }
+    if !metadata.file_type().is_dir() {
+        return Err(VerificationError::Value(format!(
+            "{}: not a directory",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Verify the parent directory still resolves to the same real directory.
+fn verify_parent(path: &Path, expected: &fs::Metadata) -> Result<()> {
+    ensure_no_symlink_components(path)?;
+    let current = fs::symlink_metadata(path)?;
+    verify_directory(path, &current)?;
+    if !same_file_identity(expected, &current) {
+        return Err(VerificationError::Value(format!(
+            "{}: directory changed during atomic write",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Reject a target that is a symlink or non-regular file.
+///
+/// With `exclusive` set, an existing target fails with `AlreadyExists`.
+fn validate_target_path(path: &Path, exclusive: bool) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(refuse_symlink(path));
+            }
+            if !metadata.file_type().is_file() {
+                return Err(expected_regular_file(path));
+            }
+            if exclusive {
+                return Err(VerificationError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("{} already exists", path.display()),
+                )));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(VerificationError::Io(error)),
+    }
+}
+
+/// Verify the temporary path is still the regular file we opened.
+fn verify_temporary(path: &Path, expected: &fs::Metadata) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(refuse_symlink(path));
+    }
+    if !metadata.file_type().is_file() {
+        return Err(expected_regular_file(path));
+    }
+    if !same_file_identity(expected, &metadata) {
+        return Err(VerificationError::Value(format!(
+            "{}: temporary file changed during atomic write",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Build the error reported when a path is not a regular file.
+fn expected_regular_file(path: &Path) -> VerificationError {
+    VerificationError::Value(format!("expected a regular file: {}", path.display()))
+}
+
+/// Build the error reported when a path or ancestor is a symbolic link.
+fn refuse_symlink(path: &Path) -> VerificationError {
+    VerificationError::Value(format!("symbolic link refused: {}", path.display()))
 }
 
 /// Resolve a path to an absolute path, following existing symlinks.
