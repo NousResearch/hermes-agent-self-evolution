@@ -81,6 +81,19 @@ stops. Call counts include cache hits.
 - `metrics.json` gains `models` (roles, endpoints, limits; no keys) and `lm_budget` (calls per role, failures by
   error type, refused calls, elapsed time, exhaustion reason).
 
+## Running without cached model responses
+
+Add `--no-response-cache` to `python -m evolution.skills.evolve_skill` to bypass DSPy response reads
+and writes for this run, including task, judge, reflection, dataset and relevance models. This can
+increase API charges: even identical requests within one run may go to the provider. The normal
+call budget still applies. This does not disable provider prompt caching or guarantee independent samples.
+
+Use it to check whether a failed run keeps replaying a truncated response. The flag does not delete
+or repair the old entry. If fresh responses also hit the output limit, address the generation limit
+or prompt rather than retrying unchanged. `metrics.json` records the factory setting under
+`models.response_cache_enabled`, not a cache-hit count. Code supplying its own `ModelFactory` should
+construct it with `cache=False` instead of passing the flag to `evolve()`.
+
 ## Dataset generation and scoring
 
 The evolution CLI injects dataset and relevance LMs into synthetic generation and session scoring. The standalone import command is separate. Session scoring still requires consent. If a task, reflection or judge LM raises during search, even if GEPA swallows the exception, the run fails without promotion. A failure during dataset construction can precede creation of the run directory.

@@ -300,6 +300,7 @@ def evolve(
     model_factory: Optional[ModelFactory] = None,
     score_saved_task: bool = False,
     trial_id: Optional[str] = None,
+    no_response_cache: bool = False,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
@@ -372,6 +373,8 @@ def evolve(
     # All LMs come from one per-role factory: explicit endpoints, finite
     # timeouts, bounded retries and a shared call/wall-clock budget.
     try:
+        if no_response_cache and model_factory is not None:
+            raise ModelConfigError("For an injected factory set cache=False at construction instead")
         factory = model_factory or evolution_factory(
             optimizer_model=optimizer_model or "offline/reflection",
             eval_model=eval_model or "offline/task",
@@ -383,6 +386,7 @@ def evolve(
             ),
             timeout=request_timeout,
             num_retries=lm_retries,
+            cache=not no_response_cache,
             max_calls=max_lm_calls,
             max_seconds=max_wall_seconds,
             trial_id=trial_id,
@@ -705,6 +709,8 @@ def evolve(
 @click.option("--allow-remote-endpoint", is_flag=True, help="Permit a non-loopback/private (https) endpoint")
 @click.option("--request-timeout", default=DEFAULT_TIMEOUT_SECONDS, show_default=True, type=float,
               help="Per-request LM timeout, seconds")
+@click.option("--no-response-cache", is_flag=True,
+              help="Bypass DSPy response caching for all model roles in this run. May increase API costs.")
 @click.option("--lm-retries", default=DEFAULT_NUM_RETRIES, show_default=True, type=int,
               help="Retries per LM request for transient errors (auth errors are not retried)")
 @click.option("--max-lm-calls", default=None, type=int, help="Stop cleanly after this many LM calls across all roles")
@@ -723,7 +729,7 @@ def evolve(
 @click.option("--no-lesson-probes", is_flag=True, help="Skip the SKILL.probes.jsonl behavioral gate")
 def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimizer_model, eval_model,
          judge_model, api_base, api_key_env, reflection_api_base, reflection_api_key_env, allow_remote_endpoint,
-         request_timeout, lm_retries, max_lm_calls, max_wall_seconds,
+         request_timeout, lm_retries, no_response_cache, max_lm_calls, max_wall_seconds,
          hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes, claude_projects,
          score_saved_task, trial_id):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
@@ -754,6 +760,7 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             allow_remote_endpoint=allow_remote_endpoint,
             request_timeout=request_timeout,
             lm_retries=lm_retries,
+            no_response_cache=no_response_cache,
             max_lm_calls=max_lm_calls,
             max_wall_seconds=max_wall_seconds,
             trial_id=trial_id,

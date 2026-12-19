@@ -393,9 +393,9 @@ class ModelFactory:
 
     def lm(self, role: str) -> BudgetedLM:
         trial_id = self.trial_id if role in TRIAL_ROLES else None
-        # A caller may reuse a factory across trials. Keep its shared budget,
-        # but never return a memoized LM belonging to a previous trial.
-        if role not in self._built or self._built[role].trial_id != trial_id:
+        # Keep the shared budget, but do not reuse an LM with stale cache settings.
+        current = self._built.get(role)
+        if current is None or current.trial_id != trial_id or current.cache != self.cache:
             kwargs = self.kwargs_for(role)  # validates the role first
             self._built[role] = BudgetedLM(self.roles[role].model, role=role, budget=self.budget,
                                            trial_id=trial_id, **kwargs)
@@ -413,6 +413,7 @@ class ModelFactory:
                 "endpoint": endpoint.describe() if endpoint else None,
             }
         return {"roles": out, "timeout_seconds": self.timeout, "num_retries": self.num_retries,
+                "response_cache_enabled": self.cache,
                 "trial_id": self.trial_id, "trial_roles": list(TRIAL_ROLES) if self.trial_id is not None else []}
 
 
@@ -426,6 +427,7 @@ def evolution_factory(
     reflection_endpoint: Optional[Endpoint] = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     num_retries: int = DEFAULT_NUM_RETRIES,
+    cache: bool = True,
     max_calls: Optional[int] = None,
     max_seconds: Optional[float] = None,
     reflection_max_tokens: int = 32_000,
@@ -447,7 +449,7 @@ def evolution_factory(
         "dataset": RoleSpec(dataset_model or judge),
         "relevance": RoleSpec(eval_model, temperature=0.0),
     }
-    return ModelFactory(roles=roles, endpoint=endpoint, timeout=timeout, num_retries=num_retries,
+    return ModelFactory(roles=roles, endpoint=endpoint, timeout=timeout, num_retries=num_retries, cache=cache,
                         budget=CallBudget(max_calls=max_calls, max_seconds=max_seconds), environ=environ,
                         trial_id=trial_id)
 
