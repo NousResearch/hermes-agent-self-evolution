@@ -356,6 +356,16 @@ def _cli(*args):
                           cwd=REPO, capture_output=True, text=True, timeout=60)
 
 
+@pytest.mark.parametrize("command", ["audit", "compare-sampling"])
+def test_offline_commands_without_site_packages(command):
+    result = subprocess.run(
+        [sys.executable, "-S", "-m", "evolution.core.dataset_builder", command, "golden/intel-bot"],
+        cwd=REPO, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == json.loads(_cli(command, "golden/intel-bot").stdout)
+
+
 def test_cli_audit_ok_and_failure(tmp_path):
     ok = _cli("audit", "golden/research-bot", "--skill", "research-bot")
     assert ok.returncode == 0, ok.stderr

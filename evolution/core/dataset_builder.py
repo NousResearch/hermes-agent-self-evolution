@@ -17,8 +17,6 @@ from pathlib import Path
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
-import dspy
-
 from evolution.core.config import EvolutionConfig
 
 
@@ -90,7 +88,7 @@ class EvalDataset:
                 setattr(dataset, split_name, examples)
         return dataset
 
-    def to_dspy_examples(self, split: str = "train") -> list[dspy.Example]:
+    def to_dspy_examples(self, split: str = "train") -> list["dspy.Example"]:
         """Convert a split to DSPy Example objects."""
         data = getattr(self, split)
         return [
@@ -191,83 +189,6 @@ def _extract_json_array(text: str) -> Optional[list]:
 
 def _as_text(value) -> str:
     return value.strip() if isinstance(value, str) else ""
-
-
-class SyntheticDatasetBuilder:
-    """Generate evaluation datasets using a strong LLM.
-
-    Reads the target artifact (skill file, tool description, etc.)
-    and generates realistic (task_input, expected_behavior) pairs.
-    """
-
-    class GenerateTestCases(dspy.Signature):
-        """Generate realistic evaluation test cases for an agent skill or tool.
-
-        Given the full text of a skill/tool description, generate diverse test cases
-        that would exercise different aspects of the skill. Each test case should include:
-        - A realistic task_input (what a user would actually ask)
-        - An expected_behavior rubric (what a good response should contain/do, NOT exact text)
-        - A difficulty level (easy, medium, hard)
-        - A category (what aspect of the skill this tests)
-        """
-        artifact_text: str = dspy.InputField(desc="The full text of the skill/tool/prompt being tested")
-        artifact_type: str = dspy.InputField(desc="Type: 'skill', 'tool_description', or 'prompt_section'")
-        num_cases: int = dspy.InputField(desc="Number of test cases to generate")
-        test_cases: str = dspy.OutputField(desc="JSON array of test cases, each with: task_input, expected_behavior, difficulty, category")
-
-    def __init__(self, config: EvolutionConfig, *, lm=None):
-        self.config = config
-        self.lm = lm
-        self.generator = dspy.ChainOfThought(self.GenerateTestCases)
-
-    def generate(
-        self,
-        artifact_text: str,
-        artifact_type: str = "skill",
-        num_cases: Optional[int] = None,
-    ) -> EvalDataset:
-        """Generate a full eval dataset with train/val/holdout splits."""
-
-        n = num_cases or self.config.eval_dataset_size
-
-        # Configure DSPy to use the judge model for generation
-        lm = self.lm if self.lm is not None else dspy.LM(self.config.judge_model)
-
-        with dspy.context(lm=lm):
-            result = self.generator(
-                artifact_text=artifact_text,
-                artifact_type=artifact_type,
-                num_cases=n,
-            )
-
-        cases_raw = _extract_json_array(result.test_cases)
-        if cases_raw is None:
-            raise ValueError(f"Could not parse test cases from LLM output: {str(result.test_cases)[:200]}")
-
-        examples = []
-        for c in cases_raw:
-            if not isinstance(c, dict):
-                continue
-            task_input = _as_text(c.get("task_input"))
-            expected = _as_text(c.get("expected_behavior"))
-            if not task_input or not expected:
-                continue
-            difficulty = _as_text(c.get("difficulty")).lower()
-            examples.append(EvalExample(
-                task_input=task_input,
-                expected_behavior=expected,
-                difficulty=difficulty if difficulty in ("easy", "medium", "hard") else "medium",
-                category=_as_text(c.get("category")) or "general",
-                source="synthetic",
-            ))
-        if not examples:
-            raise ValueError("LLM returned no usable test cases (each needs task_input and expected_behavior)")
-        # Generators collapse onto near-identical scenarios; keep the first of
-        # each near-duplicate cluster so one scenario can't sit in train and
-        # holdout at once.
-        examples = dedupe_near_duplicates(examples)
-
-        return split_examples(examples, self.config.train_ratio, self.config.val_ratio)
 
 
 # ---------------------------------------------------------------------------
@@ -751,3 +672,85 @@ def _main(argv: Optional[list[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(_main())
+
+
+# Only the library API uses DSPy. Keep the signature and its import below the
+# offline CLI exit so audit and compare-sampling need only the standard library.
+import dspy  # noqa: E402
+
+
+class SyntheticDatasetBuilder:
+    """Generate evaluation datasets using a strong LLM.
+
+    Reads the target artifact (skill file, tool description, etc.)
+    and generates realistic (task_input, expected_behavior) pairs.
+    """
+
+    class GenerateTestCases(dspy.Signature):
+        """Generate realistic evaluation test cases for an agent skill or tool.
+
+        Given the full text of a skill/tool description, generate diverse test cases
+        that would exercise different aspects of the skill. Each test case should include:
+        - A realistic task_input (what a user would actually ask)
+        - An expected_behavior rubric (what a good response should contain/do, NOT exact text)
+        - A difficulty level (easy, medium, hard)
+        - A category (what aspect of the skill this tests)
+        """
+        artifact_text: str = dspy.InputField(desc="The full text of the skill/tool/prompt being tested")
+        artifact_type: str = dspy.InputField(desc="Type: 'skill', 'tool_description', or 'prompt_section'")
+        num_cases: int = dspy.InputField(desc="Number of test cases to generate")
+        test_cases: str = dspy.OutputField(desc="JSON array of test cases, each with: task_input, expected_behavior, difficulty, category")
+
+    def __init__(self, config: EvolutionConfig, *, lm=None):
+        self.config = config
+        self.lm = lm
+        self.generator = dspy.ChainOfThought(self.GenerateTestCases)
+
+    def generate(
+        self,
+        artifact_text: str,
+        artifact_type: str = "skill",
+        num_cases: Optional[int] = None,
+    ) -> EvalDataset:
+        """Generate a full eval dataset with train/val/holdout splits."""
+
+        n = num_cases or self.config.eval_dataset_size
+
+        # Configure DSPy to use the judge model for generation
+        lm = self.lm if self.lm is not None else dspy.LM(self.config.judge_model)
+
+        with dspy.context(lm=lm):
+            result = self.generator(
+                artifact_text=artifact_text,
+                artifact_type=artifact_type,
+                num_cases=n,
+            )
+
+        cases_raw = _extract_json_array(result.test_cases)
+        if cases_raw is None:
+            raise ValueError(f"Could not parse test cases from LLM output: {str(result.test_cases)[:200]}")
+
+        examples = []
+        for c in cases_raw:
+            if not isinstance(c, dict):
+                continue
+            task_input = _as_text(c.get("task_input"))
+            expected = _as_text(c.get("expected_behavior"))
+            if not task_input or not expected:
+                continue
+            difficulty = _as_text(c.get("difficulty")).lower()
+            examples.append(EvalExample(
+                task_input=task_input,
+                expected_behavior=expected,
+                difficulty=difficulty if difficulty in ("easy", "medium", "hard") else "medium",
+                category=_as_text(c.get("category")) or "general",
+                source="synthetic",
+            ))
+        if not examples:
+            raise ValueError("LLM returned no usable test cases (each needs task_input and expected_behavior)")
+        # Generators collapse onto near-identical scenarios; keep the first of
+        # each near-duplicate cluster so one scenario can't sit in train and
+        # holdout at once.
+        examples = dedupe_near_duplicates(examples)
+
+        return split_examples(examples, self.config.train_ratio, self.config.val_ratio)
