@@ -644,10 +644,10 @@ def main(argv=None) -> int:
     if a.ref_name:
         ref_src, consts = extract_function(a.ref, a.ref_name)
     else:
-        ref_src = Path(a.ref).read_text()
-    v = check(ref_src, Path(a.opt).read_text(), pre_src=Path(a.pre).read_text() if a.pre else None,
+        ref_src = Path(a.ref).read_text(encoding="utf-8")
+    v = check(ref_src, Path(a.opt).read_text(encoding="utf-8"), pre_src=Path(a.pre).read_text(encoding="utf-8") if a.pre else None,
               consts=consts, n_cases=a.cases, seed=a.seed, lean=a.lean,
-              user_tactics=Path(a.tactics).read_text() if a.tactics else None)
+              user_tactics=Path(a.tactics).read_text(encoding="utf-8") if a.tactics else None)
     print(json.dumps({"status": v.status, **v.detail}, indent=1, default=str))
     return {"VERIFIED": 0, "REFUTED": 2}.get(v.status, 1)
 
