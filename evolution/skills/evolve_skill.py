@@ -453,6 +453,20 @@ def evolve(
         )
         return {"status": "too_few_examples", "skill_path": str(skill_path)}
 
+    # Even a clean sweep has one equally extreme sign assignment. Count the
+    # same independent votes as the final test, not individual turns.
+    votes = len(set(units))
+    best_p = 2.0 ** -votes
+    if best_p >= config.significance_alpha:
+        console.print(
+            f"Holdout rows: {len(units)}. Independent votes: {votes}. Best possible p={best_p:g}; "
+            f"need p < {config.significance_alpha:g}. Add independent holdout cases.",
+            style="yellow",
+        )
+        if apply:
+            console.print("Skipping --apply before optimization. Omit --apply to explore without promotion.")
+            return {"status": "too_few_examples", "skill_path": str(skill_path)}
+
     # ── 4. Set up DSPy + optimizer ──────────────────────────────────────
     console.print("\n[bold]Configuring optimizer[/bold]")
     console.print(f"  Optimizer: {optimizer.upper()} (budget: {iterations} full evals)")

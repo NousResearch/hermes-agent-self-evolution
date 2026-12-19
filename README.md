@@ -97,7 +97,12 @@ python -m evolution.skills.evolve_skill --skill arxiv \
    positive *and* significant (p < 0.05) — a 5-example holdout needs a clean
    sweep to get there, so grow the dataset to make smaller gains detectable.
    For grouped data, each conversation gets one vote (its mean score), not
-   one per turn. Repeated normalized tasks and overlapping conversation
+   one per turn. After dataset construction, `--apply` skips optimization if
+   even a clean sweep cannot reach significance. Dataset generation or mining
+   may already have used model calls. Omit `--apply` to explore anyway; the
+   same warning appears but the run continues. Five votes are a minimum,
+   not a guarantee that a real gain will be detected.
+   Repeated normalized tasks and overlapping conversation
    groups are rejected. Keep a fresh holdout for each independent claim;
    reusing it to select among runs invalidates the nominal significance.
    An incomplete holdout gives no verdict. A heuristic run cannot `--apply`.
@@ -115,7 +120,7 @@ python -m evolution.skills.evolve_skill --skill arxiv \
 | 0 | Improved: passed every constraint and significantly beat the baseline |
 | 1 | Error (skill not found, bad arguments, provider failure) |
 | 3 | No deployable improvement: unchanged, failed constraints, or gain not significant |
-| 4 | Skipped: too few examples (needs ≥2 train and ≥1 holdout) |
+| 4 | Skipped: need ≥2 train and ≥1 holdout row; `--apply` also needs ≥5 independent holdout votes at α=0.05 |
 
 `python -m evolution.core.dataset_builder audit PATH` exits nonzero for repeated
 skill tasks even within one split. `repeated_tasks` gives one-based positions
