@@ -108,3 +108,30 @@ def test_conflicting_golden_contract_reports_line_before_inference(tmp_path):
     assert run.exit_code == cli.EXIT_ERROR
     # Rich can wrap inside the absolute path or between words on narrow CI consoles.
     assert "cases.jsonl:1:separateexact:orjson:answersfromjudgecriteria" in "".join(run.output.split())
+
+
+def test_swallowed_judge_failure_blocks_promotion(tmp_path, monkeypatch):
+    skill = tmp_path / "SKILL.md"
+    body = "# Addition\nReturn only the decimal sum of the two supplied integers."
+    skill.write_text("---\nname: addition\ndescription: Add integers.\n---\n" + body + "\n")
+    data = tmp_path / "data"
+    rows = [EvalExample(f"{i} + {i+1}", "Return the sum.") for i in range(12)]
+    EvalDataset(train=rows[:2], val=rows[2:4], holdout=rows[4:]).save(data)
+
+    def optimizer(name, metric, *args, **kwargs):
+        def compile(student, trainset, **kwargs):
+            # DSPy can convert a failed metric into a loss and continue search.
+            with pytest.raises(ValueError):
+                metric(trainset[0], SimpleNamespace(output="answer"))
+            return student
+        return SimpleNamespace(compile=compile)
+
+    monkeypatch.setattr(cli, "_make_optimizer", optimizer)
+    monkeypatch.setattr(cli.dspy.ChainOfThought, "forward", lambda self, **kw: SimpleNamespace(
+        correctness="true", procedure_following=1, conciseness=1, feedback="ok"))
+    CliRunner().invoke(cli.main, ["--skill", str(skill), "--metric", "judge", "--optimizer-model", "openai/refl",
+        "--eval-model", "openai/task", "--eval-source", "golden", "--dataset-path", str(data),
+        "--output-dir", str(tmp_path / "out")], catch_exceptions=False)
+    metrics = json.loads(next(tmp_path.rglob("metrics.json")).read_text())
+    assert metrics["status"] == "evaluation_failed"
+    assert metrics["failure_stage"] == "optimization" and metrics["p_value"] is None

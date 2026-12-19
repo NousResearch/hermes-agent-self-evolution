@@ -59,10 +59,25 @@ class JudgeSignature(dspy.Signature):
     task_input: str = dspy.InputField(desc="The task the agent was given")
     expected_behavior: str = dspy.InputField(desc="Rubric describing what a good response looks like")
     agent_output: str = dspy.InputField(desc="The agent's actual response")
-    correctness: float = dspy.OutputField(desc="Score 0.0-1.0: Did the response correctly address the task?")
-    procedure_following: float = dspy.OutputField(desc="Score 0.0-1.0: Did it follow the expected procedure?")
-    conciseness: float = dspy.OutputField(desc="Score 0.0-1.0: Appropriately concise?")
+    # Keep scores as text until validation: DSPy float fields coerce true/false to 1/0.
+    correctness: str = dspy.OutputField(desc="Score 0.0-1.0: Did the response correctly address the task?")
+    procedure_following: str = dspy.OutputField(desc="Score 0.0-1.0: Did it follow the expected procedure?")
+    conciseness: str = dspy.OutputField(desc="Score 0.0-1.0: Appropriately concise?")
     feedback: str = dspy.OutputField(desc="Specific, actionable feedback on what could be improved")
+
+
+def _judge_dimension(value) -> float:
+    text = str(value).strip()
+    # Chat replies may quote a numeric field even outside JSON.
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1]
+    try:
+        score = float(text)
+    except ValueError:
+        raise ValueError("Judge dimensions must be numeric") from None
+    if not 0 <= score <= 1:
+        raise ValueError("Judge dimensions must be in [0, 1]")
+    return score
 
 
 class LLMJudge:
@@ -76,6 +91,7 @@ class LLMJudge:
     JudgeSignature = JudgeSignature
 
     def __init__(self, config: EvolutionConfig, lm: Optional[dspy.LM] = None):
+        self.failed = False
         self.config = config
         self.judge = dspy.ChainOfThought(JudgeSignature)
         # Build the LM once; temperature 0 keeps repeat judgments of the same
@@ -91,16 +107,20 @@ class LLMJudge:
         max_size: Optional[int] = None,
     ) -> FitnessScore:
         """Score an agent output using LLM-as-judge."""
-        with dspy.context(lm=self.lm):
-            result = self.judge(
-                task_input=task_input,
-                expected_behavior=expected_behavior,
-                agent_output=agent_output,
-            )
-
-        dimensions = (result.correctness, result.procedure_following, result.conciseness)
-        if not all(0 <= float(x) <= 1 for x in dimensions):
-            raise ValueError("Judge dimensions must be in [0, 1]")
+        try:
+            with dspy.context(lm=self.lm):
+                result = self.judge(
+                    task_input=task_input,
+                    expected_behavior=expected_behavior,
+                    agent_output=agent_output,
+                )
+            scores = tuple(_judge_dimension(x) for x in (
+                result.correctness, result.procedure_following, result.conciseness))
+        except Exception:
+            # DSPy may swallow a metric error and continue with a zero score.
+            # Remember it even if subsequent evaluations succeed.
+            self.failed = True
+            raise
 
         # Length penalty
         length_penalty = 0.0
@@ -111,9 +131,9 @@ class LLMJudge:
                 length_penalty = min(0.3, (ratio - 0.9) * 3.0)
 
         return FitnessScore(
-            correctness=_parse_score(result.correctness),
-            procedure_following=_parse_score(result.procedure_following),
-            conciseness=_parse_score(result.conciseness),
+            correctness=scores[0],
+            procedure_following=scores[1],
+            conciseness=scores[2],
             length_penalty=length_penalty,
             feedback=str(result.feedback or ""),
         )
