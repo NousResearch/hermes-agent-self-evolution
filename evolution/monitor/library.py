@@ -373,7 +373,8 @@ def inspect_run(run_dir: Path, check_live: bool = False) -> dict:
         return info
     for key in ("status", "skill_name", "skill_path", "optimizer", "fitness", "baseline_score",
                 "evolved_score", "improvement", "p_value", "holdout_units", "holdout_examples",
-                "constraints_passed", "baseline_size", "evolved_size", "elapsed_seconds"):
+                "constraints_passed", "baseline_size", "evolved_size", "elapsed_seconds",
+                "optimization_seconds"):
         if key in metrics:
             info[key] = metrics[key]
     info.setdefault("status", "unknown")
