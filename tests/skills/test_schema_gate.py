@@ -67,7 +67,17 @@ def test_process_replay_preserves_both_arms_and_counts_ambiguous_handles():
     failed = [rows[0], dict(rows[1], error="parse")]
     assert replay([case], [target], failed, "m")["direct"] == {"total": 1, "literal": 0, "resolved": 0}
     for invalid in (rows[:1], rows + rows[:1], [rows[0], dict(rows[1], sha="wrong")],
+                    [rows[0], dict(rows[1], output=None)], [rows[0], dict(rows[1], output=gold)],
                     [rows[0], dict(rows[1], rep=False)], [rows[0], dict(rows[1], calls=[{}])],
                     [rows[0], dict(rows[1], calls=[dict(model="other", reason="stop")])]):
         with pytest.raises(ValueError):
             replay([case], [target], invalid, "m")
+
+
+def test_process_receipt_rejects_duplicate_metadata():
+    import pytest
+    from tests.skills.replay_process_handles import _receipt
+
+    for line in ('{"verified":false,"verified":true}', '{"calls":[{"model":"other","model":"m"}]}'):
+        with pytest.raises(ValueError, match="Duplicate"):
+            _receipt(line)

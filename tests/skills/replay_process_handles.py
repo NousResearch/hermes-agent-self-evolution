@@ -37,7 +37,8 @@ def replay(cases, visible, rows, model):
                 or not isinstance(calls, list) or not calls
                 or any(not isinstance(c, dict) or c.get("model") != model or c.get("reason") != "stop"
                        for c in calls)
-                or "error" not in row or row["error"] not in (None, "parse") or "output" not in row):
+                or "error" not in row or row["error"] not in (None, "parse") or "output" not in row
+                or (row["error"] is None and not isinstance(row["output"], str))):
             raise ValueError("Unverified, incomplete or mismatched process prediction")
         outcome = assess(cases[i][2], "" if row.get("error") else row["output"], visible)
         score = counts[arms[arm]]
@@ -47,6 +48,16 @@ def replay(cases, visible, rows, model):
     if pending:
         raise ValueError("Missing process predictions")
     return counts
+
+
+def _receipt(line):
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate prediction field")
+        return fields
+
+    return json.loads(line, object_pairs_hook=unique)
 
 
 def main():
@@ -63,7 +74,7 @@ def main():
     cases = list(process_cases(args.root, targets))
     visible = json.loads(args.visible.read_text(encoding="utf-8"))
     with args.predictions.open(encoding="utf-8") as stream:
-        print(json.dumps(replay(cases, visible, map(json.loads, stream), args.model)))
+        print(json.dumps(replay(cases, visible, map(_receipt, stream), args.model)))
 
 
 if __name__ == "__main__":
