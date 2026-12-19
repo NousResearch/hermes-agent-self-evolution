@@ -1371,6 +1371,93 @@ fn cli_transport_and_exit_code_contracts() -> TestResult {
 }
 
 #[test]
+fn cli_instrument_batch1_contracts() -> TestResult {
+    let witness = serde_json::to_string(&json!([
+        [
+            digest('a'),
+            digest('b'),
+            digest('c'),
+            digest('c'),
+            digest('b'),
+            digest('d'),
+            digest('d'),
+            digest('b')
+        ],
+        [
+            digest('e'),
+            digest('f'),
+            digest('g'),
+            digest('f'),
+            digest('g'),
+            digest('h'),
+            digest('f'),
+            digest('h')
+        ]
+    ]))?;
+    let rogue = serde_json::to_string(&json!({
+        "model": "m",
+        "provider": "p",
+        "minimum_percent": 1,
+        "required": ["instructions"],
+        "cases": [{
+            "model": "m",
+            "provider": "p",
+            "family": "family",
+            "id": "case",
+            "rules": {"instructions": {"ready": 1, "first": 2}},
+            "deliveries": [{"batch": 1, "tokens": 1}],
+            "baseline": 10,
+            "initial": 1
+        }],
+        "rogue_key": true
+    }))?;
+    let transport = MemoryTransport::new(&[
+        ("witness.json", witness.as_str()),
+        ("bad.json", "{"),
+        ("plan.json", "{}"),
+        ("evidence.json", "{}"),
+        ("rogue.json", rogue.as_str()),
+    ]);
+    let outcome = run_with_transport(&arguments(&["blind-witness", "witness.json"]), &transport);
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.stderr, "");
+    let output = parse_unique(&outcome.stdout)?;
+    assert_eq!(
+        output.get("selected"),
+        Some(&json!([digest('a'), digest('e')]))
+    );
+
+    let outcome = run_with_transport(&arguments(&["batch-payback", "bad.json"]), &transport);
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.stdout, "");
+    assert!(outcome.stderr.starts_with("integrity failure: ValueError:"));
+
+    let outcome = run_with_transport(
+        &arguments(&["instruction-timing", "rogue.json"]),
+        &transport,
+    );
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.stdout, "");
+    assert!(outcome.stderr.starts_with("integrity failure: ValueError:"));
+
+    let wrong_digest = digest('0');
+    let outcome = run_with_transport(
+        &arguments(&[
+            "dispatch-contract",
+            "plan.json",
+            "evidence.json",
+            "--sha256",
+            wrong_digest.as_str(),
+        ]),
+        &transport,
+    );
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.stdout, "");
+    assert!(outcome.stderr.contains("dispatch plan digest mismatch"));
+    Ok(())
+}
+
+#[test]
 fn bounded_reads_and_symlink_refusal_contract() -> TestResult {
     let temp = tempdir()?;
     let file = temp.path().join("small.txt");

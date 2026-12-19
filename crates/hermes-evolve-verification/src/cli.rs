@@ -1282,6 +1282,111 @@ fn dispatch_ceilings(
     Ok(Some(outcome))
 }
 
+fn dispatch_instruments(
+    transport: &dyn CliTransport,
+    command: &str,
+    rest: &[String],
+) -> Result<Option<CliOutcome>> {
+    let plain = |handler: fn(&Value) -> hermes_evolve_instruments::Result<Value>,
+                 rejected: fn(&Value) -> bool|
+     -> Result<CliOutcome> {
+        let args = parse_args(rest, &[], &[])?;
+        let panel = read_doc(transport, positional(&args, 0, 1)?, false)?;
+        let result =
+            handler(&panel).map_err(|error| VerificationError::Value(error.to_string()))?;
+        Ok(CliOutcome {
+            exit_code: exit_flag(rejected(&result)),
+            stdout: pretty_line(&result)?,
+            stderr: String::new(),
+        })
+    };
+    let kwargs = |handler: fn(&Value) -> hermes_evolve_instruments::Result<Value>,
+                  rejected: fn(&Value) -> bool,
+                  fields: &[&str]|
+     -> Result<CliOutcome> {
+        let args = parse_args(rest, &[], &[])?;
+        let panel = read_doc(transport, positional(&args, 0, 1)?, false)?;
+        let object = doc_object(&panel, "expected a panel object")?;
+        allow_fields(object, &[], fields)?;
+        let result =
+            handler(&panel).map_err(|error| VerificationError::Value(error.to_string()))?;
+        Ok(CliOutcome {
+            exit_code: exit_flag(rejected(&result)),
+            stdout: pretty_line(&result)?,
+            stderr: String::new(),
+        })
+    };
+    let outcome = match command {
+        "action-divergence" => kwargs(
+            hermes_evolve_instruments::action_divergence::compare_panel,
+            |result| result.get("decision").and_then(Value::as_str) != Some("diagnostic_only"),
+            &["control", "candidate"],
+        )?,
+        "batch-payback" => kwargs(
+            hermes_evolve_instruments::batch_payback::screen_panel,
+            |result| result.get("hold").and_then(Value::as_bool) == Some(true),
+            &[
+                "control",
+                "variant",
+                "setup_ns",
+                "calibration_ns",
+                "audit_ns",
+                "target_bps",
+                "eligible",
+            ],
+        )?,
+        "blind-witness" => plain(hermes_evolve_instruments::blind_witness::select, |result| {
+            result.get("selected").is_none_or(Value::is_null)
+        })?,
+        "choice-transfer" => kwargs(
+            hermes_evolve_instruments::choice_transfer::screen_panel,
+            |result| result.get("hold").and_then(Value::as_bool) == Some(true),
+            &["routes", "cases", "pairs", "min_families"],
+        )?,
+        "dispatch-contract" => {
+            let args = parse_args(rest, &["--sha256"], &[])?;
+            let plan_path = positional(&args, 0, 2)?;
+            let evidence_path = positional(&args, 1, 2)?;
+            let expected = required(&args, "--sha256")?;
+            let raw = transport.read_bytes(plan_path)?;
+            if sha256(&raw) != expected {
+                return Err(VerificationError::Value(
+                    "dispatch plan digest mismatch".to_owned(),
+                ));
+            }
+            let plan_text = std::str::from_utf8(&raw)
+                .map_err(|error| VerificationError::Value(format!("invalid utf-8: {error}")))?;
+            let plan_doc = parse_unique(plan_text)?;
+            let evidence = read_doc(transport, evidence_path, false)?;
+            let result = hermes_evolve_instruments::dispatch_contract::compare(
+                &plan_doc, &evidence, expected,
+            )
+            .map_err(|error| VerificationError::Value(error.to_string()))?;
+            CliOutcome {
+                exit_code: exit_flag(result.get("hold").and_then(Value::as_bool) == Some(true)),
+                stdout: pretty_line(&result)?,
+                stderr: String::new(),
+            }
+        }
+        "environment-parity" => kwargs(
+            hermes_evolve_instruments::environment_parity::compare_panel,
+            |result| result.get("decision").and_then(Value::as_str) == Some("hold"),
+            &["reference", "trial", "pairs"],
+        )?,
+        "instruction-timing" => kwargs(
+            hermes_evolve_instruments::instruction_timing::screen_panel,
+            |result| result.get("decision").and_then(Value::as_str) != Some("screen_only"),
+            &["model", "provider", "minimum_percent", "required", "cases"],
+        )?,
+        "intent-invariance" => plain(
+            hermes_evolve_instruments::intent_invariance::check,
+            |result| result.get("failed").is_some_and(crate::json::truthy),
+        )?,
+        _ => return Ok(None),
+    };
+    Ok(Some(outcome))
+}
+
 fn dispatch(transport: &dyn CliTransport, command: &str, rest: &[String]) -> Result<CliOutcome> {
     if let Some(outcome) = dispatch_harness(transport, command, rest)? {
         return Ok(outcome);
@@ -1290,6 +1395,9 @@ fn dispatch(transport: &dyn CliTransport, command: &str, rest: &[String]) -> Res
         return Ok(outcome);
     }
     if let Some(outcome) = dispatch_ceilings(transport, command, rest)? {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = dispatch_instruments(transport, command, rest)? {
         return Ok(outcome);
     }
     Err(VerificationError::Value(format!(
