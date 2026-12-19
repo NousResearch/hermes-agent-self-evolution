@@ -42,6 +42,26 @@ python -m evolution.skills.evolve_skill --skill my-skill --eval-source golden --
   the custom host.
 - `--reflection-api-base` / `--reflection-api-key-env` put the reflection model on another server.
 
+## Require the model ID reported by the provider
+
+For `evolve_skill`, add `--served-task-model ID` and/or `--served-judge-model ID`
+to require exact response IDs independently of the request routes. For example,
+if `--eval-model openai/team-route` returns `model: team-v3`, pass
+`--served-task-model team-v3`. The judge pin requires `--metric judge` and is
+not inherited from the task, even when both use the same request route.
+
+Each pinned call checks `provider_data["model"]` before parsing, including
+cached responses. DSPy can fill the normalized model name from the request;
+that is not evidence. Missing or mismatched IDs record `ModelIdentityError`
+against the role and prevent a successful evaluation. A provider without this
+metadata cannot be used with a pin. A matching ID is a provider assertion,
+not authentication of the weights or proof of a new request.
+
+`models.roles.ROLE.expected_served_model` records the requested check, not
+proof that the role ran. Use non-secret IDs. Injected factories set this on
+`RoleSpec` instead. The flags do not cover dataset, relevance or reflection.
+Omitting both keeps existing behavior. Dry runs validate settings only.
+
 ## Repeating a skill evaluation
 
 By default, identical requests can reuse DSPy responses across runs. To compare

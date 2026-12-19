@@ -341,6 +341,62 @@ def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypat
     assert metrics["evolved_score"] > metrics["baseline_score"]
 
 
+@pytest.mark.parametrize("identity", ["matching", "missing", "different"])
+def test_skill_served_model_pins(tmp_path, monkeypatch, identity):
+    from tests.core import openai_fixture
+
+    original = openai_fixture.completion
+
+    def reply(text, model):
+        payload = original(text, model)
+        if model.startswith("judge-"):
+            if identity == "missing":
+                del payload["model"]
+            elif identity == "different":
+                payload["model"] = "private-unexpected-id"
+        return payload
+
+    monkeypatch.setattr(openai_fixture, "completion", reply)
+    task, judge = _uid("task"), _uid("judge")
+    with OpenAIFixture(_pipeline_responder) as fx:
+        result, metrics, skill = _run_cli(tmp_path, fx, "--eval-model", task, "--judge-model", judge,
+                                          "--served-task-model", task.split("/")[1],
+                                          "--served-judge-model", judge.split("/")[1], "--apply")
+    assert metrics, result.output
+    assert metrics["models"]["roles"]["task"]["expected_served_model"] == task.split("/")[1]
+    if identity == "matching":
+        assert metrics["status"] in ("improved", "not_improved")
+        assert metrics["lm_budget"]["calls"]["judge"] > 0
+    else:
+        assert result.exit_code == evolve_skill.EXIT_ERROR and metrics["status"] == "evaluation_failed"
+        assert metrics["lm_budget"]["failures"]["judge"]["ModelIdentityError"] > 0
+        assert metrics["baseline_score"] is metrics["evolved_score"] is None
+        assert "private-unexpected-id" not in result.output + json.dumps(metrics)
+        assert (tmp_path / "out" / "arith" / metrics["timestamp"] / "baseline_skill.md").read_bytes() == skill.read_bytes()
+
+
+def test_served_model_checks_cached_copies_and_async():
+    import asyncio
+    from dspy.lm15 import Config, Message, Request
+    from evolution.core.models import with_role
+
+    model = _uid()
+    request = Request(model=model, messages=(Message.user("identity"),), config=Config(max_tokens=16))
+    with OpenAIFixture(_qa) as fx:
+        factory = evolution_factory(optimizer_model=_uid(), eval_model=model, endpoint=Endpoint(fx.base_url))
+        lm = factory.lm("task")
+        lm(request)
+        asyncio.run(lm.acall(request))
+        count = len(fx.requests)
+        pinned = with_role(factory, "task", expected_served_model="other").lm("task").copy()
+        with pytest.raises(RuntimeError, match="task model ID"):
+            pinned(request)
+        with pytest.raises(RuntimeError, match="task model ID"):
+            asyncio.run(pinned.acall(request))
+        assert len(fx.requests) == count
+        assert factory.budget.snapshot()["failures"] == {"task": {"ModelIdentityError": 2}}
+
+
 def test_factory_cache_change_applies_to_memoized_roles():
     with OpenAIFixture(lambda body: "ok") as fx:
         factory = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url))
@@ -461,6 +517,8 @@ def test_cli_dead_endpoint_fails_closed_without_a_verdict(tmp_path):
     (["--api-base", "http://api.example.com/v1"], "loopback"),
     (["--api-key-env", "NOPE_UNSET_VAR", "--api-base", "http://127.0.0.1:1/v1"], "NOPE_UNSET_VAR"),
     (["--api-key-env", "X"], "needs --api-base"),
+    (["--served-task-model", " "], "served model ID"),
+    (["--served-judge-model", "judge", "--metric", "heuristic"], "requires --metric judge"),
     (["--request-timeout", "0"], "timeout"),
     (["--max-lm-calls", "0"], "positive"),
     (["--reflection-api-key-env", "UNSET"], "needs --reflection-api-base"),
