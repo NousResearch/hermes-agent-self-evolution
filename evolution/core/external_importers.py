@@ -358,7 +358,7 @@ def _read_copilot_workspace(workspace_path: Path) -> str:
     if not workspace_path.exists():
         return ""
     try:
-        for line in workspace_path.read_text().split("\n"):
+        for line in workspace_path.read_text(encoding="utf-8").split("\n"):
             if line.startswith("cwd:"):
                 return line.split(":", 1)[1].strip()
     except Exception:
@@ -1120,7 +1120,7 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
         for skill_dir in skills_dir.glob(pattern):
             skill_file = skill_dir / "SKILL.md"
             if skill_file.exists():
-                return skill_name, skill_file.read_text()
+                return skill_name, skill_file.read_text(encoding="utf-8")
 
     raise FileNotFoundError(f"Skill '{skill_name}' not found in {skills_dir}")
 
