@@ -4,7 +4,7 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 47 | 0 | 1 | 1 | 49 |
+| 47 | 1 | 0 | 1 | 49 |
 
 Scope: PAR-01 through PAR-49; the counts exclude PAR-50, which is unchanged.
 
@@ -78,5 +78,5 @@ Evidence cells name the implementing module and the passing suite or test that e
 | PAR-46 | probes | lesson probes and gate integration | verified | `optimize::lesson_probes`, `pipeline::pipeline`; `enumerated_probe_gates_lesson_deletion`, `lesson_probe_regression_fails_constraints_and_writes_report` |
 | PAR-47 | pipeline | end to end skill evolution flow | verified | `pipeline::pipeline`; `golden_exact_run_improves_and_writes_artifacts`, `apply_writes_evolved_skill_after_significant_judge_win` |
 | PAR-48 | command surface | unified command line, flags and exit codes | verified | `cli::args`, `cli::commands`, binary entrypoint; `help_lists_the_command_surface`, `version_flag_and_subcommand_report_status`, `unknown_flags_return_exit_code_two` |
-| PAR-49 | packaging | single binary image contract | todo | no packaging or image artefact is present; the workspace defines only the Cargo binary target |
+| PAR-49 | packaging | single binary image contract | ported | root `Containerfile` builds the locked release binary, validates its ELF magic and Python-free artefact, and copies only the executable into a non-root distroless runtime |
 | PAR-50 | retirement | fixture manifest and legacy tree removal | todo | outside the PAR-01 through PAR-49 audit scope; unchanged |
