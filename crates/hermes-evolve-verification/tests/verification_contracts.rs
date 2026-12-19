@@ -1475,18 +1475,41 @@ fn cli_instrument_batch2_contracts() -> TestResult {
             }
         ]
     }))?;
-    let rogue_cases = serde_json::to_string(&json!({
-        "cases": [
-            {
-                "id": "a",
-                "outcome": "pass",
-                "control": digest('a'),
-                "candidate": digest('b')
+    let mut rogue_cases = serde_json::from_str::<Value>(&collisions)?;
+    rogue_cases["rogue_key"] = json!(true);
+    let rogue_cases = serde_json::to_string(&rogue_cases)?;
+    let probe = |request: &str, state: &str, passed: bool| {
+        json!({
+            "request": request,
+            "state": state,
+            "check": "p1",
+            "passed": passed,
+            "contract": digest('a'),
+            "fixture": digest('b')
+        })
+    };
+    let clean_state = digest('1');
+    let fault_state = digest('2');
+    let probes = json!({
+        "clean": {
+            "state": clean_state.clone(),
+            "id": "clean",
+            "reference": [probe("clean", &clean_state, true)],
+            "candidate": [probe("clean", &clean_state, true)]
+        },
+        "faults": {
+            "f1": {
+                "state": fault_state.clone(),
+                "id": "fault",
+                "reference": [probe("fault", &fault_state, false)],
+                "candidate": [probe("fault", &fault_state, false)]
             }
-        ],
-        "rogue_key": true
-    }))?;
-    let rogue_probes = serde_json::to_string(&json!({"rogue_key": true}))?;
+        }
+    });
+    let mut rogue_probes = probes.clone();
+    rogue_probes["rogue_key"] = json!(true);
+    let probes = serde_json::to_string(&probes)?;
+    let rogue_probes = serde_json::to_string(&rogue_probes)?;
     let lifecycle = serde_json::to_string(&json!({
         "parent_before": "11",
         "first_read": "absent",
@@ -1509,6 +1532,7 @@ fn cli_instrument_batch2_contracts() -> TestResult {
     let transport = MemoryTransport::new(&[
         ("collisions.json", collisions.as_str()),
         ("rogue-cases.json", rogue_cases.as_str()),
+        ("probes.json", probes.as_str()),
         ("rogue-probes.json", rogue_probes.as_str()),
         ("lifecycle.json", lifecycle.as_str()),
         ("plan.json", plan.as_str()),
@@ -1526,6 +1550,12 @@ fn cli_instrument_batch2_contracts() -> TestResult {
     assert_eq!(outcome.exit_code, 2);
     assert_eq!(outcome.stdout, "");
     assert!(outcome.stderr.starts_with("integrity failure: ValueError:"));
+    let outcome = run_with_transport(
+        &arguments(&["probe-preservation", "probes.json"]),
+        &transport,
+    );
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.stderr, "");
     let outcome = run_with_transport(
         &arguments(&["probe-preservation", "rogue-probes.json"]),
         &transport,

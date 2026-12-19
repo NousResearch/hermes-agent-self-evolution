@@ -4,7 +4,7 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 45 | 2 | 1 | 1 | 49 |
+| 47 | 0 | 1 | 1 | 49 |
 
 Scope: PAR-01 through PAR-49; the counts exclude PAR-50, which is unchanged.
 
@@ -67,7 +67,7 @@ Evidence cells name the implementing module and the passing suite or test that e
 | PAR-35 | verification | shared instrument primitives | verified | `instruments::bits`, `value`, `rational`, `pyjson`, `pysource`, `evidence`; covered directly by `primitives_contract` (12 passing deterministic tests covering round-trips, boundaries, and error paths) |
 | PAR-36 | verification | panel and decision instruments | verified | `instruments::shared_decision`, `action_divergence`, `choice_transfer`, `paired_requests`, `placement`; `shared_decision_and_action_divergence_match_reference_panels`, `paired_requests_judge_repeats_crossover_and_batch_payback` |
 | PAR-37 | verification | repair and test evidence instruments | verified | `instruments::patch_union`, `recombine`, `relay`, `dispatch`, `probe_preservation`, `scope_evidence` plus `verification::repair_checkpoint`, `repair_controller`, `repair_edits`, `repair_outcome`, `repair_resources`, `repair_sources`; `repair_edits_checkpoint_controller_and_resources_contracts`, `dispatch_preflight_and_relay_packet_contracts`, `choice_transfer_route_support_and_patch_union` |
-| PAR-38 | verification | command surface for every instrument | ported | `verification::cli` exposes 25 deterministic subcommands and passes `cli_transport_and_exit_code_contracts`; the instrument library itself ships no binary or per-instrument command |
+| PAR-38 | verification | command surface for every instrument | verified | all 47/47 reference subcommands are wired in `verification::cli`; dispatch, exit-code, digest-pin, and field-allowlist contracts are exercised over representative subcommands by `cli_transport_and_exit_code_contracts`, `cli_instrument_batch1_contracts`, and `cli_instrument_batch2_contracts` |
 | PAR-39 | code search | counterexample guided synthesis and replay | verified | `code::search`, `code::replay`; `search_synthesize_records_failure_dag_and_budget`, `replay_verifies_reports_and_matches_paired_goldens` |
 | PAR-40 | code search | proof contract fingerprinting | verified | `code::int_bridge::proof`, `code::summary::contract_in`; `int_bridge_constants_challenge_and_proof_constants_match`, `summary_contracts_and_synthesis_match_reference`, `int_bridge_audit_reads_positioned_axioms` |
 | PAR-41 | code search | restricted source translation and equivalence audit | verified | `code::int_bridge::translate`, `code::int_bridge::bridge`; `int_bridge_translation_matches_reference_goldens`, `int_bridge_check_reports_unsupported_and_bridge_errors` |
