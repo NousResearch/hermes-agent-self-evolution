@@ -190,7 +190,8 @@ def test_lesson_budget_refusal_preserves_candidate_without_a_verdict(tmp_path, m
     data = tmp_path / "golden.jsonl"
     data.write_text("".join(json.dumps({"task_input": f"case {i}", "expected_behavior": "ok"}) + "\n"
                             for i in range(8)))
-    factory = evolution_factory(optimizer_model="openai/refl", eval_model="openai/task", max_calls=1)
+    factory = evolution_factory(optimizer_model="openai/refl", eval_model="openai/task", max_calls=2)
+    factory.budget.charge("task")  # A reused factory already spent one call before this run.
 
     class Opt:
         def compile(self, module, **kw):
@@ -202,6 +203,9 @@ def test_lesson_budget_refusal_preserves_candidate_without_a_verdict(tmp_path, m
                        model_factory=factory, hermes_repo=str(tmp_path), output_dir=str(tmp_path / "out"))
     assert result["status"] == "budget_exhausted" and result["budget_stage"] == "lesson_probes"
     assert result["lm_budget"]["refused_calls"] == 1 and result["improvement"] is None
+    assert result["lm_budget"]["calls_by_stage"] == {
+        "before_run": {"task": 1}, "dataset": {}, "optimization": {"reflection": 1}, "lesson_probes": {},
+    }
     run = Path(result["output_dir"])
     assert (run / "evolved_skill.md").read_text() == skill.read_text()
     assert (run / "evolved_candidate.md").read_text() != skill.read_text()

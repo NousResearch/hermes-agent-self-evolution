@@ -110,6 +110,14 @@ python -m evolution.skills.evolve_skill --skill arxiv \
    and the optimizer logs to `output/<skill>/<timestamp>/`. `--apply`
    overwrites the source `SKILL.md`, and only for an improved run.
 
+`metrics.json` breaks down `lm_budget.calls` by role in `lm_budget.calls_by_stage`.
+`before_run` separates prior charges on a reused factory. The other entries
+cover dataset construction, optimization, lesson probes and holdout scoring.
+An empty entry means the stage used no calls; skipped stages are absent.
+These are shared budget charges (including cache hits), not HTTP attempts,
+tokens or dollars. Refused calls are counted separately in `refused_calls`.
+Use a dedicated factory per concurrent run to keep the breakdown attributable.
+
 | Exit code | Meaning |
 |-----------|---------|
 | 0 | Improved: passed every constraint and significantly beat the baseline |
