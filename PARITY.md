@@ -4,9 +4,9 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 48 | 0 | 0 | 1 | 49 |
+| 49 | 0 | 0 | 1 | 50 |
 
-Scope: PAR-01 through PAR-49; the counts exclude PAR-50, which is unchanged.
+Scope: PAR-01 through PAR-50.
 
 ### Gate results
 
@@ -14,7 +14,7 @@ Scope: PAR-01 through PAR-49; the counts exclude PAR-50, which is unchanged.
 |---|---|
 | format | PASS — `cargo fmt --all -- --check` |
 | lint | PASS — `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings across all 20 workspace packages) |
-| tests | PASS — 598 passed, 0 failed, 0 ignored, 67 suites (`cargo test --workspace --locked`) |
+| tests | PASS — 600 passed, 0 failed, 0 ignored, 68 suites (`cargo test --workspace --locked`) |
 | advisories | PASS — 0 vulnerabilities across 125 dependencies; 1 allowed unmaintained warning (`unsafe-libyaml 0.2.11`) (`cargo audit`) |
 | policy | PASS — advisories ok, bans ok, licences ok, sources ok (`cargo deny check`) |
 
@@ -79,4 +79,4 @@ Evidence cells name the implementing module and the passing suite or test that e
 | PAR-47 | pipeline | end to end skill evolution flow | verified | `pipeline::pipeline`; `golden_exact_run_improves_and_writes_artifacts`, `apply_writes_evolved_skill_after_significant_judge_win` |
 | PAR-48 | command surface | unified command line, flags and exit codes | verified | `cli::args`, `cli::commands`, binary entrypoint; `help_lists_the_command_surface`, `version_flag_and_subcommand_report_status`, `unknown_flags_return_exit_code_two` |
 | PAR-49 | packaging | single binary image contract | verified | multi-stage root `Containerfile` (`rust:1.100-slim` -> `gcr.io/distroless/cc-debian12:nonroot`, `65532:65532`); clean `--locked --bin evolve` release build (53.45s) validates ELF `7f454c46` and zero `.py`/python3/pip/pip3 artifacts; container `--help` smoke test exits 0 |
-| PAR-50 | retirement | fixture manifest and legacy tree removal | todo | outside the PAR-01 through PAR-49 audit scope; unchanged |
+| PAR-50 | retirement | fixture manifest and legacy tree removal | verified | `assets/MANIFEST.sha256` lists exactly 31 unique frozen fixtures at their retained paths; `manifest_contracts`: `manifest_entries_match_regular_files_inside_the_repository` verifies every digest, rejects duplicates and any non-31 count, excludes `evolution/code/` entries, confirms the retired `evolution/code` tree is absent, rejects symlinked path components, and enforces lexical and canonical repository containment with regular-file status; `no_python_sources_exist_anywhere` walks the entire repository (skipping only the root `.git` and root `target`) and rejects case-insensitive `.py` files and symlinks |
