@@ -82,7 +82,7 @@ class Nous:
 
 
 def verify_meter(rows, path):
-    receipts = [load_record(line) for line in path.read_text().splitlines()]
+    receipts = [load_record(line) for line in path.read_text(encoding="utf-8").splitlines()]
     if len(receipts) != sum(row["calls"] for row in rows):
         raise ValueError("incomplete or extra Nous receipts")
     bound = any("request_sha256" in r for r in receipts) or any("receipt_sha256" in row for row in rows)
