@@ -41,7 +41,7 @@ fn expect_reject<T: Debug>(result: Result<T>, expected: &str) {
 
 fn reference_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../evolution/code")
+        .join("../../tests/fixtures/code")
         .join(relative)
 }
 
@@ -623,7 +623,7 @@ fn int_bridge_translation_matches_reference_goldens() -> Result<()> {
         "def ref_fn (v_x : Int) : Except PyErr Int := do\n  return (v_x + (5 : Int))"
     );
 
-    let fixture = reference_path("bridge_examples/clamp_ref.py");
+    let fixture = reference_path("bridge_examples/clamp_ref.fixture");
     let (source, extracted_consts) = int_bridge::extract_function(&fixture, "clamp")?;
     assert!(extracted_consts.is_empty());
     assert_eq!(

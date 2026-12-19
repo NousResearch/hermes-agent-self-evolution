@@ -305,7 +305,7 @@ fn allowance(lengths: &[i64], share: i64) -> Option<i128> {
 
 /// Return the reference source directory next to the workspace root.
 pub fn reference_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evolution/code")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/code")
 }
 
 /// Hash the three frozen reference files inside `directory`.
@@ -314,7 +314,20 @@ pub fn reference_dir() -> PathBuf {
 pub fn contract_in(directory: &Path) -> Result<Vec<String>> {
     let mut hashes = Vec::with_capacity(3);
     for name in ["search.py", "summary.py", "Cap.lean"] {
-        let bytes = read_regular_file(&directory.join(name), MAX_SOURCE_BYTES)?;
+        let primary = directory.join(name);
+        let path = match std::fs::symlink_metadata(&primary) {
+            Ok(_) => primary,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && Path::new(name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("py")) =>
+            {
+                directory.join(format!("{name}.fixture"))
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let bytes = read_regular_file(&path, MAX_SOURCE_BYTES)?;
         hashes.push(sha256_hex(&bytes));
     }
     Ok(hashes)

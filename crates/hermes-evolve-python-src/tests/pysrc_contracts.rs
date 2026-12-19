@@ -36,12 +36,18 @@ fn string_literals(tokens: &[Token]) -> Vec<&StrLiteral> {
 /// List the fixture files used for scanning stress and parity checks.
 fn bridge_example_paths() -> Vec<PathBuf> {
     let dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../evolution/code/bridge_examples");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/code/bridge_examples");
     let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
         .unwrap()
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| path.is_file())
+        .filter(|path| {
+            path.is_file()
+                && matches!(
+                    path.extension().and_then(std::ffi::OsStr::to_str),
+                    Some("fixture" | "tactics")
+                )
+        })
         .collect();
     paths.sort();
     assert!(!paths.is_empty(), "bridge example fixtures are missing");
@@ -175,8 +181,8 @@ fn bridge_examples_scan_and_hash_deterministically() {
     }
     let clamp = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../evolution/code/bridge_examples")
-            .join("clamp_ref.py"),
+            .join("../../tests/fixtures/code/bridge_examples")
+            .join("clamp_ref.fixture"),
     )
     .unwrap();
     let defs = functions(&clamp);

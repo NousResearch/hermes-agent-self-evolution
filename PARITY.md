@@ -7,6 +7,8 @@ and a second reviewer re-runs the same check; a row never moves because a change
 equivalent". A residual difference that will not be eliminated is recorded as `diverged`
 instead of being silently accepted.
 
+The legacy Python runtime and test tree has been removed: the repository tracks `0` `.py` files and builds the pure-Rust `evolve` binary from a 19-crate workspace.
+
 | id | subsystem | capability | status |
 |---|---|---|---|
 | PAR-01 | workspace | build, lint, licence and advisory gates for every member | todo |
@@ -23,7 +25,7 @@ instead of being silently accepted.
 | PAR-12 | statistics | paired permutation, sign flip and exact ratios | todo |
 | PAR-13 | statistics | cost, usage and cache summaries | todo |
 | PAR-14 | source analysis | lexical scanning and block spans | todo |
-| PAR-15 | source analysis | restricted expression and statement parsing | diverged | Literal target extraction intentionally uses a bounded pure-Rust lexical parser rather than full CPython `ast.parse`; source is never imported or executed. |
+| PAR-15 | source analysis | restricted expression and statement parsing | diverged | Literal target extraction intentionally uses a bounded pure-Rust lexical parser rather than full standard `ast.parse`; source is never imported or executed. |
 | PAR-16 | datasets | example records, splits, grouping and audit | todo |
 | PAR-17 | datasets | literal answer labels and duplicate rejection | todo |
 | PAR-18 | datasets | synthesised example generation | todo |

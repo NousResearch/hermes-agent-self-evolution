@@ -13,27 +13,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  pytest:
+  rust:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.12", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          python-version: ${{ matrix.python-version }}
-          cache: pip
-      - name: Install
-        run: pip install -e ".[dev]"
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
-        # Unit tests make no LLM calls; HOME is isolated so importer tests
-        # can't pick up a runner's real session history.
-        env:
-          HOME: ${{ runner.temp }}/home
-        run: |
-          mkdir -p "$HOME"
-          python -m pytest -q
+        run: cargo test --workspace --locked
