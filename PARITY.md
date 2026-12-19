@@ -13,8 +13,8 @@ Scope: PAR-01 through PAR-49; the counts exclude PAR-50, which is unchanged.
 | gate | result |
 |---|---|
 | format | PASS — `cargo fmt --all -- --check` |
-| lint | PASS — `cargo clippy --workspace --all-targets --locked -- -D warnings` (4 benign unused workspace dependency warnings) |
-| tests | PASS — 584 passed, 0 failed, 0 ignored, 66 suites (`cargo test --workspace --locked`) |
+| lint | PASS — `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings across all 20 workspace packages) |
+| tests | PASS — 598 passed, 0 failed, 0 ignored, 67 suites (`cargo test --workspace --locked`) |
 | advisories | PASS — 0 vulnerabilities across 125 dependencies; 1 allowed unmaintained warning (`unsafe-libyaml 0.2.11`) (`cargo audit`) |
 | policy | PASS — advisories ok, bans ok, licences ok, sources ok (`cargo deny check`) |
 
