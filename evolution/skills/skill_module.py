@@ -15,7 +15,7 @@ from typing import Iterable, Optional
 import dspy
 import yaml
 
-from evolution.core.models import track_prediction_errors
+from evolution.core.models import TrackedChainOfThought
 
 
 def split_frontmatter(raw: str) -> tuple[str, str]:
@@ -185,7 +185,7 @@ class SkillModule(dspy.Module):
 
     def __init__(self, skill_text: str):
         super().__init__()
-        self.predictor = dspy.ChainOfThought(TaskWithSkill.with_instructions(skill_text))
+        self.predictor = TrackedChainOfThought(TaskWithSkill.with_instructions(skill_text))
 
     @property
     def skill_text(self) -> str:
@@ -193,8 +193,7 @@ class SkillModule(dspy.Module):
         return self.predictor.predict.signature.instructions
 
     def forward(self, task_input: str) -> dspy.Prediction:
-        with track_prediction_errors():
-            result = self.predictor(task_input=task_input)
+        result = self.predictor(task_input=task_input)
         return dspy.Prediction(output=result.output)
 
 

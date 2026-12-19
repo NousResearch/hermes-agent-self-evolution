@@ -22,7 +22,7 @@ from typing import Callable, Optional
 import dspy
 
 from evolution.core.config import EvolutionConfig
-from evolution.core.models import track_prediction_errors
+from evolution.core.models import TrackedChainOfThought
 
 
 @dataclass
@@ -78,7 +78,7 @@ class LLMJudge:
 
     def __init__(self, config: EvolutionConfig, lm: Optional[dspy.LM] = None):
         self.config = config
-        self.judge = dspy.ChainOfThought(JudgeSignature)
+        self.judge = TrackedChainOfThought(JudgeSignature)
         # Build the LM once; temperature 0 keeps repeat judgments of the same
         # output stable (DSPy's cache then makes them identical).
         self.lm = lm if lm is not None else dspy.LM(config.judge_model or config.eval_model, temperature=0.0)
@@ -92,7 +92,7 @@ class LLMJudge:
         max_size: Optional[int] = None,
     ) -> FitnessScore:
         """Score an agent output using LLM-as-judge."""
-        with dspy.context(lm=self.lm), track_prediction_errors():
+        with dspy.context(lm=self.lm):
             result = self.judge(
                 task_input=task_input,
                 expected_behavior=expected_behavior,
