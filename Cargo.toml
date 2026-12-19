@@ -65,24 +65,20 @@ tempfile = "3.27"
 thiserror = "2.0"
 time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 unicode_names2 = "4.0"
-walkdir = "2.5"
 zeroize = { version = "1.9", features = ["derive"] }
 
 hermes-evolve-cli = { path = "crates/hermes-evolve-cli" }
-hermes-evolve-code = { path = "crates/hermes-evolve-code" }
 hermes-evolve-continuation = { path = "crates/hermes-evolve-continuation" }
 hermes-evolve-core = { path = "crates/hermes-evolve-core" }
 hermes-evolve-dataset = { path = "crates/hermes-evolve-dataset" }
 hermes-evolve-factory = { path = "crates/hermes-evolve-factory" }
 hermes-evolve-gates = { path = "crates/hermes-evolve-gates" }
 hermes-evolve-ingest = { path = "crates/hermes-evolve-ingest" }
-hermes-evolve-instruments = { path = "crates/hermes-evolve-instruments" }
 hermes-evolve-lm = { path = "crates/hermes-evolve-lm" }
 hermes-evolve-optimize = { path = "crates/hermes-evolve-optimize" }
 hermes-evolve-pipeline = { path = "crates/hermes-evolve-pipeline" }
 hermes-evolve-python-src = { path = "crates/hermes-evolve-python-src" }
 hermes-evolve-report = { path = "crates/hermes-evolve-report" }
-hermes-evolve-routing = { path = "crates/hermes-evolve-routing" }
 hermes-evolve-stats = { path = "crates/hermes-evolve-stats" }
 hermes-evolve-targets = { path = "crates/hermes-evolve-targets" }
 hermes-evolve-text = { path = "crates/hermes-evolve-text" }
