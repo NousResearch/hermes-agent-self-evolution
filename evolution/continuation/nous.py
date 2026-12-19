@@ -53,6 +53,8 @@ class Nous:
             if data == b"[DONE]":
                 break
             event = json.loads(data)
+            if not isinstance(event, dict):
+                raise ValueError("SSE event payload must be a JSON object")
             if event.get("model"):
                 models.add(event["model"])
             if event.get("usage"):
