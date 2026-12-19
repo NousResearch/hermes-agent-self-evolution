@@ -381,6 +381,16 @@ def test_dataset_model_error_keeps_baseline_and_failure_ledger(tmp_path, monkeyp
     assert not (run / "evolved_skill.md").exists()
 
 
+@pytest.mark.parametrize("payload", ["not-json-private-marker", '[{"foo": 1}]'])
+def test_invalid_generated_cases_have_a_record_without_model_text(tmp_path, payload):
+    with OpenAIFixture(lambda body: fields_answer(plan="r", test_cases=payload)) as fx:
+        result, metrics, _ = _run_cli(tmp_path, fx, "--eval-source", "synthetic")
+    assert result.exit_code == evolve_skill.EXIT_ERROR
+    assert metrics and metrics["failure_type"] == "SyntheticDatasetError"
+    assert metrics["failure_stage"] == "dataset" and metrics["p_value"] is None
+    assert payload not in result.output + json.dumps(metrics)
+
+
 def test_dataset_budget_refusal_is_not_an_optimizer_error(tmp_path):
     with OpenAIFixture(_pipeline_responder) as fx:
         result, metrics, _ = _run_cli(tmp_path, fx, "--eval-source", "synthetic",

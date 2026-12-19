@@ -34,7 +34,7 @@ from rich.table import Table
 from evolution.core.config import EvolutionConfig, _discover_hermes_agent_path
 from evolution.core.constraints import ConstraintResult, ConstraintValidator
 from evolution.core.dataset_builder import (
-    EvalDataset, GoldenCaseError, GoldenDatasetLoader, SyntheticDatasetBuilder, task_vote_key,
+    EvalDataset, GoldenCaseError, GoldenDatasetLoader, SyntheticDatasetBuilder, SyntheticDatasetError, task_vote_key,
 )
 from evolution.core.external_importers import build_dataset_from_external
 from evolution.core.fitness import LLMJudge, exact_target, make_skill_metric
@@ -430,7 +430,7 @@ def evolve(
             # Provider errors may include request data. Persist only the error class.
             kind = type(exc).__name__
             outcome = {"status": "evaluation_failed", "failure_stage": stage, "failure_type": kind}
-            console.print(f"[red]Model call failed during {stage} ({kind}) — saved baseline only[/red]")
+            console.print(f"[red]Model evaluation failed during {stage} ({kind}) — saved baseline only[/red]")
         metrics = {
             "skill_name": skill["name"], "skill_path": str(skill_path), "timestamp": timestamp,
             "optimizer": optimizer, "fitness": metric, "iterations": iterations,
@@ -448,7 +448,7 @@ def evolve(
     try:
         dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config, claude_projects, factory,
                                  score_saved_task=score_saved_task)
-    except (BudgetExhausted, IncompleteGeneration, dspy.LMError) as exc:
+    except (BudgetExhausted, IncompleteGeneration, SyntheticDatasetError, dspy.LMError, dspy.AdapterParseError) as exc:
         timestamp, run_dir = open_run()
         return early_stop("dataset", exc)
     if eval_source == "golden" and metric == "judge" and any(
