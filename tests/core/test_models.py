@@ -290,6 +290,35 @@ def _run_cli(tmp_path, fx, *extra):
     return result, (json.loads(runs[0].read_text()) if runs else None), skill
 
 
+@pytest.mark.parametrize("role", ["task", "judge"])
+def test_gepa_invalid_predictions_cannot_produce_a_verdict(tmp_path, role):
+    def answer(body):
+        if body["model"].startswith(role + "-"):
+            return "no fields here"
+        return _pipeline_responder(body)
+
+    with OpenAIFixture(answer) as fx:
+        result, metrics, skill = _run_cli(tmp_path, fx, "--judge-model", _uid("judge"),
+                                          "--no-response-cache", "--apply")
+    assert metrics and metrics["status"] == "evaluation_failed"
+    assert result.exit_code == evolve_skill.EXIT_ERROR and metrics["failure_stage"] == "optimization"
+    assert metrics["lm_budget"]["failures"][role]["AdapterParseError"] > 0
+    assert all(metrics[k] is None for k in ("baseline_score", "evolved_score", "improvement", "p_value"))
+    run = tmp_path / "out" / "arith" / metrics["timestamp"]
+    assert (run / "baseline_skill.md").read_bytes() == skill.read_bytes()
+
+
+def test_task_parse_exception_omits_raw_reply_before_optimizer_logging():
+    with OpenAIFixture(lambda body: "private-invalid-reply") as fx:
+        factory = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url))
+        module = evolve_skill.SkillModule(BODY)
+        module.set_lm(factory.lm("task"))
+        with dspy.context(lm=factory.lm("judge")), pytest.raises(dspy.AdapterParseError) as err:
+            module(task_input="test")
+    assert "private-invalid-reply" not in str(err.value)
+    assert factory.budget.failures == {"task": {"AdapterParseError": 1}}
+
+
 def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-ambient-must-not-leak")
     with OpenAIFixture(_pipeline_responder) as fx:

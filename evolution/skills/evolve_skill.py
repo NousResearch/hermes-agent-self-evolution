@@ -423,9 +423,10 @@ def evolve(
 
     def early_stop(stage, exc):
         # Nothing trustworthy came back; keep the baseline and the budget ledger.
-        if isinstance(exc, BudgetExhausted):
+        if isinstance(exc, BudgetExhausted) or factory.budget.exhausted:
             outcome = {"status": "budget_exhausted", "budget_stage": stage}
-            console.print(f"[yellow]⚠ {exc} during {stage} — saved baseline only[/yellow]")
+            reason = factory.budget.exhausted_reason or str(exc)
+            console.print(f"[yellow]⚠ LM budget exhausted during {stage} ({reason}) — saved baseline only[/yellow]")
         else:
             # Provider errors may include request data. Persist only the error class.
             kind = type(exc).__name__
@@ -512,7 +513,7 @@ def evolve(
     try:
         with dspy.context(lm=task_lm):
             optimized_module = opt.compile(baseline_module, **compile_kwargs)
-    except BudgetExhausted as exc:
+    except (BudgetExhausted, IncompleteGeneration, dspy.LMError, dspy.AdapterParseError) as exc:
         return early_stop("optimization", exc)
     elapsed = time.time() - start_time
     console.print(f"\n  Optimization completed in {elapsed:.1f}s")
@@ -616,7 +617,8 @@ def evolve(
     except BudgetExhausted:
         return budget_stop("holdout")
     except Exception as exc:
-        finish("evaluation_failed", failure_type=type(exc).__name__)
+        finish("evaluation_failed", failure_stage="holdout", failure_type=type(exc).__name__,
+               baseline_score=None, evolved_score=None, improvement=None, p_value=None)
         raise EvolutionError(f"Incomplete holdout ({type(exc).__name__}); no verdict") from exc
     base_units = _means(units, baseline_scores)
     new_units = _means(units, evolved_scores)
