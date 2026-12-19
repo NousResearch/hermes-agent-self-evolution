@@ -255,6 +255,8 @@ def track_prediction_errors():
     except dspy.AdapterParseError as exc:
         if isinstance(lm, BudgetedLM):
             lm.budget.record_failure(lm.role, exc)
+            # Optimizers log caught exceptions, including the raw model response.
+            raise dspy.AdapterParseError(exc.adapter_name, exc.signature, "[omitted]") from None
         raise
 
 

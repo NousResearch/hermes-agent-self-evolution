@@ -308,6 +308,15 @@ def test_gepa_invalid_predictions_cannot_produce_a_verdict(tmp_path, role):
     assert (run / "baseline_skill.md").read_bytes() == skill.read_bytes()
 
 
+def test_task_parse_exception_omits_raw_reply_before_optimizer_logging():
+    with OpenAIFixture(lambda body: "private-invalid-reply") as fx:
+        factory = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url))
+        with dspy.context(lm=factory.lm("task")), pytest.raises(dspy.AdapterParseError) as err:
+            evolve_skill.SkillModule(BODY)(task_input="test")
+    assert "private-invalid-reply" not in str(err.value)
+    assert factory.budget.failures == {"task": {"AdapterParseError": 1}}
+
+
 def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-ambient-must-not-leak")
     with OpenAIFixture(_pipeline_responder) as fx:
