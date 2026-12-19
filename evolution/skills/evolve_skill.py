@@ -44,11 +44,13 @@ from evolution.core.models import (
     BudgetExhausted,
     Endpoint,
     IncompleteGeneration,
+    ModelIdentityError,
     ModelConfigError,
     ModelFactory,
     accepts_lm,
     evolution_factory,
     validate_trial_id,
+    with_role,
 )
 from evolution.core.stats import paired_permutation_pvalue
 from evolution.skills import lesson_probes as lp
@@ -170,6 +172,8 @@ def _lm_hook(consumer, factory: Optional[ModelFactory], role: str) -> dict:
     if accepts_lm(consumer):
         return {"lm": factory.lm(role)}
     spec = factory.roles.get(role)
+    if spec is not None and spec.expected_served_model is not None:
+        raise EvolutionError(f"Cannot verify {role} model identity without an injected LM")
     if spec is not None and (spec.endpoint or factory.endpoint) is not None:
         raise EvolutionError(
             f"{getattr(consumer, '__name__', consumer)} cannot use the configured endpoint yet "
@@ -302,6 +306,11 @@ def evolve(
     score_saved_task: bool = False,
     trial_id: Optional[str] = None,
     no_response_cache: bool = False,
+    served_task_model: Optional[str] = None,
+    served_judge_model: Optional[str] = None,
+    served_dataset_model: Optional[str] = None,
+    served_relevance_model: Optional[str] = None,
+    served_reflection_model: Optional[str] = None,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
@@ -392,6 +401,20 @@ def evolve(
             max_seconds=max_wall_seconds,
             trial_id=trial_id,
         )
+        if served_judge_model is not None and metric != "judge":
+            raise ModelConfigError("--served-judge-model requires --metric judge")
+        if served_dataset_model is not None and eval_source != "synthetic":
+            raise ModelConfigError("--served-dataset-model requires --eval-source synthetic")
+        if served_relevance_model is not None and eval_source != "sessiondb":
+            raise ModelConfigError("--served-relevance-model requires --eval-source sessiondb")
+        for role, pin in (("task", served_task_model), ("judge", served_judge_model),
+                          ("dataset", served_dataset_model), ("relevance", served_relevance_model),
+                          ("reflection", served_reflection_model)):
+            if pin is not None:
+                if model_factory is not None:
+                    raise ModelConfigError("For an injected factory set expected_served_model on its RoleSpec")
+                factory = with_role(factory, role, expected_served_model=pin)
+                factory.budget.stop_on_identity_error = True
         effective_trial = validate_trial_id(getattr(factory, "trial_id", None))
         if trial_id is not None and effective_trial != trial_id:
             # Never rewrite a caller's factory (its LMs may already be built); tag it there.
@@ -450,6 +473,9 @@ def evolve(
         dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config, claude_projects, factory,
                                  score_saved_task=score_saved_task)
     except (BudgetExhausted, IncompleteGeneration, SyntheticDatasetError, dspy.LMError, dspy.AdapterParseError) as exc:
+        timestamp, run_dir = open_run()
+        return early_stop("dataset", exc)
+    except ModelIdentityError as exc:
         timestamp, run_dir = open_run()
         return early_stop("dataset", exc)
     if eval_source == "golden" and metric == "judge" and any(
@@ -513,7 +539,7 @@ def evolve(
     try:
         with dspy.context(lm=task_lm):
             optimized_module = opt.compile(baseline_module, **compile_kwargs)
-    except (BudgetExhausted, IncompleteGeneration, dspy.LMError, dspy.AdapterParseError) as exc:
+    except (BudgetExhausted, IncompleteGeneration, ModelIdentityError, dspy.LMError, dspy.AdapterParseError) as exc:
         return early_stop("optimization", exc)
     elapsed = time.time() - start_time
     console.print(f"\n  Optimization completed in {elapsed:.1f}s")
@@ -724,6 +750,11 @@ def evolve(
               help="Retries per LM request for transient errors (auth errors are not retried)")
 @click.option("--max-lm-calls", default=None, type=int, help="Stop cleanly after this many LM calls across all roles")
 @click.option("--max-wall-seconds", default=None, type=float, help="Stop cleanly once this much time has elapsed")
+@click.option("--served-task-model", help="Require this exact provider-reported ID on task responses")
+@click.option("--served-judge-model", help="Require this exact provider-reported ID on judge responses")
+@click.option("--served-dataset-model", help="Require this provider ID for synthetic dataset generation")
+@click.option("--served-relevance-model", help="Require this provider ID for session relevance scoring")
+@click.option("--served-reflection-model", help="Require this provider ID for optimizer proposals")
 @click.option("--trial-id", default=None,
               help="Separate task and judge response caches by trial. New tags may increase costs. "
                    "Reuse a tag to allow cache hits. Tags are saved in metrics; do not use secrets.")
@@ -740,7 +771,8 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
          judge_model, api_base, api_key_env, reflection_api_base, reflection_api_key_env, allow_remote_endpoint,
          request_timeout, lm_retries, no_response_cache, max_lm_calls, max_wall_seconds,
          hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes, claude_projects,
-         score_saved_task, trial_id):
+         score_saved_task, trial_id, served_task_model, served_judge_model, served_dataset_model,
+         served_relevance_model, served_reflection_model):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     try:
         result = evolve(
@@ -770,6 +802,11 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             request_timeout=request_timeout,
             lm_retries=lm_retries,
             no_response_cache=no_response_cache,
+            served_task_model=served_task_model,
+            served_judge_model=served_judge_model,
+            served_dataset_model=served_dataset_model,
+            served_relevance_model=served_relevance_model,
+            served_reflection_model=served_reflection_model,
             max_lm_calls=max_lm_calls,
             max_wall_seconds=max_wall_seconds,
             trial_id=trial_id,
