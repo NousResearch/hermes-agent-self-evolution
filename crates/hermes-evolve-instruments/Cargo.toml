@@ -8,5 +8,18 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[dependencies]
+hermes-evolve-core.workspace = true
+hermes-evolve-stats.workspace = true
+hermes-evolve-python-src.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
