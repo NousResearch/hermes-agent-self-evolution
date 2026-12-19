@@ -5,6 +5,8 @@
 pub(crate) struct BitSet {
     /// Packed words; bit `i` lives in word `i / 64` at offset `i % 64`.
     words: Vec<u64>,
+    /// Number of bit positions within the configured width.
+    width: usize,
 }
 
 impl BitSet {
@@ -12,6 +14,7 @@ impl BitSet {
     pub(crate) fn new(bits: usize) -> Self {
         Self {
             words: vec![0; bits.div_ceil(64)],
+            width: bits,
         }
     }
 
@@ -26,6 +29,9 @@ impl BitSet {
 
     /// Set one bit position, ignoring positions beyond the configured width.
     pub(crate) fn set(&mut self, index: usize) {
+        if index >= self.width {
+            return;
+        }
         if let Some(word) = self.words.get_mut(index / 64) {
             *word |= 1_u64 << (index % 64);
         }
@@ -46,6 +52,7 @@ impl BitSet {
 
     /// Union another bitset into this one.
     pub(crate) fn union_assign(&mut self, other: &Self) {
+        self.width = self.width.max(other.width);
         if other.words.len() > self.words.len() {
             self.words.resize(other.words.len(), 0);
         }
@@ -62,7 +69,10 @@ impl BitSet {
             .zip(&other.words)
             .map(|(left, right)| left & right)
             .collect();
-        Self { words }
+        Self {
+            words,
+            width: self.width.min(other.width),
+        }
     }
 
     /// Bits present in this set but absent from `other`.
@@ -73,6 +83,9 @@ impl BitSet {
             .enumerate()
             .map(|(index, word)| word & !other.words.get(index).copied().unwrap_or(0))
             .collect();
-        Self { words }
+        Self {
+            words,
+            width: self.width,
+        }
     }
 }

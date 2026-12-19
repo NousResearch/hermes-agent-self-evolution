@@ -103,6 +103,7 @@ fn bitset_crosses_word_boundaries_and_preserves_difference_width() {
     let mut boundary = BitSet::new(65);
     boundary.set(0);
     boundary.set(64);
+    boundary.set(65);
     boundary.set(128);
     assert_eq!(boundary.count_ones(), 2);
     assert!(!boundary.is_empty());
