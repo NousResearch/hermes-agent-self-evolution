@@ -312,6 +312,17 @@ def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypat
     assert metrics["evolved_score"] > metrics["baseline_score"]
 
 
+def test_factory_cache_change_applies_to_memoized_roles():
+    with OpenAIFixture(lambda body: "ok") as fx:
+        factory = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url))
+        for enabled, expected in [(True, 1), (False, 3), (True, 3)]:
+            factory.cache = enabled
+            lm = factory.lm("task")
+            assert lm.budget is factory.budget
+            assert lm("same") == lm("same") == ["ok"]
+            assert len(fx.requests) == expected
+
+
 def test_cli_no_response_cache_dispatches_repeated_calls(tmp_path):
     with OpenAIFixture(_pipeline_responder) as fx:
         result, metrics, _ = _run_cli(tmp_path, fx, "--no-response-cache")

@@ -393,9 +393,9 @@ class ModelFactory:
 
     def lm(self, role: str) -> BudgetedLM:
         trial_id = self.trial_id if role in TRIAL_ROLES else None
-        # A caller may reuse a factory across trials. Keep its shared budget,
-        # but never return a memoized LM belonging to a previous trial.
-        if role not in self._built or self._built[role].trial_id != trial_id:
+        # Keep the shared budget, but do not reuse an LM with stale cache settings.
+        current = self._built.get(role)
+        if current is None or current.trial_id != trial_id or current.cache != self.cache:
             kwargs = self.kwargs_for(role)  # validates the role first
             self._built[role] = BudgetedLM(self.roles[role].model, role=role, budget=self.budget,
                                            trial_id=trial_id, **kwargs)
