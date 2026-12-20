@@ -187,6 +187,28 @@ false`. Matching hashes check consistency with the current prompt template,
 not provider delivery, generation settings or the authenticity of an answer.
 Use the collecting revision when replaying a historical prompt template.
 
+### Check whether the expected skills are available
+
+`python -m evolution.routing.order ../hermes-agent/skills trace.jsonl --surface-roster roster.json`
+adds a `surface` breakdown without filtering requests or changing the historical scores.
+The diagnostic describes **expected labels**, not whether the model actually invoked a tool.
+A correct raw-catalog answer can name a skill unavailable on the target platform.
+
+Use a trusted JSON capture with `schema` set to `hermes-skill-surface/1`, the full
+40-character lowercase Hermes commit in `hermes_pin`, `platform`, `session`, the raw
+listing's `catalog_digest` (`SkillCatalog.digest()`), and a `skills` object keyed by
+exact catalog name. For each name, record `indexed` (present in the session's prompt
+index), `listed` (returned by the skill list) and `load` (`success` only when viewing
+that name loads the intended skill, otherwise the refusal or mismatch reason).
+Capture all three from the same installation and session type, not from file presence.
+For example, a skill entry can be `{"indexed":false,"listed":true,"load":"success"}`.
+
+Only labels passing all three checks and tasks expecting no skill count toward
+`supported_requests`. Missing names are unknown. An unlisted or unindexed skill
+may still be loadable by name. The report includes the roster's SHA-256; the replay
+checks the catalog digest but does not authenticate the supplied capture or commit.
+Omit the flag to keep the original output.
+
 For `order`, `shortlist`, and `formats`, replay reports the recorded `model`
 (per arm for `formats`). Every row must name the same nonblank model if any
 row records one; `requested`, when present, must match it exactly. Traces
