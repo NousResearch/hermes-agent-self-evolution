@@ -228,6 +228,14 @@ class LMProposer:
         return current
 
 
+DEFAULT_MINIBATCH = 4
+
+
+def iteration_reserve(n_train: int, n_val: int, minibatch: int = DEFAULT_MINIBATCH) -> int:
+    """With merge disabled, allow two minibatches and one full validation."""
+    return 2 * min(minibatch, n_train) + n_val
+
+
 def run_gepa(
     suite: Suite,
     policy: Policy,
@@ -238,7 +246,7 @@ def run_gepa(
     max_metric_calls: int,
     seed: int,
     run_dir: Path | None,
-    minibatch: int = 4,
+    minibatch: int = DEFAULT_MINIBATCH,
 ) -> dict:
     import gepa
 
@@ -248,10 +256,11 @@ def run_gepa(
         raise ContractError(f"search needs at least {len(val)} calls for baseline validation")
     adapter = TargetAdapter(suite, policy, proposer, max_metric_calls)
     batch_size = min(minibatch, len(train))
-    # With merge disabled, at most two minibatches plus one full validation.
+    reserve = iteration_reserve(len(train), len(val), minibatch)
+
     # GEPA's built-in stopper only checks the total *after* the iteration.
     def stop_before_overrun(state):
-        return adapter.failure is not None or adapter.calls + 2 * batch_size + len(val) > max_metric_calls
+        return adapter.failure is not None or adapter.calls + reserve > max_metric_calls
 
     result = gepa.optimize(
         seed_candidate={COMPONENT: suite.target.text},

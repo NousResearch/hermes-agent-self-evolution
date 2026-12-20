@@ -17,11 +17,14 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from typing import Callable, Optional
 
 import dspy
 
 from evolution.core.config import EvolutionConfig
+from evolution.core.models import TrackedChainOfThought
 
 
 @dataclass
@@ -32,6 +35,12 @@ class FitnessScore:
     conciseness: float = 0.0  # Was it appropriately concise? (0-1)
     length_penalty: float = 0.0  # Penalty for being too verbose (0-1, 0 = no penalty)
     feedback: str = ""  # Textual feedback for GEPA's reflective analysis
+
+    def holdout_composite(self) -> Fraction:
+        """Weight the parsed decimal scores without splitting ties before the paired test."""
+        c, p, q, penalty = (Fraction(str(x)) for x in (
+            self.correctness, self.procedure_following, self.conciseness, self.length_penalty))
+        return max(Fraction(0), (5 * c + 3 * p + 2 * q) / 10 - penalty)
 
     @property
     def composite(self) -> float:
@@ -59,10 +68,71 @@ class JudgeSignature(dspy.Signature):
     task_input: str = dspy.InputField(desc="The task the agent was given")
     expected_behavior: str = dspy.InputField(desc="Rubric describing what a good response looks like")
     agent_output: str = dspy.InputField(desc="The agent's actual response")
-    correctness: float = dspy.OutputField(desc="Score 0.0-1.0: Did the response correctly address the task?")
-    procedure_following: float = dspy.OutputField(desc="Score 0.0-1.0: Did it follow the expected procedure?")
-    conciseness: float = dspy.OutputField(desc="Score 0.0-1.0: Appropriately concise?")
+    # Keep scores as text until validation: DSPy float fields coerce true/false to 1/0.
+    correctness: str = dspy.OutputField(desc="Score 0.0-1.0: Did the response correctly address the task?")
+    procedure_following: str = dspy.OutputField(desc="Score 0.0-1.0: Did it follow the expected procedure?")
+    conciseness: str = dspy.OutputField(desc="Score 0.0-1.0: Appropriately concise?")
     feedback: str = dspy.OutputField(desc="Specific, actionable feedback on what could be improved")
+
+
+class InvalidJudgeScore(ValueError):
+    """A malformed judge field; never include the response in reports."""
+
+
+def _judge_dimension(value) -> float:
+    text = str(value).strip()
+    # Chat replies may quote a numeric field even outside JSON.
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1]
+    try:
+        # Check before binary rounding can turn an invalid value into 1 or -0.
+        score = Decimal(text)
+    except InvalidOperation:
+        raise InvalidJudgeScore("Judge dimensions must be numeric") from None
+    if not score.is_finite() or not 0 <= score <= 1:
+        raise InvalidJudgeScore("Judge dimensions must be in [0, 1]")
+    return float(score)
+
+
+class _JudgeJSON(dspy.JSONAdapter):
+    def parse(self, signature, completion):
+        # DSPy's JSON repair parser otherwise rounds bare numbers before
+        # string fields see them. Require one unambiguous JSON object.
+        def unique(pairs):
+            if len(dict(pairs)) != len(pairs):
+                raise InvalidJudgeScore("Duplicate judge field")
+            return dict(pairs)
+
+        text = completion.strip()
+        if text.startswith(("```json\n", "```\n")) and text.endswith("```"):
+            text = text.split("\n", 1)[1][:-3]
+        try:
+            fields = json.loads(text, parse_float=str, object_pairs_hook=unique)
+        except (ValueError, RecursionError):
+            # Keep parse failures in DSPy's adapter accounting, without raw text.
+            raise dspy.AdapterParseError("JSONAdapter", signature, "[omitted]") from None
+        if not isinstance(fields, dict):
+            raise dspy.AdapterParseError("JSONAdapter", signature, "[omitted]")
+        return super().parse(signature, json.dumps(fields))
+
+
+def _judge_adapter():
+    # Preserve the configured adapter and DSPy's implicit XML wire format.
+    from copy import copy
+    from functools import partial
+
+    adapter = dspy.settings.adapter
+    if adapter is None:
+        adapter = dspy.XMLAdapter(use_native_function_calling=True)
+    if type(adapter) is dspy.JSONAdapter:
+        return _JudgeJSON(callbacks=adapter.callbacks, use_native_function_calling=adapter.use_native_function_calling,
+                          parallel_tool_calls=adapter.parallel_tool_calls)
+    if type(adapter) in (dspy.ChatAdapter, dspy.XMLAdapter):
+        adapter = copy(adapter)
+        adapter._make_json_adapter_fallback = partial(
+            _JudgeJSON, use_native_function_calling=adapter.use_native_function_calling,
+            parallel_tool_calls=adapter.parallel_tool_calls)
+    return adapter
 
 
 class LLMJudge:
@@ -76,8 +146,9 @@ class LLMJudge:
     JudgeSignature = JudgeSignature
 
     def __init__(self, config: EvolutionConfig, lm: Optional[dspy.LM] = None):
+        self.failed = False
         self.config = config
-        self.judge = dspy.ChainOfThought(JudgeSignature)
+        self.judge = TrackedChainOfThought(JudgeSignature)
         # Build the LM once; temperature 0 keeps repeat judgments of the same
         # output stable (DSPy's cache then makes them identical).
         self.lm = lm if lm is not None else dspy.LM(config.judge_model or config.eval_model, temperature=0.0)
@@ -91,16 +162,20 @@ class LLMJudge:
         max_size: Optional[int] = None,
     ) -> FitnessScore:
         """Score an agent output using LLM-as-judge."""
-        with dspy.context(lm=self.lm):
-            result = self.judge(
-                task_input=task_input,
-                expected_behavior=expected_behavior,
-                agent_output=agent_output,
-            )
-
-        dimensions = (result.correctness, result.procedure_following, result.conciseness)
-        if not all(0 <= float(x) <= 1 for x in dimensions):
-            raise ValueError("Judge dimensions must be in [0, 1]")
+        try:
+            with dspy.context(lm=self.lm, adapter=_judge_adapter()):
+                result = self.judge(
+                    task_input=task_input,
+                    expected_behavior=expected_behavior,
+                    agent_output=agent_output,
+                )
+            scores = tuple(_judge_dimension(x) for x in (
+                result.correctness, result.procedure_following, result.conciseness))
+        except Exception:
+            # DSPy may swallow a metric error and continue with a zero score.
+            # Remember it even if subsequent evaluations succeed.
+            self.failed = True
+            raise
 
         # Length penalty
         length_penalty = 0.0
@@ -111,9 +186,9 @@ class LLMJudge:
                 length_penalty = min(0.3, (ratio - 0.9) * 3.0)
 
         return FitnessScore(
-            correctness=_parse_score(result.correctness),
-            procedure_following=_parse_score(result.procedure_following),
-            conciseness=_parse_score(result.conciseness),
+            correctness=scores[0],
+            procedure_following=scores[1],
+            conciseness=scores[2],
             length_penalty=length_penalty,
             feedback=str(result.feedback or ""),
         )
@@ -186,7 +261,7 @@ def make_skill_metric(
     judge: Optional[LLMJudge] = None,
     artifact_size: Optional[int] = None,
     max_size: Optional[int] = None,
-    *, exact: bool = False,
+    *, exact: bool = False, holdout: bool = False,
 ) -> Callable:
     """Build a DSPy/GEPA-compatible metric.
 
@@ -194,7 +269,8 @@ def make_skill_metric(
     heuristic scorer unless exact=True selects literal golden answers. When GEPA asks for predictor-level feedback
     (``pred_name`` is set) the metric returns ``dspy.Prediction(score,
     feedback)``; otherwise it returns a bare float, which is what MIPROv2 and
-    holdout evaluation expect.
+    holdout evaluation expect. For judge-only ``holdout=True``, return a Fraction
+    instead; never pass that metric to the optimizer.
     """
 
     def metric(gold, pred, trace=None, pred_name=None, pred_trace=None, *args, **kwargs):
@@ -230,6 +306,8 @@ def make_skill_metric(
             # not mix a fallback proxy with rubric scores on the holdout.
             fs = judge.score(task_input=task, expected_behavior=expected, agent_output=agent_output,
                              artifact_size=artifact_size, max_size=max_size)
+            if holdout:
+                return fs.holdout_composite()
             score, feedback = fs.composite, fs.feedback
         else:
             score, feedback = heuristic_score(expected, agent_output)

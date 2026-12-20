@@ -97,10 +97,21 @@ python -m evolution.skills.evolve_skill --skill arxiv \
    positive *and* significant (p < 0.05) — a 5-example holdout needs a clean
    sweep to get there, so grow the dataset to make smaller gains detectable.
    For grouped data, each conversation gets one vote (its mean score), not
-   one per turn. Repeated normalized tasks and overlapping conversation
-   groups are rejected. Keep a fresh holdout for each independent claim;
+   one per turn. After dataset construction, `--apply` skips optimization if
+   even a clean sweep cannot reach significance. Dataset generation or mining
+   may already have used model calls. Omit `--apply` to explore anyway; the
+   same warning appears but the run continues. Five votes are a minimum,
+   not a guarantee that a real gain will be detected.
+   Repeated normalized tasks and overlapping conversation
+   groups are rejected. Before optimization, the CLI warns about pairs of tasks across splits
+   with token-set Jaccard similarity ≥ 0.90. Check these for repeated requests before trusting
+   a gain. Similar wording can mean opposite things, so the warning never moves or drops rows.
+   `near_duplicate_pairs_by_split` in completed run metrics counts pairs, not individual tasks.
+   A zero count does not rule out paraphrases. Keep a fresh holdout for each independent claim;
    reusing it to select among runs invalidates the nominal significance.
-   An incomplete holdout gives no verdict. A heuristic run cannot `--apply`.
+   An incomplete holdout gives no verdict. For non-streaming Chat Completions,
+   the skill pipeline requires an explicit `finish_reason: "stop"` on the
+   returned message, even if its text parses. A heuristic run cannot `--apply`.
    Significant keyword gains record `proxy_gain` and exit 3, not `improved`:
    adding words like “decimal sum” can raise overlap while breaking a numeric-only
    contract. Reproduce with `python -m tests.skills.check_proxy` (32 local Ollama
@@ -109,13 +120,26 @@ python -m evolution.skills.evolve_skill --skill arxiv \
 5. Writes `baseline_skill.md`, `evolved_skill.md`, `skill.diff`, `metrics.json`
    and the optimizer logs to `output/<skill>/<timestamp>/`. `--apply`
    overwrites the source `SKILL.md`, and only for an improved run.
+   `elapsed_seconds` measures from dataset construction through the run's
+   verdict or stop, excluding initial setup and any later `--apply` write.
+   `optimization_seconds` measures optimizer setup and compilation only, when
+   completed. Older completed runs stored only this shorter interval in
+   `elapsed_seconds`; don't compare those values as total run times.
+
+`metrics.json` breaks down `lm_budget.calls` by role in `lm_budget.calls_by_stage`.
+`before_run` separates prior charges on a reused factory. The other entries
+cover dataset construction, optimization, lesson probes and holdout scoring.
+An empty entry means the stage used no calls; skipped stages are absent.
+These are shared budget charges (including cache hits), not HTTP attempts,
+tokens or dollars. Refused calls are counted separately in `refused_calls`.
+Use a dedicated factory per concurrent run to keep the breakdown attributable.
 
 | Exit code | Meaning |
 |-----------|---------|
 | 0 | Improved: passed every constraint and significantly beat the baseline |
 | 1 | Error (skill not found, bad arguments, provider failure) |
 | 3 | No deployable improvement: unchanged, failed constraints, or gain not significant |
-| 4 | Skipped: too few examples (needs ≥2 train and ≥1 holdout) |
+| 4 | Skipped: need ≥2 train and ≥1 holdout row; `--apply` also needs ≥5 independent holdout votes at α=0.05 |
 
 `python -m evolution.core.dataset_builder audit PATH` exits nonzero for repeated
 skill tasks even within one split. `repeated_tasks` gives one-based positions
@@ -123,6 +147,19 @@ in the loaded splits, not source line numbers. The optimizer ignores case and
 punctuation around words when identifying repeats. If different answers share
 one visible task, include the missing evidence or remove the ambiguity; changing
 case IDs alone cannot distinguish the inputs.
+
+### Observed token usage
+
+`metrics.json` → `lm_budget.observed_usage` reports DSPy usage by role, including
+usage returned before a failure. `entries` counts nonempty usage records, not
+requests. Each token sum has its own coverage count: `cache_read_tokens: 0`
+with `cache_read_tokens_entries: 1` means one explicit zero. A missing field
+means no observation. Cache reads and writes are part of `prompt_tokens`.
+
+These are partial observations, **not a bill**. Replayed responses and fresh
+responses without usage can both have no entry. DSPy may combine several
+candidates into one entry, even when some lack usage. Do not infer request
+counts, complete coverage, or provider charges from these sums.
 
 ### Literal answers without a model judge
 
@@ -211,7 +248,7 @@ The hand-written Lean reference proves termination, bounds, feasibility and maxi
 Every evolved variant must pass:
 1. **Size limits** — Skills ≤15KB, tool descriptions ≤500 chars
 2. **Growth limit** — At most +20% over the baseline skill
-3. **Content retention** — Keeps ≥80% of the baseline's commands, flags, paths and code snippets (an LLM judge can't see why a hard-won detail exists, so deletions are otherwise free)
+3. **Content retention** — Keeps ≥80% of the baseline's commands, flags, paths and code snippets, at least half the body, and marked warning lines. GEPA asks for a repair before scoring a proposal that violates these checks or embeds a second skill header. The full file is still checked before holdout.
 4. **Valid structure** — YAML frontmatter with `name` + `description`, non-empty body
 5. **Full test suite** (`--run-tests`) — run `pytest tests/ -q` in a disposable local clone of HEAD with the evolved skill in place. Only use trusted repositories; this is not sandboxing. The source skill must match a tracked file. Uses the original venv or current interpreter. Tests may not exercise skill semantics.
    Nested skill headers, removal of over half the body and edits to lines starting with Warning, Important, Caution, Incident or Never also fail. Review other prose manually.

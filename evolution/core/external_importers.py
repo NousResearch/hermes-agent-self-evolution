@@ -38,6 +38,7 @@ from rich.console import Console
 from rich.progress import Progress
 
 from evolution.core.dataset_builder import EvalExample, EvalDataset, task_vote_key
+from evolution.core.models import BudgetedLM, TrackedChainOfThought
 from evolution.core.session_import import (
     SkillRanker,
     contains_extra_secret,
@@ -689,6 +690,10 @@ def _partition_candidates(messages):
     return partitions
 
 
+class RelevanceScoreError(ValueError):
+    """A budgeted relevance decision did not contain a scoring object."""
+
+
 class RelevanceFilter:
     """Use LLM-as-judge to determine which messages are relevant to a skill.
 
@@ -715,7 +720,7 @@ class RelevanceFilter:
     lm = None
 
     def __init__(self, model: str, *, lm=None):
-        self.scorer = dspy.ChainOfThought(self.ScoreRelevance)
+        self.scorer = TrackedChainOfThought(self.ScoreRelevance)
         self.model = model
         self.lm = lm
 
@@ -832,6 +837,10 @@ class RelevanceFilter:
 
                     scoring = _parse_scoring_json(result.scoring)
                     if scoring is None:
+                        if isinstance(lm, BudgetedLM):
+                            error = RelevanceScoreError("Could not parse relevance scoring JSON")
+                            lm.budget.record_failure(lm.role, error)
+                            raise error
                         errors += 1
                         progress.update(task, advance=1)
                         continue

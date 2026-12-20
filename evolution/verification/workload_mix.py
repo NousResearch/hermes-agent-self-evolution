@@ -1,4 +1,5 @@
 """Scenario sensitivity, not a deployment authorization or an estimate of prevalence."""
+import re
 from collections import Counter, defaultdict
 from decimal import Decimal
 from fractions import Fraction
@@ -48,11 +49,30 @@ def _saving(totals, weights, removed=None):
     return baseline - other / verified, baseline
 
 
+def _reported_saving(result):
+    if result is None:
+        return None
+    amount = float(result[0])
+    if not amount and result[0]:
+        raise ValueError("saving would underflow to zero in the report")
+    return amount
+
+
 def _misses(result, floor):
     return result is None or result[0] <= 0 or result[0] * 100 < floor * result[1]
 
 
-def screen(*, model, provider, pairs, weights, min_saving_pct=0):
+_UNSET = object()
+
+
+def screen(*, model, provider, pairs, weights, min_saving_pct=0, require_matched_decisions=False,
+           max_cache_delta_tokens=_UNSET):
+    if max_cache_delta_tokens is not _UNSET and (
+        type(max_cache_delta_tokens) is not int or max_cache_delta_tokens < 0
+    ):
+        raise ValueError("max_cache_delta_tokens must be a nonnegative integer")
+    if type(require_matched_decisions) is not bool:
+        raise ValueError("require_matched_decisions must be a boolean")
     if type(min_saving_pct) is not int or not 0 <= min_saving_pct <= 100:
         raise ValueError("expected integer saving percentage from 0 to 100")
     if not isinstance(provider, str) or not provider.strip():
@@ -62,8 +82,10 @@ def screen(*, model, provider, pairs, weights, min_saving_pct=0):
     if not isinstance(pairs, list) or not pairs:
         raise ValueError("expected paired observations")
     report = _evaluate(model, provider, pairs, weights, min_saving_pct)
-    if any("exposed" in r for pair in pairs for arm in ("control", "variant") for r in pair[arm]["receipts"]):
-        _check_exposure(report, pairs)
+    if require_matched_decisions or max_cache_delta_tokens is not _UNSET or any(
+        "exposed" in r for pair in pairs for arm in ("control", "variant") for r in pair[arm]["receipts"]
+    ):
+        _check_exposure(report, pairs, require_matched_decisions, max_cache_delta_tokens)
     return report
 
 
@@ -101,8 +123,7 @@ def _evaluate(model, provider, pairs, weights, floor):
     hold = bool(lost or unstable or unsupported or _misses(weighted, floor) or _misses(actual, floor))
     return dict(model=model, provider=provider, min_saving_pct=floor, hold=hold, observed=dict(observed), weights=weights,
                 lost=sorted(lost), unstable_families=sorted(unstable), unsupported_families=sorted(unsupported),
-                observed_saving=None if actual is None else float(actual[0]),
-                weighted_saving=None if weighted is None else float(weighted[0]))
+                observed_saving=_reported_saving(actual), weighted_saving=_reported_saving(weighted))
 
 
 def _suffix(arm):
@@ -116,10 +137,36 @@ def _suffix(arm):
     return None
 
 
-def _check_exposure(report, pairs):
+def _decision(suffix):
+    digest = suffix["receipts"][0].get("decision_sha256")
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("expected decision_sha256 on the first exposed receipt")
+    return digest
+
+
+def _opening_cache(suffix):
+    if suffix is None:
+        return None
+    # summarize already checked types, signs and the inclusive prompt budget.
+    cache = suffix["receipts"][0].get("cache", {})
+    if not {"cached_tokens", "cache_write_tokens"} <= cache.keys():
+        raise ValueError("expected cached_tokens and cache_write_tokens at first exposure")
+    return cache["cached_tokens"], cache["cache_write_tokens"]
+
+
+def _check_exposure(report, pairs, require_match, limit):
+    drift, cache_drift = [], []
     suffixes, unmatched, inactive = [], [], []
     for pair in pairs:
         left, right = _suffix(pair["control"]), _suffix(pair["variant"])
+        if require_match:
+            a, b = (_decision(side) if side else None for side in (left, right))
+            if a and b and a != b:
+                drift.append(pair["id"])
+        if limit is not _UNSET:
+            control, variant = _opening_cache(left), _opening_cache(right)
+            if control and variant and any(abs(x - y) > limit for x, y in zip(control, variant)):
+                cache_drift.append(pair["id"])
         if left is None and right is None:
             inactive.append(pair["id"])
         elif left is None or right is None:
@@ -129,6 +176,12 @@ def _check_exposure(report, pairs):
     # Only compare a fully paired panel. Dropping unexposed trials could
     # condition the verdict on behavior and change the target population.
     report.update(unmatched_exposure=sorted(unmatched), unexposed=sorted(inactive), post_exposure=None)
+    if require_match:
+        report["decision_drift"] = sorted(drift)
+        report["hold"] |= bool(drift)
+    if limit is not _UNSET:
+        report.update(max_cache_delta_tokens=limit, cache_drift=sorted(cache_drift))
+        report["hold"] |= bool(cache_drift)
     if unmatched or inactive:
         report["hold"] = True
         return

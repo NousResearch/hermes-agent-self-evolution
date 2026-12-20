@@ -8,7 +8,7 @@ the whole budget was spent on them.
 
 ``SkillEditProposer`` asks for a *revision* of the skill document, tells the
 reflection LM the size budget, checks each proposal against the same
-growth/retention limits the final gate enforces, re-asks once with the
+growth, retention and nested header checks the final gate enforces, re-asks once with the
 specific violation, and otherwise keeps the parent text for that round.
 """
 
@@ -19,7 +19,7 @@ import dspy
 from gepa.strategies.instruction_proposal import InstructionProposalSignature
 from rich.console import Console
 
-from evolution.core.constraints import code_span_retention
+from evolution.core.constraints import code_span_retention, has_nested_frontmatter, prose_retention_failure
 from evolution.core.models import BudgetedLM
 
 console = Console()
@@ -106,6 +106,13 @@ class SkillEditProposer:
             found.append("the document was empty")
         if len(text) > self.max_chars:
             found.append(f"it was {len(text)} characters, over the {self.max_chars}-character limit")
+        # Match the line normalization of split_frontmatter on the assembled file.
+        body = "\n".join(text.splitlines()).strip()
+        if has_nested_frontmatter(body):
+            found.append("remove the nested skill frontmatter; return only the body")
+        failure = prose_retention_failure(body, self.baseline_body.strip())
+        if failure:
+            found.append(failure.message)
         retention, lost = code_span_retention(text, self.baseline_body)
         if retention < self.min_retention:
             sample = "; ".join(lost[:8])

@@ -45,3 +45,39 @@ def test_resolution_cannot_repair_invalid_arguments_or_missing_fixtures():
         assess(gold, '', [])
     with pytest.raises(ValueError):
         assess(dict(gold, action='kill'), '', [target])
+
+
+def test_process_replay_preserves_both_arms_and_counts_ambiguous_handles():
+    import hashlib
+    import json
+    import pytest
+    from tests.skills.replay_process_handles import replay
+
+    target = "proc_abcde0123456"
+    gold = dict(action="poll", session_id=target)
+    case = ("process_manage", "Poll " + target, gold, "prompt")
+    digest = hashlib.sha256(json.dumps(case).encode()).hexdigest()
+    rows = [dict(model="m", index=0, arm=arm, rep=0, sha=digest, verified=True, error=None,
+                 calls=[dict(model="m", reason="stop")], output=json.dumps(dict(gold, session_id=sid)))
+            for arm, sid in enumerate([target, "abcd"])]
+    assert replay([case], [target], rows, "m")["direct"] == {"total": 1, "literal": 0, "resolved": 1}
+    report = replay([case], [target, "proc_abcdffff1234"], rows, "m")
+    assert report["baseline"] == {"total": 1, "literal": 1, "resolved": 1}
+    assert report["direct"]["resolved"] == 0
+    failed = [rows[0], dict(rows[1], error="parse")]
+    assert replay([case], [target], failed, "m")["direct"] == {"total": 1, "literal": 0, "resolved": 0}
+    for invalid in (rows[:1], rows + rows[:1], [rows[0], dict(rows[1], sha="wrong")],
+                    [rows[0], dict(rows[1], output=None)], [rows[0], dict(rows[1], output=gold)],
+                    [rows[0], dict(rows[1], rep=False)], [rows[0], dict(rows[1], calls=[{}])],
+                    [rows[0], dict(rows[1], calls=[dict(model="other", reason="stop")])]):
+        with pytest.raises(ValueError):
+            replay([case], [target], invalid, "m")
+
+
+def test_process_receipt_rejects_duplicate_metadata():
+    import pytest
+    from tests.skills.replay_process_handles import _receipt
+
+    for line in ('{"verified":false,"verified":true}', '{"calls":[{"model":"other","model":"m"}]}'):
+        with pytest.raises(ValueError, match="Duplicate"):
+            _receipt(line)

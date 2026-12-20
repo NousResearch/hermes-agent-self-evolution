@@ -8,6 +8,39 @@ import pytest
 from evolution.core.fitness import _parse_score, make_skill_metric
 from evolution.core.stats import paired_permutation_pvalue
 
+@pytest.mark.parametrize("adapter", [dspy.ChatAdapter, dspy.JSONAdapter])
+def test_judge_rejects_invalid_dimensions_before_numeric_coercion(adapter):
+    import json
+
+    from evolution.core.config import EvolutionConfig
+    from evolution.core.fitness import JudgeSignature, LLMJudge
+
+    judge = LLMJudge(EvolutionConfig(), lm=object())
+    fields = dict(correctness=0, procedure_following=1, conciseness="0.75", feedback="ok")
+
+    def predict(**kwargs):
+        reply = (json.dumps(fields) if adapter is dspy.JSONAdapter else
+                 "\n\n".join(f"[[ ## {k} ## ]]\n{v}" for k, v in fields.items()))
+        parser = dspy.settings.adapter
+        if adapter is dspy.ChatAdapter:
+            parser = dspy.ChatAdapter()
+        if adapter is dspy.JSONAdapter:
+            parser = parser._make_json_adapter_fallback()
+            reply = reply.replace('"RAW"', '1.00000000000000001')
+        return dspy.Prediction(**parser.parse(JudgeSignature, reply))
+
+    judge.judge = predict
+    assert judge.score("task", "rubric", "answer").composite == pytest.approx(0.45)
+    fields["conciseness"] = '"0.75"'
+    assert judge.score("task", "rubric", "answer").composite == pytest.approx(0.45)
+    for field in ("correctness", "procedure_following", "conciseness"):
+        for bad in (True, False, "true", "false", "1.00000000000000001", "-1e-400", "NaN", "Infinity", "RAW"):
+            prior = fields[field]
+            fields[field] = bad
+            with pytest.raises(ValueError):
+                judge.score("task", "rubric", "answer")
+            fields[field] = prior
+
 
 def test_metric_returns_feedback_for_gepa_and_float_otherwise():
     metric = make_skill_metric()  # heuristic, no LLM

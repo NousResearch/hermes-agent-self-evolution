@@ -84,6 +84,42 @@ def test_factory_validates_limits_and_prefix():
         CallBudget(max_calls=0)
 
 
+def test_route_snapshot_tracks_dspy_precedence_without_exposing_environment_urls(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    factory = evolution_factory(eval_model="gpt-6.3-astra", optimizer_model="openai/example")
+    assert factory.describe()["roles"]["task"]["route"]["source"] == "provider-default"
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://private.example.com/hidden-path")
+    report = factory.describe()
+    assert all(r["route"]["source"] == "environment" and r["route"]["local"] is False
+               for r in report["roles"].values())
+    assert "private.example.com" not in json.dumps(report) and "hidden-path" not in json.dumps(report)
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:9876/v1")
+    assert factory.describe()["roles"]["task"]["route"]["local"] is True
+    assert not factory._built  # reporting must not populate the live model cache
+
+
+def test_explicit_role_route_wins_and_malformed_environment_is_unknown(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_BASE", "http://[broken")
+    factory = evolution_factory(eval_model="openai/example", optimizer_model="openai/other",
+                                reflection_endpoint=Endpoint("http://localhost:9876/v1"))
+    roles = factory.describe()["roles"]
+    assert roles["reflection"]["route"]["source"] == "explicit"
+    assert roles["task"]["route"]["source"] == "unknown"
+
+
+def test_cloud_endpoint_is_not_assumed_to_be_provider_default(monkeypatch):
+    monkeypatch.delenv("AZURE_API_BASE", raising=False)
+    monkeypatch.delenv("AZURE_BASE_URL", raising=False)
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://recorder.invalid")
+    factory = evolution_factory(eval_model="azure/deploy", optimizer_model="openai/example")
+    report = factory.describe()
+    assert report["roles"]["task"]["route"]["source"] == "unknown"
+    assert "recorder.invalid" not in json.dumps(report)
+    monkeypatch.setenv("AZURE_API_BASE", "https://override.invalid")
+    assert factory.describe()["roles"]["task"]["route"]["source"] == "environment"
+
+
 def test_keys_come_from_named_env_and_never_leak():
     ep = Endpoint("http://127.0.0.1:1/v1", api_key_env="LOCAL_LLM_KEY")
     f = evolution_factory(optimizer_model="openai/a", eval_model="openai/b", endpoint=ep,
@@ -215,6 +251,48 @@ def test_budget_refuses_before_io_and_is_shared_by_copies():
     assert snap["exhausted"] and snap["refused_calls"] == 1 and snap["total_calls"] == 2
 
 
+def test_observed_usage_distinguishes_zero_from_absence_and_counts_clipped_async(monkeypatch):
+    import asyncio
+    from dspy.lm15 import Message, Request
+    from tests.core import openai_fixture
+    from evolution.core.models import IncompleteGeneration
+
+    original = openai_fixture.completion
+
+    def respond(text, model):
+        result = original(text, model)
+        if text == "missing":
+            del result["usage"]
+        elif text == "clipped":
+            result["choices"][0]["finish_reason"] = "length"
+            result["usage"] = {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13,
+                               "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 4}}
+        return result
+
+    monkeypatch.setattr(openai_fixture, "completion", respond)
+    with OpenAIFixture() as fx:
+        fx.script = [("ok", text) for text in ("ok", "missing", "clipped")]
+        factory = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url))
+        lm = factory.lm("task")
+
+        async def run():
+            for prompt in ("first", "first", "second"):
+                await lm.acall(Request(model=lm.model, messages=(Message.user(prompt),)))
+            with pytest.raises(IncompleteGeneration):
+                await lm.acall(Request(model=lm.model, messages=(Message.user("third"),)))
+
+        asyncio.run(run())
+        assert len(fx.requests) == 3
+    budget = factory.budget.snapshot()
+    assert budget["total_calls"] == 4
+    assert budget["observed_usage"]["task"] == {
+        "entries": 2, "prompt_tokens": 11, "completion_tokens": 4,
+        "prompt_tokens_entries": 2, "completion_tokens_entries": 2,
+        "cache_read_tokens": 0, "cache_read_tokens_entries": 1,
+        "cache_write_tokens": 4, "cache_write_tokens_entries": 1,
+    }
+
+
 def test_wall_clock_budget_is_cooperative():
     now = [0.0]
     budget = CallBudget(max_seconds=10, clock=lambda: now[0])
@@ -253,12 +331,12 @@ BODY = ("# Answering\n\nAnswer the user's question about arithmetic. Show the wo
 HINT = "State the final ANSWER on the first line."
 
 
-def _skill_dir(tmp_path):
+def _skill_dir(tmp_path, count=8):
     d = tmp_path / "skills" / "arith"
     d.mkdir(parents=True)
     (d / "SKILL.md").write_text("---\nname: arith\ndescription: arithmetic helper\n---\n" + BODY)
     rows = [{"task_input": f"What is {i} plus {i + 7}?", "expected_behavior": "Gives the ANSWER first"}
-            for i in range(8)]
+            for i in range(count)]
     data = tmp_path / "golden.jsonl"
     data.write_text("".join(json.dumps(r) + "\n" for r in rows))
     return d / "SKILL.md", data
@@ -280,7 +358,8 @@ def _pipeline_responder(body):
 
 
 def _run_cli(tmp_path, fx, *extra):
-    skill, data = _skill_dir(tmp_path)
+    # Apply-mode model checks must reach the provider past the five-vote preflight.
+    skill, data = _skill_dir(tmp_path, count=20 if "--apply" in extra else 8)
     args = ["--skill", str(skill), "--eval-source", "golden", "--dataset-path", str(data),
             "--iterations", "2", "--optimizer-model", _uid("refl"), "--eval-model", _uid("task"),
             "--api-base", fx.base_url, "--request-timeout", "5", "--lm-retries", "1",
@@ -290,17 +369,58 @@ def _run_cli(tmp_path, fx, *extra):
     return result, (json.loads(runs[0].read_text()) if runs else None), skill
 
 
+@pytest.mark.parametrize("role", ["task", "judge"])
+def test_gepa_invalid_predictions_cannot_produce_a_verdict(tmp_path, role):
+    def answer(body):
+        if body["model"].startswith(role + "-"):
+            return "no fields here"
+        return _pipeline_responder(body)
+
+    with OpenAIFixture(answer) as fx:
+        result, metrics, skill = _run_cli(tmp_path, fx, "--judge-model", _uid("judge"),
+                                          "--no-response-cache", "--apply")
+    assert metrics and metrics["status"] == "evaluation_failed"
+    assert result.exit_code == evolve_skill.EXIT_ERROR and metrics["failure_stage"] == "optimization"
+    assert metrics["lm_budget"]["failures"][role]["AdapterParseError"] > 0
+    assert all(metrics[k] is None for k in ("baseline_score", "evolved_score", "improvement", "p_value"))
+    run = tmp_path / "out" / "arith" / metrics["timestamp"]
+    assert (run / "baseline_skill.md").read_bytes() == skill.read_bytes()
+
+
+def test_task_parse_exception_omits_raw_reply_before_optimizer_logging():
+    with OpenAIFixture(lambda body: "private-invalid-reply") as fx:
+        factory = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url))
+        module = evolve_skill.SkillModule(BODY)
+        module.set_lm(factory.lm("task"))
+        with dspy.context(lm=factory.lm("judge")), pytest.raises(dspy.AdapterParseError) as err:
+            module(task_input="test")
+    assert "private-invalid-reply" not in str(err.value)
+    assert factory.budget.failures == {"task": {"AdapterParseError": 1}}
+
+
 def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-ambient-must-not-leak")
     with OpenAIFixture(_pipeline_responder) as fx:
         result, metrics, skill = _run_cli(tmp_path, fx)
     assert result.exit_code in (0, 3), result.output
     assert metrics["status"] in ("improved", "not_improved")
+    assert metrics["models"]["response_cache_enabled"] is True
     calls = metrics["lm_budget"]["calls"]
+    stages = metrics["lm_budget"]["calls_by_stage"]
+    assert stages["dataset"] == {}
+    assert stages["optimization"]["reflection"] > 0
+    assert stages["holdout"] == {"task": 2 * metrics["holdout_examples"], "judge": 2 * metrics["holdout_examples"]}
+    assert {role: sum(stage.get(role, 0) for stage in stages.values()) for role in calls} == calls
     assert calls["task"] > 0 and calls["judge"] > 0 and calls["reflection"] > 0
     # Every LM call either reached the fixture or was a DSPy cache hit (the
     # budget charges both); none failed, so none went to a default provider.
     assert metrics["lm_budget"]["total_calls"] >= len(fx.requests) > 0
+    # Fixture reports one token each way per POST. GEPA workers copy the
+    # parent DSPy tracker; charging from that tracker loses their usage.
+    usage = metrics["lm_budget"]["observed_usage"]
+    assert set(usage) == {"task", "judge", "reflection"}
+    for key in ("prompt_tokens", "completion_tokens", "entries"):
+        assert sum(row[key] for row in usage.values()) == len(fx.requests)
     assert metrics["lm_budget"]["failures"] == {}
     assert {r["body"]["model"] for r in fx.requests} == {
         metrics["models"]["roles"][role]["model"].split("/", 1)[1] for role in ("task", "reflection")}
@@ -311,7 +431,117 @@ def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypat
     assert metrics["evolved_score"] > metrics["baseline_score"]
 
 
-def test_cli_withholds_holdout_when_judge_hits_output_limit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("identity", ["matching", "missing", "different"])
+def test_skill_served_model_pins(tmp_path, monkeypatch, identity):
+    from tests.core import openai_fixture
+
+    original = openai_fixture.completion
+
+    def reply(text, model):
+        payload = original(text, model)
+        if model.startswith("judge-"):
+            if identity == "missing":
+                del payload["model"]
+            elif identity == "different":
+                payload["model"] = "private-unexpected-id"
+        return payload
+
+    monkeypatch.setattr(openai_fixture, "completion", reply)
+    task, judge = _uid("task"), _uid("judge")
+    with OpenAIFixture(_pipeline_responder) as fx:
+        result, metrics, skill = _run_cli(tmp_path, fx, "--eval-model", task, "--judge-model", judge,
+                                          "--served-task-model", task.split("/")[1],
+                                          "--served-judge-model", judge.split("/")[1], "--apply")
+    assert metrics, result.output
+    assert metrics["models"]["roles"]["task"]["expected_served_model"] == task.split("/")[1]
+    if identity == "matching":
+        assert metrics["status"] in ("improved", "not_improved")
+        assert metrics["lm_budget"]["calls"]["judge"] > 0
+    else:
+        assert result.exit_code == evolve_skill.EXIT_ERROR and metrics["status"] == "evaluation_failed"
+        # Already admitted parallel rollouts can finish, but no second wave may start.
+        failures = metrics["lm_budget"]["failures"]["judge"]["ModelIdentityError"]
+        assert 1 <= failures <= evolve_skill.EvolutionConfig().num_threads
+        assert failures == metrics["lm_budget"]["calls"]["judge"]
+        assert not metrics["lm_budget"]["calls"].get("reflection")
+        assert metrics["baseline_score"] is metrics["evolved_score"] is None
+        assert "private-unexpected-id" not in result.output + json.dumps(metrics)
+        assert (tmp_path / "out" / "arith" / metrics["timestamp"] / "baseline_skill.md").read_bytes() == skill.read_bytes()
+
+
+@pytest.mark.parametrize("role", ["dataset", "relevance", "reflection"])
+def test_other_role_pins_fail_before_apply(tmp_path, monkeypatch, role):
+    from evolution.core import external_importers
+
+    extra = [f"--served-{role}-model", "wrong", "--no-response-cache", "--apply"]
+    if role == "dataset":
+        extra += ["--eval-source", "synthetic"]
+    if role == "relevance":
+        def score(**kwargs):
+            scorer = external_importers.RelevanceFilter(model="unused", lm=kwargs["lm"])
+            msgs = [{"source": "hermes", "task_input": "What is seven plus eight?", "session_id": "s"}]
+            return scorer._score_partition(msgs, "arith", "arithmetic", 10, False)
+
+        monkeypatch.setattr(evolve_skill, "build_dataset_from_external", score)
+        extra += ["--eval-source", "sessiondb", "--allow-session-data"]
+    with OpenAIFixture(_pipeline_responder) as fx:
+        result, metrics, skill = _run_cli(tmp_path, fx, *extra)
+    assert metrics and metrics["status"] == "evaluation_failed", result.output
+    assert result.exit_code == evolve_skill.EXIT_ERROR
+    assert metrics["lm_budget"]["failures"][role] == {"ModelIdentityError": 1}
+    assert metrics["baseline_score"] is metrics["evolved_score"] is None
+    assert (tmp_path / "out" / "arith" / metrics["timestamp"] / "baseline_skill.md").read_bytes() == skill.read_bytes()
+
+
+def test_served_model_checks_cached_copies_and_async():
+    import asyncio
+    from dspy.lm15 import Config, Message, Request
+    from evolution.core.models import with_role
+
+    model = _uid()
+    request = Request(model=model, messages=(Message.user("identity"),), config=Config(max_tokens=16))
+    with OpenAIFixture(_qa) as fx:
+        factory = evolution_factory(optimizer_model=_uid(), eval_model=model, endpoint=Endpoint(fx.base_url))
+        lm = factory.lm("task")
+        lm(request)
+        asyncio.run(lm.acall(request))
+        count = len(fx.requests)
+        other = with_role(factory, "task", expected_served_model="other")
+        pinned = other.lm("task").copy()
+        factory.roles["task"] = other.roles["task"]
+        rebuilt = factory.lm("task")
+        assert rebuilt is not lm and rebuilt.expected_served_model == "other"
+        with pytest.raises(RuntimeError, match="task model ID"):
+            pinned(request)
+        with pytest.raises(RuntimeError, match="task model ID"):
+            asyncio.run(pinned.acall(request))
+        assert len(fx.requests) == count
+        assert factory.budget.snapshot()["failures"] == {"task": {"ModelIdentityError": 2}}
+
+
+def test_factory_cache_change_applies_to_memoized_roles():
+    with OpenAIFixture(lambda body: "ok") as fx:
+        factory = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url))
+        for enabled, expected in [(True, 1), (False, 3), (True, 3)]:
+            factory.cache = enabled
+            lm = factory.lm("task")
+            assert lm.budget is factory.budget
+            assert lm("same") == lm("same") == ["ok"]
+            assert len(fx.requests) == expected
+
+
+def test_cli_no_response_cache_dispatches_repeated_calls(tmp_path):
+    with OpenAIFixture(_pipeline_responder) as fx:
+        result, metrics, _ = _run_cli(tmp_path, fx, "--no-response-cache")
+    assert result.exit_code in (0, 3), result.output
+    assert metrics["models"]["response_cache_enabled"] is False
+    # This fixture has no retries, errors or multi-candidate generations.
+    assert metrics["lm_budget"]["total_calls"] == len(fx.requests) > 0
+    assert len({json.dumps(r["body"], sort_keys=True) for r in fx.requests}) < len(fx.requests)
+
+
+@pytest.mark.parametrize("finish", ["length", "content_filter", "tool_calls", None, "unknown", "absent"])
+def test_cli_withholds_holdout_when_judge_did_not_stop(tmp_path, monkeypatch, finish):
     from tests.core import openai_fixture
 
     original = openai_fixture.completion
@@ -319,7 +549,11 @@ def test_cli_withholds_holdout_when_judge_hits_output_limit(tmp_path, monkeypatc
     def clipped(text, model):
         payload = original(text, model)
         if "correctness" in text:
-            payload["choices"][0]["finish_reason"] = "length"
+            choice = payload["choices"][0]
+            if finish == "absent":
+                del choice["finish_reason"]
+            else:
+                choice["finish_reason"] = finish
         return payload
 
     monkeypatch.setattr(openai_fixture, "completion", clipped)
@@ -329,6 +563,82 @@ def test_cli_withholds_holdout_when_judge_hits_output_limit(tmp_path, monkeypatc
     assert metrics["status"] == "evaluation_failed"
     assert metrics["lm_budget"]["failures"]["judge"]["IncompleteGeneration"] > 0
     assert metrics["baseline_score"] is metrics["evolved_score"] is metrics["improvement"] is None
+
+
+@pytest.mark.parametrize("failure", ["length", "auth"])
+def test_dataset_model_error_keeps_baseline_and_failure_ledger(tmp_path, monkeypatch, failure):
+    from tests.core import openai_fixture
+
+    original = openai_fixture.completion
+
+    def clipped(text, model):
+        payload = original(text, model)
+        payload["choices"][0]["finish_reason"] = "length"
+        return payload
+
+    monkeypatch.setattr(openai_fixture, "completion", clipped)
+    with OpenAIFixture(_pipeline_responder) as fx:
+        if failure == "auth":
+            fx.script = [("status", 401)]
+        result, metrics, skill = _run_cli(tmp_path, fx, "--eval-source", "synthetic",
+                                          "--max-lm-calls", "1", "--no-response-cache", "--trial-id", "probe")
+    assert result.exit_code == evolve_skill.EXIT_ERROR and len(fx.requests) == 1
+    assert metrics is not None
+    assert metrics["status"] == "evaluation_failed" and metrics["failure_stage"] == "dataset"
+    assert metrics["lm_budget"]["failures"]["dataset"] == {metrics["failure_type"]: 1}
+    assert metrics["trial_id"] == "probe" and not metrics["models"]["response_cache_enabled"]
+    assert all(metrics[k] is None for k in ("baseline_score", "evolved_score", "improvement", "p_value"))
+    run = tmp_path / "out" / "arith" / metrics["timestamp"]
+    assert (run / "baseline_skill.md").read_bytes() == skill.read_bytes()
+    assert not (run / "evolved_skill.md").exists()
+
+
+@pytest.mark.parametrize("payload", ["not-json-private-marker", '[{"foo": 1}]'])
+def test_invalid_generated_cases_have_a_record_without_model_text(tmp_path, payload):
+    with OpenAIFixture(lambda body: fields_answer(plan="r", test_cases=payload)) as fx:
+        result, metrics, _ = _run_cli(tmp_path, fx, "--eval-source", "synthetic")
+    assert result.exit_code == evolve_skill.EXIT_ERROR
+    assert metrics and metrics["failure_type"] == "SyntheticDatasetError"
+    assert metrics["lm_budget"]["failures"] == {"dataset": {"SyntheticDatasetError": 1}}
+    assert metrics["failure_stage"] == "dataset" and metrics["p_value"] is None
+    assert payload not in result.output + json.dumps(metrics)
+
+
+def test_dataset_adapter_failure_is_counted_once_after_fallback(tmp_path):
+    with OpenAIFixture(lambda body: "private-invalid-reply") as fx:
+        result, metrics, _ = _run_cli(tmp_path, fx, "--eval-source", "synthetic", "--no-response-cache")
+    assert len(fx.requests) == 2 and result.exit_code == evolve_skill.EXIT_ERROR
+    assert metrics["lm_budget"]["failures"] == {"dataset": {"AdapterParseError": 1}}
+    assert "private-invalid-reply" not in result.output + json.dumps(metrics)
+
+
+@pytest.mark.parametrize("adapter_error", [True, False])
+def test_budgeted_relevance_refuses_missing_scores(adapter_error):
+    from evolution.core.external_importers import RelevanceFilter
+
+    reply = "private-invalid-reply" if adapter_error else fields_answer(plan="r", scoring="not JSON")
+    with OpenAIFixture(lambda body: reply) as fx:
+        factory = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url))
+        scorer = RelevanceFilter(model="unused", lm=factory.lm("relevance"))
+        msgs = [{"source": "hermes", "task_input": "What is seven plus eight?", "session_id": "s"}]
+        with pytest.raises(dspy.AdapterParseError if adapter_error else ValueError) as error:
+            scorer._score_partition(msgs, "arith", "arithmetic", 10, False)
+    assert "private-invalid-reply" not in str(error.value)
+    assert factory.budget.failures == {"relevance": {type(error.value).__name__: 1}}
+
+
+def test_relevance_error_preserves_dataset_failure_metrics(tmp_path, monkeypatch):
+    from evolution.core.external_importers import RelevanceScoreError
+
+    def fail(*args, **kwargs):
+        raise RelevanceScoreError("missing scoring object")
+
+    monkeypatch.setattr(evolve_skill, "_build_dataset", fail)
+    with OpenAIFixture(_pipeline_responder) as fx:
+        result, metrics, _ = _run_cli(tmp_path, fx)
+    assert result.exit_code == evolve_skill.EXIT_ERROR and not fx.requests
+    assert metrics and metrics["failure_type"] == "RelevanceScoreError"
+    assert metrics["failure_stage"] == "dataset" and metrics["baseline_score"] is None
 
 
 def test_dataset_budget_refusal_is_not_an_optimizer_error(tmp_path):
@@ -372,6 +682,10 @@ def test_cli_dead_endpoint_fails_closed_without_a_verdict(tmp_path):
     (["--api-base", "http://api.example.com/v1"], "loopback"),
     (["--api-key-env", "NOPE_UNSET_VAR", "--api-base", "http://127.0.0.1:1/v1"], "NOPE_UNSET_VAR"),
     (["--api-key-env", "X"], "needs --api-base"),
+    (["--served-task-model", " "], "served model ID"),
+    (["--served-dataset-model", "dataset", "--eval-source", "golden"], "requires --eval-source synthetic"),
+    (["--served-relevance-model", "scorer"], "requires --eval-source sessiondb"),
+    (["--served-judge-model", "judge", "--metric", "heuristic"], "requires --metric judge"),
     (["--request-timeout", "0"], "timeout"),
     (["--max-lm-calls", "0"], "positive"),
     (["--reflection-api-key-env", "UNSET"], "needs --reflection-api-base"),
