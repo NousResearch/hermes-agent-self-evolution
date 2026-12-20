@@ -13,6 +13,13 @@ const XML_OUTPUT_CONTRACT: &str = "Return exactly the four fields below. Introdu
 /// JSON wire contract appended to the judge instruction.
 const JSON_OUTPUT_CONTRACT: &str = "Return exactly one JSON object with exactly these four keys and put nothing after it:\n\n{\"correctness\": \"<0.0-1.0>\", \"procedure_following\": \"<0.0-1.0>\", \"conciseness\": \"<0.0-1.0>\", \"feedback\": \"<text>\"}";
 
+/// Maximum raw bytes retained from each judge input.
+const MAX_FIELD_BYTES: usize = 16 * 1024;
+/// Maximum completion tokens requested for one judge evaluation.
+const MAX_JUDGE_TOKENS: u32 = 2048;
+/// Marker appended when a judge input exceeds its byte limit.
+const TRUNCATION_MARKER: &str = "\n[truncated]";
+
 /// Rubric judge that requests one completion from an injected client.
 pub struct ClientJudge<C: LlmClient> {
     client: C,
@@ -61,7 +68,9 @@ impl<C: LlmClient> RubricJudge for ClientJudge<C> {
             ChatMessage::system(self.system_prompt()),
             ChatMessage::user(user_prompt(request)),
         ];
-        let llm_request = LlmRequest::new(self.model.clone(), messages).with_temperature(0.0);
+        let llm_request = LlmRequest::new(self.model.clone(), messages)
+            .with_temperature(0.0)
+            .with_max_tokens(MAX_JUDGE_TOKENS);
         let response = self
             .client
             .complete(&llm_request)
@@ -81,12 +90,29 @@ fn map_lm_error(error: &LmError) -> GatesError {
     }
 }
 
-/// Render the three judge inputs under their field names.
+/// Bound raw input bytes and encode text so it cannot close its data fence.
+fn bounded_field(value: &str) -> String {
+    let mut end = value.len().min(MAX_FIELD_BYTES);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = end < value.len();
+    let mut bounded = value[..end]
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    if truncated {
+        bounded.push_str(TRUNCATION_MARKER);
+    }
+    bounded
+}
+
+/// Render the three judge inputs as delimited data under their field names.
 fn user_prompt(request: &JudgeRequest<'_>) -> String {
-    let task_input = request.task_input;
-    let expected_behavior = request.expected_behavior;
-    let agent_output = request.agent_output;
+    let task_input = bounded_field(request.task_input);
+    let expected_behavior = bounded_field(request.expected_behavior);
+    let agent_output = bounded_field(request.agent_output);
     format!(
-        "task_input:\n{task_input}\n\nexpected_behavior:\n{expected_behavior}\n\nagent_output:\n{agent_output}"
+        "<task_input>\ntask_input:\n{task_input}\n</task_input>\n\n<expected_behavior>\nexpected_behavior:\n{expected_behavior}\n</expected_behavior>\n\n<agent_output>\nagent_output:\n{agent_output}\n</agent_output>"
     )
 }

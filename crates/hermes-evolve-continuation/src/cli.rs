@@ -174,6 +174,7 @@ struct RawRunArgs {
     max_calls: Option<i64>,
     num_predict: Option<i64>,
     out: Option<PathBuf>,
+    allow_remote_endpoint: bool,
 }
 
 /// Parse the `run` subcommand options.
@@ -190,6 +191,7 @@ fn parse_run(argv: &[String]) -> std::result::Result<ParsedCommand, String> {
         max_calls: None,
         num_predict: None,
         out: None,
+        allow_remote_endpoint: false,
     };
     let mut index = 0_usize;
     while index < argv.len() {
@@ -218,6 +220,10 @@ fn parse_run(argv: &[String]) -> std::result::Result<ParsedCommand, String> {
             "--permute" => {
                 reject_inline(flag, inline)?;
                 raw.permute = true;
+            }
+            "--allow-remote-endpoint" => {
+                reject_inline(flag, inline)?;
+                raw.allow_remote_endpoint = true;
             }
             "--per-family" => {
                 let value = option_value(flag, inline, argv, &mut index)?;
@@ -277,6 +283,12 @@ fn build_run_args(raw: RawRunArgs) -> std::result::Result<ParsedCommand, String>
         return Err(format!(
             "argument --provider: invalid choice: '{provider}' (choose from 'nous', 'ollama')"
         ));
+    }
+    if provider == "nous" && !raw.allow_remote_endpoint {
+        return Err(
+            "--provider nous requires --allow-remote-endpoint for the remote HTTPS endpoint"
+                .to_owned(),
+        );
     }
     if !MODEL_CHOICES.contains(&model.as_str()) {
         return Err(format!("argument --model: invalid choice: '{model}'"));

@@ -123,7 +123,11 @@ Delegated inputs and outputs refuse symbolic-link components.
 Note: while offline commands (`freeze`, `verify`, `report`, and no-arg manifest
 status) make no network calls, `evolve continuation run --provider ollama`
 connects over loopback-only HTTP (`http://127.0.0.1:11434`, no proxies or
-redirects; remote routes are refused).
+redirects; that transport refuses remote routes). `evolve continuation run
+--provider nous` requires explicit `--allow-remote-endpoint`. The built-in
+transport does not implement HTTPS, so this route additionally requires an HTTPS
+transport supplied by an embedding caller and otherwise fails closed before any
+request.
 
 ## Routing commands
 

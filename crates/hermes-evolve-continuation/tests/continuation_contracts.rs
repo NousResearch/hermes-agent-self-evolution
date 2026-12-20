@@ -1616,6 +1616,7 @@ fn cli_usage_budget_and_key_contracts() {
         "full",
         "--out",
         path_str(&remote_out),
+        "--allow-remote-endpoint",
         "--max-calls",
     ]);
     remote_budget.push("1".to_owned());
@@ -1639,6 +1640,7 @@ fn cli_usage_budget_and_key_contracts() {
         "full",
         "--out",
         path_str(&remote_out),
+        "--allow-remote-endpoint",
         "--max-calls",
     ]);
     key_args.push("4".to_owned());
@@ -1824,6 +1826,7 @@ fn cli_remote_nous_grid_and_receipt_binding_contracts() {
     let outcome = cli::run_with_context(
         &args(&[
             "run",
+            "--allow-remote-endpoint",
             "--provider",
             "nous",
             "--model",
@@ -2298,6 +2301,54 @@ fn builtin_transport_loopback_host_contracts() {
 }
 
 #[test]
+fn cli_nous_remote_https_requires_explicit_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("cli.jsonl");
+    let model = nous::MODELS[0];
+    let transport = FixtureTransport::new(200, b"{}".to_vec());
+    let injected: Arc<dyn HttpTransport> = transport.clone();
+    let environ = BTreeMap::from([(
+        nous::NOUS_API_KEY_ENV.to_owned(),
+        "offline-fixture".to_owned(),
+    )]);
+    let context = CliContext {
+        environ: Some(environ),
+        nous_transport: Some(injected),
+        ..CliContext::default()
+    };
+
+    let outcome = cli::run_with_context(
+        &args(&[
+            "run",
+            "--provider",
+            "nous",
+            "--model",
+            model,
+            "--family",
+            "vault",
+            "--policies",
+            "full",
+            "--max-calls",
+            "4",
+            "--out",
+            path_str(&out),
+        ]),
+        &context,
+    );
+
+    assert_eq!(outcome.code, 2, "{outcome:?}");
+    assert!(
+        outcome.stderr.contains("--allow-remote-endpoint"),
+        "{}",
+        outcome.stderr
+    );
+    assert_eq!(transport.request_count(), 0);
+    assert!(!out.exists());
+    assert!(!sibling(&out, ".plan.json").exists());
+    assert!(!sibling(&out, ".receipts.jsonl").exists());
+}
+
+#[test]
 fn nous_builtin_transport_requires_caller_https_contract() {
     let dir = tempfile::tempdir().unwrap();
     let receipts = dir.path().join("run.receipts.jsonl");
@@ -2322,6 +2373,7 @@ fn nous_builtin_transport_requires_caller_https_contract() {
     let outcome = cli::run_with_context(
         &args(&[
             "run",
+            "--allow-remote-endpoint",
             "--provider",
             "nous",
             "--model",
@@ -2435,6 +2487,7 @@ fn cli_rejects_non_finite_aggregate_cost_contract() {
     let outcome = cli::run_with_context(
         &args(&[
             "run",
+            "--allow-remote-endpoint",
             "--provider",
             "nous",
             "--model",
