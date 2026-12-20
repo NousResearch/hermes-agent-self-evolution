@@ -296,6 +296,7 @@ def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypat
         result, metrics, skill = _run_cli(tmp_path, fx)
     assert result.exit_code in (0, 3), result.output
     assert metrics["status"] in ("improved", "not_improved")
+    assert metrics["models"]["response_cache_enabled"] is True
     calls = metrics["lm_budget"]["calls"]
     assert calls["task"] > 0 and calls["judge"] > 0 and calls["reflection"] > 0
     # Every LM call either reached the fixture or was a DSPy cache hit (the
@@ -309,6 +310,27 @@ def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypat
     assert HINT in (skill.parent.parent.parent / "out").joinpath(
         "arith", metrics["timestamp"], "evolved_skill.md").read_text()
     assert metrics["evolved_score"] > metrics["baseline_score"]
+
+
+def test_factory_cache_change_applies_to_memoized_roles():
+    with OpenAIFixture(lambda body: "ok") as fx:
+        factory = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url))
+        for enabled, expected in [(True, 1), (False, 3), (True, 3)]:
+            factory.cache = enabled
+            lm = factory.lm("task")
+            assert lm.budget is factory.budget
+            assert lm("same") == lm("same") == ["ok"]
+            assert len(fx.requests) == expected
+
+
+def test_cli_no_response_cache_dispatches_repeated_calls(tmp_path):
+    with OpenAIFixture(_pipeline_responder) as fx:
+        result, metrics, _ = _run_cli(tmp_path, fx, "--no-response-cache")
+    assert result.exit_code in (0, 3), result.output
+    assert metrics["models"]["response_cache_enabled"] is False
+    # This fixture has no retries, errors or multi-candidate generations.
+    assert metrics["lm_budget"]["total_calls"] == len(fx.requests) > 0
+    assert len({json.dumps(r["body"], sort_keys=True) for r in fx.requests}) < len(fx.requests)
 
 
 def test_cli_withholds_holdout_when_judge_hits_output_limit(tmp_path, monkeypatch):
