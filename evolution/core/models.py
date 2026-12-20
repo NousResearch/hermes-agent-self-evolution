@@ -266,7 +266,8 @@ class ModelFactory:
     budget: CallBudget = field(default_factory=CallBudget)
     cache: bool = True
     environ: Optional[dict] = field(default=None, repr=False)
-    _built: dict = field(default_factory=dict, init=False, repr=False)
+    _built: dict[str, BudgetedLM] = field(default_factory=dict, init=False, repr=False)
+    _built_config: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
         unknown = set(self.roles) - set(ROLES)
@@ -292,11 +293,20 @@ class ModelFactory:
     def _endpoint_for(self, spec: RoleSpec) -> Optional[Endpoint]:
         return spec.endpoint or self.endpoint
 
-    def kwargs_for(self, role: str) -> dict[str, Any]:
-        """Constructor kwargs for ``role`` (contains the resolved key: do not log)."""
+    def _checked_role(self, role: str) -> RoleSpec:
         if role not in self.roles:
             raise ModelConfigError(f"no model configured for role {role!r}")
         spec = self.roles[role]
+        cached = self._built.get(role)
+        if cached is not None and (
+            cached.model != spec.model or self._built_config.get(role) != (spec, self._endpoint_for(spec))
+        ):
+            raise ModelConfigError(f"{role} configuration changed after construction; use with_role or a new factory")
+        return spec
+
+    def kwargs_for(self, role: str) -> dict[str, Any]:
+        """Constructor kwargs for ``role`` (contains the resolved key: do not log)."""
+        spec = self._checked_role(role)
         kwargs: dict[str, Any] = {
             "timeout": float(self.timeout),
             "num_retries": self.num_retries,
@@ -316,9 +326,12 @@ class ModelFactory:
         return kwargs
 
     def lm(self, role: str) -> BudgetedLM:
+        spec = self._checked_role(role)
         if role not in self._built:
             kwargs = self.kwargs_for(role)  # validates the role first
-            self._built[role] = BudgetedLM(self.roles[role].model, role=role, budget=self.budget, **kwargs)
+            lm = BudgetedLM(spec.model, role=role, budget=self.budget, **kwargs)
+            self._built_config[role] = (spec, self._endpoint_for(spec))
+            self._built[role] = lm
         return self._built[role]
 
     def _route(self, role: str) -> dict:
