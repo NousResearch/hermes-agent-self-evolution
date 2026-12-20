@@ -2,10 +2,11 @@
 
 use hermes_evolve_core::EvolutionError;
 
-/// A rejected input or runtime failure.
+/// A rejected input, exhausted budget, or runtime failure.
 ///
-/// [`GatesError::Value`] mirrors the reference `ValueError` texts verbatim
-/// and [`GatesError::Runtime`] mirrors the reference `RuntimeError` texts.
+/// [`GatesError::Value`] mirrors the reference `ValueError` texts verbatim,
+/// [`GatesError::Runtime`] mirrors the reference `RuntimeError` texts, and
+/// [`GatesError::BudgetExhausted`] reports a spent model call budget.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GatesError {
     /// An input or protocol violated a precondition.
@@ -14,6 +15,9 @@ pub enum GatesError {
     /// A runtime operation failed.
     #[error("{0}")]
     Runtime(String),
+    /// A model call budget was spent before the operation completed.
+    #[error("{0}")]
+    BudgetExhausted(String),
 }
 
 impl GatesError {
@@ -25,6 +29,7 @@ impl GatesError {
                 "AdapterParseError"
             }
             Self::Runtime(_) => "RuntimeError",
+            Self::BudgetExhausted(_) => "BudgetExhausted",
         }
     }
 }

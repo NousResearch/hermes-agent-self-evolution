@@ -140,9 +140,9 @@ fn score_one(
     let module = SkillModule::new(skill_text);
     let output = module
         .forward(predictor, &example.task_input)
-        .map_err(|error| match error {
+        .map_err(|error| match &error {
             LmError::BudgetExhausted { .. } => ScoreFailure::BudgetExhausted,
-            other => ScoreFailure::failed(other.kind()),
+            _ => ScoreFailure::failed(error.kind()),
         })?;
     if output.trim().is_empty() {
         return Err(ScoreFailure::failed("EvolutionError"));
@@ -179,5 +179,6 @@ fn gates_score_failure(error: &GatesError) -> ScoreFailure {
     match error {
         GatesError::Value(_) => ScoreFailure::failed("ValueError"),
         GatesError::Runtime(_) => ScoreFailure::failed("RuntimeError"),
+        GatesError::BudgetExhausted(_) => ScoreFailure::BudgetExhausted,
     }
 }

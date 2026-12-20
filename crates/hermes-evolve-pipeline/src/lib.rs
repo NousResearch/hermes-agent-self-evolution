@@ -12,6 +12,7 @@ pub mod dataset;
 pub mod diff;
 pub mod error;
 pub mod fsutil;
+pub mod judge_client;
 pub mod mock;
 pub mod optimizer;
 pub mod options;
@@ -21,6 +22,7 @@ mod scoring;
 mod util;
 
 pub use error::{PipelineError, Result};
+pub use judge_client::ClientJudge;
 pub use options::{EvalSource, MetricKind, OptimizerKind, PipelineOptions};
 pub use pipeline::{
     CandidateTestGate, EvolveResult, PipelineDependencies, RunStatus, evolve, status_exit_code,
