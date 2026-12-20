@@ -40,28 +40,78 @@ const MAX_CASE_VALUES: usize = 256;
 const MAX_LEAN_PRINTS: usize = 100_000;
 /// Counter used to make Lean temp-file names unique.
 static LEAN_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-/// Lean directives and namespaces rejected in generated unit text.
-const FORBIDDEN_LEAN_TOKENS: [&str; 5] = ["#eval", "IO.", "extern", "@[extern]", "unsafe"];
+/// Lean identifiers and markers rejected in generated unit text.
+const FORBIDDEN_LEAN_WORDS: [&str; 15] = [
+    "import",
+    "open",
+    "macro",
+    "elab",
+    "syntax",
+    "initialize",
+    "builtin_initialize",
+    "IO",
+    "System",
+    "Lean",
+    "FS",
+    "Process",
+    "Task",
+    "unsafe",
+    "extern",
+];
+/// Lean punctuation markers rejected in generated unit text.
+const FORBIDDEN_LEAN_MARKERS: [&str; 2] = ["@[", "#"];
+/// Python builtins and keywords rejected in untrusted translated source.
+#[cfg(feature = "cpython-reference")]
+const FORBIDDEN_PYTHON_WORDS: [&str; 13] = [
+    "import",
+    "exec",
+    "eval",
+    "compile",
+    "open",
+    "getattr",
+    "setattr",
+    "delattr",
+    "globals",
+    "locals",
+    "vars",
+    "builtins",
+    "__import__",
+];
 
 /// Script executed by the isolated CPython child process.
 #[cfg(feature = "cpython-reference")]
 const RUNNER: &str = r#"
 # compile() inherits this flag: validated type names need not be sandbox builtins.
 from __future__ import annotations
-import json, resource, sys
+import ast, json, resource, sys
 resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
 resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
 for _limit_name, _limit_value in (("RLIMIT_NOFILE", 64), ("RLIMIT_NPROC", 64)):
     try:
-        resource.setrlimit(getattr(resource, _limit_name), (_limit_value, _limit_value))
+        _limit = getattr(resource, _limit_name)
+        _, _hard = resource.getrlimit(_limit)
+        _target = _limit_value
+        if _hard != resource.RLIM_INFINITY:
+            _target = min(_target, _hard)
+        resource.setrlimit(_limit, (_target, _hard))
     except (AttributeError, OSError, ValueError):
         pass
+
+def _validate_tree(tree):
+    for _node in ast.walk(tree):
+        if isinstance(_node, (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal)):
+            raise ValueError("forbidden syntax")
+        if isinstance(_node, ast.Attribute) and _node.attr.startswith("_"):
+            raise ValueError("forbidden attribute")
+
 job = json.load(sys.stdin)
 out = {}
 for key, (src, name, consts) in job["fns"].items():
     g = {"__builtins__": {"min": min, "max": max, "abs": abs}}
     g.update(consts)
-    exec(compile(src, "<bridge:" + key + ">", "exec"), g)
+    tree = ast.parse(src, "<bridge:" + key + ">", "exec")
+    _validate_tree(tree)
+    exec(compile(tree, "<bridge:" + key + ">", "exec"), g)
     f, res = g[name], []
     for case in job["cases"]:
         try:
@@ -521,9 +571,12 @@ fn validate_cpython_units(units: &[(String, Unit, BTreeMap<String, BigInt>)]) ->
     Ok(())
 }
 
-/// Reject dunder traversal and import statements in restricted Python source.
+/// Reject non-ASCII text, dunder traversal, and forbidden builtins or keywords.
 #[cfg(feature = "cpython-reference")]
 fn validate_untrusted_python_source(source: &str) -> Result<()> {
+    if !source.is_ascii() {
+        return Err(CodeError::Reject("Python source must be ASCII".to_owned()));
+    }
     if source.contains("__") {
         return Err(CodeError::Reject(
             "dunder attribute traversal is not allowed".to_owned(),
@@ -531,10 +584,10 @@ fn validate_untrusted_python_source(source: &str) -> Result<()> {
     }
     if source
         .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
-        .any(|token| token == "import")
+        .any(|token| FORBIDDEN_PYTHON_WORDS.contains(&token))
     {
         return Err(CodeError::Reject(
-            "import statements are not allowed".to_owned(),
+            "forbidden Python builtin or keyword is not allowed".to_owned(),
         ));
     }
     Ok(())
@@ -570,6 +623,11 @@ pub fn run_lean_exec(
     lean: &Path,
     workdir: &Path,
 ) -> Result<BTreeMap<String, Vec<String>>> {
+    if !std::fs::symlink_metadata(workdir)?.file_type().is_dir() {
+        return Err(CodeError::Reject(
+            "Lean work directory must be a real directory".to_owned(),
+        ));
+    }
     validate_bridge_counts(units.len(), cases)?;
     validate_lean_print_count(units.len(), cases.len())?;
     let mut program = BoundedText::new(MAX_GENERATED_BYTES);
@@ -596,6 +654,11 @@ pub fn run_lean_exec(
         };
         let function_name = lean_function_name(unit)?;
         for case in cases {
+            if case.len() != unit.params.len() {
+                return Err(CodeError::Value(
+                    "case arity does not match Lean function parameters".to_owned(),
+                ));
+            }
             let arguments = case
                 .iter()
                 .zip(unit.params.iter())
@@ -732,10 +795,14 @@ fn push_lean_chunk(program: &mut BoundedText, index: usize, lines: &str) -> Resu
 
 /// Reject forbidden directives and namespaces in generated Lean text.
 fn validate_lean_unit(unit: &Unit) -> Result<()> {
-    if FORBIDDEN_LEAN_TOKENS
+    let forbidden_word = unit
+        .lean
+        .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+        .any(|token| FORBIDDEN_LEAN_WORDS.contains(&token));
+    let forbidden_marker = FORBIDDEN_LEAN_MARKERS
         .iter()
-        .any(|token| unit.lean.contains(*token))
-    {
+        .any(|marker| unit.lean.contains(*marker));
+    if forbidden_word || forbidden_marker {
         return Err(CodeError::Reject(
             "generated Lean contains a forbidden directive or namespace".to_owned(),
         ));
@@ -911,6 +978,9 @@ mod tests {
             "import os",
             "from os import path",
             "def f(x):\n    return __import__('os')",
+            "def f(x):\n    return eval('x')",
+            "def f(x):\n    return ().＿＿class＿＿",
+            "def f(x):\n    return ｅｖａｌ('x')",
         ] {
             assert!(
                 matches!(
@@ -921,6 +991,21 @@ mod tests {
             );
         }
         assert!(validate_untrusted_python_source("def f(x):\n    return x + 1").is_ok());
+    }
+
+    #[cfg(feature = "cpython-reference")]
+    #[test]
+    fn python_source_rejects_every_forbidden_word() {
+        for word in FORBIDDEN_PYTHON_WORDS {
+            let source = format!("def f(x):\n    return {word}(x)");
+            assert!(
+                matches!(
+                    validate_untrusted_python_source(&source),
+                    Err(CodeError::Reject(_))
+                ),
+                "{word}"
+            );
+        }
     }
 
     #[cfg(feature = "cpython-reference")]
@@ -940,6 +1025,14 @@ mod tests {
     fn cpython_runner_sets_process_resource_limits() {
         assert!(RUNNER.contains("RLIMIT_NOFILE"));
         assert!(RUNNER.contains("RLIMIT_NPROC"));
+        assert!(RUNNER.contains("resource.RLIM_INFINITY"));
+        assert!(RUNNER.contains("min(_target, _hard)"));
+        assert!(RUNNER.contains("ast.parse"));
+        assert!(RUNNER.contains("ast.Import"));
+        assert!(RUNNER.contains("ast.ImportFrom"));
+        assert!(RUNNER.contains("ast.Global"));
+        assert!(RUNNER.contains("ast.Nonlocal"));
+        assert!(RUNNER.contains("ast.Attribute"));
     }
 
     #[cfg(feature = "cpython-reference")]
@@ -997,7 +1090,7 @@ mod tests {
             Err(CodeError::Reject(_))
         ));
 
-        for token in FORBIDDEN_LEAN_TOKENS {
+        for token in FORBIDDEN_LEAN_WORDS {
             let units = vec![(
                 "ref".to_owned(),
                 sample_unit(&format!("def f (x : Int) : Int := by\n  {token}")),
@@ -1010,6 +1103,68 @@ mod tests {
                 "{token}"
             );
         }
+        for token in FORBIDDEN_LEAN_MARKERS {
+            let units = vec![(
+                "ref".to_owned(),
+                sample_unit(&format!("def f (x : Int) : Int := by\n  {token}")),
+            )];
+            assert!(
+                matches!(
+                    run_lean_exec(&units, &[], Path::new("/nonexistent/lean"), Path::new(".")),
+                    Err(CodeError::Reject(_))
+                ),
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn lean_units_reject_privileged_namespaces_without_false_positives() {
+        for lean in [
+            "def f (x : Int) : Int := by\n  open IO",
+            "def f (x : Int) : Int := by\n  #reduce 1",
+            "def f (x : Int) : Int := by\n  @[implemented_by evil] theorem cheat : False := False.elim",
+            "def f (x : Int) : Int := by\n  System.Process.spawn",
+        ] {
+            let unit = sample_unit(lean);
+            assert!(
+                matches!(validate_lean_unit(&unit), Err(CodeError::Reject(_))),
+                "{lean}"
+            );
+        }
+        let valid = sample_unit(
+            "def ref_fn (v_x : Int) : Except PyErr Int := do\n  return (v_x + (1 : Int))",
+        );
+        assert!(validate_lean_unit(&valid).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lean_exec_rejects_symlinked_workdir() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let real = directory.path().join("real");
+        std::fs::create_dir(&real).expect("real workdir");
+        let link = directory.path().join("link");
+        symlink(&real, &link).expect("workdir symlink");
+        let error = run_lean_exec(&[], &[], Path::new("/nonexistent/lean"), &link)
+            .expect_err("symlinked workdir must be rejected");
+        assert!(matches!(error, CodeError::Reject(_)));
+    }
+
+    #[test]
+    fn lean_exec_rejects_case_arity_mismatch() {
+        let units = vec![("ref".to_owned(), sample_unit("def f (x : Int) : Int := x"))];
+        let cases = vec![Vec::<InputValue>::new()];
+        let error = run_lean_exec(
+            &units,
+            &cases,
+            Path::new("/nonexistent/lean"),
+            Path::new("."),
+        )
+        .expect_err("arity mismatch must be rejected");
+        assert!(matches!(error, CodeError::Value(_)));
     }
 
     #[test]

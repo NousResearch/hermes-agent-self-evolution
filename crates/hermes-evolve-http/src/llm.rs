@@ -1,7 +1,7 @@
 //! Blocking chat-completions client with bounded responses and retries.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hermes_evolve_lm::budget::{MAX_NUM_RETRIES, UsageSnapshot, validate_timeout_seconds};
 use hermes_evolve_lm::client::{ChatMessage, LlmClient, LlmRequest, LlmResponse};
@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::{build_agent, native_tls_config};
 
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const RETRY_BASE_MILLIS: u64 = 50;
 const RETRY_MAX_MILLIS: u64 = 2_000;
 
@@ -23,6 +24,7 @@ pub struct HttpLlmClient {
     host: String,
     api_key: Zeroizing<String>,
     timeout_seconds: f64,
+    total_timeout: Duration,
     num_retries: u32,
 }
 
@@ -49,11 +51,31 @@ impl HttpLlmClient {
             .api_base()
             .parse()
             .map_err(|_| LmError::Config("endpoint URL could not be parsed".to_owned()))?;
+        if endpoint.api_base().contains('@') {
+            return Err(LmError::Config(
+                "endpoint URL must not embed credentials".to_owned(),
+            ));
+        }
+        if uri.query().is_some()
+            || endpoint.api_base().contains('?')
+            || endpoint.api_base().contains('#')
+        {
+            return Err(LmError::Config(
+                "endpoint URL must not contain a query string or fragment".to_owned(),
+            ));
+        }
+        if endpoint.allow_remote() && uri.scheme_str() != Some("https") {
+            return Err(LmError::Config(
+                "remote endpoints must use https".to_owned(),
+            ));
+        }
         let host = uri
             .authority()
             .map(|authority| authority.host().to_owned())
             .filter(|host| !host.is_empty())
             .ok_or_else(|| LmError::Config("endpoint URL has no host".to_owned()))?;
+        let https_only = uri.scheme_str() == Some("https") || endpoint.allow_remote();
+        let require_public_ip = !endpoint.is_local();
         let api_key = match binding.api_key.as_ref() {
             Some(key) => Zeroizing::new(key.expose().to_owned()),
             None if endpoint.api_key_env().is_none() => {
@@ -76,20 +98,32 @@ impl HttpLlmClient {
         })?;
 
         Ok(Self {
-            agent: build_agent(&tls_config, timeout, false),
+            agent: build_agent(&tls_config, timeout, https_only, require_public_ip),
             url,
             host,
             api_key,
             timeout_seconds,
+            total_timeout: timeout,
             num_retries: binding.num_retries,
         })
     }
 
-    fn complete_attempt(&self, body: &[u8]) -> std::result::Result<LlmResponse, AttemptError> {
+    fn complete_attempt(
+        &self,
+        body: &[u8],
+        total_deadline: Instant,
+    ) -> std::result::Result<LlmResponse, AttemptError> {
+        let remaining = total_deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(AttemptError::Deadline)?;
         let authorization = Zeroizing::new(format!("Bearer {}", self.api_key.as_str()));
         let mut response = self
             .agent
             .post(self.url.as_str())
+            .config()
+            .timeout_global(Some(remaining))
+            .build()
             .header("Authorization", authorization.as_str())
             .content_type("application/json")
             .send(body)
@@ -126,8 +160,16 @@ impl HttpLlmClient {
             temperature: request.temperature,
             reasoning_effort: request.reasoning_effort.as_deref(),
         };
-        serde_json::to_vec(&outbound)
-            .map_err(|_| LmError::Client(format!("could not encode the request for {}", self.host)))
+        let body = serde_json::to_vec(&outbound).map_err(|_| {
+            LmError::Client(format!("could not encode the request for {}", self.host))
+        })?;
+        if body.len() > MAX_REQUEST_BYTES {
+            return Err(LmError::Client(format!(
+                "request to {} exceeds {MAX_REQUEST_BYTES} bytes",
+                self.host
+            )));
+        }
+        Ok(body)
     }
 
     fn error(&self, error: AttemptError) -> LmError {
@@ -146,6 +188,10 @@ impl HttpLlmClient {
             )),
             AttemptError::RetryableTransport | AttemptError::Transport => LmError::Client(format!(
                 "request to {} failed because of a transport error",
+                self.host
+            )),
+            AttemptError::Deadline => LmError::Client(format!(
+                "request to {} exceeded its total timeout",
                 self.host
             )),
         }
@@ -167,8 +213,11 @@ impl fmt::Debug for HttpLlmClient {
 impl LlmClient for HttpLlmClient {
     fn complete(&self, request: &LlmRequest) -> Result<LlmResponse> {
         let body = self.request_body(request)?;
+        let total_deadline = Instant::now()
+            .checked_add(self.total_timeout)
+            .ok_or_else(|| LmError::Config("request timeout overflow".to_owned()))?;
         for attempt in 0..=self.num_retries {
-            match self.complete_attempt(&body) {
+            match self.complete_attempt(&body, total_deadline) {
                 Ok(response) => return Ok(response),
                 Err(error) => {
                     let retryable = matches!(
@@ -179,7 +228,15 @@ impl LlmClient for HttpLlmClient {
                     if !retryable || attempt == self.num_retries {
                         return Err(self.error(error));
                     }
-                    std::thread::sleep(retry_delay(attempt));
+                    let delay = retry_delay(attempt);
+                    let Some(remaining) = total_deadline.checked_duration_since(Instant::now())
+                    else {
+                        return Err(self.error(AttemptError::Deadline));
+                    };
+                    if remaining <= delay {
+                        return Err(self.error(AttemptError::Deadline));
+                    }
+                    std::thread::sleep(delay);
                 }
             }
         }
@@ -236,6 +293,7 @@ enum AttemptError {
     Status(u16),
     ResponseTooLarge,
     InvalidResponse,
+    Deadline,
 }
 
 fn parse_response(bytes: &[u8]) -> std::result::Result<LlmResponse, ()> {

@@ -23,6 +23,7 @@ const SUCCESS_BODY: &str = r#"{
     }],
     "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
 }"#;
+const REQUEST_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
 /// A 200 status whose header promises more body bytes than are ever written:
 /// the connection delivers a short prefix and then closes.
@@ -407,6 +408,37 @@ fn http_client_caps_response_size() {
     assert!(matches!(&error, LmError::Client(_)));
     assert!(error.to_string().contains("8388608 bytes"));
     server.finish();
+}
+
+#[test]
+fn http_client_rejects_oversized_request_before_sending() {
+    let binding = binding("http://127.0.0.1:9/v1", None, None);
+    let client = HttpLlmClient::from_binding(&binding).expect("HTTP client");
+    let request = LlmRequest::new(
+        "test/completion",
+        vec![ChatMessage::user("x".repeat(REQUEST_LIMIT_BYTES))],
+    );
+
+    let error = client.complete(&request).expect_err("oversized request");
+
+    assert!(matches!(&error, LmError::Client(_)));
+    assert!(error.to_string().contains("4194304"));
+}
+
+#[test]
+fn http_client_rejects_plaintext_when_remote_is_allowed() {
+    let mut binding = binding("http://127.0.0.1:9/v1", None, None);
+    binding.endpoint =
+        Some(Endpoint::new("http://127.0.0.1:9/v1", None, true).expect("validated endpoint"));
+
+    let error = HttpLlmClient::from_binding(&binding).expect_err("plaintext remote endpoint");
+
+    assert!(matches!(error, LmError::Config(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("remote endpoints must use https")
+    );
 }
 
 #[test]

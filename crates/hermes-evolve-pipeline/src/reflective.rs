@@ -23,6 +23,7 @@ use crate::options::OptimizerKind;
 use crate::util::usize_to_f64;
 
 const MINIBATCH_LIMIT: usize = 4;
+const MAX_FEEDBACK_BYTES: usize = 16 * 1024;
 
 /// Reflective optimizer that searches for a better skill body within a fixed
 /// metric-call budget.
@@ -92,10 +93,10 @@ impl SkillOptimizer for ReflectiveOptimizer<'_> {
             budget,
             &mut calls_made,
         )?;
-        let mut candidates = vec![Candidate {
+        let mut best = Candidate {
             body: request.baseline_body.to_owned(),
             validation_mean: baseline.mean,
-        }];
+        };
         if request.train.is_empty() {
             return Ok(request.baseline_body.to_owned());
         }
@@ -112,11 +113,7 @@ impl SkillOptimizer for ReflectiveOptimizer<'_> {
                 break;
             }
 
-            let parent_index = best_candidate(&candidates)?;
-            let parent_body = candidates
-                .get(parent_index)
-                .map(|candidate| candidate.body.clone())
-                .ok_or_else(|| optimizer_error("reflective optimizer lost its parent candidate"))?;
+            let parent_body = best.body.clone();
             let minibatch = sample_minibatch(&mut rng, request.train, minibatch_size)?;
             let parent =
                 evaluate_batch(request, &parent_body, &minibatch, budget, &mut calls_made)?;
@@ -146,7 +143,7 @@ impl SkillOptimizer for ReflectiveOptimizer<'_> {
             let Some(child_body) = proposal else {
                 continue;
             };
-            if child_body == parent_body {
+            if child_body == parent_body || child_body.len() > request.proposer.max_chars() {
                 continue;
             }
 
@@ -154,18 +151,16 @@ impl SkillOptimizer for ReflectiveOptimizer<'_> {
             if child.mean > parent.mean {
                 let validation =
                     evaluate_batch(request, &child_body, request.val, budget, &mut calls_made)?;
-                candidates.push(Candidate {
-                    body: child_body,
-                    validation_mean: validation.mean,
-                });
+                if validation.mean > best.validation_mean {
+                    best = Candidate {
+                        body: child_body,
+                        validation_mean: validation.mean,
+                    };
+                }
             }
         }
 
-        let best_index = best_candidate(&candidates)?;
-        candidates
-            .get(best_index)
-            .map(|candidate| candidate.body.clone())
-            .ok_or_else(|| optimizer_error("reflective optimizer lost its best candidate"))
+        Ok(best.body)
     }
 }
 
@@ -199,7 +194,7 @@ fn evaluate_batch(
             example.expected_behavior.clone(),
         );
         let prediction = Prediction::new(output.clone());
-        let score = request
+        let mut score = request
             .metric
             .evaluate(&gold, &prediction)
             .map_err(|error| map_metric_error(&error))?;
@@ -208,14 +203,27 @@ fn evaluate_batch(
                 "reflective optimizer received an invalid metric score",
             ));
         }
+        score.feedback = bounded_feedback_text(&score.feedback);
         records.push(FeedbackRecord {
-            input: example.task_input.clone(),
-            output,
+            input: bounded_feedback_text(&example.task_input),
+            output: bounded_feedback_text(&output),
             score,
         });
     }
     let mean = mean_score(&records)?;
     Ok(Evaluation { records, mean })
+}
+
+/// Truncate feedback text at a UTF-8 boundary without exceeding the byte ceiling.
+fn bounded_feedback_text(text: &str) -> String {
+    if text.len() <= MAX_FEEDBACK_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_FEEDBACK_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.get(..end).map_or_else(String::new, str::to_owned)
 }
 
 fn mean_score(records: &[FeedbackRecord]) -> Result<f64> {
@@ -247,31 +255,6 @@ fn mean_score(records: &[FeedbackRecord]) -> Result<f64> {
             "reflective optimizer mean score is non-finite",
         ))
     }
-}
-
-fn best_candidate(candidates: &[Candidate]) -> Result<usize> {
-    let first = candidates
-        .first()
-        .ok_or_else(|| optimizer_error("reflective optimizer has no candidates"))?;
-    if !first.validation_mean.is_finite() {
-        return Err(optimizer_error(
-            "reflective optimizer candidate mean is non-finite",
-        ));
-    }
-    let mut best_index = 0_usize;
-    let mut best_mean = first.validation_mean;
-    for (index, candidate) in candidates.iter().enumerate().skip(1) {
-        if !candidate.validation_mean.is_finite() {
-            return Err(optimizer_error(
-                "reflective optimizer candidate mean is non-finite",
-            ));
-        }
-        if candidate.validation_mean > best_mean {
-            best_index = index;
-            best_mean = candidate.validation_mean;
-        }
-    }
-    Ok(best_index)
 }
 
 fn sample_minibatch(
@@ -332,11 +315,9 @@ fn map_optimize_error(error: OptimizeError) -> PipelineError {
 }
 
 fn map_metric_error(error: &GatesError) -> PipelineError {
-    let message = error.to_string();
-    if message.contains("LM budget exhausted") || message.contains("BudgetExhausted") {
-        PipelineError::BudgetExhausted(message)
-    } else {
-        PipelineError::Judge(message)
+    match error {
+        GatesError::BudgetExhausted(message) => PipelineError::BudgetExhausted(message.clone()),
+        _ => PipelineError::Judge(error.to_string()),
     }
 }
 

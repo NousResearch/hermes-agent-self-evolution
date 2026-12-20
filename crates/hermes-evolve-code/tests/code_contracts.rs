@@ -1152,7 +1152,7 @@ fn int_bridge_audit_reads_positioned_axioms() -> Result<()> {
     let audit = int_bridge::audit(&good_lean, text, 1, directory.path())?;
     assert!(audit.ok);
     assert_eq!(audit.rc, 0);
-    assert_eq!(audit.errors, [] as [std::string::String; 0]);
+    assert_eq!(audit.errors, Vec::<String>::new());
     assert_eq!(audit.warnings, 0);
     assert_eq!(
         audit.axioms,

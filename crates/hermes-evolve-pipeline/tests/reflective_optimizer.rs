@@ -115,7 +115,7 @@ struct MetricBudgetJudge;
 impl RubricJudge for MetricBudgetJudge {
     fn evaluate(&self, _request: &JudgeRequest<'_>) -> Result<JudgeResult, GatesError> {
         let error = LmError::budget_exhausted("spent", "judge");
-        Err(GatesError::Runtime(error.to_string()))
+        Err(GatesError::BudgetExhausted(error.to_string()))
     }
 }
 

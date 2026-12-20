@@ -1,7 +1,8 @@
 //! HTTPS implementation of the continuation transport contract.
 
+use std::collections::BTreeMap;
 use std::fmt;
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use hermes_evolve_continuation::error::ContinuationError;
@@ -10,9 +11,9 @@ use hermes_evolve_continuation::transport::{
 };
 use ureq::tls::TlsConfig;
 
-use crate::{build_agent, native_tls_config};
+use crate::{build_agent, is_public_ip, native_tls_config};
 
-const MAX_TIMEOUT_SECONDS: f64 = 3600.0;
+const MAX_TIMEOUT_SECONDS: f64 = 300.0;
 
 /// A direct HTTPS transport with bounded request and response bodies.
 #[derive(Clone)]
@@ -35,7 +36,7 @@ impl HttpsTransport {
         target: &RequestTarget,
     ) -> hermes_evolve_continuation::Result<HttpResponse> {
         let timeout = request_timeout(request.timeout_seconds)?;
-        let agent = build_agent(&self.tls_config, timeout, true);
+        let agent = build_agent(&self.tls_config, timeout, true, true);
         let mut builder = agent.post(target.url.as_str());
         for (name, value) in request.headers {
             builder = builder.header(name.as_str(), value.as_str());
@@ -85,6 +86,7 @@ impl HttpTransport for HttpsTransport {
                 "only HTTPS requests are supported".to_owned(),
             ));
         }
+        validate_headers(request.headers)?;
         let target = RequestTarget::new(request)?;
         self.send_request(request, &target)
     }
@@ -101,12 +103,7 @@ impl RequestTarget {
         if request.port == 0 {
             return Err(invalid_target());
         }
-        if !request.path.starts_with('/')
-            || request
-                .path
-                .chars()
-                .any(|character| character.is_whitespace() || character.is_ascii_control())
-        {
+        if !valid_path(request.path) {
             return Err(invalid_target());
         }
         let url = format!("https://{authority}:{}{}", request.port, request.path);
@@ -133,16 +130,99 @@ fn validated_authority(host: &str) -> hermes_evolve_continuation::Result<String>
     {
         return Err(invalid_target());
     }
-    if let Some(bracketed) = host.strip_prefix('[') {
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err(invalid_target());
+    }
+    if let Some(bracketed) = normalized.strip_prefix('[') {
         let address = bracketed.strip_suffix(']').ok_or_else(invalid_target)?;
-        address.parse::<Ipv6Addr>().map_err(|_| invalid_target())?;
-        return Ok(host.to_owned());
+        let address = address.parse::<Ipv6Addr>().map_err(|_| invalid_target())?;
+        if !is_public_ip(IpAddr::V6(address)) {
+            return Err(invalid_target());
+        }
+        return Ok(format!("[{address}]"));
     }
-    if host.contains(':') {
-        host.parse::<Ipv6Addr>().map_err(|_| invalid_target())?;
-        return Ok(format!("[{host}]"));
+    if normalized.contains(':') {
+        let address = normalized
+            .parse::<Ipv6Addr>()
+            .map_err(|_| invalid_target())?;
+        if !is_public_ip(IpAddr::V6(address)) {
+            return Err(invalid_target());
+        }
+        return Ok(format!("[{address}]"));
     }
-    Ok(host.to_owned())
+    if let Ok(address) = normalized.parse::<Ipv4Addr>() {
+        if !is_public_ip(IpAddr::V4(address)) {
+            return Err(invalid_target());
+        }
+        return Ok(address.to_string());
+    }
+    if is_internal_hostname(&normalized) {
+        return Err(invalid_target());
+    }
+    Ok(normalized)
+}
+
+fn is_internal_hostname(host: &str) -> bool {
+    matches!(
+        host,
+        "localhost"
+            | "localhost.localdomain"
+            | "metadata"
+            | "metadata.google.internal"
+            | "instance-data"
+    ) || host.ends_with(".localhost")
+        || host.ends_with(".localdomain")
+        || host.ends_with(".internal")
+}
+
+fn valid_path(path: &str) -> bool {
+    if !path.starts_with('/')
+        || path
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_ascii_control())
+        || path.contains('#')
+        || path.contains("//")
+    {
+        return false;
+    }
+    let path_only = path.split_once('?').map_or(path, |(path, _)| path);
+    !path_only.split('/').any(|segment| segment == "..")
+}
+
+fn validate_headers(headers: &BTreeMap<String, String>) -> hermes_evolve_continuation::Result<()> {
+    for (name, value) in headers {
+        if !is_header_name(name)
+            || is_forbidden_header(name)
+            || value.chars().any(|character| character.is_ascii_control())
+        {
+            return Err(invalid_header());
+        }
+    }
+    Ok(())
+}
+
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+fn is_forbidden_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("proxy-")
+        || matches!(
+            name.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "upgrade"
+        )
 }
 
 fn request_timeout(seconds: f64) -> hermes_evolve_continuation::Result<Duration> {
@@ -158,4 +238,8 @@ fn request_timeout(seconds: f64) -> hermes_evolve_continuation::Result<Duration>
 
 fn invalid_target() -> ContinuationError {
     ContinuationError::Value("invalid HTTPS request target".to_owned())
+}
+
+fn invalid_header() -> ContinuationError {
+    ContinuationError::Value("invalid HTTPS request header".to_owned())
 }
