@@ -373,36 +373,56 @@ def inspect_run(run_dir: Path, check_live: bool = False) -> dict:
         return info
     for key in ("status", "skill_name", "skill_path", "optimizer", "fitness", "baseline_score",
                 "evolved_score", "improvement", "p_value", "holdout_units", "holdout_examples",
-                "constraints_passed", "baseline_size", "evolved_size", "elapsed_seconds"):
+                "constraints_passed", "baseline_size", "evolved_size", "elapsed_seconds",
+                "optimization_seconds"):
         if key in metrics:
             info[key] = metrics[key]
     info.setdefault("status", "unknown")
     failed = [c.get("name") for c in metrics.get("constraints") or [] if isinstance(c, dict) and not c.get("passed")]
     if failed:
         info["failed_constraints"] = failed
-    for a, ok in present.items():
-        if not ok:
-            info["findings"].append(f"missing artifact {a}")
-    base_sha = _artifact_body_sha(run_dir / "baseline_skill.md")
-    evo_sha = _artifact_body_sha(run_dir / "evolved_skill.md")
-    if base_sha and metrics.get("baseline_sha256") and base_sha != metrics["baseline_sha256"]:
-        info["findings"].append("baseline_skill.md does not match recorded baseline_sha256")
-    if evo_sha and metrics.get("evolved_sha256") and evo_sha != metrics["evolved_sha256"]:
-        info["findings"].append("evolved_skill.md does not match recorded evolved_sha256")
+    # Budget/optimization-failure runs keep the baseline in evolved_skill.md and the hashed
+    # candidate in evolved_candidate.md; an early budget stop writes only the baseline.
+    placeholder = metrics.get("candidate_preserved") is True or metrics.get("failure_stage") == "optimization"
+    early = metrics.get("candidate_preserved") is False and "evolved_sha256" not in metrics
+    hashes = {"baseline_skill.md": "baseline_sha256"}
+    if not early:
+        hashes["evolved_skill.md"] = "baseline_sha256" if placeholder else "evolved_sha256"
+        if placeholder:
+            candidate = run_dir / "evolved_candidate.md"
+            present[candidate.name] = candidate.is_file() and not candidate.is_symlink()
+            hashes[candidate.name] = "evolved_sha256"
+        if not present["skill.diff"]:
+            info["findings"].append("missing artifact skill.diff")
+    elif (run_dir / "evolved_skill.md").exists():
+        info["findings"].append("unexpected evolved_skill.md in a baseline-only budget stop")
+    for name, key in hashes.items():
+        if not present[name]:
+            info["findings"].append(f"missing artifact {name}")
+            continue
+        digest = _artifact_body_sha(run_dir / name)
+        if digest is None:
+            info["findings"].append(f"unreadable artifact {name}")
+        elif metrics.get(key) and digest != metrics[key]:
+            info["findings"].append(f"{name} does not match recorded {key}")
     if check_live and metrics.get("skill_path"):
-        info["live"] = _live_state(Path(str(metrics["skill_path"])), metrics)
+        # Only judge runs allow --apply. Older metrics omitted fitness.
+        approved = info["status"] == "improved" and metrics.get("fitness", "judge") == "judge"
+        info["live"] = _live_state(Path(str(metrics["skill_path"])), metrics, approved)
     return info
 
 
-def _live_state(path: Path, metrics: dict) -> str:
+def _live_state(path: Path, metrics: dict, approved: bool = True) -> str:
     if path.name != "SKILL.md" or not path.is_file():
         return "missing"
     try:
         live = body_sha256(_read_capped(path, MAX_SKILL_BYTES))
     except (OSError, ValueError, UnicodeDecodeError):
         return "unreadable"
+    if not metrics.get("baseline_sha256"):
+        return "unrecorded"  # early budget stop records no hashes
     if live == metrics.get("evolved_sha256") and live != metrics.get("baseline_sha256"):
-        return "evolved_applied"
+        return "evolved_applied" if approved else "unapproved_candidate_applied"
     if live == metrics.get("baseline_sha256"):
         return "baseline"
     return "drifted"

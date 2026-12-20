@@ -33,4 +33,7 @@ def main():
 
 
 if __name__ == '__main__':
+    import os
+    # Keep this local diagnostic off DSPy's remote price-table path.
+    os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
     main()

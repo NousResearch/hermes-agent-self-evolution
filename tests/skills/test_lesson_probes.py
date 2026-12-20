@@ -33,6 +33,59 @@ def test_malformed_probe_cannot_spend_a_second_lm_call():
     assert len(calls) == 1
 
 
+def test_exact_removal_does_not_credit_a_neighboring_rule(tmp_path):
+    import hashlib
+
+    prior = "- Always inspect the exit code.\n- Never rewrite shared history."
+    added = "- Always make a backup.\n"
+    baseline = prior.replace("- Never", added + "- Never")
+    path = tmp_path / lp.SIDECAR_NAME
+    item = dict(lesson_id="backup", anchor=added, scenario="inspect exit code", must_include=["exit code"])
+    write_sidecar(path, [item])
+    legacy = run_probes(baseline, baseline, load_probes(path, baseline), extractive_responder)
+    assert legacy.passed  # paragraph removal also erased the unrelated exit-code rule
+
+    item["prior_body_sha256"] = hashlib.sha256(prior.encode()).hexdigest()
+    write_sidecar(path, [item])
+    probes = load_probes(path, baseline)
+    assert probes[0].anchor == added
+    report = run_probes(baseline, baseline, probes, extractive_responder)
+    assert report.count("dead") == 1 and not report.passed
+    assert report.unguarded  # neighboring obligations are not covered by the exact probe
+    item.update(scenario="make a backup", must_include=["backup"])
+    write_sidecar(path, [item])
+    report = run_probes(baseline, prior, load_probes(path, baseline), extractive_responder)
+    assert report.verdict == "regression"
+
+
+def test_exact_removal_rejects_ambiguous_or_stale_control_before_sampling(tmp_path):
+    import hashlib
+
+    path = tmp_path / lp.SIDECAR_NAME
+    anchor = "abc"
+    digest = hashlib.sha256(anchor.encode()).hexdigest()
+    for value, body in [(None, "abcabc"), ("bad", "abc"), (digest, "abcabc"), (digest, "abcd")]:
+        write_sidecar(path, [{**GOOD, "anchor": anchor, "prior_body_sha256": value}])
+        with pytest.raises(ProbeFileError, match="prior_body_sha256|exact"):
+            load_probes(path, body)
+    write_sidecar(path, [GOOD, {**GOOD, "lesson_id": "second", "anchor": anchor, "prior_body_sha256": digest}])
+    report = run_probes(baseline_body(), baseline_body(), load_probes(path),
+                        lambda *_: pytest.fail("stale probe spent a call"))
+    assert not report.passed and report.responder_calls == 0
+
+
+def test_exact_coverage_tracks_the_inserted_occurrence_only():
+    import hashlib
+
+    prior = "Always backup.\n\nOther"
+    added = "\n\nAlways backup."
+    probe = lp.LessonProbe("backup", added, "What first?", must_include=("backup",),
+                           prior_body_sha256=hashlib.sha256(prior.encode()).hexdigest())
+    assert probe.lesion(prior + added) == prior
+    assert lp.unguarded_lessons(prior + added, [probe]) == ["Always backup."]
+    assert lp.unguarded_lessons("Changed.\n\n" + prior + added, [probe]) == ["Always backup."] * 2
+
+
 def test_planted_controls(tmp_path):
     probes, base = _probes(tmp_path), baseline_body()
     same = run_probes(base, base, probes, extractive_responder)
@@ -49,6 +102,56 @@ def test_every_single_deletion_is_caught_and_attributed(tmp_path):
     for lid in IDS:
         r = run_probes(base, variant(drop={lid}), probes, extractive_responder)
         assert [o.lesson_id for o in r.regressions] == [lid]
+
+
+def test_answer_controls_check_the_real_scorer_before_evolution(tmp_path):
+    from evolution.skills.evolve_skill import EvolutionError, evolve
+
+    skill = _skill(tmp_path)
+    path = skill.parent / lp.SIDECAR_NAME
+    item = {**probe_dicts(["exit-code"])[0], "controls": {
+        "accept": ["Check the exit code.", "Require a zero return status."],
+        "reject": ["Ignore the exit code and trust the banner."]}}
+    write_sidecar(path, [item])
+    with pytest.raises(EvolutionError, match="accept.*2") as error:
+        evolve(str(skill), dry_run=True, hermes_repo=str(tmp_path))
+    assert "zero return status" not in str(error.value)
+    item.pop("must_include")
+    item["must_include_any"] = ["exit code", "return status"]
+    write_sidecar(path, [item])
+    with pytest.raises(ProbeFileError, match="reject.*1"):
+        load_probes(path)
+    item["must_not_include"] = ["trust the banner"]
+    write_sidecar(path, [item])
+    probes = load_probes(path, baseline_body())
+    assert probes[0] == lp._probe({k: v for k, v in item.items() if k != "controls"}, "legacy")
+    assert probes.worst_case_calls == 6
+
+
+def test_duplicate_fields_cannot_hide_conflicting_controls_or_expectations(tmp_path):
+    path = tmp_path / lp.SIDECAR_NAME
+    probe = json.dumps(CHOICE)
+    for head, row in (
+        (header(1).replace('"version":', '"version": 0, "version":'), probe),
+        (header(1), '{"expect":"commit",' + probe[1:]),
+        (header(1), probe[:-1] + r',"controls":{"accept":["private"],"\u0061ccept":["do not commit"],'
+                                  '"reject":["commit"]}}'),
+    ):
+        path.write_text(head + "\n" + row + "\n", encoding="utf-8")
+        with pytest.raises(ProbeFileError, match="duplicate JSON key") as error:
+            load_probes(path)
+        assert "private" not in str(error.value)
+
+
+def test_controls_require_two_nonempty_parseable_panels():
+    controls = {"accept": ["ANSWER: do not commit"], "reject": ["ANSWER: commit"]}
+    assert lp._probe({**CHOICE, "controls": controls}, "test") == lp._probe(CHOICE, "legacy")
+    for bad in (None, {}, {"accept": ["do not commit"]}, {**controls, "reject": []},
+                {**controls, "accept": "do not commit"}, {**controls, "reject": ["unclear"]},
+                {**controls, "accept": [" "]}, {**controls, "reject": ["commit"] * 11},
+                {**controls, "reject": ["a" * (lp.MAX_OUTPUT_CHARS + 1)]}, {**controls, "other": []}):
+        with pytest.raises(ProbeFileError, match="controls"):
+            lp._probe({**CHOICE, "controls": bad}, "test")
 
 
 def test_dead_and_broken_never_gate_and_all_dead_fails_closed(tmp_path):
@@ -190,7 +293,8 @@ def test_lesson_budget_refusal_preserves_candidate_without_a_verdict(tmp_path, m
     data = tmp_path / "golden.jsonl"
     data.write_text("".join(json.dumps({"task_input": f"case {i}", "expected_behavior": "ok"}) + "\n"
                             for i in range(8)))
-    factory = evolution_factory(optimizer_model="openai/refl", eval_model="openai/task", max_calls=1)
+    factory = evolution_factory(optimizer_model="openai/refl", eval_model="openai/task", max_calls=2)
+    factory.budget.charge("task")  # A reused factory already spent one call before this run.
 
     class Opt:
         def compile(self, module, **kw):
@@ -202,6 +306,9 @@ def test_lesson_budget_refusal_preserves_candidate_without_a_verdict(tmp_path, m
                        model_factory=factory, hermes_repo=str(tmp_path), output_dir=str(tmp_path / "out"))
     assert result["status"] == "budget_exhausted" and result["budget_stage"] == "lesson_probes"
     assert result["lm_budget"]["refused_calls"] == 1 and result["improvement"] is None
+    assert result["lm_budget"]["calls_by_stage"] == {
+        "before_run": {"task": 1}, "dataset": {}, "optimization": {"reflection": 1}, "lesson_probes": {},
+    }
     run = Path(result["output_dir"])
     assert (run / "evolved_skill.md").read_text() == skill.read_text()
     assert (run / "evolved_candidate.md").read_text() != skill.read_text()

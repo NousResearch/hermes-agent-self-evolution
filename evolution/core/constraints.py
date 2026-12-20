@@ -73,6 +73,29 @@ def code_span_retention(text: str, baseline: str) -> tuple[float, list[str]]:
     return 1.0 - len(lost) / len(baseline_spans), lost
 
 
+def prose_retention_failure(body: str, original: str) -> Optional[ConstraintResult]:
+    """Check skill bodies, without frontmatter, at proposal and final validation."""
+    # Preserve prominent operational warnings even in skills with no code.
+    # This is a literal guard, not a semantic equivalence test.
+    flat = " ".join(body.split())
+    for line in original.splitlines():
+        if re.match(r"^[ >*#_!\-]*(?:warning|important|caution|incident|never)\b", line, re.I):
+            if " ".join(line.split()) not in flat:
+                return ConstraintResult(False, "content_retention", "Removed or modified warning line")
+    if len(body) * 2 < len(original):
+        _, lost = code_span_retention(body, original)
+        return ConstraintResult(False, "content_retention", "Removed over half of the original body",
+                                "\n".join(lost[:20]))
+    return None
+
+
+def has_nested_frontmatter(body: str) -> bool:
+    from evolution.skills.skill_module import parse_frontmatter, split_frontmatter
+
+    nested, _ = split_frontmatter(body)
+    return bool({"name", "description"} & parse_frontmatter(nested).keys())
+
+
 class ConstraintValidator:
     """Validates evolved artifacts against hard constraints."""
 
@@ -232,17 +255,9 @@ class ConstraintValidator:
 
         original = split_frontmatter(baseline)[1]
         body = split_frontmatter(text)[1]
-        # Preserve prominent operational warnings even in skills with no code.
-        # This is a literal guard, not a semantic equivalence test.
-        flat = " ".join(body.split())
-        for line in original.splitlines():
-            if re.match(r"^[ >*#_!\-]*(?:warning|important|caution|incident|never)\b", line, re.I):
-                if " ".join(line.split()) not in flat:
-                    return ConstraintResult(False, "content_retention", "Removed or modified warning line")
-        if len(body) * 2 < len(original):
-            _, lost = code_span_retention(body, original)
-            return ConstraintResult(False, "content_retention", "Removed over half of the original body",
-                                    "\n".join(lost[:20]))
+        failure = prose_retention_failure(body, original)
+        if failure:
+            return failure
         if not _code_spans(original):
             return ConstraintResult(
                 passed=True,
@@ -294,11 +309,8 @@ class ConstraintValidator:
         has_name = bool(str(meta.get("name") or "").strip())
         has_description = bool(str(meta.get("description") or "").strip())
         has_body = bool(body.strip())
-        nested, _ = split_frontmatter(body)
-        if nested:
-            from evolution.skills.skill_module import parse_frontmatter
-            if {"name", "description"} & parse_frontmatter(nested).keys():
-                yaml_error = "nested skill frontmatter"
+        if has_nested_frontmatter(body):
+            yaml_error = "nested skill frontmatter"
 
         if has_frontmatter and has_name and has_description and has_body and not yaml_error:
             return ConstraintResult(

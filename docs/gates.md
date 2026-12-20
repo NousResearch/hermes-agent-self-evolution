@@ -43,6 +43,31 @@ read-only source snapshot. This opt-in collector is for small, regular-file
 files, not Git history or ignore rules. Root `.git` and empty directories
 are not candidate files. Keep scratch output outside the tree.
 
+For Python workers, set `PYTHONPYCACHEPREFIX` to an absolute, disposable
+writable directory outside both trees before launch. Use a fresh directory
+per worker, never shared with the grader. `PYTHONDONTWRITEBYTECODE=1` alone
+does not prevent explicit `python -m py_compile` from writing bytecode.
+
+For local Hermes `execute_code`, a worker-level environment variable alone
+can be stripped. In the disposable worker profile, explicitly allow the
+non-secret variable in `terminal.env_passthrough` before the kernel starts:
+
+```yaml
+terminal:
+  env_passthrough: [PYTHONPYCACHEPREFIX]
+```
+
+Before paying for a run, compile an existing module in a disposable copy
+through `terminal`, `execute_code` and its Python subprocess. Check where
+the bytecode actually landed, not just the exit code. A deliberately added
+unrelated file must still cause refusal. Never mount that cache in a later
+trial or use the candidate's interpreter environment to grade the result.
+
+The collector still rejects new regular `__pycache__/*.pyc` files, counting
+these as `cache_path` rather than `outside`. This describes the path, not
+who created it or whether it is harmless. Do not filter it out or retry
+silently. Record the worker environment consistently across comparison arms.
+
 ```python
 from evolution.verification.repair_edits import collect
 
@@ -60,6 +85,28 @@ inventory failure). Executable-bit changes count as mode failures. Never
 score a refusal as a behavioral failure or silently replace the attempt.
 This is not a sandbox or a live-tree race guard. Keep the collector and
 both trees isolated from new writes; grade in a separate environment.
+
+## Measure workspace changes independently of tool choice
+
+```python
+from evolution.verification.repair_transitions import transitions
+
+report = transitions(snapshot, store, receipts)
+```
+
+Use trusted host `capture` receipts from one attempt, frozen at consecutive
+request boundaries, with one immutable base, private store and fixed scope.
+`initial` is the first observed state. Against an adjacent observation,
+`repeat` means identical bytes, `restore` a return to the original snapshot,
+`new` a candidate not seen earlier in this stream and `return` a previously
+observed candidate. Counts include files restored to their original bytes.
+An unsafe or unreadable workspace is `unobserved`, not a clean checkout;
+the next valid observation or a gap in step numbers yields `unknown`.
+Unavailable counts are `None`. The report emits no paths, code or digests.
+
+This reopens candidate blobs; use it offline. It cannot see writes undone
+between observations, assign authorship, establish quality or imply completion.
+Verify the intact submission separately.
 
 ## Preserve destination cache policy at a relay
 
@@ -187,6 +234,30 @@ holds any capability difference or outcome flip in either direction. Exit 0
 means only equal observed capabilities (`preflight_only`) or also matching
 verdicts (`matched_only`), **not** success, causal proof or complete parity.
 
+## Give a retry only preapproved failure labels
+
+Use `evolution.verification.scope_evidence.retry_feedback` on one trusted
+single-process run (format below). Freeze `visible` on the host **before**
+grading: map exact public node IDs to short lowercase labels such as
+`{"test_public.py::test_route[agent]": "routing"}`. Do not derive the
+allowlist or labels from test output or from the candidate. Pass the expected
+`source_sha256`, `run` and `visible` by keyword. Only failed public cases
+produce labels, deduplicated in policy order, including failures outside the
+instrumented file. No traceback, parameter values or hidden counts are sent.
+Missing public cases, invalid evidence or a downstream stage error raise;
+keep exceptions host-side. Bind the test inventory, runtime and other files
+separately. An empty list is **not** a passing verdict. Use a fixed feedback
+schedule independent of hidden outcomes and keep the final acceptance gate
+separate. This helper does not itself send a message or change any default.
+
+For a behavioral label, pass `expected_sites` mapping every visible node to
+its failure-site digest from a trusted reproducer with the same tests and
+runtime. Freeze it before evaluating candidates. A lazy import error can
+fail a row-conservation test without reaching the assertion; a different
+failure site produces no label. Missing site evidence raises in this mode.
+Site matching is deliberately conservative: a changed call chain may hide
+a legitimate failure. Omit this option only for generic case-failed labels.
+
 ## Check focused and expanded pytest evidence
 
 `python -m evolution.verification scope-evidence panel.json` reads a trusted
@@ -241,6 +312,32 @@ misses separately from unexpected or uncovered failures. Exit 2 rejects
 invalid evidence, including an unusable reference. This cannot prove why
 an assertion fired, prevent overfitting, or detect unrepresented faults.
 Keep independent holdouts and full verification.
+
+## Separate request limits from repair completion
+
+```python
+from evolution.verification.repair_curve import curve
+
+points = curve(rows, completed=normal_stop, limits=[8, 16, 24, 32, 48])
+```
+
+Use one trusted host ledger per attempt, including unsuccessful runs. Supply
+`request` (consecutive from 1), `usd_nano` (that request’s nonnegative integer
+charge in billionths of a dollar), and `state` **after** that request. A snapshot
+before request 9 belongs to request 8. Use `pass` or `fail` for an eligible
+candidate independently graded under the same frozen contract, `ineligible`
+for an observed noncandidate, and `unknown` only for a missing final observation
+on interruption. Validate provider, cache counters, costs and grade bindings
+upstream. Set `completed=True` only for a reconciled normal submission with
+an observed final state; a passing snapshot alone is not a submission.
+
+`prefix` means the run continued; `interrupted` marks the observed cutoff and
+`censored` means a requested horizon exceeds that cutoff. Censored rows retain
+only the last observed evidence and spend, never hypothetical later success.
+`first_loss` includes loss of eligibility after a pass. `verified_submission`
+is null until normal completion. Do not sum cumulative spend across limits,
+interpret first-pass spend as attainable savings, or use this replay to infer
+what an agent told about a different budget would do.
 
 ## Overlap a checkpoint grade with the rest of a repair (opt-in)
 
@@ -300,6 +397,40 @@ order-sensitive, not a global minimum. A perfect incumbent ends the search.
 digest identifies bytes to recover and grade independently, even if `remaining`
 is zero. Never apply edits or claim completion from this result. Account for
 extra grades; leave acceptance cases out of selection.
+
+
+## Recover a candidate after a failed attempt (opt-in)
+
+After the worker stops, retain its original failure and all costs. For a
+trusted host ledger from **one** attempt, try a bounded number of distinct
+snapshots, latest first. The private store must be outside worker mounts.
+
+```python
+from evolution.verification.repair_checkpoint import recover_verified, recover
+
+found = recover_verified(snapshot, store, receipts, contract_sha, verify, max_checks=2)
+if found is not None:
+    edits = recover(snapshot, store, found["sha256"])  # separate review, not submission
+```
+
+`capture(work, snapshot, store, step=i, allowed_files={"tools/args.py", "tools/device/dispatch.py"})`
+restricts edits to those exact existing Python files **instead of** the default
+`agent/` Python scope. Freeze the set on the host before starting the worker;
+never derive it from the returned edits. One out-of-scope edit rejects the
+whole capture. The address identifies bytes, not permission: bind the file
+set to the grading contract and recheck it in the verifier before execution.
+
+`receipts` are ordered host capture records, including ineligible steps.
+The trusted `verify(edits, contract_sha)` adapter must enforce the current
+scope and frozen inputs, grade **all** files together in a fresh bounded
+sandbox, and return a boolean, not a report. It must raise on infrastructure
+or evidence errors. The helper skips ineligible steps, ignores old scores,
+and stops at the first fresh pass. It returns `candidate_only` plus the
+address, step, contract and check count, or `None` if none passed within
+budget. Invalid ordering, failed integrity checks and verifier errors abort
+recovery. A contract change requires a new check. Do not use recovery after
+an isolation breach or contaminated inputs. Never restore the live worker,
+mark the task complete or treat regrading as an independent holdout.
 
 ## Did a candidate repair the intended failure?
 
@@ -719,6 +850,11 @@ saving 90%, 10%, and 10% clear 20% overall, but removing the first leaves
 only 10%, so `unstable_families` flags it. This floor applies again after
 exposure. The reported saving amounts remain in currency units, not percent.
 
+Even without a floor, the CLI compares JSON decimal costs exactly. For example,
+`1.00000000000000001` versus `1` saves `1e-17` rather than tying as it did
+with float parsing. If a nonzero saving would round to zero in the numeric
+report, the CLI rejects the panel (exit 2) instead of printing a misleading zero.
+
 For a change that first affects a later request, include `"exposed": 0` on
 all earlier receipts and a positive integer on the first affected request.
 Record the actual count on every subsequent request, even if it falls back
@@ -728,6 +864,30 @@ positive count starts each arm's `post_exposure` comparison, including all
 later spend. Both the full and suffix comparisons must pass. Missing exposure
 on either side holds the panel rather than dropping pairs (`unmatched_exposure`
 for one side, `unexposed` for neither). Partial annotations are invalid.
+
+For a matched intervention, freeze `"require_matched_decisions": true` and
+supply `decision_sha256` (64 lowercase hex digits) on the first exposed
+receipt of each arm. Commit to the same canonical pre-change state on both
+sides: the full ordered request history, current unmodified request, tool
+schemas, candidate snapshot and verification contract. Compute this before
+inserting any variant notice; the actual outbound wire hash is a different
+commitment. A mismatch lists the pair in `decision_drift` and holds the
+whole panel without removing its spend. Missing or malformed commitments
+on exposed arms are invalid. The screen compares caller commitments; it
+cannot authenticate them, reconstruct missing messages, or equate cache
+residency. Leave this off for unmatched descriptive comparisons.
+
+When cache reuse is a nuisance variable, predeclare `"max_cache_delta_tokens": 0`
+for exact balance or a nonnegative integer tolerance in tokens. This option
+requires exposure labels and both `cache.cached_tokens` and
+`cache.cache_write_tokens` on the first exposed request of each exposed arm.
+It holds the full panel if either absolute difference exceeds the tolerance
+in any pair (`cache_drift`). Read and write differences never cancel. Billed
+costs and later retries stay intact. Combine with `require_matched_decisions`
+for matched interventions; neither check implies the other. Equal counters
+do not prove identical cache residency. Balance the initial warm-up protocol
+before collection. Do not use this filter to estimate the benefit of a change
+whose purpose is to alter cache behavior, or select a tolerance after the run.
 
 For example, costs `[10,5]` versus `[1,3,3]` save 8 overall but **lose 1**
 from the second request onward. The extra retry counts. This is a sensitivity
@@ -1161,6 +1321,22 @@ calibration patches show identical behavior. For example, when file and
 folder handling always change together, one can disappear from a minimum
 panel and leave a folder-only defect invisible. Pin at least one real
 case for each independently required contract before reducing the panel.
+
+### Preserve repair decisions on an observed panel
+
+`placement.separate(rows, preserve_failures=True)` accepts only `"P"` and `"F"`
+for each observation. Use it to audit a fixed set of already graded revisions
+when a repair must fix something without losing any passing case. For example,
+`FP` and `PF` are distinguishable by the first check alone. That check makes
+the second revision look better even though the second check regressed.
+
+The selector keeps a witness for each direction in which a pass became a
+failure, plus a failure for every non-clean revision. This preserves equality,
+strict inclusion and incomparability of failure sets on those rows, not the
+number or identity of all failures. Required probes, context coverage and the
+16-split search limit still apply. Identical all-pass rows can yield no probes;
+that is not a passing verification run. Do not supply the reduced panel as the
+acceptance contract for a new repair. Grade unseen revisions on the full suite.
 
 ### Check both sides of ordered transitions
 
@@ -1947,6 +2123,32 @@ fixture (seed 6087, hidden fraction .61), the prompt explaining YYMM scored
 Without year: 5/42 versus 1/42, three improved papers and eleven ties,
 one-sided paired p=.125. No promotion. This is a diagnostic, not a claim
 about a fresh private holdout or about the model in general.
+
+## Generate interaction cases from existing fixtures
+
+Use `insertions` before `select` when a test exercises a sequence of events.
+Give each event a stable name, not a runtime ID or private payload. The helper
+keeps the relative order of each seed and inserts each observed event once
+at every position. It includes repeated events, skips the original fixtures,
+and returns sorted, distinct tuples. A budget overflow raises rather than
+silently changing which interactions get tested.
+
+```python
+from evolution.verification.witness_selection import insertions
+
+seeds = [("reason", "batch", "reason", "call"), ("reason", "message", "call", "reason", "call")]
+probes = insertions(seeds, limit=100)
+assert ("reason", "batch", "batch", "reason", "call") in probes
+```
+
+Use small trusted fixtures. `limit` bounds the number of returned cases, not
+input length. Materialize fresh identities per occurrence. Freeze the panel
+before grading; check an independent invariant on both the reference and the
+candidate (e.g. preserve each batch's output position after persistence).
+Report invalid or ambiguous compositions separately: two valid inputs need
+not be valid together. Do not run untrusted events or promote a candidate
+just because it agrees with the reference. This helper neither executes
+fixtures nor changes the acceptance gate.
 
 ## Selecting test fixtures on development faults
 

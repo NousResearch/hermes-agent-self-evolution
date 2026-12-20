@@ -304,6 +304,28 @@ def test_select_diverse_beats_random_baseline_and_is_deterministic():
     assert random.getstate() == state  # never touches the global RNG
 
 
+def test_compare_sampling_reuses_pairs_only_within_one_comparison(monkeypatch):
+    from evolution.core import dataset_builder as builder
+
+    pool = [_ex(i) for i in range(12)]
+    original = builder._similarity
+    calls = 0
+
+    def count(a, b):
+        nonlocal calls
+        calls += 1
+        return original(a, b)
+
+    monkeypatch.setattr(builder, "_similarity", count)
+    first = compare_sampling(pool, k=12, trials=10)
+    assert 0 < calls <= len(pool) * (len(pool) + 1) // 2
+    pool[1].task_input = pool[0].task_input
+    second = compare_sampling(pool, k=12, trials=10)
+    for arm in ("diverse", "random"):
+        assert first[arm]["near_duplicate_pairs"] == 0
+        assert second[arm]["near_duplicate_pairs"] == 1
+
+
 def test_select_diverse_edges():
     pool = _collapsed_pool()
     assert select_diverse(pool, 0) == [] and select_diverse([], 3) == []
@@ -354,6 +376,16 @@ def test_synthetic_generate_dedupes_and_parses_singleton(monkeypatch):
 def _cli(*args):
     return subprocess.run([sys.executable, "-m", "evolution.core.dataset_builder", *args],
                           cwd=REPO, capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("command", ["audit", "compare-sampling"])
+def test_offline_commands_without_site_packages(command):
+    result = subprocess.run(
+        [sys.executable, "-S", "-m", "evolution.core.dataset_builder", command, "golden/intel-bot"],
+        cwd=REPO, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == json.loads(_cli(command, "golden/intel-bot").stdout)
 
 
 def test_cli_audit_ok_and_failure(tmp_path):

@@ -8,6 +8,7 @@ C) Golden sets — hand-curated JSONL files (native or structured input/expected
 Offline CLI: ``python -m evolution.core.dataset_builder audit|compare-sampling PATH``
 """
 
+from array import array
 from collections import Counter, defaultdict
 import json
 import math
@@ -16,8 +17,6 @@ import re
 from pathlib import Path
 from dataclasses import dataclass, field, replace
 from typing import Optional
-
-import dspy
 
 from evolution.core.config import EvolutionConfig
 
@@ -90,7 +89,7 @@ class EvalDataset:
                 setattr(dataset, split_name, examples)
         return dataset
 
-    def to_dspy_examples(self, split: str = "train") -> list[dspy.Example]:
+    def to_dspy_examples(self, split: str = "train") -> list["dspy.Example"]:
         """Convert a split to DSPy Example objects."""
         data = getattr(self, split)
         return [
@@ -191,83 +190,6 @@ def _extract_json_array(text: str) -> Optional[list]:
 
 def _as_text(value) -> str:
     return value.strip() if isinstance(value, str) else ""
-
-
-class SyntheticDatasetBuilder:
-    """Generate evaluation datasets using a strong LLM.
-
-    Reads the target artifact (skill file, tool description, etc.)
-    and generates realistic (task_input, expected_behavior) pairs.
-    """
-
-    class GenerateTestCases(dspy.Signature):
-        """Generate realistic evaluation test cases for an agent skill or tool.
-
-        Given the full text of a skill/tool description, generate diverse test cases
-        that would exercise different aspects of the skill. Each test case should include:
-        - A realistic task_input (what a user would actually ask)
-        - An expected_behavior rubric (what a good response should contain/do, NOT exact text)
-        - A difficulty level (easy, medium, hard)
-        - A category (what aspect of the skill this tests)
-        """
-        artifact_text: str = dspy.InputField(desc="The full text of the skill/tool/prompt being tested")
-        artifact_type: str = dspy.InputField(desc="Type: 'skill', 'tool_description', or 'prompt_section'")
-        num_cases: int = dspy.InputField(desc="Number of test cases to generate")
-        test_cases: str = dspy.OutputField(desc="JSON array of test cases, each with: task_input, expected_behavior, difficulty, category")
-
-    def __init__(self, config: EvolutionConfig, *, lm=None):
-        self.config = config
-        self.lm = lm
-        self.generator = dspy.ChainOfThought(self.GenerateTestCases)
-
-    def generate(
-        self,
-        artifact_text: str,
-        artifact_type: str = "skill",
-        num_cases: Optional[int] = None,
-    ) -> EvalDataset:
-        """Generate a full eval dataset with train/val/holdout splits."""
-
-        n = num_cases or self.config.eval_dataset_size
-
-        # Configure DSPy to use the judge model for generation
-        lm = self.lm if self.lm is not None else dspy.LM(self.config.judge_model)
-
-        with dspy.context(lm=lm):
-            result = self.generator(
-                artifact_text=artifact_text,
-                artifact_type=artifact_type,
-                num_cases=n,
-            )
-
-        cases_raw = _extract_json_array(result.test_cases)
-        if cases_raw is None:
-            raise ValueError(f"Could not parse test cases from LLM output: {str(result.test_cases)[:200]}")
-
-        examples = []
-        for c in cases_raw:
-            if not isinstance(c, dict):
-                continue
-            task_input = _as_text(c.get("task_input"))
-            expected = _as_text(c.get("expected_behavior"))
-            if not task_input or not expected:
-                continue
-            difficulty = _as_text(c.get("difficulty")).lower()
-            examples.append(EvalExample(
-                task_input=task_input,
-                expected_behavior=expected,
-                difficulty=difficulty if difficulty in ("easy", "medium", "hard") else "medium",
-                category=_as_text(c.get("category")) or "general",
-                source="synthetic",
-            ))
-        if not examples:
-            raise ValueError("LLM returned no usable test cases (each needs task_input and expected_behavior)")
-        # Generators collapse onto near-identical scenarios; keep the first of
-        # each near-duplicate cluster so one scenario can't sit in train and
-        # holdout at once.
-        examples = dedupe_near_duplicates(examples)
-
-        return split_examples(examples, self.config.train_ratio, self.config.val_ratio)
 
 
 # ---------------------------------------------------------------------------
@@ -528,11 +450,29 @@ def link_related(examples: list[EvalExample], threshold: Optional[float] = NEAR_
     return out
 
 
-def audit_leakage(dataset: EvalDataset, threshold: float = NEAR_DUPLICATE) -> list[dict]:
+def _cross_split_matches(named, threshold):
+    normalized = [_norm(ex.task_input) for _, ex in named]
+    toks = [frozenset(text.split()) for text in normalized]
+    for i, j, sim in _near_pairs(toks, threshold):
+        if named[i][0] != named[j][0] and normalized[i] != normalized[j]:
+            yield i, j, sim
+
+
+def split_overlap_counts(dataset: EvalDataset) -> dict[str, int]:
+    """Count near-matching pairs without storing findings or emitting task text."""
+    named = [(s, ex) for s in ("train", "val", "holdout") for ex in getattr(dataset, s)]
+    counts = {"train/val": 0, "train/holdout": 0, "val/holdout": 0}
+    for i, j, _ in _cross_split_matches(named, NEAR_DUPLICATE):
+        counts[f"{named[i][0]}/{named[j][0]}"] += 1
+    return counts
+
+
+def audit_leakage(dataset: EvalDataset, threshold: Optional[float] = NEAR_DUPLICATE) -> list[dict]:
     """List cross-split leaks: shared ids/groups, identical or near-identical inputs.
 
     ``kind`` is one of duplicate_id, shared_group, duplicate_input, case_reference (errors)
     or near_duplicate (a warning: lexical overlap is not proof of leakage).
+    Pass threshold=None for hard errors only, without running the similarity join.
     """
     named = [(s, ex) for s in ("train", "val", "holdout") for ex in getattr(dataset, s)]
     # Keep match values local: the CLI prints findings even on validation failure.
@@ -560,13 +500,11 @@ def audit_leakage(dataset: EvalDataset, threshold: float = NEAR_DUPLICATE) -> li
         if named[i][0] != named[j][0]:
             findings.append({"kind": "case_reference", "key": f"{location(i)} / {location(j)}",
                              "splits": sorted((named[i][0], named[j][0]))})
-    toks = [_tokens(ex.task_input) for _, ex in named]
-    for i, j, sim in _near_pairs(toks, threshold):
-        si, ei = named[i]
-        sj, ej = named[j]
-        if si != sj and _norm(ei.task_input) != _norm(ej.task_input):
-            findings.append({"kind": "near_duplicate", "key": f"{location(i)} / {location(j)}",
-                             "splits": sorted({si, sj}), "similarity": round(sim, 3)})
+    if threshold is None:
+        return findings
+    for i, j, sim in _cross_split_matches(named, threshold):
+        findings.append({"kind": "near_duplicate", "key": f"{location(i)} / {location(j)}",
+                         "splits": sorted({named[i][0], named[j][0]}), "similarity": round(sim, 3)})
     return findings
 
 
@@ -586,14 +524,39 @@ def dedupe_near_duplicates(examples: list[EvalExample], threshold: float = NEAR_
 
 def diversity_report(examples: list[EvalExample]) -> dict:
     """Cheap, model-free diversity metrics for a set of cases."""
+    return _diversity_report(examples, _pair_distance(examples))
+
+
+def _pair_distance(examples, *, reuse=False):
+    tokens = {ex.task_input: _tokens(ex.task_input) for ex in examples}
+    # At most 256 * 255 / 2 doubles per comparison. Larger pools still reuse tokens.
+    if not reuse or len(examples) > 256:
+        return lambda a, b: 1 - _similarity(tokens[a.task_input], tokens[b.task_input])
+
+    indices = {text: i for i, text in enumerate(tokens)}
+    table = [array("d", [-1.0]) * i for i in range(len(tokens))]
+
+    def distance(a, b):
+        i, j = indices[a.task_input], indices[b.task_input]
+        if i == j:
+            return 0.0
+        if i < j:
+            i, j = j, i
+        if table[i][j] < 0:
+            table[i][j] = 1 - _similarity(tokens[a.task_input], tokens[b.task_input])
+        return table[i][j]
+
+    return distance
+
+
+def _diversity_report(examples, distance):
     n = len(examples)
     cats: dict[str, int] = {}
     for ex in examples:
         cats[ex.category] = cats.get(ex.category, 0) + 1
     entropy = -sum((c / n) * math.log(c / n) for c in cats.values()) if n else 0.0
     norm_entropy = entropy / math.log(len(cats)) if len(cats) > 1 else 0.0
-    toks = [_tokens(ex.task_input) for ex in examples]
-    dists = [1 - _similarity(toks[i], toks[j]) for i in range(n) for j in range(i + 1, n)]
+    dists = [distance(examples[i], examples[j]) for i in range(n) for j in range(i + 1, n)]
     return {
         "n": n,
         "categories": len(cats),
@@ -616,6 +579,10 @@ def select_diverse(examples: list[EvalExample], k: int, seed: int = 0) -> list[E
     """
     if k <= 0 or not examples:
         return []
+    return _select_diverse(examples, k, seed, _pair_distance(examples))
+
+
+def _select_diverse(examples, k, seed, distance):
     rng = random.Random(seed)
     order = list(range(len(examples)))
     rng.shuffle(order)
@@ -623,7 +590,6 @@ def select_diverse(examples: list[EvalExample], k: int, seed: int = 0) -> list[E
     for i in order:
         buckets.setdefault(examples[i].category, []).append(i)
     cat_order = list(buckets)
-    toks = [_tokens(ex.task_input) for ex in examples]
     chosen: list[int] = []
     min_dist = {i: 1.0 for i in order}
     while len(chosen) < min(k, len(examples)):
@@ -634,7 +600,7 @@ def select_diverse(examples: list[EvalExample], k: int, seed: int = 0) -> list[E
             buckets[cat].remove(best)
             chosen.append(best)
             for i in min_dist:
-                min_dist[i] = min(min_dist[i], 1 - _similarity(toks[i], toks[best]))
+                min_dist[i] = min(min_dist[i], distance(examples[i], examples[best]))
     return [examples[i] for i in chosen]
 
 
@@ -646,8 +612,9 @@ def compare_sampling(examples: list[EvalExample], k: int, trials: int = 50) -> d
     def avg(reports):
         return {key: round(sum(r[key] for r in reports) / len(reports), 4) for key in keys}
 
-    diverse = [diversity_report(select_diverse(examples, k, seed)) for seed in range(trials)]
-    baseline = [diversity_report(random.Random(seed).sample(examples, k)) for seed in range(trials)]
+    distance = _pair_distance(examples if k > 0 else [], reuse=trials > 1)
+    diverse = [_diversity_report(_select_diverse(examples, k, seed, distance), distance) for seed in range(trials)]
+    baseline = [_diversity_report(random.Random(seed).sample(examples, k), distance) for seed in range(trials)]
     return {"k": k, "trials": trials, "pool": len(examples), "diverse": avg(diverse), "random": avg(baseline)}
 
 
@@ -692,7 +659,7 @@ class GoldenDatasetLoader:
                 split_file = path / f"{name}.jsonl"
                 if split_file.exists():
                     setattr(dataset, name, GoldenDatasetLoader.read_examples(split_file, skill, allow_empty=True))
-            errors = leakage_errors(audit_leakage(dataset))
+            errors = audit_leakage(dataset, threshold=None)
             if strict and errors:
                 raise GoldenCaseError(f"{path}: train/val/holdout leak: {errors[:3]}")
             # Preserve assignments. Reconstruct hard dependencies for paired
@@ -751,3 +718,98 @@ def _main(argv: Optional[list[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(_main())
+
+
+# Only the library API uses DSPy. Keep the signature and its import below the
+# offline CLI exit so audit and compare-sampling need only the standard library.
+import dspy  # noqa: E402
+
+
+from evolution.core.models import BudgetedLM, TrackedChainOfThought  # noqa: E402
+
+
+class SyntheticDatasetError(ValueError):
+    """The generator answered, but its output cannot form an evaluation dataset."""
+
+
+class SyntheticDatasetBuilder:
+    """Generate evaluation datasets using a strong LLM.
+
+    Reads the target artifact (skill file, tool description, etc.)
+    and generates realistic (task_input, expected_behavior) pairs.
+    """
+
+    class GenerateTestCases(dspy.Signature):
+        """Generate realistic evaluation test cases for an agent skill or tool.
+
+        Given the full text of a skill/tool description, generate diverse test cases
+        that would exercise different aspects of the skill. Each test case should include:
+        - A realistic task_input (what a user would actually ask)
+        - An expected_behavior rubric (what a good response should contain/do, NOT exact text)
+        - A difficulty level (easy, medium, hard)
+        - A category (what aspect of the skill this tests)
+        """
+        artifact_text: str = dspy.InputField(desc="The full text of the skill/tool/prompt being tested")
+        artifact_type: str = dspy.InputField(desc="Type: 'skill', 'tool_description', or 'prompt_section'")
+        num_cases: int = dspy.InputField(desc="Number of test cases to generate")
+        test_cases: str = dspy.OutputField(desc="JSON array of test cases, each with: task_input, expected_behavior, difficulty, category")
+
+    def __init__(self, config: EvolutionConfig, *, lm=None):
+        self.config = config
+        self.lm = lm
+        self.generator = TrackedChainOfThought(self.GenerateTestCases)
+
+    def generate(
+        self,
+        artifact_text: str,
+        artifact_type: str = "skill",
+        num_cases: Optional[int] = None,
+    ) -> EvalDataset:
+        """Generate a full eval dataset with train/val/holdout splits."""
+
+        n = num_cases or self.config.eval_dataset_size
+
+        # Configure DSPy to use the judge model for generation
+        lm = self.lm if self.lm is not None else dspy.LM(self.config.judge_model)
+
+        with dspy.context(lm=lm):
+            result = self.generator(
+                artifact_text=artifact_text,
+                artifact_type=artifact_type,
+                num_cases=n,
+            )
+
+        def invalid_cases(message):
+            error = SyntheticDatasetError(message)
+            if isinstance(lm, BudgetedLM):
+                lm.budget.record_failure(lm.role, error)
+            return error
+
+        cases_raw = _extract_json_array(result.test_cases)
+        if cases_raw is None:
+            raise invalid_cases("Could not parse test cases from LLM output")
+
+        examples = []
+        for c in cases_raw:
+            if not isinstance(c, dict):
+                continue
+            task_input = _as_text(c.get("task_input"))
+            expected = _as_text(c.get("expected_behavior"))
+            if not task_input or not expected:
+                continue
+            difficulty = _as_text(c.get("difficulty")).lower()
+            examples.append(EvalExample(
+                task_input=task_input,
+                expected_behavior=expected,
+                difficulty=difficulty if difficulty in ("easy", "medium", "hard") else "medium",
+                category=_as_text(c.get("category")) or "general",
+                source="synthetic",
+            ))
+        if not examples:
+            raise invalid_cases("LLM returned no usable test cases (each needs task_input and expected_behavior)")
+        # Generators collapse onto near-identical scenarios; keep the first of
+        # each near-duplicate cluster so one scenario can't sit in train and
+        # holdout at once.
+        examples = dedupe_near_duplicates(examples)
+
+        return split_examples(examples, self.config.train_ratio, self.config.val_ratio)

@@ -21,7 +21,7 @@ from pathlib import Path
 from evolution.targets.contract import ContractError, load_suite, make_splits
 from evolution.targets.gate import INVALID, gate
 from evolution.targets.policy import LexicalPolicy, PolicyError
-from evolution.targets.search import LMProposer, TermFeedbackProposer, run_gepa
+from evolution.targets.search import LMProposer, TermFeedbackProposer, iteration_reserve, run_gepa
 from evolution.targets.source import SourceError, extract_text
 
 
@@ -60,6 +60,12 @@ def run(argv: list[str] | None = None) -> int:
         if args.seed is not None:
             suite.seed = args.seed
         splits = make_splits(suite)
+        minimum = len(splits.val) + iteration_reserve(len(splits.train), len(splits.val))
+        if args.max_metric_calls < minimum:
+            raise ContractError(
+                f"Budget of {args.max_metric_calls} cannot cover baseline validation and one search iteration. "
+                f"Use --max-metric-calls {minimum} or higher for this split."
+            )
     except (ValueError, TypeError, AttributeError, SourceError, OSError) as exc:
         print(json.dumps({"decision": "invalid", "error": str(exc)}))
         return INVALID

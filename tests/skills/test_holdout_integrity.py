@@ -73,3 +73,46 @@ def test_partial_holdout_never_turns_into_a_zero_or_proxy():
     for module in [Mock(side_effect=TimeoutError), Mock(return_value=SimpleNamespace(output='rubric'))]:
         with pytest.raises(TimeoutError):
             _score_holdout(module, [example], metric)
+
+
+def test_judge_holdout_preserves_decimal_ties_through_grouping_and_sign_flips():
+    from evolution.core.fitness import FitnessScore
+
+    def scores(*rows):
+        judge = Mock()
+        judge.score.side_effect = [FitnessScore(*row) for row in rows]
+        metric = make_skill_metric(judge, holdout=True)
+        return _score_holdout(lambda **kw: SimpleNamespace(output="ok"),
+                              [EvalExample(str(i), "rubric") for i in range(len(rows))], metric)
+
+    # Both rubrics score 0.08. Four wins and a tie cannot reach p < 0.05.
+    baseline = scores(*([(0.5,) * 3] * 4), (0, 0.2, 0.1))
+    candidate = scores(*([(0.6,) * 3] * 4), (0, 0, 0.4))
+    assert paired_permutation_pvalue(baseline, candidate) == 1 / 16
+    # Five gains of 0.1 and one loss of 0.1, including one two-turn unit.
+    units = [0, 0, 1, 2, 3, 4, 5]
+    base = scores(*[(x,) * 3 for x in [0, 0.2, 0.1, 0.1, 0.1, 0.1, 0.3]])
+    new = scores(*[(0.2,) * 3] * 7)
+    assert paired_permutation_pvalue(_means(units, base), _means(units, new)) == 7 / 64
+    assert scores((0, 0, 1e-16))[0] > 0
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_split_overlap_warning_is_private_and_advisory(tmp_path, capsys, overlap):
+    from evolution.skills import evolve_skill as cli
+
+    path = tmp_path / "SKILL.md"
+    path.write_text("---\nname: manual\ndescription: docs\n---\n\nReview the saved records.")
+    root = "private_marker review all archived deployment logs for the latest configuration change on staging"
+    data = tmp_path / "data"
+    # A small dataset stops after preflight, before any model call.
+    EvalDataset(train=[EvalExample(root, "review")], val=[EvalExample(root + " please", "review")],
+                holdout=[EvalExample(root + " now" if overlap else "unrelated task", "review")]).save(data)
+    result = cli.evolve(str(path), eval_source="golden", dataset_path=str(data),
+                        optimizer_model="openai/opt", eval_model="openai/task")
+    assert result["status"] == "too_few_examples"
+    output = capsys.readouterr().out
+    assert "private_marker" not in output
+    assert "train/val: 1" in output
+    assert f"train/holdout: {int(overlap)}" in output
+    assert "val/holdout: 0" in output
