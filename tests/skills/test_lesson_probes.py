@@ -75,6 +75,21 @@ def test_answer_controls_check_the_real_scorer_before_evolution(tmp_path):
     assert probes.worst_case_calls == 6
 
 
+def test_duplicate_fields_cannot_hide_conflicting_controls_or_expectations(tmp_path):
+    path = tmp_path / lp.SIDECAR_NAME
+    probe = json.dumps(CHOICE)
+    for head, row in (
+        (header(1).replace('"version":', '"version": 0, "version":'), probe),
+        (header(1), '{"expect":"commit",' + probe[1:]),
+        (header(1), probe[:-1] + r',"controls":{"accept":["private"],"\u0061ccept":["do not commit"],'
+                                  '"reject":["commit"]}}'),
+    ):
+        path.write_text(head + "\n" + row + "\n", encoding="utf-8")
+        with pytest.raises(ProbeFileError, match="duplicate JSON key") as error:
+            load_probes(path)
+        assert "private" not in str(error.value)
+
+
 def test_controls_require_two_nonempty_parseable_panels():
     controls = {"accept": ["ANSWER: do not commit"], "reject": ["ANSWER: commit"]}
     assert lp._probe({**CHOICE, "controls": controls}, "test") == lp._probe(CHOICE, "legacy")

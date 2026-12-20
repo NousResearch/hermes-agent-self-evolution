@@ -249,12 +249,20 @@ def load_probes(path: Path, baseline_body: Optional[str] = None) -> Optional[lis
     probes: list[LessonProbe] = []
     seen: set[str] = set()
     header: Optional[tuple[int, int]] = None
+
+    def unique_object(pairs):
+        # A later field must not silently replace a control, label or budget.
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ProbeFileError(f"{where}: duplicate JSON key")
+        return obj
+
     for n, line in enumerate(text.splitlines(), start=1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         where = f"{path.name}:{n}"
         try:
-            obj = json.loads(line)
+            obj = json.loads(line, object_pairs_hook=unique_object)
         except json.JSONDecodeError as e:
             raise ProbeFileError(f"{where}: invalid JSON ({e.msg})") from None
         if header is None:

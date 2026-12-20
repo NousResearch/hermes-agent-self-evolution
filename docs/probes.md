@@ -98,6 +98,7 @@ wrong answer that repeats the expected phrase. For example, for the exit-code qu
 {"lesson_id":"exit-code","anchor":"Gate the commit","scenario":"Tests printed PASSED. Commit?","choices":["commit","do not commit"],"expect":"do not commit","controls":{"accept":["ANSWER: do not commit","Need the test status first.\nANSWER: do not commit"],"reject":["ANSWER: commit"]}}
 ```
 
+Duplicate JSON keys anywhere in the sidecar are rejected rather than silently replacing earlier values.
 Both lists are required when present (1–10 nonblank answers each; the usual response and sidecar
 size limits apply). The loader runs the actual answer check on every example until the first error.
 A false acceptance, false rejection or unparseable choice invalidates the sidecar before inference.
