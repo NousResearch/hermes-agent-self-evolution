@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -41,7 +41,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: rustup toolchain install 1.100.1 --profile minimal
       - name: Install audit tools
         run: cargo install --locked cargo-audit@0.23.0 cargo-deny@0.22.3
       - name: Audit advisories
@@ -59,7 +59,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: rustup toolchain install 1.100.1 --profile minimal
       - name: Verify CPython
         run: python3 --version
       - name: Reference-parity tests
