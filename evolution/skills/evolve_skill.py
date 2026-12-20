@@ -572,8 +572,8 @@ def evolve(
     if factory.budget.exhausted:
         return budget_stop("optimization")
 
-    if factory.budget.failures:
-        console.print("[red]Incomplete optimization: model failures. No holdout verdict.[/red]")
+    if factory.budget.failures or (judge is not None and judge.failed):
+        console.print("[red]Incomplete optimization: model or judge failure. No holdout verdict.[/red]")
         (run_dir / "evolved_candidate.md").write_text(evolved_full, encoding="utf-8")
         (run_dir / "evolved_skill.md").write_text(baseline_full, encoding="utf-8")
         return finish("evaluation_failed", failure_stage="optimization", baseline_score=None,
