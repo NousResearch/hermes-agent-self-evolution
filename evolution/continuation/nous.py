@@ -17,6 +17,12 @@ def _receipt_hash(receipt):
     return hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()
 
 
+def request_body(model, limit, messages):
+    """Exact serialized request; callers may digest it before dispatch."""
+    return json.dumps(dict(model=model, messages=messages, max_tokens=limit,
+                           reasoning_effort="medium", stream=True, stream_options={"include_usage": True}))
+
+
 def _stream_event(data):
     """Discard ambiguous keys but let the caller persist independent usage before failing."""
     duplicate = False
@@ -49,9 +55,11 @@ class Nous:
             raise ValueError("set NOUS_API_KEY for --provider nous")
         self.name, self.num_predict, self.receipts = model, limit, receipts
 
+    def body(self, messages):
+        return request_body(self.name, self.num_predict, messages)
+
     def __call__(self, messages):
-        body = json.dumps(dict(model=self.name, messages=messages, max_tokens=self.num_predict,
-                               reasoning_effort="medium", stream=True, stream_options={"include_usage": True}))
+        body = self.body(messages)
         start = time.monotonic()
         conn = http.client.HTTPSConnection("inference-api.nousresearch.com", timeout=140)
         try:
@@ -124,6 +132,10 @@ class Nous:
                 raise ValueError("conflicting Nous charges; reconcile billing before retrying")
             if partial:
                 raise ValueError("partial Nous usage update; check billing before retrying")
+            answer = "".join(text)
+            output_digest = None
+            if finishes == ["stop"] and getattr(self, "bind_output", False):
+                output_digest = hashlib.sha256(answer.encode()).hexdigest()
             complete = True
         finally:
             # A later parse or transport failure must not erase already reported spend.
@@ -136,6 +148,8 @@ class Nous:
                     receipt.update(cost=None, reported_costs=costs)
                 if not complete:
                     receipt["stream_failed"] = True
+                elif output_digest is not None:
+                    receipt["output_sha256"] = output_digest
                 with self.receipts.open("a") as f:
                     print(json.dumps(receipt), file=f)
         if not usage:
@@ -143,7 +157,6 @@ class Nous:
         summarize(self.name, {"action": [receipt]}, set())
         if finishes not in (["stop"], ["length"]):
             raise ValueError("unsupported Nous finish status")
-        answer = "".join(text)
         incomplete = "length" if finishes == ["length"] else (None if answer.strip() else "empty")
         return dict(text="" if incomplete else answer, incomplete=incomplete, receipt_sha256=_receipt_hash(receipt),
                     prompt_tokens=receipt["prompt"], output_tokens=receipt["output"],
