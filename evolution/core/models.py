@@ -10,8 +10,8 @@ Every LM the evolution pipeline uses is built here, by role:
 
 Design rules (salvaged from #15/#19/#41/#163/#165/#167/#197, see docs/models.md):
 
-* Endpoints are explicit. Nothing reads ``OPENAI_BASE_URL`` or sets a LiteLLM
-  global; a custom ``api_base`` is passed to each LM it applies to. Plain HTTP
+* Custom endpoints are passed explicitly to each LM. Cache keys also account
+  for provider endpoint variables that DSPy may resolve. Plain HTTP
   is only accepted for loopback/private hosts; a public host needs HTTPS *and*
   an explicit ``allow_remote`` opt-in. URLs carrying credentials, queries or
   fragments are refused.
@@ -31,6 +31,7 @@ Design rules (salvaged from #15/#19/#41/#163/#165/#167/#197, see docs/models.md)
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import ipaddress
 import math
@@ -216,6 +217,9 @@ def _check_generation(result):
     return result
 
 
+_ENDPOINT_SCOPE = "evolution.endpoint"
+
+
 class BudgetedLM(dspy.LM):
     """A ``dspy.LM`` that charges a shared :class:`CallBudget` per call."""
 
@@ -224,18 +228,47 @@ class BudgetedLM(dspy.LM):
         self.role = role
         self.budget = budget
 
-    def __call__(self, *args, **kwargs):
+    def _scoped(self, rollout_id, options):
+        # DSPy drops api_base/base_url from response-cache keys, so two endpoints serving
+        # the same model id share replies. rollout_id is cache-key-only (never sent): scope
+        # it by a digest of the endpoint this call will use (constructor, copy() or per call).
+        merged = {**self.kwargs, **options}
+        endpoint = (merged.get("api_base") or None, merged.get("base_url") or None)
+        if endpoint == (None, None):
+            if not isinstance(self.engine, str):
+                return rollout_id
+            # Use DSPy's offline resolver for the actual provider, including bare
+            # model names. An unrelated provider's environment must not affect hits.
+            from dspy.clients.backend_selection import select_backend
+
+            clients = select_backend(self, options).clients
+            ambient = clients.get("api_base") or clients.get("base_url")
+            if not ambient:
+                return rollout_id
+            endpoint = ("ambient", ambient)
+        if rollout_id is None:
+            rollout_id = self.kwargs.get("rollout_id")
+        digest = hashlib.sha256(repr(endpoint).encode()).hexdigest()
+        return (_ENDPOINT_SCOPE, digest, rollout_id)
+
+    def _warn_zero_temp_rollout(self, temperature, rollout_id):
+        # Warn only when the caller's own rollout_id would make DSPy warn.
+        if isinstance(rollout_id, tuple) and len(rollout_id) == 3 and rollout_id[0] == _ENDPOINT_SCOPE:
+            rollout_id = rollout_id[2]
+        super()._warn_zero_temp_rollout(temperature, rollout_id)
+
+    def __call__(self, *args, rollout_id=None, **kwargs):
         self.budget.charge(self.role)
         try:
-            return _check_generation(super().__call__(*args, **kwargs))
+            return _check_generation(super().__call__(*args, rollout_id=self._scoped(rollout_id, kwargs), **kwargs))
         except BaseException as exc:
             self.budget.record_failure(self.role, exc)
             raise
 
-    async def acall(self, *args, **kwargs):
+    async def acall(self, *args, rollout_id=None, **kwargs):
         self.budget.charge(self.role)
         try:
-            return _check_generation(await super().acall(*args, **kwargs))
+            return _check_generation(await super().acall(*args, rollout_id=self._scoped(rollout_id, kwargs), **kwargs))
         except BaseException as exc:
             self.budget.record_failure(self.role, exc)
             raise
