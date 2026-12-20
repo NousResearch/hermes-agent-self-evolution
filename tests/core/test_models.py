@@ -253,12 +253,12 @@ BODY = ("# Answering\n\nAnswer the user's question about arithmetic. Show the wo
 HINT = "State the final ANSWER on the first line."
 
 
-def _skill_dir(tmp_path):
+def _skill_dir(tmp_path, count=8):
     d = tmp_path / "skills" / "arith"
     d.mkdir(parents=True)
     (d / "SKILL.md").write_text("---\nname: arith\ndescription: arithmetic helper\n---\n" + BODY)
     rows = [{"task_input": f"What is {i} plus {i + 7}?", "expected_behavior": "Gives the ANSWER first"}
-            for i in range(8)]
+            for i in range(count)]
     data = tmp_path / "golden.jsonl"
     data.write_text("".join(json.dumps(r) + "\n" for r in rows))
     return d / "SKILL.md", data
@@ -280,7 +280,8 @@ def _pipeline_responder(body):
 
 
 def _run_cli(tmp_path, fx, *extra):
-    skill, data = _skill_dir(tmp_path)
+    # Apply-mode model checks must reach the provider past the five-vote preflight.
+    skill, data = _skill_dir(tmp_path, count=20 if "--apply" in extra else 8)
     args = ["--skill", str(skill), "--eval-source", "golden", "--dataset-path", str(data),
             "--iterations", "2", "--optimizer-model", _uid("refl"), "--eval-model", _uid("task"),
             "--api-base", fx.base_url, "--request-timeout", "5", "--lm-retries", "1",
