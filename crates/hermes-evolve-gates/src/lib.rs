@@ -10,6 +10,7 @@
 
 pub mod config;
 pub mod constraints;
+mod decimal;
 pub mod error;
 pub mod fitness;
 pub mod judge;
@@ -25,10 +26,12 @@ pub use constraints::{
 };
 pub use error::{GatesError, Result};
 pub use fitness::{
-    FitnessScore, ScoreValue, canonical_object, exact_target, heuristic_score, parse_score,
+    FitnessScore, Fraction, ScoreValue, canonical_object, exact_target, heuristic_score,
+    parse_score,
 };
 pub use judge::{
-    JudgeRequest, JudgeResult, LLMJudge, RubricJudge, length_penalty, score_judge_result,
+    JudgeAdapter, JudgeCompletion, JudgeRequest, JudgeResult, LLMJudge, RubricJudge,
+    length_penalty, score_judge_result,
 };
 pub use local_probe::{
     DEFAULT_TIMEOUT_SECONDS, LOCAL_MODELS, LocalProbeTransport, PROBE_CONTENT_TYPE, PROBE_HOST,
@@ -36,7 +39,8 @@ pub use local_probe::{
     local_chat_with, local_probe_model, local_probe_model_from,
 };
 pub use metric::{
-    GoldExample, MetricScore, Prediction, SkillMetric, make_skill_metric, skill_fitness_metric,
+    GoldExample, MetricScore, Prediction, SkillMetric, make_skill_metric,
+    make_skill_metric_holdout, skill_fitness_metric,
 };
 pub use process_outcome::{ProcessOutcome, assess};
 

@@ -985,7 +985,11 @@ fn run_workload_mix(transport: &dyn CliTransport, args: &Args) -> Result<CliOutc
     allow_fields(
         object,
         &["model", "provider", "pairs", "weights"],
-        &["min_saving_pct"],
+        &[
+            "min_saving_pct",
+            "require_matched_decisions",
+            "max_cache_delta_tokens",
+        ],
     )?;
     let floor = match object.get("min_saving_pct") {
         None => 0_i64,
@@ -993,12 +997,36 @@ fn run_workload_mix(transport: &dyn CliTransport, args: &Args) -> Result<CliOutc
             VerificationError::Value("expected integer saving percentage from 0 to 100".to_owned())
         })?,
     };
-    let result = crate::workload_mix::screen(
+    let require_matched_decisions = match object.get("require_matched_decisions") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(VerificationError::Value(
+                "require_matched_decisions must be a boolean".to_owned(),
+            ));
+        }
+    };
+    let max_cache_delta_tokens = match object.get("max_cache_delta_tokens") {
+        None => None,
+        Some(value) => {
+            let Some(limit) = strict_i64(value).filter(|limit| *limit >= 0) else {
+                return Err(VerificationError::Value(
+                    "max_cache_delta_tokens must be a nonnegative integer".to_owned(),
+                ));
+            };
+            Some(limit)
+        }
+    };
+    let result = crate::workload_mix::screen_with_options(
         &string_field(object, "model", "expected one model")?,
         &string_field(object, "provider", "expected one provider")?,
         &value_field(object, "pairs")?,
         &value_field(object, "weights")?,
-        floor,
+        &crate::workload_mix::ScreenOptions {
+            min_saving_pct: floor,
+            require_matched_decisions,
+            max_cache_delta_tokens,
+        },
     )?;
     let code = exit_flag(result.get("hold").and_then(Value::as_bool) == Some(true));
     Ok(CliOutcome {
@@ -1435,11 +1463,18 @@ fn dispatch_instruments_extra(
             |result| result.get("decision").and_then(Value::as_str) != Some("prompt_only"),
             &["model", "provider", "pairs"],
         )?,
-        "patch-union" => kwargs(
-            hermes_evolve_instruments::patch_union::screen_panel,
-            |result| result.get("hold").and_then(Value::as_bool) == Some(true),
-            &["base", "left", "right", "joint"],
-        )?,
+        "patch-union" => {
+            let args = parse_args(rest, &[], &[])?;
+            let panel = read_doc(transport, positional(&args, 0, 1)?, false)?;
+            let object = doc_object(&panel, "expected a panel object")?;
+            allow_fields(object, &[], &["base", "left", "right", "joint"])?;
+            let result = crate::patch_union::screen_panel(&panel)?;
+            CliOutcome {
+                exit_code: exit_flag(result.get("hold").and_then(Value::as_bool) == Some(true)),
+                stdout: pretty_line(&result)?,
+                stderr: String::new(),
+            }
+        }
         "probe-preservation" => {
             let args = parse_args(rest, &[], &[])?;
             let panel = read_doc(transport, positional(&args, 0, 1)?, false)?;
@@ -1486,8 +1521,7 @@ fn dispatch_instruments_extra(
             let builds_path = positional(&args, 1, 2)?;
             let plan_doc = read_doc(transport, plan_path, false)?;
             let builds = read_doc(transport, builds_path, false)?;
-            let result = hermes_evolve_instruments::patch_union::grades(&plan_doc, &builds)
-                .map_err(|error| VerificationError::Value(error.to_string()))?;
+            let result = crate::patch_union::grades(&plan_doc, &builds)?;
             CliOutcome {
                 exit_code: 0,
                 stdout: pretty_line(&result)?,

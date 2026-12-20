@@ -56,6 +56,15 @@ pub struct LlmRequest {
     /// Reasoning effort setting when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Per-call endpoint override used only for cache scoping and client dispatch.
+    #[serde(default, skip_serializing)]
+    pub api_base: Option<String>,
+    /// Alternate per-call endpoint override used only for cache scoping and dispatch.
+    #[serde(default, skip_serializing)]
+    pub base_url: Option<String>,
+    /// Caller-owned cache partition; never sent in the model request.
+    #[serde(default, skip_serializing)]
+    pub rollout_id: Option<String>,
 }
 
 impl LlmRequest {
@@ -68,6 +77,9 @@ impl LlmRequest {
             temperature: None,
             stream: false,
             reasoning_effort: None,
+            api_base: None,
+            base_url: None,
+            rollout_id: None,
         }
     }
 
@@ -94,20 +106,44 @@ impl LlmRequest {
         self.reasoning_effort = Some(effort.into());
         self
     }
+
+    /// Override the endpoint for this call's route and cache scope.
+    pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
+        self.api_base = Some(api_base.into());
+        self
+    }
+
+    /// Override the alternate endpoint setting for this call's cache scope.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = Some(base_url.into());
+        self
+    }
+
+    /// Compose a caller rollout partition with any factory trial partition.
+    pub fn with_rollout_id(mut self, rollout_id: impl Into<String>) -> Self {
+        self.rollout_id = Some(rollout_id.into());
+        self
+    }
 }
 
-/// A normalized completion response.
+/// A normalized completion response with independent raw provider provenance.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LlmResponse {
-    /// Provider-reported identifier when present.
+    /// Normalized identifier when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Assembled text content.
     #[serde(default)]
     pub text: String,
-    /// Provider finish reason when present.
+    /// Normalized finish reason when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
+    /// Identifier copied only from the raw provider payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_model: Option<String>,
+    /// Finish reason copied only from the raw provider payload's first choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_finish_reason: Option<String>,
     /// Token and cost usage for the response.
     #[serde(default)]
     pub usage: UsageSnapshot,
@@ -117,27 +153,55 @@ pub struct LlmResponse {
     /// Elapsed request seconds when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seconds: Option<f64>,
+    /// Whether this is a legacy string-style response without provider metadata.
+    #[serde(default, skip_serializing)]
+    pub legacy: bool,
 }
 
 impl LlmResponse {
-    /// Create a response with text and usage and no provider metadata.
+    /// Create a legacy response with text and optional usage and no provider metadata.
     pub fn new(text: impl Into<String>, usage: UsageSnapshot) -> Self {
         Self {
             text: text.into(),
             usage,
+            legacy: true,
             ..Self::default()
         }
     }
 
-    /// Set the provider-reported identifier.
+    /// Set normalized and raw identifiers observed in the provider payload.
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
+        self.provider_model = Some(model.into());
+        self.model.clone_from(&self.provider_model);
+        self.legacy = false;
         self
     }
 
-    /// Set the provider finish reason.
+    /// Set normalized and raw finish reasons observed in the provider payload.
     pub fn with_finish_reason(mut self, finish_reason: impl Into<String>) -> Self {
-        self.finish_reason = Some(finish_reason.into());
+        self.provider_finish_reason = Some(finish_reason.into());
+        self.finish_reason.clone_from(&self.provider_finish_reason);
+        self.legacy = false;
+        self
+    }
+
+    /// Set an optional raw finish reason while retaining normalized response checks.
+    pub fn with_optional_finish_reason(mut self, finish_reason: Option<String>) -> Self {
+        self.provider_finish_reason = finish_reason;
+        self.finish_reason.clone_from(&self.provider_finish_reason);
+        self.legacy = false;
+        self
+    }
+
+    /// Set raw provider provenance independently of normalized response fields.
+    pub fn with_provider_provenance(
+        mut self,
+        provider_model: Option<String>,
+        provider_finish_reason: Option<String>,
+    ) -> Self {
+        self.provider_model = provider_model;
+        self.provider_finish_reason = provider_finish_reason;
+        self.legacy = false;
         self
     }
 
@@ -153,12 +217,26 @@ impl LlmResponse {
         self
     }
 
-    /// Fail closed when the response stopped at the output limit.
+    /// Fail closed unless raw provider provenance reports a normal stop.
     pub fn check_complete(&self) -> Result<()> {
-        if self.finish_reason.as_deref() == Some("length") {
-            Err(LmError::IncompleteGeneration)
-        } else {
+        if self.legacy {
+            return Ok(());
+        }
+        match self.provider_finish_reason.as_deref() {
+            Some("stop") => Ok(()),
+            Some("length") => Err(LmError::IncompleteGeneration),
+            _ => Err(LmError::IncompleteResponse),
+        }
+    }
+
+    /// Require an exact raw provider identifier for a pinned role.
+    pub fn check_identity(&self, role: &str, expected: &str) -> Result<()> {
+        if self.provider_model.as_deref() == Some(expected) {
             Ok(())
+        } else {
+            Err(LmError::ModelIdentity {
+                role: role.to_owned(),
+            })
         }
     }
 }

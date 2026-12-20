@@ -294,6 +294,42 @@ fn offline_cli_example_seed_zero_and_one_exit_codes() {
 }
 
 #[test]
+fn cli_requires_room_for_one_search_iteration() {
+    let directory = tempdir().unwrap();
+    let out = directory.path().join("run");
+    let suite = example_path().to_string_lossy().into_owned();
+    let out_text = out.to_string_lossy().into_owned();
+    let (code, stdout) = run_writer(&[
+        suite.as_str(),
+        "--out",
+        out_text.as_str(),
+        "--max-metric-calls",
+        "43",
+    ]);
+    assert_eq!(code, INVALID, "stdout: {stdout}");
+    let refusal: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(refusal["decision"], "invalid");
+    assert!(
+        refusal["error"]
+            .as_str()
+            .unwrap()
+            .contains("--max-metric-calls 44")
+    );
+    assert!(!out.exists());
+    let (code, stdout) = run_writer(&[
+        suite.as_str(),
+        "--out",
+        out_text.as_str(),
+        "--max-metric-calls",
+        "44",
+    ]);
+    assert_ne!(code, INVALID, "stdout: {stdout}");
+    let report: Value =
+        serde_json::from_str(&fs::read_to_string(out.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["search"]["metric_limit"], 44);
+}
+
+#[test]
 fn offline_cli_from_source_and_invalid_contracts() {
     let directory = tempdir().unwrap();
     let source_path = directory.path().join("tool.py");

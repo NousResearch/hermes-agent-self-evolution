@@ -10,10 +10,21 @@ use serde_json::{Map, Value, json};
 use crate::decimal::Decimal;
 use crate::economics::summarize;
 use crate::error::{Result, VerificationError};
-use crate::json::strict_i64;
+use crate::json::{is_sha256_str, strict_i64};
 use crate::util::{finite_f64_value, rational_to_f64};
 
 type Block = [BigRational; 5];
+
+/// Screening options for paired workload costs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScreenOptions {
+    /// Required saving in integer percentage points from 0 to 100.
+    pub min_saving_pct: i64,
+    /// Require matching decision commitments on exposed arms.
+    pub require_matched_decisions: bool,
+    /// Optional inclusive tolerance for first-exposure cache-count drift.
+    pub max_cache_delta_tokens: Option<i64>,
+}
 
 fn zero_block() -> Block {
     [
@@ -73,6 +84,28 @@ fn check_decimal_costs(rows: &[Value]) -> Result<()> {
     Ok(())
 }
 
+/// Approximate a decimal cost as a finite metering float.
+///
+/// The summary is used only for route and receipt validation; exact costs are
+/// read separately. Very large coefficients can overflow both numerator and
+/// denominator even when the value itself is near one, so a non-finite lossy
+/// conversion falls back to the value's base-ten magnitude.
+fn meter_float(decimal: &Decimal) -> f64 {
+    let lossy = decimal.to_f64_lossy();
+    if lossy.is_finite() {
+        return lossy;
+    }
+    let adjusted = decimal.adjusted();
+    if adjusted > 308 {
+        return f64::INFINITY;
+    }
+    if adjusted < -323 {
+        return 0.0;
+    }
+    let exponent = i32::try_from(adjusted).unwrap_or(0);
+    10_f64.powi(exponent)
+}
+
 fn rows_for_summary(rows: &[Value]) -> Result<Value> {
     let mut output = Vec::with_capacity(rows.len());
     for row in rows {
@@ -92,7 +125,7 @@ fn rows_for_summary(rows: &[Value]) -> Result<Value> {
             let Some(decimal) = Decimal::from_value(cost) else {
                 return Err(VerificationError::Value("invalid reported cost".to_owned()));
             };
-            let float = decimal.to_f64_lossy();
+            let float = meter_float(&decimal);
             if !float.is_finite() {
                 return Err(VerificationError::Value("invalid reported cost".to_owned()));
             }
@@ -208,6 +241,24 @@ fn saving(
     Some((saving, baseline))
 }
 
+#[allow(clippy::float_cmp)]
+fn reported_saving(result: Option<&(BigRational, BigRational)>) -> Result<Value> {
+    let Some((saving, _)) = result else {
+        return Ok(Value::Null);
+    };
+    let underflow =
+        || VerificationError::Value("saving would underflow to zero in the report".to_owned());
+    let amount = match rational_to_f64(saving) {
+        Ok(amount) => amount,
+        Err(_) if saving.abs() < rat_int(1) => return Err(underflow()),
+        Err(error) => return Err(error),
+    };
+    if amount == 0.0 && !saving.is_zero() {
+        return Err(underflow());
+    }
+    finite_f64_value(amount)
+}
+
 fn misses(result: Option<&(BigRational, BigRational)>, floor: i64) -> bool {
     let Some((saving, baseline)) = result else {
         return true;
@@ -312,14 +363,8 @@ fn evaluate(
         || !unsupported.is_empty()
         || misses(weighted.as_ref(), floor)
         || misses(actual.as_ref(), floor);
-    let observed_saving = match &actual {
-        None => Value::Null,
-        Some((saving, _)) => finite_f64_value(rational_to_f64(saving)?)?,
-    };
-    let weighted_saving = match &weighted {
-        None => Value::Null,
-        Some((saving, _)) => finite_f64_value(rational_to_f64(saving)?)?,
-    };
+    let observed_saving = reported_saving(actual.as_ref())?;
+    let weighted_saving = reported_saving(weighted.as_ref())?;
     let observed_json: Map<String, Value> = observed
         .iter()
         .map(|(key, value)| (key.clone(), json!(value)))
@@ -406,6 +451,46 @@ fn has_exposure(pairs: &[Value]) -> bool {
     false
 }
 
+fn decision(suffix: &Value) -> Result<String> {
+    let message = "expected decision_sha256 on the first exposed receipt";
+    let digest = suffix
+        .get("receipts")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(Value::as_object)
+        .and_then(|row| row.get("decision_sha256"))
+        .and_then(Value::as_str)
+        .filter(|digest| is_sha256_str(digest));
+    digest
+        .map(str::to_owned)
+        .ok_or_else(|| VerificationError::Value(message.to_owned()))
+}
+
+fn opening_cache(suffix: Option<&Value>) -> Result<Option<(i64, i64)>> {
+    let Some(suffix) = suffix else {
+        return Ok(None);
+    };
+    let message = "expected cached_tokens and cache_write_tokens at first exposure";
+    let cache = suffix
+        .get("receipts")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(Value::as_object)
+        .and_then(|row| row.get("cache"))
+        .and_then(Value::as_object);
+    let Some(cache) = cache else {
+        return Err(VerificationError::Value(message.to_owned()));
+    };
+    let Some(cached) = cache.get("cached_tokens").and_then(strict_i64) else {
+        return Err(VerificationError::Value(message.to_owned()));
+    };
+    let Some(written) = cache.get("cache_write_tokens").and_then(strict_i64) else {
+        return Err(VerificationError::Value(message.to_owned()));
+    };
+    Ok(Some((cached, written)))
+}
+
+#[allow(clippy::cognitive_complexity)]
 fn check_exposure(
     report: &mut Map<String, Value>,
     pairs: &[Value],
@@ -413,10 +498,14 @@ fn check_exposure(
     provider: &str,
     weights: &BTreeMap<String, i64>,
     floor: i64,
+    require_match: bool,
+    limit: Option<i64>,
 ) -> Result<()> {
     let mut suffixes = Vec::new();
     let mut unmatched = Vec::new();
     let mut inactive = Vec::new();
+    let mut drift = Vec::new();
+    let mut cache_drift = Vec::new();
     for pair in pairs {
         let Some(id) = pair.get("id").and_then(Value::as_str) else {
             return Err(VerificationError::Value(
@@ -427,6 +516,29 @@ fn check_exposure(
         let variant_arm = pair.get("variant").cloned().unwrap_or(Value::Null);
         let left = suffix(&control_arm)?;
         let right = suffix(&variant_arm)?;
+        if require_match {
+            let left_decision = left.as_ref().map(decision).transpose()?;
+            let right_decision = right.as_ref().map(decision).transpose()?;
+            if let (Some(left_decision), Some(right_decision)) = (left_decision, right_decision)
+                && left_decision != right_decision
+            {
+                drift.push(id.to_owned());
+            }
+        }
+        if let Some(limit) = limit {
+            let control = opening_cache(left.as_ref())?;
+            let variant = opening_cache(right.as_ref())?;
+            if let (Some((cached_left, written_left)), Some((cached_right, written_right))) =
+                (control, variant)
+            {
+                let tolerance = u64::try_from(limit).unwrap_or(u64::MAX);
+                if cached_left.abs_diff(cached_right) > tolerance
+                    || written_left.abs_diff(written_right) > tolerance
+                {
+                    cache_drift.push(id.to_owned());
+                }
+            }
+        }
         match (left, right) {
             (None, None) => inactive.push(id.to_owned()),
             (Some(_), None) | (None, Some(_)) => unmatched.push(id.to_owned()),
@@ -445,9 +557,26 @@ fn check_exposure(
     }
     unmatched.sort();
     inactive.sort();
+    drift.sort();
+    cache_drift.sort();
     report.insert("unmatched_exposure".to_owned(), json!(unmatched));
     report.insert("unexposed".to_owned(), json!(inactive));
     report.insert("post_exposure".to_owned(), Value::Null);
+    if require_match {
+        let hold = !drift.is_empty();
+        report.insert("decision_drift".to_owned(), json!(drift));
+        if hold {
+            report.insert("hold".to_owned(), Value::Bool(true));
+        }
+    }
+    if let Some(limit) = limit {
+        let hold = !cache_drift.is_empty();
+        report.insert("max_cache_delta_tokens".to_owned(), json!(limit));
+        report.insert("cache_drift".to_owned(), json!(cache_drift));
+        if hold {
+            report.insert("hold".to_owned(), Value::Bool(true));
+        }
+    }
     if !unmatched.is_empty() || !inactive.is_empty() {
         report.insert("hold".to_owned(), Value::Bool(true));
         return Ok(());
@@ -469,7 +598,41 @@ pub fn screen(
     weights: &Value,
     min_saving_pct: i64,
 ) -> Result<Value> {
-    if !(0..=100).contains(&min_saving_pct) {
+    screen_with_options(
+        model,
+        provider,
+        pairs,
+        weights,
+        &ScreenOptions {
+            min_saving_pct,
+            ..ScreenOptions::default()
+        },
+    )
+}
+
+/// Screen paired cost savings with explicit matched-decision and cache options.
+///
+/// `require_matched_decisions` holds the full panel when the two arms of any
+/// exposed pair commit to different decision digests. `max_cache_delta_tokens`
+/// holds the panel when the first exposed request's read or write cache count
+/// differs by more than the inclusive tolerance. Neither check drops spend or
+/// later retries.
+#[allow(clippy::manual_map, clippy::option_if_let_else)]
+pub fn screen_with_options(
+    model: &str,
+    provider: &str,
+    pairs: &Value,
+    weights: &Value,
+    options: &ScreenOptions,
+) -> Result<Value> {
+    if let Some(limit) = options.max_cache_delta_tokens
+        && limit < 0
+    {
+        return Err(VerificationError::Value(
+            "max_cache_delta_tokens must be a nonnegative integer".to_owned(),
+        ));
+    }
+    if !(0..=100).contains(&options.min_saving_pct) {
         return Err(VerificationError::Value(
             "expected integer saving percentage from 0 to 100".to_owned(),
         ));
@@ -501,16 +664,27 @@ pub fn screen(
             "expected paired observations".to_owned(),
         ));
     };
-    let report = evaluate(model, provider, pair_items, &parsed_weights, min_saving_pct)?;
+    let report = evaluate(
+        model,
+        provider,
+        pair_items,
+        &parsed_weights,
+        options.min_saving_pct,
+    )?;
     let mut report_object = report.as_object().cloned().unwrap_or_default();
-    if has_exposure(pair_items) {
+    if options.require_matched_decisions
+        || options.max_cache_delta_tokens.is_some()
+        || has_exposure(pair_items)
+    {
         check_exposure(
             &mut report_object,
             pair_items,
             model,
             provider,
             &parsed_weights,
-            min_saving_pct,
+            options.min_saving_pct,
+            options.require_matched_decisions,
+            options.max_cache_delta_tokens,
         )?;
     }
     Ok(Value::Object(report_object))

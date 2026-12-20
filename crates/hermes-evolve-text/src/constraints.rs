@@ -287,6 +287,39 @@ pub fn check_non_empty(text: &str) -> ConstraintResult {
     ConstraintResult::pass(NON_EMPTY, "Artifact is non-empty")
 }
 
+/// Check skill bodies, without frontmatter, at proposal and final validation.
+pub fn prose_retention_failure(body: &str, original: &str) -> Option<ConstraintResult> {
+    let flat_body = collapse_whitespace(body);
+    for line in split_lines(original) {
+        if is_warning_line(line) && !flat_body.contains(collapse_whitespace(line).as_str()) {
+            return Some(ConstraintResult::fail(
+                CONTENT_RETENTION,
+                "Removed or modified warning line",
+            ));
+        }
+    }
+    if char_count(body).saturating_mul(2) < char_count(original) {
+        let (_, lost) = code_span_retention(body, original);
+        return Some(
+            ConstraintResult::fail(CONTENT_RETENTION, "Removed over half of the original body")
+                .with_details(
+                    lost.into_iter()
+                        .take(MAX_REPORTED_SPANS)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+        );
+    }
+    None
+}
+
+/// Report whether a body contains nested skill `name` or `description` frontmatter.
+pub fn has_nested_frontmatter(body: &str) -> bool {
+    let (nested, _) = split_frontmatter(body);
+    let metadata = parse_frontmatter(&nested);
+    metadata.get("name").is_some() || metadata.get("description").is_some()
+}
+
 /// Checks that a skill document keeps its concrete content.
 ///
 /// Prominent warning lines must survive verbatim, the body may not shrink by
@@ -299,21 +332,8 @@ pub fn check_content_retention(
 ) -> ConstraintResult {
     let original = split_frontmatter(baseline).1;
     let body = split_frontmatter(text).1;
-    let flat_body = collapse_whitespace(&body);
-    for line in split_lines(&original) {
-        if is_warning_line(line) && !flat_body.contains(collapse_whitespace(line).as_str()) {
-            return ConstraintResult::fail(CONTENT_RETENTION, "Removed or modified warning line");
-        }
-    }
-    if char_count(&body) * 2 < char_count(&original) {
-        let (_, lost) = code_span_retention(&body, &original);
-        return ConstraintResult::fail(CONTENT_RETENTION, "Removed over half of the original body")
-            .with_details(
-                lost.into_iter()
-                    .take(MAX_REPORTED_SPANS)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
+    if let Some(failure) = prose_retention_failure(&body, &original) {
+        return failure;
     }
     let baseline_spans = code_spans(&original);
     if baseline_spans.is_empty() {
@@ -361,12 +381,8 @@ pub fn check_skill_structure(text: &str) -> ConstraintResult {
     let has_description = !trim_py(&frontmatter_field_text(meta.get("description"))).is_empty()
         && !key_has_unquoted_yaml11_false(&frontmatter, "description");
     let has_body = !trim_py(&body).is_empty();
-    let (nested, _) = split_frontmatter(&body);
-    if !nested.is_empty() {
-        let nested_meta = parse_frontmatter(&nested);
-        if nested_meta.get("name").is_some() || nested_meta.get("description").is_some() {
-            yaml_error = Some("nested skill frontmatter".to_owned());
-        }
+    if has_nested_frontmatter(&body) {
+        yaml_error = Some("nested skill frontmatter".to_owned());
     }
     if has_frontmatter && has_name && has_description && has_body && yaml_error.is_none() {
         return ConstraintResult::pass(

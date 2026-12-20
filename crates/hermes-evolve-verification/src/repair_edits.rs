@@ -129,31 +129,93 @@ fn rejected_object(rejected: &BTreeMap<&'static str, u64>) -> Value {
     Value::Object(map)
 }
 
+fn inventory_rejection() -> Value {
+    json!({
+        "eligible": false,
+        "count": Value::Null,
+        "rejected": {"inventory": 1},
+    })
+}
+
+fn scope(
+    names: &BTreeSet<String>,
+    before: &BTreeMap<PathBuf, FileInfo>,
+) -> Result<BTreeSet<String>> {
+    if names.is_empty() {
+        return Err(VerificationError::Value(
+            "allowed_files must be a nonempty set of source names".to_owned(),
+        ));
+    }
+    let python: BTreeSet<String> = before
+        .keys()
+        .filter(|path| path.extension() == Some(OsStr::new("py")))
+        .map(|path| path_to_posix(path.as_path()))
+        .collect();
+    if !names.is_subset(&python) {
+        return Err(VerificationError::Value(
+            "allowed_files must name existing Python files in the snapshot".to_owned(),
+        ));
+    }
+    Ok(names.clone())
+}
+
 /// Compare final files against a trusted snapshot and return exportable edits.
 pub fn collect(work: &Path, snapshot: &Path) -> Value {
-    match collect_inner(work, snapshot) {
+    match collect_scoped(work, snapshot, None) {
         Ok(value) => value,
-        Err(_) => json!({
-            "eligible": false,
-            "count": Value::Null,
-            "rejected": {"inventory": 1},
-        }),
+        Err(_) => inventory_rejection(),
     }
 }
 
-fn collect_inner(work: &Path, snapshot: &Path) -> Result<Value> {
-    let before = files(snapshot)?;
-    let after = files(work)?;
+/// Compare files against a trusted snapshot under an explicit source scope.
+///
+/// When `allowed_files` is present, it replaces the default `agent/` Python
+/// scope and must name a nonempty set of existing Python files in the
+/// snapshot. A scope violation is returned as an error, not as an inventory
+/// rejection, because it is a host contract failure rather than an unreadable
+/// workspace.
+#[allow(clippy::manual_map, clippy::option_if_let_else)]
+pub fn collect_scoped(
+    work: &Path,
+    snapshot: &Path,
+    allowed_files: Option<&BTreeSet<String>>,
+) -> Result<Value> {
+    let Ok(before) = files(snapshot) else {
+        return Ok(inventory_rejection());
+    };
+    let Ok(after) = files(work) else {
+        return Ok(inventory_rejection());
+    };
     if before.is_empty() || before.values().any(|info| info.kind != FileKind::Regular) {
-        return Err(VerificationError::Value(
-            "expected regular source files".to_owned(),
-        ));
+        return Ok(inventory_rejection());
     }
+    let allowed_scope = match allowed_files {
+        Some(names) => Some(scope(names, &before)?),
+        None => None,
+    };
+    match compare(work, snapshot, &before, &after, allowed_scope.as_ref()) {
+        Ok(value) => Ok(value),
+        Err(VerificationError::Io(_)) => Ok(inventory_rejection()),
+        Err(error) => Err(error),
+    }
+}
+
+#[allow(clippy::cognitive_complexity)]
+fn compare(
+    work: &Path,
+    snapshot: &Path,
+    before: &BTreeMap<PathBuf, FileInfo>,
+    after: &BTreeMap<PathBuf, FileInfo>,
+    allowed_scope: Option<&BTreeSet<String>>,
+) -> Result<Value> {
     let paths: BTreeSet<PathBuf> = before.keys().chain(after.keys()).cloned().collect();
     let mut rejected: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut patches: BTreeMap<String, String> = BTreeMap::new();
     for path in &paths {
-        let allowed = is_allowed(path);
+        let allowed = match allowed_scope {
+            Some(scope) => scope.contains(&path_to_posix(path)),
+            None => is_allowed(path),
+        };
         let after_info = after.get(path);
         let before_info = before.get(path);
         if after_info.is_some_and(|info| info.kind == FileKind::Symlink) {
@@ -162,6 +224,11 @@ fn collect_inner(work: &Path, snapshot: &Path) -> Result<Value> {
             *rejected.entry("special").or_insert(0) += 1;
         } else if after_info.is_none() {
             *rejected.entry("deleted").or_insert(0) += 1;
+        } else if before_info.is_none()
+            && path.parent().and_then(Path::file_name) == Some(OsStr::new("__pycache__"))
+            && path.extension() == Some(OsStr::new("pyc"))
+        {
+            *rejected.entry("cache_path").or_insert(0) += 1;
         } else if before_info.is_none() {
             *rejected
                 .entry(if allowed { "new" } else { "outside" })

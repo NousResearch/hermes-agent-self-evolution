@@ -181,6 +181,26 @@ fn build_run(
     (run_dir, baseline_sha, evolved_sha)
 }
 
+/// Turn a generated run into a placeholder run that preserves its candidate.
+fn make_placeholder(run_dir: &Path, stage_key: &str) {
+    let metrics_path = run_dir.join("metrics.json");
+    let mut metrics: Value =
+        serde_json::from_str(&fs::read_to_string(&metrics_path).unwrap()).unwrap();
+    let object = metrics.as_object_mut().unwrap();
+    if stage_key == "budget" {
+        object.insert("status".to_owned(), json!("budget_exhausted"));
+        object.insert("candidate_preserved".to_owned(), json!(true));
+    } else {
+        object.insert("status".to_owned(), json!("evaluation_failed"));
+        object.insert("failure_stage".to_owned(), json!("optimization"));
+    }
+    write_file(&metrics_path, &metrics.to_string());
+    let evolved = fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap();
+    let baseline = fs::read_to_string(run_dir.join("baseline_skill.md")).unwrap();
+    write_file(&run_dir.join("evolved_candidate.md"), &evolved);
+    write_file(&run_dir.join("evolved_skill.md"), &baseline);
+}
+
 #[test]
 fn portable_html_escapes_markup_and_renders_structure() {
     let report = sample_report();
@@ -649,6 +669,248 @@ fn inspect_run_checks_hashes_constraints_and_live_state() {
     write_file(&metrics_path, &metrics.to_string());
     assert_eq!(inspect_run(&run_dir, true).live.as_deref(), Some("missing"));
     assert!(inspect_run(&run_dir, false).live.is_none());
+}
+
+#[test]
+fn placeholder_runs_are_valid_clean_and_tamper_flagged() {
+    for stage_key in ["budget", "optimization"] {
+        let directory = tempdir().unwrap();
+        let skills_root = directory.path().join("skills");
+        let output_root = directory.path().join("output");
+        let (run_dir, _, _) = build_run(&skills_root, &output_root, "20260101_000000_000001", "x");
+        make_placeholder(&run_dir, stage_key);
+        assert_eq!(
+            inspect_run(&run_dir, false).findings,
+            [] as [String; 0],
+            "stage {stage_key}"
+        );
+        let candidate = fs::read_to_string(run_dir.join("evolved_candidate.md")).unwrap();
+        fs::write(
+            run_dir.join("evolved_candidate.md"),
+            format!("{candidate}\nedited\n"),
+        )
+        .unwrap();
+        assert!(
+            inspect_run(&run_dir, false)
+                .findings
+                .iter()
+                .any(|finding| finding.contains("evolved_candidate.md"))
+        );
+        fs::write(run_dir.join("evolved_candidate.md"), &candidate).unwrap();
+        fs::write(run_dir.join("evolved_skill.md"), &candidate).unwrap();
+        assert!(
+            inspect_run(&run_dir, false)
+                .findings
+                .iter()
+                .any(|finding| finding.contains("evolved_skill.md"))
+        );
+        let baseline = fs::read_to_string(run_dir.join("baseline_skill.md")).unwrap();
+        fs::write(run_dir.join("evolved_skill.md"), baseline).unwrap();
+        fs::remove_file(run_dir.join("evolved_candidate.md")).unwrap();
+        let inspected = inspect_run(&run_dir, false);
+        assert!(
+            inspected
+                .findings
+                .contains(&"missing artifact evolved_candidate.md".to_owned())
+        );
+        let artifacts = serde_json::to_value(&inspected.artifacts).unwrap();
+        assert_eq!(artifacts["evolved_candidate.md"], json!(false));
+    }
+}
+
+#[test]
+fn improved_runs_omit_unchecked_candidate_artifact_marker() {
+    let directory = tempdir().unwrap();
+    let (run_dir, _, _) = build_run(
+        &directory.path().join("skills"),
+        &directory.path().join("output"),
+        "20260101_000000_000001",
+        "improved",
+    );
+    let info = inspect_run(&run_dir, false);
+    assert_eq!(info.artifacts.evolved_candidate_md, None);
+    let artifacts = serde_json::to_value(&info.artifacts).unwrap();
+    assert!(artifacts.get("evolved_candidate.md").is_none());
+}
+
+#[test]
+fn empty_baseline_digest_is_unrecorded_for_live_state() {
+    let directory = tempdir().unwrap();
+    let skills_root = directory.path().join("skills");
+    let (run_dir, _, _) = build_run(
+        &skills_root,
+        &directory.path().join("output"),
+        "20260101_000000_000001",
+        "improved",
+    );
+    let metrics_path = run_dir.join("metrics.json");
+    let mut metrics: Value =
+        serde_json::from_str(&fs::read_to_string(&metrics_path).unwrap()).unwrap();
+    let skill_path = PathBuf::from(metrics["skill_path"].as_str().unwrap());
+    metrics["baseline_sha256"] = json!("");
+    write_file(&metrics_path, &metrics.to_string());
+    let evolved = fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap();
+    fs::write(&skill_path, evolved).unwrap();
+    assert_eq!(
+        inspect_run(&run_dir, true).live.as_deref(),
+        Some("unrecorded")
+    );
+}
+
+#[test]
+fn forged_placeholder_in_improved_run_is_flagged() {
+    let directory = tempdir().unwrap();
+    let (run_dir, _, _) = build_run(
+        &directory.path().join("skills"),
+        &directory.path().join("output"),
+        "20260101_000000_000001",
+        "improved",
+    );
+    let evolved = fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap();
+    let baseline = fs::read_to_string(run_dir.join("baseline_skill.md")).unwrap();
+    fs::write(run_dir.join("evolved_candidate.md"), &evolved).unwrap();
+    fs::write(run_dir.join("evolved_skill.md"), baseline).unwrap();
+    assert!(
+        inspect_run(&run_dir, false)
+            .findings
+            .iter()
+            .any(|finding| finding.contains("evolved_skill.md"))
+    );
+}
+
+#[test]
+fn early_budget_stop_keeps_only_the_baseline() {
+    let directory = tempdir().unwrap();
+    let skill_path = write_skill(
+        &directory.path().join("skills"),
+        "c/one",
+        "one",
+        "baseline body",
+    );
+    let run_dir = directory.path().join("output/one/20260101_000000_000001");
+    write_file(
+        &run_dir.join("baseline_skill.md"),
+        &fs::read_to_string(&skill_path).unwrap(),
+    );
+    write_file(
+        &run_dir.join("metrics.json"),
+        &json!({
+            "skill_name": "one",
+            "skill_path": skill_path.display().to_string(),
+            "status": "budget_exhausted",
+            "candidate_preserved": false,
+        })
+        .to_string(),
+    );
+    let info = inspect_run(&run_dir, true);
+    assert_eq!(info.findings, [] as [String; 0]);
+    assert_eq!(info.live.as_deref(), Some("unrecorded"));
+    write_file(
+        &run_dir.join("evolved_skill.md"),
+        "---\nname: one\n---\nplanted\n",
+    );
+    assert_ne!(inspect_run(&run_dir, false).findings, [] as [String; 0]);
+}
+
+#[test]
+fn copied_unapproved_candidate_is_not_labelled_applied() {
+    for status in [
+        "not_improved",
+        "constraints_failed",
+        "evaluation_failed",
+        "proxy_gain",
+    ] {
+        let directory = tempdir().unwrap();
+        let skills_root = directory.path().join("skills");
+        let output_root = directory.path().join("output");
+        let (run_dir, _, _) =
+            build_run(&skills_root, &output_root, "20260101_000000_000001", status);
+        let evolved = fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap();
+        fs::write(skills_root.join("c/one/SKILL.md"), evolved).unwrap();
+        assert_eq!(
+            inspect_run(&run_dir, true).live.as_deref(),
+            Some("unapproved_candidate_applied"),
+            "status {status}"
+        );
+    }
+}
+
+#[test]
+fn unreadable_preserved_run_artifact_is_flagged() {
+    for name in [
+        "baseline_skill.md",
+        "evolved_skill.md",
+        "evolved_candidate.md",
+    ] {
+        let directory = tempdir().unwrap();
+        let (run_dir, _, _) = build_run(
+            &directory.path().join("skills"),
+            &directory.path().join("output"),
+            "20260101_000000_000001",
+            "x",
+        );
+        make_placeholder(&run_dir, "budget");
+        fs::write(run_dir.join(name), [0xff_u8]).unwrap();
+        let report = inspect_run(&run_dir, false);
+        let present = match name {
+            "baseline_skill.md" => report.artifacts.baseline_skill_md,
+            "evolved_skill.md" => report.artifacts.evolved_skill_md,
+            _ => report.artifacts.evolved_candidate_md == Some(true),
+        };
+        assert!(present, "artifact {name}");
+        assert_eq!(
+            report.findings,
+            vec![format!("unreadable artifact {name}")],
+            "artifact {name}"
+        );
+    }
+}
+
+#[test]
+fn improved_non_judge_run_cannot_authorize_apply() {
+    for fitness in ["exact", "heuristic"] {
+        let directory = tempdir().unwrap();
+        let skills_root = directory.path().join("skills");
+        let output_root = directory.path().join("output");
+        let (run_dir, _, _) = build_run(
+            &skills_root,
+            &output_root,
+            "20260101_000000_000001",
+            "improved",
+        );
+        let metrics_path = run_dir.join("metrics.json");
+        let mut metrics: Value =
+            serde_json::from_str(&fs::read_to_string(&metrics_path).unwrap()).unwrap();
+        metrics["fitness"] = json!(fitness);
+        write_file(&metrics_path, &metrics.to_string());
+        let evolved = fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap();
+        fs::write(skills_root.join("c/one/SKILL.md"), evolved).unwrap();
+        assert_eq!(
+            inspect_run(&run_dir, true).live.as_deref(),
+            Some("unapproved_candidate_applied"),
+            "fitness {fitness}"
+        );
+    }
+}
+
+#[test]
+fn optimization_seconds_is_copied_from_metrics() {
+    let directory = tempdir().unwrap();
+    let (run_dir, _, _) = build_run(
+        &directory.path().join("skills"),
+        &directory.path().join("output"),
+        "20260101_000000_000001",
+        "improved",
+    );
+    let metrics_path = run_dir.join("metrics.json");
+    let mut metrics: Value =
+        serde_json::from_str(&fs::read_to_string(&metrics_path).unwrap()).unwrap();
+    metrics["optimization_seconds"] = json!(1.5);
+    write_file(&metrics_path, &metrics.to_string());
+    assert_eq!(
+        inspect_run(&run_dir, false).optimization_seconds,
+        Some(json!(1.5))
+    );
 }
 
 #[test]

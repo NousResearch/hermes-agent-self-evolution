@@ -23,6 +23,10 @@ pub mod order;
 pub mod selectors;
 /// Shortlist reachability, body fill, and replay summaries.
 pub mod shortlist;
+/// One metered remote routing smoke with offline replay.
+pub mod smoke;
+/// Opt-in surface coverage for routing replays.
+pub mod surface;
 
 pub use error::{Result, RoutingError};
 

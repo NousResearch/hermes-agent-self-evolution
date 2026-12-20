@@ -36,6 +36,7 @@ pub fn inspect_run(run_dir: &Path, check_live: bool) -> RunInfo {
     info.artifacts = RunArtifacts {
         baseline_skill_md: artifact_present(&run_dir.join("baseline_skill.md")),
         evolved_skill_md: artifact_present(&run_dir.join("evolved_skill.md")),
+        evolved_candidate_md: None,
         skill_diff: artifact_present(&run_dir.join("skill.diff")),
     };
     let metrics_path = run_dir.join("metrics.json");
@@ -65,27 +66,17 @@ pub fn inspect_run(run_dir: &Path, check_live: bool) -> RunInfo {
     if !failed.is_empty() {
         info.failed_constraints = Some(failed);
     }
-    add_artifact_findings(&mut info);
-    let baseline_sha = artifact_body_sha(&run_dir.join("baseline_skill.md"));
-    let evolved_sha = artifact_body_sha(&run_dir.join("evolved_skill.md"));
-    check_recorded_hash(
-        &mut info,
-        baseline_sha.as_deref(),
-        map.get("baseline_sha256"),
-        "baseline_skill.md does not match recorded baseline_sha256",
-    );
-    check_recorded_hash(
-        &mut info,
-        evolved_sha.as_deref(),
-        map.get("evolved_sha256"),
-        "evolved_skill.md does not match recorded evolved_sha256",
-    );
+    inspect_artifacts(&mut info, run_dir, map);
     if check_live
         && let Some(skill_path) = map.get("skill_path")
         && value_truthy(skill_path)
     {
         let path = PathBuf::from(value_to_path_string(skill_path));
-        info.live = Some(live_state(&path, map));
+        let approved = info.status.as_str() == Some("improved")
+            && map
+                .get("fitness")
+                .is_none_or(|fitness| fitness.as_str() == Some("judge"));
+        info.live = Some(live_state(&path, map, approved));
     }
     info
 }
@@ -183,6 +174,7 @@ fn new_run_info(run_dir: &Path) -> RunInfo {
         artifacts: RunArtifacts {
             baseline_skill_md: false,
             evolved_skill_md: false,
+            evolved_candidate_md: None,
             skill_diff: false,
         },
         status: Value::String("unknown".to_owned()),
@@ -200,6 +192,7 @@ fn new_run_info(run_dir: &Path) -> RunInfo {
         baseline_size: None,
         evolved_size: None,
         elapsed_seconds: None,
+        optimization_seconds: None,
         failed_constraints: None,
         live: None,
     }
@@ -225,37 +218,62 @@ fn copy_metrics(info: &mut RunInfo, map: &Map<String, Value>) {
     info.baseline_size = map.get("baseline_size").cloned();
     info.evolved_size = map.get("evolved_size").cloned();
     info.elapsed_seconds = map.get("elapsed_seconds").cloned();
+    info.optimization_seconds = map.get("optimization_seconds").cloned();
 }
 
-/// Append findings for missing run artifacts.
-fn add_artifact_findings(info: &mut RunInfo) {
-    let artifacts = [
-        ("baseline_skill.md", info.artifacts.baseline_skill_md),
-        ("evolved_skill.md", info.artifacts.evolved_skill_md),
-        ("skill.diff", info.artifacts.skill_diff),
-    ];
-    for (name, present) in artifacts {
-        if !present {
-            info.findings.push(format!("missing artifact {name}"));
+/// Check required artifacts and recorded body hashes.
+///
+/// Budget and optimization-failure runs keep the baseline in
+/// `evolved_skill.md` and the hashed candidate in `evolved_candidate.md`; an
+/// early budget stop writes only the baseline.
+fn inspect_artifacts(info: &mut RunInfo, run_dir: &Path, map: &Map<String, Value>) {
+    let candidate_preserved = map.get("candidate_preserved").and_then(Value::as_bool);
+    let placeholder = candidate_preserved == Some(true)
+        || map.get("failure_stage").and_then(Value::as_str) == Some("optimization");
+    let early = candidate_preserved == Some(false) && !map.contains_key("evolved_sha256");
+    let mut checks: Vec<(&str, &str)> = vec![("baseline_skill.md", "baseline_sha256")];
+    if early {
+        if run_dir.join("evolved_skill.md").exists() {
+            info.findings
+                .push("unexpected evolved_skill.md in a baseline-only budget stop".to_owned());
+        }
+    } else {
+        let evolved_key = if placeholder {
+            "baseline_sha256"
+        } else {
+            "evolved_sha256"
+        };
+        checks.push(("evolved_skill.md", evolved_key));
+        if placeholder {
+            let candidate = run_dir.join("evolved_candidate.md");
+            info.artifacts.evolved_candidate_md = Some(artifact_present(&candidate));
+            checks.push(("evolved_candidate.md", "evolved_sha256"));
+        }
+        if !info.artifacts.skill_diff {
+            info.findings.push("missing artifact skill.diff".to_owned());
         }
     }
-}
-
-/// Compare an artifact digest with a recorded digest when both are present.
-fn check_recorded_hash(
-    info: &mut RunInfo,
-    actual: Option<&str>,
-    recorded: Option<&Value>,
-    message: &str,
-) {
-    let Some(actual) = actual else {
-        return;
-    };
-    let Some(recorded) = recorded else {
-        return;
-    };
-    if value_truthy(recorded) && recorded.as_str() != Some(actual) {
-        info.findings.push(message.to_owned());
+    for (name, key) in checks {
+        let present = match name {
+            "baseline_skill.md" => info.artifacts.baseline_skill_md,
+            "evolved_skill.md" => info.artifacts.evolved_skill_md,
+            _ => info.artifacts.evolved_candidate_md.unwrap_or(false),
+        };
+        if !present {
+            info.findings.push(format!("missing artifact {name}"));
+            continue;
+        }
+        let Some(digest) = artifact_body_sha(&run_dir.join(name)) else {
+            info.findings.push(format!("unreadable artifact {name}"));
+            continue;
+        };
+        if let Some(recorded) = map.get(key)
+            && value_truthy(recorded)
+            && recorded.as_str() != Some(digest.as_str())
+        {
+            info.findings
+                .push(format!("{name} does not match recorded {key}"));
+        }
     }
 }
 
@@ -347,7 +365,7 @@ fn value_to_path_string(value: &Value) -> String {
 
 /// Determine whether a live skill matches the baseline, the evolved body, or
 /// has drifted.
-fn live_state(path: &Path, metrics: &Map<String, Value>) -> String {
+fn live_state(path: &Path, metrics: &Map<String, Value>, approved: bool) -> String {
     let named_skill = path.file_name().and_then(std::ffi::OsStr::to_str) == Some("SKILL.md");
     if !named_skill || !path.is_file() {
         return "missing".to_owned();
@@ -357,10 +375,21 @@ fn live_state(path: &Path, metrics: &Map<String, Value>) -> String {
     };
     let live = body_sha256(&raw);
     let evolved = metrics.get("evolved_sha256").and_then(Value::as_str);
-    let baseline = metrics.get("baseline_sha256").and_then(Value::as_str);
-    if evolved == Some(live.as_str()) && baseline != Some(live.as_str()) {
-        "evolved_applied".to_owned()
-    } else if baseline == Some(live.as_str()) {
+    let Some(baseline) = metrics
+        .get("baseline_sha256")
+        .filter(|value| value_truthy(value))
+        .and_then(Value::as_str)
+    else {
+        return "unrecorded".to_owned();
+    };
+    if evolved == Some(live.as_str()) && baseline != live.as_str() {
+        return if approved {
+            "evolved_applied".to_owned()
+        } else {
+            "unapproved_candidate_applied".to_owned()
+        };
+    }
+    if baseline == live.as_str() {
         "baseline".to_owned()
     } else {
         "drifted".to_owned()

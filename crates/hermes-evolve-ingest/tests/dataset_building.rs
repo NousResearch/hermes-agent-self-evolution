@@ -16,8 +16,8 @@ use hermes_evolve_ingest::dataset_builder::{
     SyntheticDatasetBuilder, VALID_DIFFICULTIES, audit_dataset, audit_leakage, cases_from_value,
     compare_sampling, dedupe_near_duplicates, diversity_report, extract_json_array, jaccard,
     leakage_errors, link_related, near_pairs, normalize_case, normalize_text,
-    parse_synthetic_examples, repeated_tasks, select_diverse, split_examples, task_vote_key,
-    token_set,
+    parse_synthetic_examples, repeated_tasks, select_diverse, split_examples, split_overlap_counts,
+    task_vote_key, token_set,
 };
 use hermes_evolve_ingest::external_importers::{
     BuildOptions, ClaudeCodeImporter, CopilotImporter, FilterOptions, HermesSessionImporter,
@@ -979,6 +979,93 @@ fn dedupe_diversity_and_select_diverse_are_deterministic() {
         compare_sampling(&pool, 10, 0),
         Err(IngestError::Validation(_))
     ));
+}
+
+#[test]
+fn split_overlap_counts_and_hard_only_audit() {
+    let base = (0..20)
+        .map(|index| format!("w{index}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let dataset = EvalDataset {
+        train: vec![
+            general_example(&base, "golden"),
+            general_example("unique train row", "golden"),
+        ],
+        val: vec![general_example(&format!("{base} extra"), "golden")],
+        holdout: vec![general_example(&base, "golden")],
+    };
+    let counts = split_overlap_counts(&dataset).unwrap();
+    assert_eq!(counts["train/val"], 1);
+    assert_eq!(counts["train/holdout"], 0);
+    assert_eq!(counts["val/holdout"], 1);
+
+    let hard = audit_leakage(&dataset, None).unwrap();
+    assert!(hard.iter().any(|finding| finding.kind == "duplicate_input"));
+    assert!(hard.iter().all(|finding| finding.kind != "near_duplicate"));
+    let full = audit_leakage(&dataset, NEAR_DUPLICATE).unwrap();
+    assert_eq!(
+        full.iter()
+            .filter(|finding| finding.kind == "near_duplicate")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn compare_sampling_reuses_pairs_only_within_one_comparison() {
+    let mut pool: Vec<EvalExample> = (0..12)
+        .map(|index| EvalExample::new(format!("task{index} unique{index}"), "b").with_category("c"))
+        .collect();
+    let first = compare_sampling(&pool, 12, 10).unwrap();
+    for arm in [&first.diverse, &first.random] {
+        assert!(arm.near_duplicate_pairs.abs() < f64::EPSILON);
+    }
+    pool[1].task_input = pool[0].task_input.clone();
+    let second = compare_sampling(&pool, 12, 10).unwrap();
+    for arm in [&second.diverse, &second.random] {
+        assert!((arm.near_duplicate_pairs - 1.0).abs() < f64::EPSILON);
+    }
+}
+
+#[test]
+fn synthetic_parse_failures_use_a_distinct_error() {
+    let builder = SyntheticDatasetBuilder::new(EvolutionConfig::default());
+    let error = builder
+        .generate_from_output("UNTRUSTED-MODEL-PREVIEW")
+        .unwrap_err();
+    assert!(matches!(&error, IngestError::SyntheticDataset(_)));
+    assert!(!error.to_string().contains("UNTRUSTED-MODEL-PREVIEW"));
+}
+
+#[test]
+fn budgeted_relevance_parse_failure_stops_the_run() {
+    struct BudgetedJudge;
+
+    impl RelevanceJudge for BudgetedJudge {
+        fn score(&self, _request: &ScoringRequest<'_>) -> Result<String, String> {
+            Ok("I cannot determine relevance right now".to_owned())
+        }
+
+        fn records_budget_failures(&self) -> bool {
+            true
+        }
+    }
+
+    let mut filter = RelevanceFilter::new("stub");
+    let error = filter
+        .filter_and_score(
+            &BudgetedJudge,
+            &[SessionMessage::new(
+                "hermes",
+                "sort these messages by topic please",
+            )],
+            "categorize",
+            "Sort text into topics.",
+            &FilterOptions::new(10),
+        )
+        .unwrap_err();
+    assert!(matches!(error, IngestError::RelevanceScore(_)));
 }
 
 #[test]

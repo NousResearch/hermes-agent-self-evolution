@@ -5,6 +5,42 @@ use serde_json::Value;
 use crate::error::{Result, VerificationError};
 use crate::json::parse_unique;
 
+/// Diagnose a short space-delimited answer before dropping private text.
+///
+/// The expected value must be nonempty tokens separated by single spaces.
+/// Only `exact` passes after ignoring outer whitespace. Case and spacing are
+/// diagnostic for ASCII labels, and prose is never substring-matched. The
+/// verdict carries no model-supplied tokens.
+pub fn grade_tokens(output: Option<&str>, expected: &str) -> Result<String> {
+    let expected_tokens: Vec<&str> = expected.split_whitespace().collect();
+    if expected.is_empty() || expected_tokens.join(" ") != expected {
+        return Err(VerificationError::Value(
+            "expected nonempty tokens separated by single spaces".to_owned(),
+        ));
+    }
+    let Some(output) = output else {
+        return Ok("missing".to_owned());
+    };
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Ok("missing".to_owned());
+    }
+    if trimmed == expected {
+        return Ok("exact".to_owned());
+    }
+    let tokens: Vec<&str> = output.split_whitespace().collect();
+    if tokens.len() != expected_tokens.len() {
+        return Ok("wrong_count".to_owned());
+    }
+    let normalized = tokens.join(" ");
+    let ascii_case_only =
+        normalized.is_ascii() && expected.is_ascii() && normalized.eq_ignore_ascii_case(expected);
+    if normalized == expected || ascii_case_only {
+        return Ok("format_only".to_owned());
+    }
+    Ok("wrong_value".to_owned())
+}
+
 /// Grade a flat JSON answer delivery, returning only a verdict label.
 ///
 /// Golden records must be nonempty mappings of strings to strings, integers,

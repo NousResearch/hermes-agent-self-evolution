@@ -9,7 +9,7 @@ use hermes_evolve_dataset::audit::{
     NEAR_DUPLICATE_THRESHOLD, audit_leakage, leakage_errors, task_vote_key,
 };
 use hermes_evolve_dataset::split::{link_related_default, split_examples};
-use hermes_evolve_dataset::types::{DatasetSplit, EvalExample, Split};
+use hermes_evolve_dataset::types::{DatasetSplit, EvalExample, KIND_NEAR_DUPLICATE, Split};
 use hermes_evolve_ingest::IngestError;
 use hermes_evolve_ingest::dataset_builder::{
     EvalDataset as IngestDataset, EvalExample as IngestExample, GoldenDatasetLoader,
@@ -201,6 +201,14 @@ struct JudgeAdapter<'a>(&'a dyn RelevanceJudge);
 impl RelevanceJudge for JudgeAdapter<'_> {
     fn score(&self, request: &ScoringRequest<'_>) -> std::result::Result<String, String> {
         self.0.score(request)
+    }
+
+    fn records_budget_failures(&self) -> bool {
+        self.0.records_budget_failures()
+    }
+
+    fn record_budget_failure(&self, kind: &str, message: &str) {
+        self.0.record_budget_failure(kind, message);
     }
 }
 
@@ -449,6 +457,46 @@ pub fn audit_dataset(dataset: &DatasetSplit) -> Result<()> {
     Err(PipelineError::Dataset(format!(
         "train/val/holdout leak: [{preview}]"
     )))
+}
+
+/// Count near-duplicate task pairs shared by each pair of splits.
+///
+/// The counts are advisory only: they never remove examples or block a run,
+/// but they are recorded in the run metrics for review.
+pub fn split_overlap_counts(dataset: &DatasetSplit) -> Result<BTreeMap<String, u64>> {
+    let findings = audit_leakage(dataset, NEAR_DUPLICATE_THRESHOLD)?;
+    let mut counts = BTreeMap::from([
+        ("train/val".to_owned(), 0_u64),
+        ("train/holdout".to_owned(), 0_u64),
+        ("val/holdout".to_owned(), 0_u64),
+    ]);
+    for finding in findings
+        .iter()
+        .filter(|finding| finding.kind == KIND_NEAR_DUPLICATE)
+    {
+        let Some(pair) = split_pair_name(&finding.splits) else {
+            continue;
+        };
+        if let Some(count) = counts.get_mut(&pair) {
+            *count = count.saturating_add(1);
+        }
+    }
+    Ok(counts)
+}
+
+/// Canonical `left/right` name of a two-split pair.
+fn split_pair_name(splits: &[String]) -> Option<String> {
+    let mut names: Vec<&str> = splits.iter().map(String::as_str).collect();
+    if names.len() != 2 {
+        return None;
+    }
+    names.sort_unstable();
+    match (names[0], names[1]) {
+        ("train", "val") => Some("train/val".to_owned()),
+        ("holdout", "train") => Some("train/holdout".to_owned()),
+        ("holdout", "val") => Some("val/holdout".to_owned()),
+        _ => None,
+    }
 }
 
 /// Return the default save directory for a skill slug.

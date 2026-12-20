@@ -347,6 +347,104 @@ fn skill_refuses_live_and_test_command_execution() {
 }
 
 #[test]
+fn skill_wires_upstream_role_cache_and_trial_flags() {
+    let args: Vec<String> = [
+        "skill",
+        "--skill",
+        "synthetic-skill",
+        "--dry-run",
+        "--no-lesson-probes",
+        "--dataset-model",
+        "openai/generator",
+        "--no-response-cache",
+        "--served-task-model",
+        "served-task",
+        "--served-judge-model",
+        "served-judge",
+        "--served-dataset-model",
+        "served-dataset",
+        "--served-relevance-model",
+        "served-relevance",
+        "--served-reflection-model",
+        "served-reflection",
+        "--trial-id",
+        "panel-7",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let Ok(cli) = parse_args(&args) else {
+        panic!("expected upstream role flags to parse");
+    };
+    let Command::Skill(skill) = cli.command else {
+        panic!("expected the skill subcommand");
+    };
+    let options = skill.pipeline_options();
+    assert_eq!(options.dataset_model.as_deref(), Some("openai/generator"));
+    assert!(!options.response_cache);
+    assert_eq!(options.served_task_model.as_deref(), Some("served-task"));
+    assert_eq!(options.served_judge_model.as_deref(), Some("served-judge"));
+    assert_eq!(
+        options.served_dataset_model.as_deref(),
+        Some("served-dataset")
+    );
+    assert_eq!(
+        options.served_relevance_model.as_deref(),
+        Some("served-relevance")
+    );
+    assert_eq!(
+        options.served_reflection_model.as_deref(),
+        Some("served-reflection")
+    );
+    assert_eq!(options.trial_id.as_deref(), Some("panel-7"));
+}
+
+#[test]
+fn skill_preflight_rejects_misplaced_dataset_model_and_bad_trial_id() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let valid = root.join("skills").join("synthetic-skill").join("SKILL.md");
+    write_fixture(&valid, VALID_SKILL);
+    let valid_text = path_text(&valid);
+
+    let dataset = invoke(&[
+        "skill",
+        "--dry-run",
+        "--skill",
+        valid_text.as_str(),
+        "--no-lesson-probes",
+        "--dataset-mode",
+        "sessiondb",
+        "--dataset-model",
+        "openai/generator",
+    ]);
+    assert_eq!(dataset.code, 1);
+    assert!(
+        dataset
+            .stderr
+            .contains("--dataset-model applies only to --eval-source synthetic"),
+        "{}",
+        dataset.stderr
+    );
+
+    let trial = invoke(&[
+        "skill",
+        "--dry-run",
+        "--skill",
+        valid_text.as_str(),
+        "--no-lesson-probes",
+        "--trial-id",
+        "bad\u{202e}",
+    ]);
+    assert_eq!(trial.code, 1);
+    assert!(
+        trial.stderr.contains("trial id must be"),
+        "{}",
+        trial.stderr
+    );
+}
+
+#[test]
 fn report_inspects_no_change_run_and_refuses_missing_entries() {
     let temp = temp_dir();
     let root = fixture_root(&temp);

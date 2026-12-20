@@ -26,6 +26,20 @@ pub const COMPONENT: &str = "target_text";
 /// Default reflection output-token budget.
 pub const DEFAULT_REFLECTION_MAX_TOKENS: i64 = 4000;
 
+/// Default minibatch size used when reserving search budget.
+pub const DEFAULT_MINIBATCH: usize = 4;
+
+/// Calls reserved for two minibatches plus one full validation pass.
+///
+/// With merge disabled, one search iteration may score two minibatches and then
+/// a full validation split. The CLI checks this floor before setting up models.
+pub fn iteration_reserve(n_train: usize, n_val: usize, minibatch: usize) -> usize {
+    minibatch
+        .min(n_train)
+        .saturating_mul(2)
+        .saturating_add(n_val)
+}
+
 /// Template used to request a revised target text from a backend.
 pub const LM_TEMPLATE: &str = "You are revising the {kind} text for the option \"{label}\" that an AI agent sees when choosing among: {labels}.\n\nCurrent text:\n<text>\n{current}\n</text>\n\nRecent decisions with feedback:\n{feedback}\n\nRevise the text so the agent picks \"{label}\" exactly when it should. Keep every protected phrase, command and code span. Revise, don't rewrite. At most {limit} characters.\n{issues}Return only the revised text between <text> and </text>.";
 
@@ -668,7 +682,7 @@ impl Default for SearchOptions {
             max_metric_calls: 0,
             seed: 0,
             run_dir: None,
-            minibatch: 4,
+            minibatch: DEFAULT_MINIBATCH,
         }
     }
 }
@@ -680,7 +694,7 @@ impl SearchOptions {
             max_metric_calls,
             seed,
             run_dir: None,
-            minibatch: 4,
+            minibatch: DEFAULT_MINIBATCH,
         }
     }
 }
@@ -800,10 +814,11 @@ fn run_search_iterations(
         if adapter.failure().is_some() || batch_size == 0 {
             break;
         }
-        let reserved = adapter
-            .calls()
-            .saturating_add(2_usize.saturating_mul(batch_size))
-            .saturating_add(val.len());
+        let reserved = adapter.calls().saturating_add(iteration_reserve(
+            train.len(),
+            val.len(),
+            options.minibatch,
+        ));
         if reserved > options.max_metric_calls {
             break;
         }

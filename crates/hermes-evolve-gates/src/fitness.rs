@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::decimal::Decimal;
 use crate::error::{GatesError, Result};
 use crate::pycompat::{i64_to_f64, trim_python, u64_to_f64, usize_to_f64};
 
@@ -68,6 +69,23 @@ pub(crate) fn at_most(value: f64, limit: f64) -> f64 {
     if value < limit { value } else { limit }
 }
 
+/// Exact non-negative holdout score backed by a decimal rational value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Fraction(Decimal);
+
+impl Fraction {
+    /// Exact zero.
+    pub fn zero() -> Self {
+        Self(Decimal::zero())
+    }
+}
+
+impl std::fmt::Display for Fraction {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
 impl FitnessScore {
     /// Weighted composite score, never below zero.
     ///
@@ -78,6 +96,24 @@ impl FitnessScore {
             + PROCEDURE_WEIGHT * self.procedure_following
             + CONCISENESS_WEIGHT * self.conciseness;
         at_least_zero(raw - self.length_penalty)
+    }
+
+    /// Weight decimal score representations exactly so paired tests do not split ties.
+    pub fn holdout_composite(&self) -> Result<Fraction> {
+        let invalid = || GatesError::Value("Non-finite score".to_owned());
+        let correctness = Decimal::from_f64(self.correctness).ok_or_else(invalid)?;
+        let procedure = Decimal::from_f64(self.procedure_following).ok_or_else(invalid)?;
+        let conciseness = Decimal::from_f64(self.conciseness).ok_or_else(invalid)?;
+        let penalty = Decimal::from_f64(self.length_penalty).ok_or_else(invalid)?;
+        let overflow = || GatesError::Value("Holdout score exceeds supported precision".to_owned());
+        let weighted = correctness
+            .mul_small(5)
+            .and_then(|left| procedure.mul_small(3).and_then(|right| left.add(&right)))
+            .and_then(|left| conciseness.mul_small(2).and_then(|right| left.add(&right)))
+            .and_then(|total| total.divide_by_ten())
+            .and_then(|total| total.add(&penalty.negated()))
+            .ok_or_else(overflow)?;
+        Ok(Fraction(weighted.clamp_negative_to_zero()))
     }
 }
 

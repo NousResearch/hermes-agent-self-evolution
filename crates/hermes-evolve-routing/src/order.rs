@@ -17,6 +17,7 @@ use crate::error::{Result, RoutingError};
 use crate::evaluate::is_correct;
 use crate::selectors::{Decision, parse_selection, selection_prompt};
 use crate::shortlist::trace_model;
+use crate::surface::{Roster, SurfaceCoverage, coverage};
 use crate::util::{read_bounded_lines, split_lines, value_map};
 
 /// Maximum order trace file size accepted from disk.
@@ -54,6 +55,9 @@ pub struct OrderReport {
     pub flip_ids: Vec<String>,
     /// Request identifiers with repeat disagreements.
     pub noisy_ids: Vec<String>,
+    /// Opt-in surface split by expected-skill availability.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<SurfaceCoverage>,
     #[serde(skip)]
     raw: BTreeMap<String, Value>,
 }
@@ -124,12 +128,36 @@ pub fn replay(
     replay_with_prompt(dataset, catalog, rows, false)
 }
 
+/// Replays an order trace and adds an opt-in surface split.
+///
+/// The roster only labels the same decisions; scores and denominators are
+/// unchanged.
+pub fn replay_with_roster(
+    dataset: &RoutingDataset,
+    catalog: &SkillCatalog,
+    rows: &[Value],
+    roster: &Roster,
+) -> Result<OrderReport> {
+    replay_with_prompt_and_roster(dataset, catalog, rows, false, Some(roster))
+}
+
 /// Replays an order trace, optionally requiring prompt digests.
 pub fn replay_with_prompt(
     dataset: &RoutingDataset,
     catalog: &SkillCatalog,
     rows: &[Value],
     require_prompt: bool,
+) -> Result<OrderReport> {
+    replay_with_prompt_and_roster(dataset, catalog, rows, require_prompt, None)
+}
+
+/// Replays an order trace with optional prompt binding and surface coverage.
+pub fn replay_with_prompt_and_roster(
+    dataset: &RoutingDataset,
+    catalog: &SkillCatalog,
+    rows: &[Value],
+    require_prompt: bool,
+    roster: Option<&Roster>,
 ) -> Result<OrderReport> {
     let planned = plan(dataset, catalog)?;
     if rows.len() != planned.len() {
@@ -202,6 +230,10 @@ pub fn replay_with_prompt(
     }
     let model = trace_model(rows)?;
     let summary = summarize_requests(dataset, &decisions)?;
+    let surface = match roster {
+        Some(roster) => Some(coverage(&dataset.examples, &decisions, roster, catalog)?),
+        None => None,
+    };
     Ok(OrderReport {
         model,
         prompt_verified: bound,
@@ -214,6 +246,7 @@ pub fn replay_with_prompt(
         reverse_losses_stable: summary.losses,
         flip_ids: summary.flip_ids,
         noisy_ids: summary.noisy_ids,
+        surface,
         raw: BTreeMap::new(),
     }
     .with_raw())

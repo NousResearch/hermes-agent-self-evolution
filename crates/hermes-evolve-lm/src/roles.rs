@@ -4,8 +4,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use hermes_evolve_core::local_probe::local_probe_model_from;
+
+use crate::cache::{CacheKey, CacheRoute, ResponseCache, provider_for_model};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -306,6 +309,9 @@ pub struct RoleSpec {
     pub max_tokens: Option<u32>,
     /// Endpoint override for this role.
     pub endpoint: Option<Endpoint>,
+    /// Exact provider-reported identifier required on every fresh or cached response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_served_model: Option<String>,
 }
 
 impl RoleSpec {
@@ -316,6 +322,7 @@ impl RoleSpec {
             temperature: None,
             max_tokens: None,
             endpoint: None,
+            expected_served_model: None,
         }
     }
 
@@ -336,6 +343,12 @@ impl RoleSpec {
         self.endpoint = Some(endpoint);
         self
     }
+
+    /// Require an exact provider-reported model identifier on every response.
+    pub fn with_expected_served_model(mut self, expected: impl Into<String>) -> Self {
+        self.expected_served_model = Some(expected.into());
+        self
+    }
 }
 
 /// Metrics-safe endpoint description.
@@ -349,6 +362,19 @@ pub struct EndpointDescription {
     pub local: bool,
 }
 
+/// Metrics-safe snapshot of the currently selected route, not a dispatch receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteDescription {
+    /// `explicit`, `environment`, `provider-default`, or `unknown`.
+    pub source: String,
+    /// Native provider label when one was resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Literal-host locality classification without DNS resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<bool>,
+}
+
 /// Metrics-safe role description.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoleDescription {
@@ -360,6 +386,11 @@ pub struct RoleDescription {
     pub max_tokens: Option<u32>,
     /// Endpoint description when set.
     pub endpoint: Option<EndpointDescription>,
+    /// Route classification at report time.
+    pub route: RouteDescription,
+    /// Exact provider identifier required for this role, when pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_served_model: Option<String>,
 }
 
 /// Metrics-safe factory description.
@@ -371,6 +402,12 @@ pub struct FactoryDescription {
     pub timeout_seconds: f64,
     /// Retry count for transient failures.
     pub num_retries: u32,
+    /// Whether response cache reads and writes are enabled.
+    pub response_cache_enabled: bool,
+    /// Optional cache-only trial tag.
+    pub trial_id: Option<String>,
+    /// Roles to which the trial tag applies.
+    pub trial_roles: Vec<String>,
 }
 
 /// Resolved settings for one role, including credential material.
@@ -386,6 +423,10 @@ pub struct RoleBinding {
     pub num_retries: u32,
     /// Whether upstream caching is enabled.
     pub cache: bool,
+    /// Cache-only trial tag applied to this role, when selected.
+    pub trial_id: Option<String>,
+    /// Exact provider-reported identifier required on every response.
+    pub expected_served_model: Option<String>,
     /// Sampling temperature when set.
     pub temperature: Option<f64>,
     /// Output token ceiling when set.
@@ -398,7 +439,7 @@ pub struct RoleBinding {
     pub model_type: Option<String>,
 }
 
-/// Timeout, retry, budget, cache, and environment settings for a factory.
+/// Timeout, retry, budget, cache, trial, and environment settings for a factory.
 #[derive(Clone)]
 pub struct FactoryOptions {
     endpoint: Option<Endpoint>,
@@ -406,6 +447,8 @@ pub struct FactoryOptions {
     num_retries: u32,
     budget: CallBudget,
     cache: bool,
+    response_cache: ResponseCache,
+    trial_id: Option<String>,
     environ: Option<BTreeMap<String, String>>,
 }
 
@@ -418,6 +461,8 @@ impl FactoryOptions {
             num_retries: DEFAULT_NUM_RETRIES,
             budget: CallBudget::unbounded(),
             cache: true,
+            response_cache: ResponseCache::shared(),
+            trial_id: None,
             environ: None,
         }
     }
@@ -452,6 +497,18 @@ impl FactoryOptions {
         self
     }
 
+    /// Use an isolated or explicitly shared response cache.
+    pub fn with_response_cache(mut self, cache: ResponseCache) -> Self {
+        self.response_cache = cache;
+        self
+    }
+
+    /// Set the optional cache-only trial tag, validated with factory construction.
+    pub fn with_trial_id(mut self, trial_id: impl Into<String>) -> Self {
+        self.trial_id = Some(trial_id.into());
+        self
+    }
+
     /// Set explicit environment values for key lookup.
     pub fn with_environ(mut self, environ: BTreeMap<String, String>) -> Self {
         self.environ = Some(environ);
@@ -483,6 +540,16 @@ impl FactoryOptions {
         self.cache
     }
 
+    /// Return the shared response cache.
+    pub fn response_cache(&self) -> &ResponseCache {
+        &self.response_cache
+    }
+
+    /// Return the optional cache-only trial tag.
+    pub fn trial_id(&self) -> Option<&str> {
+        self.trial_id.as_deref()
+    }
+
     /// Return the explicit environment map, when configured.
     pub fn environ(&self) -> Option<&BTreeMap<String, String>> {
         self.environ.as_ref()
@@ -498,6 +565,8 @@ impl fmt::Debug for FactoryOptions {
             .field("num_retries", &self.num_retries)
             .field("budget", &self.budget)
             .field("cache", &self.cache)
+            .field("response_cache", &self.response_cache)
+            .field("trial_id", &self.trial_id)
             .field("environ", &self.environ.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
@@ -509,17 +578,21 @@ impl Default for FactoryOptions {
     }
 }
 
+type BuiltConfig = (RoleSpec, Option<Endpoint>);
+
 /// Builds validated per-role bindings from explicit settings.
 #[derive(Debug, Clone)]
 pub struct ModelFactory {
     roles: BTreeMap<Role, RoleSpec>,
     options: FactoryOptions,
+    built: Arc<Mutex<BTreeMap<Role, BuiltConfig>>>,
 }
 
 impl ModelFactory {
     /// Validate role specifications and factory settings.
     pub fn new(roles: BTreeMap<Role, RoleSpec>, options: FactoryOptions) -> Result<Self> {
         validate_timeout_seconds(options.timeout_seconds)?;
+        validate_trial_id(options.trial_id.as_deref())?;
         if options.num_retries > MAX_NUM_RETRIES {
             return Err(LmError::Config(format!(
                 "retries must be an integer in [0, {MAX_NUM_RETRIES}]"
@@ -528,7 +601,11 @@ impl ModelFactory {
         for (role, spec) in &roles {
             validate_role_spec(*role, spec, options.endpoint.as_ref())?;
         }
-        Ok(Self { roles, options })
+        Ok(Self {
+            roles,
+            options,
+            built: Arc::new(Mutex::new(BTreeMap::new())),
+        })
     }
 
     /// Build the standard five-role factory from explicit settings.
@@ -546,6 +623,28 @@ impl ModelFactory {
         &self.options
     }
 
+    /// Mutate role settings; reuse rejects any non-pin change after client construction.
+    pub fn roles_mut(&mut self) -> &mut BTreeMap<Role, RoleSpec> {
+        &mut self.roles
+    }
+
+    /// Mutate route and cache options without rebuilding the factory or its budget.
+    pub fn options_mut(&mut self) -> &mut FactoryOptions {
+        &mut self.options
+    }
+
+    /// Change response-cache reads and writes for subsequently requested clients.
+    pub fn set_cache(&mut self, cache: bool) {
+        self.options.cache = cache;
+    }
+
+    /// Validate and change the cache-only trial tag without rebuilding the factory.
+    pub fn set_trial_id(&mut self, trial_id: Option<&str>) -> Result<()> {
+        validate_trial_id(trial_id)?;
+        self.options.trial_id = trial_id.map(str::to_owned);
+        Ok(())
+    }
+
     /// Return the shared call budget.
     pub fn budget(&self) -> &CallBudget {
         self.options.budget()
@@ -553,22 +652,24 @@ impl ModelFactory {
 
     /// Resolve constructor settings for a role, including credential material.
     pub fn kwargs_for(&self, role: Role) -> Result<RoleBinding> {
-        let spec = self
-            .roles
-            .get(&role)
-            .ok_or_else(|| LmError::Config(format!("no model configured for role '{role}'")))?;
+        let spec = self.checked_role(role)?;
         let endpoint = self.endpoint_for(spec).cloned();
         let api_key = match &endpoint {
             Some(endpoint) => Some(self.resolve_endpoint_key(endpoint)?),
             None => None,
         };
         let model_type = endpoint.as_ref().map(|_| "chat".to_owned());
+        let trial_id = matches!(role, Role::Task | Role::Judge)
+            .then(|| self.options.trial_id.clone())
+            .flatten();
         Ok(RoleBinding {
             role,
             model: spec.model.clone(),
             timeout_seconds: self.options.timeout_seconds,
             num_retries: self.options.num_retries,
             cache: self.options.cache,
+            trial_id,
+            expected_served_model: spec.expected_served_model.clone(),
             temperature: spec.temperature,
             max_tokens: spec.max_tokens,
             endpoint,
@@ -584,14 +685,32 @@ impl ModelFactory {
         Self::new(roles, self.options.clone())
     }
 
-    /// Wrap a client for a role with the factory's shared call budget.
+    /// Wrap a client for a role with shared budget and scoped response caching.
     pub fn lm<C: LlmClient>(&self, role: Role, client: C) -> Result<BudgetedLm<C>> {
-        self.kwargs_for(role)?;
+        let binding = self.kwargs_for(role)?;
+        let route = CacheRoute::new(
+            &binding.model,
+            binding
+                .endpoint
+                .as_ref()
+                .map(|endpoint| endpoint.api_base().to_owned()),
+            self.options.environ.clone(),
+        );
+        let spec = self
+            .roles
+            .get(&role)
+            .ok_or_else(|| LmError::Config(format!("no model configured for role '{role}'")))?;
+        self.built_config()
+            .insert(role, (spec.clone(), self.endpoint_for(spec).cloned()));
         let guard = BudgetGuard::new(self.options.budget.clone(), None)?;
-        Ok(BudgetedLm::new(client, role, guard))
+        Ok(BudgetedLm::new(client, role, guard).configured(
+            binding,
+            route,
+            self.options.response_cache.clone(),
+        ))
     }
 
-    /// Return a metrics-safe description with no key material.
+    /// Return a metrics-safe description with no keys or environment URLs.
     pub fn describe(&self) -> FactoryDescription {
         let mut roles = BTreeMap::new();
         for (role, spec) in &self.roles {
@@ -603,6 +722,8 @@ impl ModelFactory {
                     temperature: spec.temperature,
                     max_tokens: spec.max_tokens,
                     endpoint,
+                    route: self.route(spec),
+                    expected_served_model: spec.expected_served_model.clone(),
                 },
             );
         }
@@ -610,6 +731,85 @@ impl ModelFactory {
             roles,
             timeout_seconds: self.options.timeout_seconds,
             num_retries: self.options.num_retries,
+            response_cache_enabled: self.options.cache,
+            trial_id: self.options.trial_id.clone(),
+            trial_roles: if self.options.trial_id.is_some() {
+                vec!["task".to_owned(), "judge".to_owned()]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn checked_role(&self, role: Role) -> Result<&RoleSpec> {
+        validate_trial_id(self.options.trial_id.as_deref())?;
+        let spec = self
+            .roles
+            .get(&role)
+            .ok_or_else(|| LmError::Config(format!("no model configured for role '{role}'")))?;
+        validate_role_spec(role, spec, self.options.endpoint.as_ref())?;
+        let built = self.built_config();
+        if let Some((previous, previous_endpoint)) = built.get(&role) {
+            let mut current = spec.clone();
+            current
+                .expected_served_model
+                .clone_from(&previous.expected_served_model);
+            if previous.model != spec.model
+                || previous != &current
+                || previous_endpoint.as_ref() != self.endpoint_for(spec)
+            {
+                return Err(LmError::Config(format!(
+                    "{role} configuration changed after construction; use with_role or a new factory"
+                )));
+            }
+        }
+        Ok(spec)
+    }
+
+    fn built_config(&self) -> MutexGuard<'_, BTreeMap<Role, BuiltConfig>> {
+        match self.built.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn route(&self, spec: &RoleSpec) -> RouteDescription {
+        if let Some(endpoint) = self.endpoint_for(spec) {
+            return RouteDescription {
+                source: "explicit".to_owned(),
+                provider: None,
+                local: Some(endpoint.is_local()),
+            };
+        }
+        let provider = provider_for_model(&spec.model);
+        let known_provider = matches!(
+            provider.as_str(),
+            "openai" | "azure" | "anthropic" | "openrouter"
+        );
+        let route = CacheRoute::new(&spec.model, None, self.options.environ.clone());
+        let Some(base) = route.ambient_base() else {
+            if provider == "openai" {
+                return RouteDescription {
+                    source: "provider-default".to_owned(),
+                    provider: Some(provider),
+                    local: None,
+                };
+            }
+            return unknown_route();
+        };
+        let valid_scheme = base
+            .split_once("://")
+            .is_some_and(|(scheme, _)| matches!(scheme, "http" | "https"));
+        if !known_provider || !valid_scheme {
+            return unknown_route();
+        }
+        let Some(host) = parse_host(&base) else {
+            return unknown_route();
+        };
+        RouteDescription {
+            source: "environment".to_owned(),
+            provider: Some(provider),
+            local: Some(is_local_host(&host)),
         }
     }
 
@@ -707,22 +907,67 @@ pub fn evolution_factory(spec: &EvolutionSpec, options: FactoryOptions) -> Resul
     ModelFactory::new(spec.role_specs(), options)
 }
 
-/// Client wrapper that charges a shared budget before each request.
+fn unknown_route() -> RouteDescription {
+    RouteDescription {
+        source: "unknown".to_owned(),
+        provider: None,
+        local: None,
+    }
+}
+
+/// Client wrapper that charges budgets and checks fresh and cached responses.
 #[derive(Debug, Clone)]
 pub struct BudgetedLm<C> {
     client: C,
     role: Role,
     budget: BudgetGuard,
+    cache: bool,
+    response_cache: ResponseCache,
+    route: Option<CacheRoute>,
+    trial_id: Option<String>,
+    expected_served_model: Option<String>,
+    role_model: Option<String>,
+    role_temperature: Option<f64>,
+    role_max_tokens: Option<u32>,
+    api_base_override: Option<String>,
+    default_rollout_id: Option<String>,
 }
 
 impl<C> BudgetedLm<C> {
-    /// Wrap a client with role-specific budget accounting.
+    /// Wrap a client with budget accounting and no implicit response caching.
     pub fn new(client: C, role: Role, budget: BudgetGuard) -> Self {
         Self {
             client,
             role,
             budget,
+            cache: false,
+            response_cache: ResponseCache::new(),
+            route: None,
+            trial_id: None,
+            expected_served_model: None,
+            role_model: None,
+            role_temperature: None,
+            role_max_tokens: None,
+            api_base_override: None,
+            default_rollout_id: None,
         }
+    }
+
+    pub(crate) fn configured(
+        mut self,
+        binding: RoleBinding,
+        route: CacheRoute,
+        response_cache: ResponseCache,
+    ) -> Self {
+        self.cache = binding.cache;
+        self.trial_id = binding.trial_id;
+        self.expected_served_model = binding.expected_served_model;
+        self.role_model = Some(binding.model);
+        self.role_temperature = binding.temperature;
+        self.role_max_tokens = binding.max_tokens;
+        self.route = Some(route);
+        self.response_cache = response_cache;
+        self
     }
 
     /// Return the role charged for each request.
@@ -735,6 +980,16 @@ impl<C> BudgetedLm<C> {
         &self.budget
     }
 
+    /// Return this client's effective trial tag.
+    pub fn trial_id(&self) -> Option<&str> {
+        self.trial_id.as_deref()
+    }
+
+    /// Return the exact provider identity required by this client.
+    pub fn expected_served_model(&self) -> Option<&str> {
+        self.expected_served_model.as_deref()
+    }
+
     /// Return the wrapped client.
     pub fn inner(&self) -> &C {
         &self.client
@@ -744,18 +999,60 @@ impl<C> BudgetedLm<C> {
     pub fn into_inner(self) -> C {
         self.client
     }
-}
 
-impl<C: LlmClient> LlmClient for BudgetedLm<C> {
-    fn complete(&self, request: &LlmRequest) -> Result<LlmResponse> {
-        self.budget.charge(self.role.as_str())?;
-        let response = self.client.complete(request).inspect_err(|error| {
-            self.budget
-                .call_budget()
-                .record_error(self.role.as_str(), error);
-        })?;
-        self.budget.record_usage(&response.usage);
-        if let Err(error) = response.check_complete() {
+    /// Copy this client with an explicit endpoint for dispatch and cache scope.
+    pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
+        let api_base = api_base.into();
+        self.api_base_override = if api_base.is_empty() {
+            None
+        } else {
+            Some(api_base)
+        };
+        let endpoint = self.api_base_override.clone().unwrap_or_default();
+        if let Some(route) = self.route.take() {
+            self.route = Some(route.with_endpoint(endpoint));
+        }
+        self
+    }
+
+    /// Validate and set a trial tag on a copied client.
+    pub fn with_trial_id(mut self, trial_id: Option<&str>) -> Result<Self> {
+        validate_trial_id(trial_id)?;
+        self.trial_id = trial_id.map(str::to_owned);
+        Ok(self)
+    }
+
+    /// Set a caller rollout partition composed with any trial and endpoint scopes.
+    pub fn with_default_rollout_id(mut self, rollout_id: impl Into<String>) -> Self {
+        self.default_rollout_id = Some(rollout_id.into());
+        self
+    }
+
+    fn effective_request(&self, request: &LlmRequest) -> LlmRequest {
+        let mut effective = request.clone();
+        if let Some(model) = &self.role_model {
+            effective.model.clone_from(model);
+        }
+        if self.role_temperature.is_some() {
+            effective.temperature = self.role_temperature;
+        }
+        if self.role_max_tokens.is_some() {
+            effective.max_tokens = self.role_max_tokens;
+        }
+        if effective.api_base.is_none() {
+            effective.api_base.clone_from(&self.api_base_override);
+        }
+        effective
+    }
+
+    fn validate_response(&self, response: LlmResponse) -> Result<LlmResponse> {
+        let checked = response.check_complete().and_then(|()| {
+            if let Some(expected) = &self.expected_served_model {
+                response.check_identity(self.role.as_str(), expected)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = checked {
             self.budget
                 .call_budget()
                 .record_error(self.role.as_str(), &error);
@@ -763,6 +1060,122 @@ impl<C: LlmClient> LlmClient for BudgetedLm<C> {
         }
         Ok(response)
     }
+}
+
+impl<C: LlmClient> LlmClient for BudgetedLm<C> {
+    fn complete(&self, request: &LlmRequest) -> Result<LlmResponse> {
+        self.budget.charge(self.role.as_str())?;
+        let request = self.effective_request(request);
+        let role = crate::cache::RoleCacheIdentity::new(
+            self.role,
+            self.role_model.as_deref().unwrap_or_default(),
+            self.role_temperature,
+            self.role_max_tokens,
+        );
+        let key = if self.cache {
+            self.route.as_ref().map(|route| {
+                CacheKey::new(
+                    &request,
+                    route,
+                    role,
+                    self.trial_id.as_deref(),
+                    self.default_rollout_id.as_deref(),
+                )
+            })
+        } else {
+            None
+        };
+        if let Some(response) = key.as_ref().and_then(|key| self.response_cache.get(key)) {
+            return self.validate_response(response);
+        }
+        let response = self.client.complete(&request).inspect_err(|error| {
+            self.budget
+                .call_budget()
+                .record_error(self.role.as_str(), error);
+        })?;
+        self.budget.record_usage(&response.usage);
+        self.budget
+            .call_budget()
+            .record_usage(self.role.as_str(), &response.usage);
+        if let Some(key) = &key {
+            self.response_cache.insert(key, response.clone());
+        }
+        self.validate_response(response)
+    }
+}
+
+/// Maximum character length accepted for a trial tag.
+pub const MAX_TRIAL_ID_LENGTH: usize = 128;
+/// Roles whose response caches are partitioned by a trial tag.
+pub const TRIAL_ROLES: [&str; 2] = ["task", "judge"];
+
+/// Validate a short printable cache-only trial tag before any client I/O.
+pub fn validate_trial_id(trial_id: Option<&str>) -> Result<()> {
+    let Some(trial_id) = trial_id else {
+        return Ok(());
+    };
+    let trimmed = trial_id.trim_matches(|character: char| {
+        character.is_whitespace() || matches!(character, '\u{001C}'..='\u{001F}')
+    });
+    let printable = trial_id.chars().all(is_printable_trial_character);
+    if trial_id.is_empty()
+        || trimmed != trial_id
+        || trial_id.chars().count() > MAX_TRIAL_ID_LENGTH
+        || !printable
+    {
+        return Err(LmError::Config(
+            "trial id must be 1-128 printable characters without surrounding whitespace".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject every code point Python's `str.isprintable` rejects.
+///
+/// The predicate excludes controls (`Cc`), format controls (`Cf`), private use
+/// (`Co`), separators (`Zl`, `Zp`, and `Zs` other than ASCII space), Unicode
+/// noncharacters, and unassigned (`Cn`) scalar values.
+fn is_printable_trial_character(character: char) -> bool {
+    if character == ' ' {
+        return true;
+    }
+    if character.is_control() || character.is_whitespace() {
+        return false;
+    }
+    let code = u32::from(character);
+    if code & 0xffff >= 0xfffe
+        || matches!(code, 0xfdd0..=0xfdef)
+        || crate::unicode::is_unassigned(character)
+    {
+        return false;
+    }
+    !matches!(
+        code,
+        0x00ad
+            | 0x0600..=0x0605
+            | 0x061c
+            | 0x06dd
+            | 0x070f
+            | 0x0890..=0x0891
+            | 0x08e2
+            | 0x180e
+            | 0x200b..=0x200f
+            | 0x202a..=0x202e
+            | 0x2060..=0x2064
+            | 0x2066..=0x206f
+            | 0xfeff
+            | 0xfff9..=0xfffb
+            | 0x110bd
+            | 0x110cd
+            | 0x13430..=0x1343f
+            | 0x1bca0..=0x1bca3
+            | 0x1d173..=0x1d17a
+            | 0xe0001
+            | 0xe0020..=0xe007f
+            | 0xe000..=0xf8ff
+            | 0xf0000..=0xffffd
+            | 0x0010_0000..=0x0010_fffd
+    )
 }
 
 fn validate_role_spec(
@@ -778,6 +1191,15 @@ fn validate_role_spec(
     if spec.max_tokens == Some(0) {
         return Err(LmError::Config(format!(
             "{role} max_tokens must be positive"
+        )));
+    }
+    if spec
+        .expected_served_model
+        .as_ref()
+        .is_some_and(|pin| pin.is_empty() || pin.trim() != pin)
+    {
+        return Err(LmError::Config(format!(
+            "{role} served model ID must be nonempty without surrounding whitespace"
         )));
     }
     let has_endpoint = spec.endpoint.is_some() || default_endpoint.is_some();

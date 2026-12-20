@@ -155,6 +155,22 @@ pub struct PipelineOptions {
     pub eval_model: String,
     /// Optional model identifier for the judge role.
     pub judge_model: Option<String>,
+    /// Optional model identifier for the synthetic dataset role.
+    pub dataset_model: Option<String>,
+    /// Whether the shared response cache is enabled.
+    pub response_cache: bool,
+    /// Exact provider-reported identifier required for the task role.
+    pub served_task_model: Option<String>,
+    /// Exact provider-reported identifier required for the judge role.
+    pub served_judge_model: Option<String>,
+    /// Exact provider-reported identifier required for the dataset role.
+    pub served_dataset_model: Option<String>,
+    /// Exact provider-reported identifier required for the relevance role.
+    pub served_relevance_model: Option<String>,
+    /// Exact provider-reported identifier required for the reflection role.
+    pub served_reflection_model: Option<String>,
+    /// Optional cache-only trial tag for task and judge cache entries.
+    pub trial_id: Option<String>,
     /// Optional repository root used for skill discovery and tests.
     pub hermes_repo: Option<PathBuf>,
     /// Whether to run the candidate test-suite gate.
@@ -208,6 +224,14 @@ impl PipelineOptions {
             optimizer_model: String::new(),
             eval_model: String::new(),
             judge_model: None,
+            dataset_model: None,
+            response_cache: true,
+            served_task_model: None,
+            served_judge_model: None,
+            served_dataset_model: None,
+            served_relevance_model: None,
+            served_reflection_model: None,
+            trial_id: None,
             hermes_repo: None,
             run_tests: false,
             dry_run: false,

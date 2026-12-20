@@ -12,7 +12,8 @@ use crate::error::{Result, TargetsError};
 use crate::gate::{GateReport, INVALID, gate};
 use crate::policy::{CheckedLm, DSPyPolicy, DirectPolicy, LexicalPolicy, Lm, Policy};
 use crate::search::{
-    LMProposer, Proposer, SearchOptions, SearchResult, TermFeedbackProposer, run_gepa,
+    DEFAULT_MINIBATCH, LMProposer, Proposer, SearchOptions, SearchResult, TermFeedbackProposer,
+    iteration_reserve, run_gepa,
 };
 use crate::source::extract_text;
 use crate::util::{parse_py_float, parse_py_int, trim_py};
@@ -376,6 +377,19 @@ fn prepare_suite(args: &CliArgs) -> Result<(Suite, Splits)> {
         suite.seed = seed;
     }
     let splits = make_splits(&suite)?;
+    let minimum = splits.val.len().saturating_add(iteration_reserve(
+        splits.train.len(),
+        splits.val.len(),
+        DEFAULT_MINIBATCH,
+    ));
+    let budget = usize::try_from(args.max_metric_calls)
+        .map_err(|_| TargetsError::Contract("invalid alpha or budget".to_owned()))?;
+    if budget < minimum {
+        return Err(TargetsError::Contract(format!(
+            "Budget of {budget} cannot cover baseline validation and one search iteration. \
+             Use --max-metric-calls {minimum} or higher for this split."
+        )));
+    }
     Ok((suite, splits))
 }
 
@@ -548,7 +562,7 @@ fn execute_search(
         max_metric_calls: max_calls,
         seed: suite.seed,
         run_dir: out_dir.map(|out| out.join("gepa")),
-        minibatch: 4,
+        minibatch: DEFAULT_MINIBATCH,
     };
     let search = run_gepa(
         suite,

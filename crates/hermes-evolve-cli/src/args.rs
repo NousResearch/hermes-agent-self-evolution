@@ -30,7 +30,7 @@ pub struct Cli {
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum Command {
     /// Validate skill evolution preflight options without live model calls.
-    Skill(SkillArgs),
+    Skill(Box<SkillArgs>),
     /// Inspect one evolution run directory.
     Report(ReportArgs),
     /// Validate a skill document or target suite JSON file.
@@ -68,6 +68,30 @@ pub struct SkillArgs {
     /// Model identifier for the evaluation role.
     #[arg(long = "eval-model", value_name = "MODEL")]
     pub eval_model: Option<String>,
+    /// Model identifier for the synthetic dataset role.
+    #[arg(long = "dataset-model", value_name = "MODEL")]
+    pub dataset_model: Option<String>,
+    /// Disable the shared response cache.
+    #[arg(long = "no-response-cache")]
+    pub no_response_cache: bool,
+    /// Exact provider-reported model identifier required for the task role.
+    #[arg(long = "served-task-model", value_name = "MODEL")]
+    pub served_task_model: Option<String>,
+    /// Exact provider-reported model identifier required for the judge role.
+    #[arg(long = "served-judge-model", value_name = "MODEL")]
+    pub served_judge_model: Option<String>,
+    /// Exact provider-reported model identifier required for the dataset role.
+    #[arg(long = "served-dataset-model", value_name = "MODEL")]
+    pub served_dataset_model: Option<String>,
+    /// Exact provider-reported model identifier required for the relevance role.
+    #[arg(long = "served-relevance-model", value_name = "MODEL")]
+    pub served_relevance_model: Option<String>,
+    /// Exact provider-reported model identifier required for the reflection role.
+    #[arg(long = "served-reflection-model", value_name = "MODEL")]
+    pub served_reflection_model: Option<String>,
+    /// Cache-only trial tag for task and judge cache entries.
+    #[arg(long = "trial-id", value_name = "ID")]
+    pub trial_id: Option<String>,
     /// Directory receiving run artifacts.
     #[arg(long = "output-dir", value_name = "PATH")]
     pub output_dir: Option<PathBuf>,
@@ -219,6 +243,24 @@ impl SkillArgs {
             .as_deref()
             .unwrap_or_default()
             .clone_into(&mut options.eval_model);
+        options.dataset_model.clone_from(&self.dataset_model);
+        options.response_cache = !self.no_response_cache;
+        options
+            .served_task_model
+            .clone_from(&self.served_task_model);
+        options
+            .served_judge_model
+            .clone_from(&self.served_judge_model);
+        options
+            .served_dataset_model
+            .clone_from(&self.served_dataset_model);
+        options
+            .served_relevance_model
+            .clone_from(&self.served_relevance_model);
+        options
+            .served_reflection_model
+            .clone_from(&self.served_reflection_model);
+        options.trial_id.clone_from(&self.trial_id);
         options.hermes_repo.clone_from(&self.hermes_path);
         options.dry_run = self.dry_run;
         options.apply = self.apply;

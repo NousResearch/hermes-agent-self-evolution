@@ -1294,6 +1294,19 @@ pub struct ScoringRequest<'a> {
 pub trait RelevanceJudge {
     /// Returns the raw scoring text emitted by the judge.
     fn score(&self, request: &ScoringRequest<'_>) -> std::result::Result<String, String>;
+
+    /// Whether an unparseable score should stop the run and charge the budget.
+    #[allow(clippy::unused_self)]
+    fn records_budget_failures(&self) -> bool {
+        false
+    }
+
+    /// Record one unparseable-score budget failure.
+    ///
+    /// Stateless judges keep the default no-op; budgeted judges forward the
+    /// stable failure kind and scrubbed message to their call budget.
+    #[allow(clippy::unused_self)]
+    fn record_budget_failure(&self, _kind: &str, _message: &str) {}
 }
 
 impl<F> RelevanceJudge for F
@@ -1418,7 +1431,7 @@ impl RelevanceFilter {
                 skill_text,
                 options.max_examples,
                 options.score_saved_task,
-            );
+            )?;
             self.last_candidates = result.candidates;
             self.last_provenance = result.provenance;
             return Ok(result.examples);
@@ -1449,7 +1462,7 @@ impl RelevanceFilter {
                 skill_text,
                 quota,
                 options.score_saved_task,
-            );
+            )?;
             selected.extend(result.examples);
             provenance.extend(result.provenance);
             candidates.extend(result.candidates);
@@ -1467,7 +1480,7 @@ impl RelevanceFilter {
         skill_text: &str,
         max_examples: usize,
         score_saved_task: bool,
-    ) -> PartitionResult
+    ) -> Result<PartitionResult>
     where
         J: RelevanceJudge + ?Sized,
     {
@@ -1552,6 +1565,11 @@ impl RelevanceFilter {
                 continue;
             };
             let Some(scoring) = parse_scoring_json(&raw_scoring) else {
+                if judge.records_budget_failures() {
+                    let message = "Could not parse relevance scoring JSON";
+                    judge.record_budget_failure("relevance", message);
+                    return Err(IngestError::RelevanceScore(message.to_owned()));
+                }
                 continue;
             };
             let relevant = scoring.get("relevant").is_some_and(is_relevant_flag);
@@ -1617,11 +1635,11 @@ impl RelevanceFilter {
                 break;
             }
         }
-        PartitionResult {
+        Ok(PartitionResult {
             examples,
             provenance,
             candidates: last_candidates,
-        }
+        })
     }
 }
 

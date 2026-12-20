@@ -2,7 +2,12 @@
 //! visibility controls, episode replay, statistics, route receipts, and the
 //! command surface.
 
-#![allow(clippy::vec_init_then_push, clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::vec_init_then_push,
+    clippy::unwrap_used,
+    clippy::expect_used
+)]
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1206,6 +1211,197 @@ fn nous_client_and_receipt_contracts() {
             .to_string()
             .contains("Nous returned HTTP 401")
     );
+}
+
+#[test]
+fn nous_stream_failure_keeps_observed_usage_but_cannot_be_scored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attempts.jsonl");
+    let model = nous::MODELS[1];
+    let client = Nous::with_transport(
+        model,
+        1536,
+        path.clone(),
+        "offline-fixture",
+        FixtureTransport::new(200, Vec::<u8>::new()),
+    )
+    .unwrap();
+
+    let details = json!({"cached_tokens": 4, "cache_write_tokens": 2});
+    let head = format!(
+        "data: {}",
+        json!({
+            "model": model,
+            "usage": {
+                "prompt_tokens": 50,
+                "completion_tokens": 8,
+                "cost": 0.01,
+                "prompt_tokens_details": details,
+            },
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "private"},
+                "finish_reason": "stop",
+            }],
+        })
+    );
+    let request_hash = "a".repeat(64);
+
+    // The buffered transport cannot reset mid-stream, so the upstream
+    // transport-interrupt case is replayed as a malformed payload that fails
+    // after usage was already observed.
+    let cases: Vec<(Vec<String>, Option<&str>)> = vec![
+        (
+            vec![format!(
+                "data: {}",
+                json!({
+                    "usage": {
+                        "prompt_tokens": 50,
+                        "completion_tokens": 8,
+                        "cost": 0.01,
+                        "prompt_tokens_details": {"cached_tokens": 4},
+                    }
+                })
+            )],
+            Some("partial Nous usage update; check billing before retrying"),
+        ),
+        (
+            vec![format!("data: {}", json!({"usage": {}}))],
+            Some("partial Nous usage update; check billing before retrying"),
+        ),
+        (
+            vec![format!(
+                "data: {}",
+                json!({
+                    "usage": {
+                        "prompt_tokens": 50,
+                        "completion_tokens": 8,
+                        "cost": 0.001,
+                        "prompt_tokens_details": details,
+                    }
+                })
+            )],
+            Some("conflicting Nous charges; reconcile billing before retrying"),
+        ),
+        (
+            vec![
+                "data: {\"usage\":{\"cost\":0.001,\"cost\":0.01,\"completion_tokens\":8,\"prompt_tokens\":50,\"prompt_tokens_details\":{\"cached_tokens\":4,\"cache_write_tokens\":2}}}"
+                    .to_owned(),
+            ],
+            Some("duplicate Nous stream field; check billing before retrying"),
+        ),
+        (
+            vec!["data: {\"usage\":{\"prompt_tokens\":50".to_owned()],
+            None,
+        ),
+        (
+            vec![format!("data: {}", json!({"error": {"message": "failed"}}))],
+            Some("Nous stream reported an error"),
+        ),
+        (
+            vec![
+                "event: error".to_owned(),
+                format!("data: {}", json!({"message": "failed"})),
+            ],
+            Some("Nous stream reported an error"),
+        ),
+        (
+            vec![format!(
+                "data: {}",
+                json!({"choices": [{"index": 0, "delta": {"content": 42}}]})
+            )],
+            Some("invalid Nous content"),
+        ),
+        (
+            vec![
+                format!("data: {}", json!({"usage": {"prompt_tokens": 51}})),
+                "data: [DONE]".to_owned(),
+            ],
+            Some("partial Nous usage update; check billing before retrying"),
+        ),
+    ];
+    for (tail, message) in cases {
+        let mut lines = vec![head.clone()];
+        lines.extend(tail.iter().cloned());
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let error = client.call_stream(refs, &request_hash, 0.0);
+        match (message, &error) {
+            (Some(expected), Err(error)) => {
+                let text = error.to_string();
+                assert!(text.contains(expected), "{text}");
+            }
+            (None, Err(_)) => {}
+            (_, Ok(_)) => panic!("stream failure case must fail"),
+        }
+        let receipts_text = fs::read_to_string(&path).unwrap();
+        let receipt = &read_jsonl(&path)[0];
+        if message.is_some_and(|expected| expected.contains("conflicting")) {
+            assert_eq!(receipt["reported_costs"], json!([0.01, 0.001]));
+            assert!(receipt["cost"].is_null());
+        } else {
+            assert_eq!(receipt["cost"], json!(0.01));
+        }
+        assert_eq!(receipt["request_sha256"], json!(request_hash));
+        assert_eq!(receipt["cache"], details);
+        assert_eq!(receipt["stream_failed"], json!(true));
+        assert!(!receipts_text.contains("private"));
+        let meter_error = nous::verify_meter(&[json!({"calls": 1})], &path)
+            .unwrap_err()
+            .to_string();
+        assert!(meter_error.contains("failed stream"), "{meter_error}");
+        fs::remove_file(&path).unwrap();
+    }
+
+    // Duplicate fields invalidate the event, not its independently readable
+    // fields.
+    for (payload, cost) in [
+        (
+            r#"{"usage":{"cost":0.01,"prompt_tokens":50},"choices":[{"index":0,"index":0}]}"#,
+            json!(0.01),
+        ),
+        (
+            r#"{"usage":{"cost":0.01,"cost":0.02,"cost":0.03,"prompt_tokens":50}}"#,
+            Value::Null,
+        ),
+    ] {
+        let line = format!("data: {payload}");
+        let error = client
+            .call_stream([line.as_str()], &request_hash, 0.0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("duplicate"), "{error}");
+        let receipt = &read_jsonl(&path)[0];
+        assert_eq!(receipt["stream_failed"], json!(true));
+        assert_eq!(receipt["prompt"], json!(50));
+        assert_eq!(receipt["cost"], cost);
+        fs::remove_file(&path).unwrap();
+    }
+
+    // Clean EOF after stop and usage was already supported without a DONE
+    // sentinel.
+    let output = client
+        .call_stream([head.as_str()], &request_hash, 0.0)
+        .unwrap();
+    assert_eq!(output.text, "private");
+    fs::remove_file(&path).unwrap();
+
+    let bound = Nous::with_transport(
+        model,
+        1536,
+        path.clone(),
+        "offline-fixture",
+        FixtureTransport::new(200, Vec::<u8>::new()),
+    )
+    .unwrap()
+    .with_bind_output(true);
+    let output = bound
+        .call_stream([head.as_str()], &request_hash, 0.0)
+        .unwrap();
+    assert_eq!(output.text, "private");
+    let receipt = &read_jsonl(&path)[0];
+    assert_eq!(receipt["output_sha256"], json!(sha256_str("private")));
+    assert!(receipt.get("stream_failed").is_none());
+    assert_eq!(nous::receipt_hash(receipt), output.receipt_sha256.unwrap());
 }
 
 #[test]

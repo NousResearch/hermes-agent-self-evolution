@@ -19,6 +19,18 @@ pub enum LmError {
     /// The response stopped at the output limit.
     #[error("Model response stopped at the length limit")]
     IncompleteGeneration,
+    /// The response did not report a normal text stop.
+    #[error("Expected a completed text response")]
+    IncompleteResponse,
+    /// A pinned role did not return the required provider model ID.
+    #[error("Missing or unexpected {role} model ID")]
+    ModelIdentity {
+        /// Role whose provider assertion failed validation.
+        role: String,
+    },
+    /// An earlier identity failure closed a dedicated run budget.
+    #[error("Model identity check already failed for this run")]
+    ModelIdentityCheckFailed,
     /// A value failed validation.
     #[error("{0}")]
     InvalidValue(String),
@@ -62,7 +74,8 @@ impl LmError {
         match self {
             Self::Config(_) => "ModelConfigError",
             Self::BudgetExhausted { .. } => "BudgetExhausted",
-            Self::IncompleteGeneration => "IncompleteGeneration",
+            Self::IncompleteGeneration | Self::IncompleteResponse => "IncompleteGeneration",
+            Self::ModelIdentity { .. } | Self::ModelIdentityCheckFailed => "ModelIdentityError",
             Self::InvalidValue(_) => "ValueError",
             Self::HttpStatus { .. } | Self::Client(_) => "RuntimeError",
             Self::MockExhausted => "MockExhausted",

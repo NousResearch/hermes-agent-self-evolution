@@ -1,8 +1,8 @@
 //! Constraint-aware instruction proposer for skill evolution.
 //!
 //! The proposer asks a reflection model for a revision of a skill document,
-//! checks the revision against the same size and code-span retention limits
-//! the final gate enforces, repairs one rejected draft with the named
+//! checks the revision against the same growth, retention and nested header
+//! checks the final gate enforces, repairs one rejected draft with the named
 //! violations, and otherwise keeps the parent text for that round.
 
 use std::collections::BTreeMap;
@@ -10,6 +10,9 @@ use std::sync::OnceLock;
 
 use hermes_evolve_lm::client::{ChatMessage, LlmClient, LlmRequest};
 use hermes_evolve_text::constraints::{char_count, code_span_retention};
+use hermes_evolve_text::frontmatter::{
+    collapse_whitespace, parse_frontmatter, split_frontmatter, split_lines,
+};
 use regex::Regex;
 use serde_json::Value;
 
@@ -199,6 +202,14 @@ impl SkillEditProposer {
                 "it was {length} characters, over the {max_chars}-character limit"
             ));
         }
+        // Match the line normalization of split_frontmatter on the assembled file.
+        let body = normalized_lines(text);
+        if has_nested_frontmatter(&body) {
+            found.push("remove the nested skill frontmatter; return only the body".to_owned());
+        }
+        if let Some(failure) = prose_retention_failure(&body, baseline) {
+            found.push(failure);
+        }
         let (retention, lost) = code_span_retention(text, baseline);
         if retention < self.min_retention {
             let sample = lost.iter().take(8).cloned().collect::<Vec<_>>().join("; ");
@@ -284,6 +295,78 @@ impl SkillEditProposer {
         }
         Ok(updates)
     }
+}
+
+/// Joins lines and trims the result, matching `split_frontmatter`'s handling
+/// of the assembled skill file (a trailing newline is not part of the body).
+fn normalized_lines(text: &str) -> String {
+    split_lines(text).join("\n").trim().to_owned()
+}
+
+/// Reports whether `body` opens with a second skill frontmatter block.
+///
+/// Only a nested block declaring `name` or `description` counts; an unrelated
+/// frontmatter-shaped header stays part of the body.
+fn has_nested_frontmatter(body: &str) -> bool {
+    let (nested, _) = split_frontmatter(body);
+    if nested.is_empty() {
+        return false;
+    }
+    let meta = parse_frontmatter(&nested);
+    meta.get("name").is_some() || meta.get("description").is_some()
+}
+
+/// Returns the first prose-retention violation between a body and its baseline.
+///
+/// Prominent warning lines must survive verbatim after whitespace collapse and
+/// the body may not shrink below half of the baseline. An empty body is
+/// reported as empty by the caller, not as a prose loss.
+fn prose_retention_failure(body: &str, baseline: &str) -> Option<String> {
+    let original = split_frontmatter(baseline.trim()).1;
+    let text = split_frontmatter(body).1;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let flat_body = collapse_whitespace(&text);
+    for line in split_lines(&original) {
+        if is_warning_line(line) && !flat_body.contains(collapse_whitespace(line).as_str()) {
+            return Some("Removed or modified warning line".to_owned());
+        }
+    }
+    if char_count(&text) * 2 < char_count(&original) {
+        return Some("Removed over half of the original body".to_owned());
+    }
+    None
+}
+
+/// Reports whether a line opens with a prominent warning keyword.
+fn is_warning_line(line: &str) -> bool {
+    const KEYWORDS: [&str; 5] = ["warning", "important", "caution", "incident", "never"];
+    let stripped = line.trim_start_matches(|character: char| {
+        matches!(character, ' ' | '>' | '*' | '#' | '_' | '!' | '-')
+    });
+    KEYWORDS
+        .into_iter()
+        .any(|keyword| starts_with_keyword(stripped, keyword))
+}
+
+/// Reports whether `text` starts with `keyword` as a whole word.
+fn starts_with_keyword(text: &str, keyword: &str) -> bool {
+    let mut characters = text.chars();
+    for expected in keyword.chars() {
+        let matched = characters
+            .next()
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(&expected));
+        if !matched {
+            return false;
+        }
+    }
+    !characters.next().is_some_and(is_word_char)
+}
+
+/// Reports whether a character continues a word for boundary purposes.
+fn is_word_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
 }
 
 /// Render a prompt, ask the reflection model, and extract the revised skill.

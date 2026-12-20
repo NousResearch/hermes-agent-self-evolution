@@ -33,16 +33,24 @@ pub mod json;
 pub mod order_equivalence;
 /// Order selection and payback calculations.
 pub mod order_selection;
+/// Property-aware screening of a composed repair against its parents.
+pub mod patch_union;
+/// Minimum diagnostic panel selection with failure-preserving splits.
+pub mod placement;
 /// Pure pytest evidence digest helpers.
 pub mod pytest_evidence;
 /// Pytest freshness and snapshot comparisons.
 pub mod pytest_freshness;
 /// Ratchet comparison of required check sets.
 pub mod ratchet;
+/// Destination and declared user-split checks for text relay packets.
+pub mod relay;
 /// Content-addressed repair checkpoints and speculative grading.
 pub mod repair_checkpoint;
 /// Retry controller for repair attempts.
 pub mod repair_controller;
+/// Retrospective request-limit curves for one graded repair run.
+pub mod repair_curve;
 /// Filesystem snapshot diff collection for repair edits.
 pub mod repair_edits;
 /// Repair outcome and fault-panel evaluation.
@@ -51,6 +59,8 @@ pub mod repair_outcome;
 pub mod repair_resources;
 /// Standalone repair source and bytecode cache auditing.
 pub mod repair_sources;
+/// Content transitions across one trusted capture stream.
+pub mod repair_transitions;
 /// Required scope evidence validation against pipeline runs.
 pub mod scope_evidence;
 /// Exact rational selection bounds and suggestions.
@@ -61,6 +71,8 @@ pub mod selector_ceiling;
 pub mod unicode;
 /// Bounded file access and numeric helpers.
 pub mod util;
+/// Bounded interaction-probe generation from ordered fixtures.
+pub mod witness_selection;
 /// Weighted workload mixture screening.
 pub mod workload_mix;
 /// Count-only workload preflight and rebalance proposals.

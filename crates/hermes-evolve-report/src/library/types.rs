@@ -221,6 +221,7 @@ pub struct SnapshotDiff {
 }
 
 /// Presence of the run artifacts checked by inspection.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunArtifacts {
     /// Whether `baseline_skill.md` is present as a regular file.
@@ -229,6 +230,14 @@ pub struct RunArtifacts {
     /// Whether `evolved_skill.md` is present as a regular file.
     #[serde(rename = "evolved_skill.md")]
     pub evolved_skill_md: bool,
+    /// Whether `evolved_candidate.md` was checked and is present as a regular
+    /// file; `None` means the artifact was not checked.
+    #[serde(
+        rename = "evolved_candidate.md",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub evolved_candidate_md: Option<bool>,
     /// Whether `skill.diff` is present as a regular file.
     #[serde(rename = "skill.diff")]
     pub skill_diff: bool,
@@ -291,6 +300,9 @@ pub struct RunInfo {
     /// Recorded elapsed seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_seconds: Option<Value>,
+    /// Recorded optimization seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimization_seconds: Option<Value>,
     /// Names of constraints that did not pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_constraints: Option<Vec<Value>>,

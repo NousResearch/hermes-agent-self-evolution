@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -148,9 +149,11 @@ type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
 #[derive(Debug)]
 struct BudgetState {
     calls: BTreeMap<String, u64>,
+    observed_usage: BTreeMap<String, ObservedUsage>,
     failures: BTreeMap<String, BTreeMap<String, u64>>,
     exhausted_reason: Option<String>,
     refused: u64,
+    identity_failed: bool,
 }
 
 /// Cooperative, thread-safe cap on calls and wall-clock time.
@@ -160,6 +163,7 @@ pub struct CallBudget {
     max_seconds: Option<f64>,
     clock: Clock,
     start: f64,
+    stop_on_identity_error: Arc<AtomicBool>,
     state: Arc<Mutex<BudgetState>>,
 }
 
@@ -197,11 +201,14 @@ impl CallBudget {
             max_seconds,
             clock,
             start,
+            stop_on_identity_error: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(BudgetState {
                 calls: BTreeMap::new(),
+                observed_usage: BTreeMap::new(),
                 failures: BTreeMap::new(),
                 exhausted_reason: None,
                 refused: 0,
+                identity_failed: false,
             })),
         }
     }
@@ -221,10 +228,23 @@ impl CallBudget {
         self.state().exhausted_reason.clone()
     }
 
+    /// Configure whether one identity failure refuses later calls on this budget.
+    pub fn set_stop_on_identity_error(&self, stop: bool) {
+        self.stop_on_identity_error.store(stop, Ordering::SeqCst);
+    }
+
+    /// Report whether identity failures stop later calls on this budget.
+    pub fn stop_on_identity_error(&self) -> bool {
+        self.stop_on_identity_error.load(Ordering::SeqCst)
+    }
+
     /// Charge one call to a role, failing closed when the budget is spent.
     pub fn charge(&self, role: &str) -> Result<()> {
         let elapsed = self.elapsed();
         let mut state = self.state();
+        if state.identity_failed {
+            return Err(LmError::ModelIdentityCheckFailed);
+        }
         let total_calls = state
             .calls
             .values()
@@ -262,8 +282,39 @@ impl CallBudget {
         *count = count.saturating_add(1);
     }
 
+    /// Record observed token counters while retaining per-counter coverage.
+    pub fn record_usage(&self, role: &str, usage: &UsageSnapshot) {
+        if !usage.has_entry() {
+            return;
+        }
+        let mut state = self.state();
+        let totals = state.observed_usage.entry(role.to_owned()).or_default();
+        totals.entries = totals.entries.saturating_add(1);
+        if usage.prompt_is_reported() {
+            totals.prompt_tokens = totals.prompt_tokens.saturating_add(usage.prompt_tokens);
+            totals.prompt_tokens_entries = totals.prompt_tokens_entries.saturating_add(1);
+        }
+        if usage.completion_is_reported() {
+            totals.completion_tokens = totals
+                .completion_tokens
+                .saturating_add(usage.completion_tokens);
+            totals.completion_tokens_entries = totals.completion_tokens_entries.saturating_add(1);
+        }
+        if let Some(tokens) = usage.cached_tokens {
+            totals.cache_read_tokens = totals.cache_read_tokens.saturating_add(tokens);
+            totals.cache_read_tokens_entries = totals.cache_read_tokens_entries.saturating_add(1);
+        }
+        if let Some(tokens) = usage.cache_write_tokens {
+            totals.cache_write_tokens = totals.cache_write_tokens.saturating_add(tokens);
+            totals.cache_write_tokens_entries = totals.cache_write_tokens_entries.saturating_add(1);
+        }
+    }
+
     /// Record an error against a role using its upstream error class name.
     pub fn record_error(&self, role: &str, error: &LmError) {
+        if matches!(error, LmError::ModelIdentity { .. }) && self.stop_on_identity_error() {
+            self.state().identity_failed = true;
+        }
         self.record_failure(role, error.kind());
     }
 
@@ -273,6 +324,7 @@ impl CallBudget {
         let calls = state.calls.clone();
         let total_calls = calls.values().copied().fold(0_u64, u64::saturating_add);
         let failures = state.failures.clone();
+        let observed_usage = state.observed_usage.clone();
         let refused_calls = state.refused;
         let exhausted_reason = state.exhausted_reason.clone();
         drop(state);
@@ -280,6 +332,7 @@ impl CallBudget {
             max_calls: self.max_calls,
             max_seconds: self.max_seconds,
             calls,
+            observed_usage,
             total_calls,
             failures,
             refused_calls,
@@ -307,7 +360,7 @@ impl fmt::Debug for CallBudget {
             .field("clock", &"<clock>")
             .field("start", &self.start)
             .field("state", &snapshot)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -341,6 +394,29 @@ fn round_millis(seconds: f64) -> f64 {
     (seconds * 1000.0).round() / 1000.0
 }
 
+/// Observed provider token totals and the number of entries reporting each counter.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedUsage {
+    /// Responses carrying any provider usage object.
+    pub entries: u64,
+    /// Sum of reported prompt tokens.
+    pub prompt_tokens: u64,
+    /// Responses carrying the prompt token counter.
+    pub prompt_tokens_entries: u64,
+    /// Sum of reported completion tokens.
+    pub completion_tokens: u64,
+    /// Responses carrying the completion token counter.
+    pub completion_tokens_entries: u64,
+    /// Sum of reported cached prompt tokens.
+    pub cache_read_tokens: u64,
+    /// Responses carrying the cached prompt counter, including explicit zero.
+    pub cache_read_tokens_entries: u64,
+    /// Sum of reported cache-write tokens.
+    pub cache_write_tokens: u64,
+    /// Responses carrying the cache-write counter, including explicit zero.
+    pub cache_write_tokens_entries: u64,
+}
+
 /// Metrics-safe view of a call budget.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BudgetSnapshot {
@@ -350,6 +426,8 @@ pub struct BudgetSnapshot {
     pub max_seconds: Option<f64>,
     /// Calls charged per role.
     pub calls: BTreeMap<String, u64>,
+    /// Provider token usage and field coverage by role.
+    pub observed_usage: BTreeMap<String, ObservedUsage>,
     /// Total calls across all roles.
     pub total_calls: u64,
     /// Failure counts per role and upstream error class.
@@ -379,18 +457,35 @@ pub struct UsageSnapshot {
     pub cache_write_tokens: Option<u64>,
     /// Reported cost when available.
     pub cost: Option<f64>,
+    /// Whether the prompt token counter was present.
+    #[serde(default)]
+    pub prompt_reported: bool,
+    /// Whether the completion token counter was present.
+    #[serde(default)]
+    pub completion_reported: bool,
+    /// Legacy combined presence flag for callers predating independent counters.
+    #[serde(default, skip_serializing)]
+    pub reported: bool,
 }
 
 impl UsageSnapshot {
     /// Create usage from prompt and completion counts.
     pub fn new(prompt_tokens: u64, completion_tokens: u64) -> Self {
+        Self::from_token_counts(Some(prompt_tokens), Some(completion_tokens))
+    }
+
+    /// Create usage while preserving independent prompt and completion presence.
+    pub fn from_token_counts(prompt_tokens: Option<u64>, completion_tokens: Option<u64>) -> Self {
+        let prompt_value = prompt_tokens.unwrap_or_default();
+        let completion_value = completion_tokens.unwrap_or_default();
         Self {
-            prompt_tokens,
-            completion_tokens,
-            total_tokens: prompt_tokens.saturating_add(completion_tokens),
-            cached_tokens: None,
-            cache_write_tokens: None,
-            cost: None,
+            prompt_tokens: prompt_value,
+            completion_tokens: completion_value,
+            total_tokens: prompt_value.saturating_add(completion_value),
+            prompt_reported: prompt_tokens.is_some(),
+            completion_reported: completion_tokens.is_some(),
+            reported: prompt_tokens.is_some() && completion_tokens.is_some(),
+            ..Self::default()
         }
     }
 
@@ -411,6 +506,22 @@ impl UsageSnapshot {
     pub fn token_total(&self) -> u64 {
         self.total_tokens
             .max(self.prompt_tokens.saturating_add(self.completion_tokens))
+    }
+
+    pub(crate) fn prompt_is_reported(&self) -> bool {
+        self.prompt_reported || self.reported
+    }
+
+    pub(crate) fn completion_is_reported(&self) -> bool {
+        self.completion_reported || self.reported
+    }
+
+    pub(crate) fn has_entry(&self) -> bool {
+        self.prompt_is_reported()
+            || self.completion_is_reported()
+            || self.cached_tokens.is_some()
+            || self.cache_write_tokens.is_some()
+            || self.cost.is_some()
     }
 
     /// Report whether no tokens, cache counters, or cost were reported.
@@ -526,6 +637,9 @@ impl BudgetGuard {
             .completion_tokens
             .saturating_add(usage.completion_tokens);
         state.usage.total_tokens = state.usage.total_tokens.saturating_add(tokens);
+        state.usage.prompt_reported |= usage.prompt_is_reported();
+        state.usage.completion_reported |= usage.completion_is_reported();
+        state.usage.reported = state.usage.prompt_reported && state.usage.completion_reported;
         state.usage.cached_tokens =
             combine_optional(state.usage.cached_tokens, usage.cached_tokens);
         state.usage.cache_write_tokens =

@@ -16,6 +16,19 @@ pub enum GatesError {
     Runtime(String),
 }
 
+impl GatesError {
+    /// Return the upstream exception category used by failure ledgers.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Value(_) => "ValueError",
+            Self::Runtime(message) if message == "AdapterParseError: [omitted]" => {
+                "AdapterParseError"
+            }
+            Self::Runtime(_) => "RuntimeError",
+        }
+    }
+}
+
 impl From<EvolutionError> for GatesError {
     fn from(error: EvolutionError) -> Self {
         match error {

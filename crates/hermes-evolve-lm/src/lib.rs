@@ -6,10 +6,12 @@
 #![forbid(unsafe_code)]
 
 pub mod budget;
+pub mod cache;
 pub mod client;
 pub mod error;
 pub mod nous;
 pub mod roles;
+mod unicode;
 
 pub use error::{LmError, Result};
 

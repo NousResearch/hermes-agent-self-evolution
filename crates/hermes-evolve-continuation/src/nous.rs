@@ -15,7 +15,23 @@
 //! constructors [`Nous::new`] and [`Nous::with_key`] validate their inputs and
 //! then return an explicit [`ContinuationError`] stating that an HTTPS
 //! `Transport` implementation must be supplied by the caller.
+//!
+//! # Failed streams
+//!
+//! If a stream fails after usage arrives, the client records the reported usage
+//! with `stream_failed: true` and propagates the error. Keep that receipt for
+//! cost reconciliation; the report refuses to score it. A final partial update
+//! retains earlier billing fields, including cache counts, but cannot
+//! authorize scoring. Duplicate keys invalidate the event for scoring; the
+//! receipt keeps only unambiguous fields from that event, and a missing cost
+//! is not a zero charge. Conflicting charges across events are retained as
+//! `reported_costs` with no selected cost; check provider billing instead of
+//! summing them. Explicit stream errors fail even after a stop. Clean EOF
+//! after a valid finish and usage is still accepted without a `[DONE]` marker.
+//! If no usage arrived, check provider billing before retrying; missing usage
+//! is not a zero charge.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -23,10 +39,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use hermes_evolve_core::digest::sha256_str;
 use hermes_evolve_lm::client::ChatMessage;
 use hermes_evolve_lm::roles::SecretKey;
 use hermes_evolve_stats::economics::summarize;
-use serde_json::Value;
+use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Number, Value};
 
 use crate::error::{ContinuationError, Result};
 use crate::pyjson::PyJson;
@@ -51,6 +70,7 @@ pub struct Nous {
     key: SecretKey,
     receipts: PathBuf,
     transport: Arc<dyn HttpTransport>,
+    bind_output: bool,
 }
 
 impl fmt::Debug for Nous {
@@ -142,6 +162,7 @@ impl Nous {
             key,
             receipts,
             transport,
+            bind_output: false,
         }
     }
 
@@ -155,7 +176,31 @@ impl Nous {
         &self.receipts
     }
 
-    /// Validate and append a receipt, then return the normalized reply.
+    /// Set whether successful stop replies add an output digest to their receipt.
+    ///
+    /// The digest binds the scored reply text to the retained receipt.
+    pub fn with_bind_output(mut self, bind: bool) -> Self {
+        self.bind_output = bind;
+        self
+    }
+
+    /// Return whether successful stop replies add an output digest.
+    pub fn binds_output(&self) -> bool {
+        self.bind_output
+    }
+
+    /// Return the exact serialized request body for these messages.
+    ///
+    /// Callers may digest the returned body before dispatching it.
+    pub fn body(&self, messages: &[ChatMessage]) -> String {
+        self.route.request_body(messages)
+    }
+
+    /// Validate the streamed reply, append its receipt, and return the reply.
+    ///
+    /// Observed usage is persisted even when the stream later fails; the
+    /// retained receipt carries `stream_failed: true` and is rejected by
+    /// [`verify_meter`] for episode scoring.
     pub fn call_stream<'a>(
         &self,
         lines: impl IntoIterator<Item = &'a str>,
@@ -167,33 +212,120 @@ impl Nous {
                 "elapsed seconds must be a finite nonnegative number",
             ));
         }
-        let (receipt, result) = self
-            .route
-            .complete_stream(lines, request_hash, elapsed_seconds)
-            .map_err(ContinuationError::from_lm)?;
-        let receipt_json = receipt_pyjson(&receipt).to_string_unsorted();
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.receipts)?;
-            file.write_all(receipt_json.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.flush()?;
+        let mut state = StreamState::default();
+        let read = self.read_stream(&mut state, lines);
+        let mut receipt_line: Option<String> = None;
+        if !state.usage.is_empty() {
+            // A later parse or transport failure must not erase reported spend.
+            let line = stream_receipt_json(&state, self.route.num_predict(), request_hash)
+                .to_string_unsorted();
+            {
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.receipts)?;
+                file.write_all(line.as_bytes())?;
+                file.write_all(b"\n")?;
+                file.flush()?;
+            }
+            receipt_line = Some(line);
         }
-        let receipt_value: Value = serde_json::from_str(&receipt_json)?;
-        let attempts = serde_json::json!({"action": [receipt_value]});
+        read?;
+        let Some(line) = receipt_line else {
+            return Err(ContinuationError::value(
+                "missing Nous usage; check billing before retrying",
+            ));
+        };
+        let receipt_value: Value = serde_json::from_str(&line)?;
+        let attempts = serde_json::json!({"action": [receipt_value.clone()]});
         let verified: [String; 0] = [];
         summarize(self.route.model(), &attempts, &verified)
             .map_err(ContinuationError::from_stats)?;
+        if !is_single_finish(&state.finishes, "stop")
+            && !is_single_finish(&state.finishes, "length")
+        {
+            return Err(ContinuationError::value("unsupported Nous finish status"));
+        }
+        let incomplete = if is_single_finish(&state.finishes, "length") {
+            Some("length".to_owned())
+        } else if pytext::strip(&state.text).is_empty() {
+            Some("empty".to_owned())
+        } else {
+            None
+        };
         Ok(ModelOutput {
-            text: result.text,
-            incomplete: result.incomplete,
-            prompt_tokens: Some(Value::from(result.prompt_tokens)),
-            output_tokens: Some(Value::from(result.output_tokens)),
-            receipt_sha256: Some(result.receipt_sha256),
-            seconds: Some(result.seconds),
+            text: if incomplete.is_some() {
+                String::new()
+            } else {
+                state.text.clone()
+            },
+            incomplete,
+            prompt_tokens: reported_field(&receipt_value, "prompt"),
+            output_tokens: reported_field(&receipt_value, "output"),
+            receipt_sha256: Some(receipt_hash(&receipt_value)),
+            seconds: Some(round_millis(elapsed_seconds)),
         })
+    }
+
+    /// Assemble one streamed reply, retaining usage across stream failures.
+    fn read_stream<'a>(
+        &self,
+        state: &mut StreamState,
+        lines: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        for line in lines {
+            if line
+                .strip_prefix("event:")
+                .is_some_and(|rest| rest.trim() == "error")
+            {
+                state.event_error = true;
+            }
+            let Some(rest) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let payload = rest.trim();
+            if payload == "[DONE]" {
+                break;
+            }
+            let (event, duplicate) = stream_event(payload)?;
+            let object = event
+                .as_object()
+                .ok_or_else(|| invalid_value("expected a Nous stream object"))?;
+            merge_usage(state, object)?;
+            if duplicate {
+                return Err(invalid_value(
+                    "duplicate Nous stream field; check billing before retrying",
+                ));
+            }
+            if state.event_error || object.get("error").is_some_and(|value| !value.is_null()) {
+                return Err(invalid_value("Nous stream reported an error"));
+            }
+            if let Some(model) = object.get("model").filter(|value| is_truthy(value)) {
+                let name = model
+                    .as_str()
+                    .ok_or_else(|| invalid_value("invalid Nous model"))?;
+                state.models.insert(name.to_owned());
+            }
+            collect_choices(state, object)?;
+        }
+        if state.event_error {
+            return Err(invalid_value("Nous stream reported an error"));
+        }
+        if state.costs.len() > 1 {
+            return Err(invalid_value(
+                "conflicting Nous charges; reconcile billing before retrying",
+            ));
+        }
+        if state.partial {
+            return Err(invalid_value(
+                "partial Nous usage update; check billing before retrying",
+            ));
+        }
+        if is_single_finish(&state.finishes, "stop") && self.bind_output {
+            state.output_digest = Some(sha256_str(&state.text));
+        }
+        state.complete = true;
+        Ok(())
     }
 }
 
@@ -207,7 +339,8 @@ impl Model for Nous {
     }
 
     fn call(&self, messages: &[ChatMessage]) -> Result<ModelOutput> {
-        let (body, request_hash) = self.route.request_body_and_hash(messages);
+        let body = self.body(messages);
+        let request_hash = sha256_str(&body);
         ensure_request_size(body.len())?;
         let headers = request_headers(&self.key);
         let timeout_seconds = f64::from(u32::try_from(NOUS_TIMEOUT_SECONDS).unwrap_or(140));
@@ -231,48 +364,403 @@ impl Model for Nous {
     }
 }
 
-/// Build an ordered JSON tree for one receipt record.
-fn receipt_pyjson(receipt: &Receipt) -> PyJson {
-    let models = receipt
+/// Assembled state of one Nous stream, retained across stream failures.
+#[derive(Default)]
+struct StreamState {
+    models: BTreeSet<String>,
+    text: String,
+    finishes: Vec<Value>,
+    usage: Map<String, Value>,
+    costs: Vec<Value>,
+    partial: bool,
+    event_error: bool,
+    complete: bool,
+    output_digest: Option<String>,
+}
+
+/// One parsed stream event with its duplicate-key flag.
+struct StreamEvent {
+    value: Value,
+    duplicate: bool,
+}
+
+impl StreamEvent {
+    /// Wrap a scalar value that cannot hold duplicate keys.
+    fn scalar(value: Value) -> Self {
+        Self {
+            value,
+            duplicate: false,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StreamEvent {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(EventVisitor)
+    }
+}
+
+struct EventVisitor;
+
+impl<'de> Visitor<'de> for EventVisitor {
+    type Value = StreamEvent;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a Nous stream event")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> std::result::Result<Self::Value, E> {
+        Ok(StreamEvent::scalar(Value::Bool(value)))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> std::result::Result<Self::Value, E> {
+        Ok(StreamEvent::scalar(Value::Number(value.into())))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E> {
+        Ok(StreamEvent::scalar(Value::Number(value.into())))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> std::result::Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        match Number::from_f64(value) {
+            Some(number) => Ok(StreamEvent::scalar(Value::Number(number))),
+            None => Err(E::custom("invalid JSON number")),
+        }
+    }
+
+    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
+        Ok(StreamEvent::scalar(Value::String(value.to_owned())))
+    }
+
+    fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E> {
+        Ok(StreamEvent::scalar(Value::String(value)))
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(StreamEvent::scalar(Value::Null))
+    }
+
+    fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(StreamEvent::scalar(Value::Null))
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        StreamEvent::deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut values = Vec::new();
+        let mut duplicate = false;
+        while let Some(event) = sequence.next_element::<StreamEvent>()? {
+            duplicate |= event.duplicate;
+            values.push(event.value);
+        }
+        Ok(StreamEvent {
+            value: Value::Array(values),
+            duplicate,
+        })
+    }
+
+    fn visit_map<A>(self, mut access: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut object = Map::new();
+        let mut seen = BTreeSet::new();
+        let mut duplicate = false;
+        while let Some(key) = access.next_key::<String>()? {
+            let event = access.next_value::<StreamEvent>()?;
+            duplicate |= event.duplicate;
+            if seen.contains(&key) {
+                duplicate = true;
+                object.remove(&key);
+            } else {
+                seen.insert(key.clone());
+                object.insert(key, event.value);
+            }
+        }
+        Ok(StreamEvent {
+            value: Value::Object(object),
+            duplicate,
+        })
+    }
+}
+
+/// Parse one stream data payload, discarding keys that appear more than once.
+///
+/// Duplicate keys invalidate the event for scoring, but the independently
+/// readable fields are still returned so reported spend can be retained.
+fn stream_event(payload: &str) -> Result<(Value, bool)> {
+    let mut deserializer = serde_json::Deserializer::from_str(payload);
+    let event = StreamEvent::deserialize(&mut deserializer)
+        .map_err(|error| invalid_value(error.to_string()))?;
+    deserializer
+        .end()
+        .map_err(|error| invalid_value(error.to_string()))?;
+    Ok((event.value, event.duplicate))
+}
+
+/// Merge one event's usage snapshot into the accumulated usage fields.
+fn merge_usage(state: &mut StreamState, object: &Map<String, Value>) -> Result<()> {
+    let Some(reported) = object.get("usage").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let snapshot_object = reported
+        .as_object()
+        .ok_or_else(|| invalid_value("invalid Nous usage"))?;
+    let mut snapshot = usage_snapshot(snapshot_object);
+    if let Some((_, cost)) = snapshot.iter().find(|(key, _)| *key == "cost")
+        && !state.costs.contains(cost)
+    {
+        state.costs.push(cost.clone());
+    }
+    // Only a single complete snapshot can authorize scoring; keep the last
+    // reported billing fields even if a later update omits them.
+    let snapshot_keys: Vec<&str> = snapshot.iter().map(|(key, _)| *key).collect();
+    state.partial = !state
+        .usage
+        .keys()
+        .all(|key| snapshot_keys.contains(&key.as_str()));
+    let details = match snapshot
+        .iter()
+        .position(|(key, _)| *key == "prompt_tokens_details")
+    {
+        Some(index) => snapshot.remove(index).1,
+        None => Value::Object(Map::new()),
+    };
+    for (key, value) in snapshot {
+        state.usage.insert(key.to_owned(), value);
+    }
+    merge_cache_details(state, &details)
+}
+
+/// Extract the billing fields reported as non-null in one usage object.
+fn usage_snapshot(reported: &Map<String, Value>) -> Vec<(&'static str, Value)> {
+    const FIELDS: [&str; 4] = [
+        "prompt_tokens",
+        "completion_tokens",
+        "cost",
+        "prompt_tokens_details",
+    ];
+    FIELDS
+        .iter()
+        .filter_map(|field| {
+            reported
+                .get(*field)
+                .filter(|value| !value.is_null())
+                .map(|value| (*field, value.clone()))
+        })
+        .collect()
+}
+
+/// Merge one event's cache detail snapshot into the accumulated cache counts.
+fn merge_cache_details(state: &mut StreamState, details: &Value) -> Result<()> {
+    let details_map = details
+        .as_object()
+        .ok_or_else(|| invalid_value("invalid Nous cache details"))?;
+    let reported: Map<String, Value> = details_map
+        .iter()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let previous = match state.usage.get("prompt_tokens_details") {
+        None => Map::new(),
+        Some(value) => value
+            .as_object()
+            .ok_or_else(|| invalid_value("invalid Nous cache details"))?
+            .clone(),
+    };
+    if previous.is_empty() && reported.is_empty() {
+        return Ok(());
+    }
+    state.partial |= !previous.keys().all(|key| reported.contains_key(key));
+    let mut merged = previous;
+    for (key, value) in reported {
+        merged.insert(key, value);
+    }
+    state
+        .usage
+        .insert("prompt_tokens_details".to_owned(), Value::Object(merged));
+    Ok(())
+}
+
+/// Assemble text deltas and finish reasons from one event's choices.
+fn collect_choices(state: &mut StreamState, object: &Map<String, Value>) -> Result<()> {
+    let Some(choices) = object.get("choices") else {
+        return Ok(());
+    };
+    let choices = choices
+        .as_array()
+        .ok_or_else(|| invalid_value("expected completion choices"))?;
+    for choice in choices {
+        let choice = choice
+            .as_object()
+            .ok_or_else(|| invalid_value("expected one completion"))?;
+        if !python_eq_zero(choice.get("index")) {
+            return Err(invalid_value("expected one completion"));
+        }
+        append_delta(state, choice)?;
+        if let Some(reason) = choice.get("finish_reason").filter(|value| is_truthy(value)) {
+            state.finishes.push(reason.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Append one choice's text delta when present and stringly typed.
+fn append_delta(state: &mut StreamState, choice: &Map<String, Value>) -> Result<()> {
+    let delta = match choice.get("delta") {
+        None => return Ok(()),
+        Some(delta) => delta
+            .as_object()
+            .ok_or_else(|| invalid_value("expected a delta object"))?,
+    };
+    let Some(content) = delta.get("content") else {
+        return Ok(());
+    };
+    if content.is_null() {
+        return Ok(());
+    }
+    let text = content
+        .as_str()
+        .ok_or_else(|| invalid_value("invalid Nous content"))?;
+    state.text.push_str(text);
+    Ok(())
+}
+
+/// Build the ordered JSON tree for one retained receipt record.
+fn stream_receipt_json(state: &StreamState, num_predict: u32, request_hash: &str) -> PyJson {
+    let usage = &state.usage;
+    let models = state
         .models
         .iter()
         .map(|model| PyJson::Str(model.clone()))
         .collect();
-    let finishes = receipt
-        .finish
-        .iter()
-        .map(|reason| PyJson::Str(reason.clone()))
-        .collect();
-    PyJson::Object(vec![
-        ("provider".to_owned(), PyJson::Str(receipt.provider.clone())),
+    let finishes = state.finishes.iter().map(PyJson::from_value).collect();
+    let field = |key: &str| usage.get(key).map_or(PyJson::Null, PyJson::from_value);
+    let cost = if state.costs.len() > 1 {
+        PyJson::Null
+    } else {
+        field("cost")
+    };
+    let cache = usage
+        .get("prompt_tokens_details")
+        .filter(|value| is_truthy(value))
+        .map_or_else(|| PyJson::Object(Vec::new()), PyJson::from_value);
+    let mut entries = vec![
+        ("provider".to_owned(), PyJson::Str(PROVIDER.to_owned())),
         ("models".to_owned(), PyJson::Array(models)),
-        ("prompt".to_owned(), PyJson::Int(i128::from(receipt.prompt))),
-        ("output".to_owned(), PyJson::Int(i128::from(receipt.output))),
-        ("cost".to_owned(), PyJson::Float(receipt.cost)),
-        ("cache".to_owned(), PyJson::from_value(&receipt.cache)),
+        ("prompt".to_owned(), field("prompt_tokens")),
+        ("output".to_owned(), field("completion_tokens")),
+        ("cost".to_owned(), cost),
+        ("cache".to_owned(), cache),
         ("finish".to_owned(), PyJson::Array(finishes)),
         (
             "num_predict".to_owned(),
-            PyJson::Int(i128::from(receipt.num_predict)),
+            PyJson::Int(i128::from(num_predict)),
         ),
         (
             "request_sha256".to_owned(),
-            PyJson::Str(receipt.request_sha256.clone()),
+            PyJson::Str(request_hash.to_owned()),
         ),
-    ])
+    ];
+    if state.costs.len() > 1 {
+        let reported = state.costs.iter().map(PyJson::from_value).collect();
+        entries.push(("reported_costs".to_owned(), PyJson::Array(reported)));
+    }
+    if !state.complete {
+        entries.push(("stream_failed".to_owned(), PyJson::Bool(true)));
+    } else if let Some(digest) = &state.output_digest {
+        entries.push(("output_sha256".to_owned(), PyJson::Str(digest.clone())));
+    }
+    PyJson::Object(entries)
+}
+
+/// Copy one optional receipt field, treating an explicit null as absent.
+fn reported_field(receipt: &Value, key: &str) -> Option<Value> {
+    receipt.get(key).filter(|value| !value.is_null()).cloned()
+}
+
+/// Report whether a JSON value equals integer zero under Python semantics.
+fn python_eq_zero(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => !flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|value| value == 0.0),
+        _ => false,
+    }
+}
+
+/// Report a JSON value's Python truthiness.
+fn is_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|value| value.abs() > 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+/// Report whether the finish list is exactly one occurrence of a reason.
+fn is_single_finish(finishes: &[Value], expected: &str) -> bool {
+    finishes.len() == 1 && finishes[0].as_str() == Some(expected)
+}
+
+/// Round request seconds to milliseconds.
+fn round_millis(seconds: f64) -> f64 {
+    (seconds * 1000.0).round() / 1000.0
+}
+
+/// Build the standard invalid stream value error.
+fn invalid_value(message: impl Into<String>) -> ContinuationError {
+    ContinuationError::value(message)
 }
 
 /// Reconcile episode rows with receipt records stored in a file.
+///
+/// Receipts retained from failed streams are rejected before scoring; keep
+/// them for cost reconciliation against provider billing instead.
 pub fn verify_meter(rows: &[Value], receipts_path: &Path) -> Result<MeterSummary> {
     let raw = read_text_bounded(receipts_path, MAX_RECORD_BYTES)?;
     let mut receipts = Vec::new();
     for line in pytext::split_lines(&raw) {
         receipts.push(load_record(line)?);
     }
+    reject_failed_streams(&receipts)?;
     verify_meter_records(rows, &receipts).map_err(ContinuationError::from_lm)
 }
 
 /// Reconcile episode rows with parsed receipt records.
+///
+/// Receipts retained from failed streams are rejected before scoring; keep
+/// them for cost reconciliation against provider billing instead.
 pub fn verify_meter_values(rows: &[Value], receipts: &[Value]) -> Result<MeterSummary> {
+    reject_failed_streams(receipts)?;
     verify_meter_records(rows, receipts).map_err(ContinuationError::from_lm)
+}
+
+/// Refuse to score receipts retained from failed streams.
+fn reject_failed_streams(receipts: &[Value]) -> Result<()> {
+    if receipts
+        .iter()
+        .any(|receipt| receipt.get("stream_failed").is_some_and(is_truthy))
+    {
+        return Err(invalid_value(
+            "failed stream: retain usage for billing, not episode scoring",
+        ));
+    }
+    Ok(())
 }

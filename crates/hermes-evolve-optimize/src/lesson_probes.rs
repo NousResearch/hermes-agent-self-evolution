@@ -1,10 +1,11 @@
 //! Lesson probes: a lesion-validated behavioral gate for incident-derived lessons.
 //!
 //! A probe is a scenario that reproduces an incident plus an expectation on the
-//! task output. A lesion is the baseline skill with the one paragraph holding
-//! the lesson removed. A probe gates a candidate only when it discriminates:
-//! baseline passes, lesion fails. Dead, broken, and unstable probes are
-//! reported but never gate; responder and format failures fail closed.
+//! task output. A lesion removes the anchored paragraph or a verified
+//! insertion from the baseline skill. A probe gates a candidate only when it
+//! discriminates: baseline passes, lesion fails. Dead, broken, and unstable
+//! probes are reported but never gate; responder and format failures fail
+//! closed.
 //!
 //! Sidecars are read once with a hard byte cap. Missing sidecars mean no gate;
 //! malformed, oversized, ambiguous, orphaned, or linked sidecars fail closed.
@@ -22,6 +23,7 @@ use regex::Regex;
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::sha256::sha256_hex;
 use crate::skill_module::{SkillModule, SkillPredictor, has_symlink_component, same_file_identity};
 use crate::util::{bool_array, count_value, option_bool_value, python_list_repr, python_repr};
 
@@ -47,7 +49,7 @@ pub const MAX_MODEL_CALLS: usize = MAX_PROBES * 3 * MAX_SAMPLES;
 pub const MAX_CHOICES: usize = 10;
 
 /// Keys accepted on a probe record.
-const PROBE_KEYS: [&str; 9] = [
+const PROBE_KEYS: [&str; 10] = [
     "lesson_id",
     "anchor",
     "scenario",
@@ -57,6 +59,7 @@ const PROBE_KEYS: [&str; 9] = [
     "choices",
     "expect",
     "note",
+    "prior_body_sha256",
 ];
 /// Keys required on the opt-in header object.
 const HEADER_KEYS: [&str; 3] = ["version", "samples", "max_model_calls"];
@@ -176,9 +179,31 @@ pub struct LessonProbe {
     pub choices: Vec<String>,
     /// Expected choice, present only for enumerated probes.
     pub expect: Option<String>,
+    /// Digest of the pre-insertion body for exact-removal probes.
+    pub prior_body_sha256: Option<String>,
 }
 
 impl LessonProbe {
+    /// Return the lesion text this probe removes from `baseline`.
+    ///
+    /// Without [`LessonProbe::prior_body_sha256`] the single paragraph holding
+    /// the anchor is removed. With it the anchor must occur exactly once and
+    /// removing it must recreate the recorded prior body byte for byte.
+    pub fn lesion(&self, baseline: &str) -> Option<String> {
+        let Some(digest) = self.prior_body_sha256.as_deref() else {
+            return lesion_text(baseline, &self.anchor);
+        };
+        // The exact span includes its delimiters. Reject even overlapping matches.
+        let start = baseline.find(self.anchor.as_str())?;
+        if baseline.rfind(self.anchor.as_str()) != Some(start) {
+            return None;
+        }
+        let mut prior = String::with_capacity(baseline.len());
+        prior.push_str(&baseline[..start]);
+        prior.push_str(&baseline[start + self.anchor.len()..]);
+        (sha256_hex(prior.as_bytes()) == digest).then_some(prior)
+    }
+
     /// Scenario sent to the responder; enumerated probes ask for a final answer line.
     pub fn prompt(&self) -> String {
         if self.choices.is_empty() {
@@ -938,6 +963,16 @@ fn probe_from_json(
     value: &Value,
     location: &str,
 ) -> std::result::Result<LessonProbe, ProbeFileError> {
+    if let Some(object) = value.as_object()
+        && let Some(controls) = object.get("controls")
+    {
+        // Controls test the scorer at load time; they never enter the probe.
+        let mut fields = object.clone();
+        fields.remove("controls");
+        let probe = probe_from_json(&Value::Object(fields), location)?;
+        validate_controls(&probe, controls, location)?;
+        return Ok(probe);
+    }
     let Some(object) = value.as_object() else {
         return Err(ProbeFileError::new(format!(
             "{location}: expected a JSON object"
@@ -956,8 +991,21 @@ fn probe_from_json(
         )));
     }
     let lesson_id = required_field(object, location, "lesson_id")?;
-    let anchor = required_field(object, location, "anchor")?;
+    let mut anchor = required_field(object, location, "anchor")?;
     let scenario = required_field(object, location, "scenario")?;
+    let mut prior_body_sha256 = None;
+    if let Some(digest_value) = object.get("prior_body_sha256") {
+        let Some(digest) = digest_value.as_str().filter(|digest| is_sha256_hex(digest)) else {
+            return Err(ProbeFileError::new(format!(
+                "{location}: prior_body_sha256 must be a lowercase SHA-256 hex digest"
+            )));
+        };
+        // The exact span keeps its whitespace: store the unstripped anchor.
+        if let Some(raw) = object.get("anchor").and_then(Value::as_str) {
+            raw.clone_into(&mut anchor);
+        }
+        prior_body_sha256 = Some(digest.to_owned());
+    }
     let must_include = string_list(object.get("must_include"), location, "must_include")?;
     let must_not_include =
         string_list(object.get("must_not_include"), location, "must_not_include")?;
@@ -1005,6 +1053,7 @@ fn probe_from_json(
             must_include_any: Vec::new(),
             choices,
             expect: Some(expected.to_owned()),
+            prior_body_sha256,
         });
     }
     if must_include.is_empty() && must_not_include.is_empty() && must_include_any.is_empty() {
@@ -1021,7 +1070,81 @@ fn probe_from_json(
         must_include_any,
         choices: Vec::new(),
         expect: None,
+        prior_body_sha256,
     })
+}
+
+/// Reports whether `text` is a lowercase SHA-256 hex digest.
+fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Runs the real answer check on every supplied control example.
+///
+/// Both panels are required, each entry must be a parseable answer of the
+/// expected verdict, and the examples are data only: never stored on the
+/// probe, executed, or counted against the call budget.
+fn validate_controls(
+    probe: &LessonProbe,
+    controls: &Value,
+    location: &str,
+) -> std::result::Result<(), ProbeFileError> {
+    let valid_object = controls.as_object().filter(|object| {
+        object.len() == 2 && object.contains_key("accept") && object.contains_key("reject")
+    });
+    let Some(object) = valid_object else {
+        return Err(ProbeFileError::new(format!(
+            "{location}: controls require exactly accept and reject"
+        )));
+    };
+    for group in ["accept", "reject"] {
+        let expected = group == "accept";
+        let Some(answers) = object.get(group).and_then(Value::as_array) else {
+            return Err(ProbeFileError::new(format!(
+                "{location}: controls.{group} needs 1-{MAX_PHRASES} answers"
+            )));
+        };
+        if !(1..=MAX_PHRASES).contains(&answers.len()) {
+            return Err(ProbeFileError::new(format!(
+                "{location}: controls.{group} needs 1-{MAX_PHRASES} answers"
+            )));
+        }
+        for (index, answer) in answers.iter().enumerate() {
+            let label = format!("{location}: controls.{group} example {}", index + 1);
+            let Some(text) = answer
+                .as_str()
+                .filter(|text| !text.trim().is_empty() && char_count(text) <= MAX_OUTPUT_CHARS)
+            else {
+                return Err(ProbeFileError::new(format!(
+                    "{label} must be a nonempty answer of at most {MAX_OUTPUT_CHARS} characters"
+                )));
+            };
+            match probe.check(text) {
+                Err(ProbeCheckError::UnparseableChoice) => {
+                    return Err(ProbeFileError::new(format!(
+                        "{label} is not a recognized choice"
+                    )));
+                }
+                Err(ProbeCheckError::Oversized) => {
+                    return Err(ProbeFileError::new(format!(
+                        "{label} must be a nonempty answer of at most {MAX_OUTPUT_CHARS} characters"
+                    )));
+                }
+                Ok((passed, _)) => {
+                    if passed != expected {
+                        let verdict = if passed { "accepted" } else { "rejected" };
+                        return Err(ProbeFileError::new(format!(
+                            "{label} was {verdict} by the probe"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Parses the opt-in header entry into `(samples, max_model_calls)`.
@@ -1119,7 +1242,10 @@ fn read_sidecar_text(path: &Path, name: &str) -> std::result::Result<String, Pro
     String::from_utf8(bytes).map_err(|_| ProbeFileError::new(format!("{name}: not UTF-8")))
 }
 
-/// Verifies that every probe anchor occurs in exactly one baseline paragraph.
+/// Verifies that every probe anchors exactly once into the baseline.
+///
+/// Paragraph anchors must occur in exactly one baseline paragraph; exact
+/// insertions must reproduce their recorded prior body byte for byte.
 fn validate_anchors(
     probes: &[LessonProbe],
     baseline: &str,
@@ -1127,6 +1253,15 @@ fn validate_anchors(
 ) -> std::result::Result<(), ProbeFileError> {
     let parts = paragraphs(baseline);
     for probe in probes {
+        if probe.prior_body_sha256.is_some() {
+            if probe.lesion(baseline).is_none() {
+                return Err(ProbeFileError::new(format!(
+                    "{name}: exact removal for {} is ambiguous or stale",
+                    python_repr(&probe.lesson_id)
+                )));
+            }
+            continue;
+        }
         let hits = parts
             .iter()
             .filter(|paragraph| paragraph.contains(probe.anchor.as_str()))
@@ -1146,10 +1281,185 @@ fn validate_anchors(
     Ok(())
 }
 
+/// Reports whether any JSON object inside `text` declares the same key twice.
+///
+/// Keys are compared after escape decoding, so a `\u0061ccept` spelling cannot
+/// hide a duplicate of `accept`. The text is scanned only after `serde_json`
+/// accepted it, so malformed input never reaches this scanner.
+fn has_duplicate_json_keys(text: &str) -> bool {
+    let mut offset = 0usize;
+    scan_json_value(text, &mut offset)
+}
+
+/// Skips JSON whitespace at the offset.
+fn skip_json_space(text: &str, offset: &mut usize) {
+    while matches!(
+        text.as_bytes().get(*offset),
+        Some(b' ' | b'\t' | b'\n' | b'\r')
+    ) {
+        *offset += 1;
+    }
+}
+
+/// Scans one JSON value, reporting duplicate object keys found inside it.
+fn scan_json_value(text: &str, offset: &mut usize) -> bool {
+    skip_json_space(text, offset);
+    match text.as_bytes().get(*offset) {
+        Some(b'{') => scan_json_object(text, offset),
+        Some(b'[') => scan_json_array(text, offset),
+        Some(b'"') => {
+            read_json_string(text, offset);
+            false
+        }
+        Some(_) => skip_json_atom(text, offset),
+        None => false,
+    }
+}
+
+/// Scans one JSON object, reporting a repeated (decoded) key.
+fn scan_json_object(text: &str, offset: &mut usize) -> bool {
+    *offset += 1;
+    let mut keys: HashSet<String> = HashSet::new();
+    loop {
+        skip_json_space(text, offset);
+        match text.as_bytes().get(*offset) {
+            Some(b'}') => {
+                *offset += 1;
+                return false;
+            }
+            Some(b',') => *offset += 1,
+            Some(b'"') => {
+                let (key, valid) = read_json_string(text, offset);
+                if !valid {
+                    return false;
+                }
+                let Some(key) = key else {
+                    return false;
+                };
+                if !keys.insert(key) {
+                    return true;
+                }
+                skip_json_space(text, offset);
+                if text.as_bytes().get(*offset) == Some(&b':') {
+                    *offset += 1;
+                }
+                if scan_json_value(text, offset) {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Scans one JSON array, reporting duplicate keys found in its elements.
+fn scan_json_array(text: &str, offset: &mut usize) -> bool {
+    *offset += 1;
+    loop {
+        skip_json_space(text, offset);
+        match text.as_bytes().get(*offset) {
+            Some(b']') => {
+                *offset += 1;
+                return false;
+            }
+            Some(b',') => *offset += 1,
+            _ => {
+                if scan_json_value(text, offset) {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+/// Reads the JSON string at the offset.
+///
+/// Returns the decoded text and whether the scan stayed inside the input.
+fn read_json_string(text: &str, offset: &mut usize) -> (Option<String>, bool) {
+    *offset += 1;
+    let mut out = String::new();
+    while let Some(character) = text.get(*offset..).and_then(|rest| rest.chars().next()) {
+        *offset += character.len_utf8();
+        match character {
+            '"' => return (Some(out), true),
+            '\\' => {
+                let Some(escape) = text.get(*offset..).and_then(|rest| rest.chars().next()) else {
+                    return (None, false);
+                };
+                *offset += escape.len_utf8();
+                match escape {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let Some(code) = read_json_hex4(text, offset) else {
+                            return (None, false);
+                        };
+                        let decoded = decode_json_code_point(text, offset, code);
+                        let Some(decoded) = decoded else {
+                            return (None, false);
+                        };
+                        out.push(decoded);
+                    }
+                    _ => return (None, false),
+                }
+            }
+            _ => out.push(character),
+        }
+    }
+    (None, false)
+}
+
+/// Reads four hexadecimal digits at the offset.
+fn read_json_hex4(text: &str, offset: &mut usize) -> Option<u32> {
+    let slice = text.get(*offset..offset.saturating_add(4))?;
+    let mut value = 0u32;
+    for digit in slice.chars() {
+        value = value * 16 + digit.to_digit(16)?;
+    }
+    *offset += 4;
+    Some(value)
+}
+
+/// Decodes one `\uXXXX` sequence, joining surrogate pairs when present.
+fn decode_json_code_point(text: &str, offset: &mut usize, code: u32) -> Option<char> {
+    if (0xD800..0xDC00).contains(&code) {
+        if text.get(*offset..*offset + 2) == Some("\\u") {
+            *offset += 2;
+            let second = read_json_hex4(text, offset)?;
+            if (0xDC00..0xE000).contains(&second) {
+                let joined = 0x10000 + ((code - 0xD800) << 10) + (second - 0xDC00);
+                return char::from_u32(joined);
+            }
+        }
+        return Some(char::REPLACEMENT_CHARACTER);
+    }
+    if (0xDC00..0xE000).contains(&code) {
+        return Some(char::REPLACEMENT_CHARACTER);
+    }
+    char::from_u32(code)
+}
+
+/// Skips a number, `true`, `false`, or `null` at the offset.
+fn skip_json_atom(text: &str, offset: &mut usize) -> bool {
+    while let Some(byte) = text.as_bytes().get(*offset) {
+        if matches!(byte, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+            break;
+        }
+        *offset += 1;
+    }
+    false
+}
+
 /// Load a sidecar. Returns `None` when absent; fails when untrustworthy.
 ///
-/// With `baseline_body` the anchors are checked too: each must occur in
-/// exactly one paragraph of the baseline. The sidecar and every ancestor
+/// With `baseline_body` each paragraph anchor or exact insertion is checked
+/// before any probe is sent to a responder. The sidecar and every ancestor
 /// component are inspected with `symlink_metadata`, so symlinked parent
 /// directories are refused, and the opened handle must report a regular file
 /// matching the pre-open Unix device and inode before any bytes are read.
@@ -1192,6 +1502,12 @@ pub fn load_probes(
         let location = format!("{name}:{number}");
         let value: Value = serde_json::from_str(line)
             .map_err(|error| ProbeFileError::new(format!("{location}: invalid JSON ({error})")))?;
+        if has_duplicate_json_keys(line) {
+            // A later field must not silently replace a control, label or budget.
+            return Err(ProbeFileError::new(format!(
+                "{location}: duplicate JSON key"
+            )));
+        }
         if header.is_none() {
             header = Some(parse_header(&value, &location)?);
             continue;
@@ -1404,7 +1720,7 @@ fn classify_probe(
     state: &mut RunState<'_>,
 ) -> std::result::Result<ProbeOutcome, ProbeRunError> {
     let mut outcome = ProbeOutcome::new(probe.lesson_id.clone());
-    let Some(lesion) = lesion_text(config.baseline, &probe.anchor) else {
+    let Some(lesion) = probe.lesion(config.baseline) else {
         outcome.detail = String::from("anchor not unique in baseline");
         return Ok(outcome);
     };
@@ -1464,6 +1780,21 @@ pub fn run_probes_with(
     let samples = samples.unwrap_or(MIN_SAMPLES);
     validate_run_limits(probes.len(), samples, max_model_calls)?;
     let budget = worst_case_calls(probes.len(), samples);
+    // Callers can supply a probe set loaded without a baseline. Check the whole
+    // exact-removal set before the first responder call, not one probe at a time.
+    for probe in probes {
+        if probe.prior_body_sha256.is_some() && probe.lesion(baseline).is_none() {
+            return Ok(ProbeReport {
+                call_budget: budget,
+                samples,
+                error: Some(format!(
+                    "exact removal for {} is ambiguous or stale",
+                    python_repr(&probe.lesson_id)
+                )),
+                ..ProbeReport::default()
+            });
+        }
+    }
     let config = RunConfig {
         baseline,
         candidate,
@@ -1523,7 +1854,31 @@ pub fn unguarded_lessons_with_preview(
     let Some(markers) = compiled_regex(&MARKERS_RE, MARKERS_PATTERN) else {
         return out;
     };
+    let legacy: Vec<&str> = probes
+        .iter()
+        .filter(|probe| probe.prior_body_sha256.is_none())
+        .map(|probe| probe.anchor.as_str())
+        .collect();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for probe in probes {
+        if probe.prior_body_sha256.is_some()
+            && probe.lesion(body).is_some()
+            && let Some(start) = body.find(probe.anchor.as_str())
+        {
+            spans.push((start, start + probe.anchor.len()));
+        }
+    }
+    let mut offset = 0usize;
     for paragraph in paragraphs(body) {
+        // Advance even over ignored paragraphs: identical text can occur elsewhere.
+        let Some(relative) = body
+            .get(offset..)
+            .and_then(|rest| rest.find(paragraph.as_str()))
+        else {
+            continue;
+        };
+        let start = offset + relative;
+        offset = start + paragraph.len();
         let lines: Vec<&str> = split_lines(paragraph.trim())
             .into_iter()
             .filter(|line| !line.trim_start().starts_with('#'))
@@ -1536,9 +1891,10 @@ pub fn unguarded_lessons_with_preview(
         if text.is_empty() || text.starts_with("```") || !markers.is_match(&text) {
             continue;
         }
-        if probes
-            .iter()
-            .any(|probe| paragraph.contains(probe.anchor.as_str()))
+        if legacy.iter().any(|anchor| paragraph.contains(anchor))
+            || spans
+                .iter()
+                .any(|(low, high)| *low <= start && offset <= *high)
         {
             continue;
         }

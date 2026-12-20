@@ -9,6 +9,8 @@ pub mod error;
 pub mod lesson_probes;
 /// Constraint-aware instruction propositions for skill evolution.
 pub mod proposer;
+/// Self-contained SHA-256 for exact probe-removal digests.
+pub mod sha256;
 /// Skill document loading, discovery, and module wrapping.
 pub mod skill_module;
 

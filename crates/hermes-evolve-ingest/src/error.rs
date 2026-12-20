@@ -18,6 +18,12 @@ pub enum IngestError {
     /// A value failed validation before scoring or dataset creation.
     #[error("{0}")]
     Validation(String),
+    /// A generator answered, but its output cannot form an evaluation dataset.
+    #[error("{0}")]
+    SyntheticDataset(String),
+    /// A budgeted relevance decision did not contain a scoring object.
+    #[error("{0}")]
+    RelevanceScore(String),
     /// A required skill or golden dataset file was not found.
     #[error("{0}")]
     FileNotFound(String),

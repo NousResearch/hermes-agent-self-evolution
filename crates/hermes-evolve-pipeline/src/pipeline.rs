@@ -1,5 +1,7 @@
 //! End-to-end execution for one skill evolution run.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,8 +32,8 @@ use serde_json::{Map, Value};
 
 use crate::artifacts::RunDirectory;
 use crate::dataset::{
-    DatasetProvider, DatasetRequest, HoldoutUnit, audit_dataset, holdout_units, unit_means,
-    validate_dataset_limits,
+    DatasetProvider, DatasetRequest, HoldoutUnit, audit_dataset, holdout_units,
+    split_overlap_counts, unit_means, validate_dataset_limits,
 };
 use crate::diff::unified_diff;
 use crate::error::{PipelineError, Result};
@@ -309,6 +311,25 @@ fn prepare_run(
     }
     validate_after_baseline(options, dependencies)?;
     let factory = resolve_factory(options, dependencies.model_factory.as_ref())?;
+    // Disclose the generator role before any dataset call: an injected factory
+    // whose dataset role disagrees with the request is rejected, never ignored.
+    if options.eval_source == EvalSource::Synthetic
+        && let Some(requested) = options
+            .dataset_model
+            .as_deref()
+            .filter(|model| !model.is_empty())
+    {
+        let served = factory
+            .roles()
+            .get(&Role::Dataset)
+            .map_or_else(String::new, |spec| spec.model.clone());
+        if served != requested {
+            return Err(PipelineError::Value(
+                "--dataset-model conflicts with the injected model factory's dataset role"
+                    .to_owned(),
+            ));
+        }
+    }
     let baseline_full = skill.raw.clone();
     let baseline_body = skill.body.clone();
     let resolved_skill_path = skill.path.clone();
@@ -410,6 +431,52 @@ fn validate_pre_baseline(options: &PipelineOptions, missing_repo: bool) -> Resul
     if options.metric == MetricKind::Exact && options.eval_source != EvalSource::Golden {
         return Err(PipelineError::Value(
             "--metric exact requires --eval-source golden".to_owned(),
+        ));
+    }
+    if let Some(model) = options.dataset_model.as_deref() {
+        if options.eval_source != EvalSource::Synthetic {
+            return Err(PipelineError::Value(
+                "--dataset-model applies only to --eval-source synthetic".to_owned(),
+            ));
+        }
+        if model.trim().is_empty() {
+            return Err(PipelineError::Value(
+                "--dataset-model must be a non-empty model ID".to_owned(),
+            ));
+        }
+    }
+    for (flag, model) in [
+        ("--served-task-model", options.served_task_model.as_deref()),
+        (
+            "--served-judge-model",
+            options.served_judge_model.as_deref(),
+        ),
+        (
+            "--served-dataset-model",
+            options.served_dataset_model.as_deref(),
+        ),
+        (
+            "--served-relevance-model",
+            options.served_relevance_model.as_deref(),
+        ),
+        (
+            "--served-reflection-model",
+            options.served_reflection_model.as_deref(),
+        ),
+    ] {
+        if model.is_some_and(|value| value.trim().is_empty()) {
+            return Err(PipelineError::Value(format!(
+                "{flag} must be a non-empty model ID"
+            )));
+        }
+    }
+    if options
+        .trial_id
+        .as_deref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return Err(PipelineError::Value(
+            "--trial-id must be a non-empty identifier".to_owned(),
         ));
     }
     Ok(())
@@ -572,7 +639,12 @@ fn resolve_factory(
         Some(factory) => factory.clone(),
         None => build_factory(options)?,
     };
-    for role in [Role::Task, Role::Judge, Role::Reflection] {
+    // Resolve keys for every active role now: fail before any work.
+    let mut preflight = vec![Role::Task, Role::Judge, Role::Reflection];
+    if options.eval_source == EvalSource::Synthetic {
+        preflight.push(Role::Dataset);
+    }
+    for role in preflight {
         factory
             .kwargs_for(role)
             .map_err(|error| map_lm_config(&error))?;
@@ -600,12 +672,27 @@ fn build_factory(options: &PipelineOptions) -> Result<ModelFactory> {
     {
         spec = spec.with_judge_model(judge_model);
     }
+    if let Some(dataset_model) = options
+        .dataset_model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+    {
+        spec = spec.with_dataset_model(dataset_model);
+    }
     let budget = CallBudget::new(options.max_lm_calls, options.max_wall_seconds)
         .map_err(|error| map_lm_config(&error))?;
     let mut factory_options = FactoryOptions::new()
         .with_timeout_seconds(options.request_timeout)
         .with_num_retries(options.lm_retries)
-        .with_budget(budget);
+        .with_budget(budget)
+        .with_cache(options.response_cache);
+    if let Some(trial_id) = options
+        .trial_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        factory_options = factory_options.with_trial_id(trial_id);
+    }
     if let Some(api_base) = options
         .api_base
         .as_deref()
@@ -636,7 +723,21 @@ fn build_factory(options: &PipelineOptions) -> Result<ModelFactory> {
         .map_err(|error| map_lm_config(&error))?;
         spec = spec.with_reflection_endpoint(endpoint);
     }
-    ModelFactory::evolution(&spec, factory_options).map_err(|error| map_lm_config(&error))
+    let mut roles = spec.role_specs();
+    for (role, pin) in [
+        (Role::Task, options.served_task_model.as_deref()),
+        (Role::Judge, options.served_judge_model.as_deref()),
+        (Role::Dataset, options.served_dataset_model.as_deref()),
+        (Role::Relevance, options.served_relevance_model.as_deref()),
+        (Role::Reflection, options.served_reflection_model.as_deref()),
+    ] {
+        if let Some(pin) = pin.filter(|value| !value.trim().is_empty())
+            && let Some(role_spec) = roles.get_mut(&role)
+        {
+            role_spec.expected_served_model = Some(pin.to_owned());
+        }
+    }
+    ModelFactory::new(roles, factory_options).map_err(|error| map_lm_config(&error))
 }
 
 /// Return `value` when non-empty, otherwise `fallback`.
@@ -668,12 +769,21 @@ fn execute_run(
         model_factory: _,
         timestamp,
     } = dependencies;
-    let dataset_start = Instant::now();
+    let run_start = Instant::now();
+    let stages = StageRecorder::new();
+    stages.start("dataset", prepared.factory.budget());
     let dataset = match dataset_provider.load(&dataset_request(prepared)) {
         Ok(dataset) => dataset,
         Err(PipelineError::BudgetExhausted(_)) => {
             let run = open_run(prepared, timestamp.as_deref())?;
-            return early_budget_result(prepared, &run, "dataset", elapsed_seconds(dataset_start)?);
+            return early_stop_result(
+                prepared,
+                &run,
+                &stages,
+                "dataset",
+                elapsed_seconds(run_start)?,
+                None,
+            );
         }
         Err(error) => return Err(error),
     };
@@ -686,8 +796,12 @@ fn execute_run(
             ));
         }
     };
+    if let Some(result) = resolution_gate(prepared, &units) {
+        return Ok(result);
+    }
     let metric = build_metric(prepared, judge.as_ref())?;
     let run = open_run(prepared, timestamp.as_deref())?;
+    stages.start("optimization", prepared.factory.budget());
     let optimize_start = Instant::now();
     let evolved_body = match optimize_candidate(prepared, optimizer)? {
         OptimizeOutcome::Completed(body) => {
@@ -695,15 +809,27 @@ fn execute_run(
             body.trim().to_owned()
         }
         OptimizeOutcome::BudgetExhausted => {
-            return early_budget_result(
+            return early_stop_result(
                 prepared,
                 &run,
+                &stages,
                 "optimization",
-                elapsed_seconds(optimize_start)?,
+                elapsed_seconds(run_start)?,
+                None,
+            );
+        }
+        OptimizeOutcome::Failed(type_name) => {
+            return early_stop_result(
+                prepared,
+                &run,
+                &stages,
+                "optimization",
+                elapsed_seconds(run_start)?,
+                Some(type_name.as_str()),
             );
         }
     };
-    let elapsed = elapsed_seconds(optimize_start)?;
+    let optimization_seconds = elapsed_seconds(optimize_start)?;
     let evolved_full = reassemble_skill(&prepared.skill.frontmatter, &evolved_body);
     run.write_evolved(&evolved_full)?;
     let diff = unified_diff(
@@ -717,7 +843,7 @@ fn execute_run(
         prepared,
         &run,
         &dataset,
-        elapsed,
+        optimization_seconds,
         &evolved_body,
         &evolved_full,
     )?;
@@ -725,6 +851,8 @@ fn execute_run(
         prepared,
         run: &run,
         base_metrics: base,
+        run_start,
+        stages: &stages,
     };
     if let Some(result) = state.early_after_optimization(&evolved_full)? {
         return Ok(result);
@@ -745,6 +873,83 @@ fn execute_run(
         evolved_full: &evolved_full,
     };
     verify_and_finish(&context, &state, predictor, test_gate, probe_responder)
+}
+
+/// Refuse apply runs whose holdout cannot reach the significance level.
+///
+/// Even a clean sweep has one equally extreme sign assignment. Count the same
+/// independent votes as the final test, not individual turns: with `votes`
+/// units the best possible p-value is `2^-votes`.
+fn resolution_gate(prepared: &PreparedRun, units: &[HoldoutUnit]) -> Option<EvolveResult> {
+    let votes: BTreeSet<&HoldoutUnit> = units.iter().collect();
+    let best_p = match i32::try_from(votes.len()) {
+        Ok(exponent) => 2.0_f64.powi(-exponent),
+        Err(_) => 0.0,
+    };
+    if best_p < prepared.config.significance_alpha {
+        return None;
+    }
+    if prepared.options.apply {
+        return Some(status_only_result(
+            RunStatus::TooFewExamples,
+            &prepared.skill_path,
+        ));
+    }
+    None
+}
+
+/// Per-stage LM call deltas derived from budget snapshots.
+///
+/// The first recorded stage doubles as the `before_run` baseline, so calls a
+/// reused factory already spent before the run are attributed to
+/// `before_run` instead of the first stage.
+#[derive(Debug, Default)]
+struct StageRecorder {
+    starts: RefCell<Vec<(&'static str, BTreeMap<String, u64>)>>,
+}
+
+impl StageRecorder {
+    /// Create a recorder with no stages yet.
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record the start of one stage with the current per-role call counts.
+    fn start(&self, name: &'static str, budget: &CallBudget) {
+        self.starts
+            .borrow_mut()
+            .push((name, budget.snapshot().calls));
+    }
+
+    /// Compute the per-role call deltas of every stage against `current`.
+    fn calls_by_stage(&self, current: &BTreeMap<String, u64>) -> Map<String, Value> {
+        let starts = self.starts.borrow();
+        let mut names: Vec<&str> = Vec::with_capacity(starts.len() + 1);
+        names.push("before_run");
+        names.extend(starts.iter().map(|(name, _)| *name));
+        let mut snapshots: Vec<&BTreeMap<String, u64>> =
+            starts.iter().map(|(_, calls)| calls).collect();
+        snapshots.push(current);
+        let empty = BTreeMap::new();
+        let mut by_stage = Map::new();
+        for (index, name) in names.iter().enumerate() {
+            let snapshot = snapshots[index];
+            let previous = if index == 0 {
+                &empty
+            } else {
+                snapshots[index - 1]
+            };
+            let mut delta = Map::new();
+            for (role, count) in snapshot {
+                let before = previous.get(role).copied().unwrap_or(0);
+                if *count != before {
+                    delta.insert(role.clone(), Value::from(count.saturating_sub(before)));
+                }
+            }
+            by_stage.insert((*name).to_owned(), Value::Object(delta));
+        }
+        by_stage
+    }
 }
 
 /// Bound the optimizer-returned body before reassembly, artifacts, or diffing.
@@ -791,6 +996,7 @@ fn verify_and_finish(
         predictor,
         test_gate,
         probe_responder,
+        state.stages,
     )? {
         ConstraintOutcome::ProbeBudgetExhausted => {
             return state.budget_stop("lesson_probes", context.evolved_full);
@@ -804,6 +1010,7 @@ fn verify_and_finish(
         ]);
         return state.finish(RunStatus::ConstraintsFailed, extras);
     }
+    state.stages.start("holdout", prepared.factory.budget());
     let scored = match score_pairs(
         &prepared.baseline_body,
         context.evolved_body,
@@ -942,6 +1149,8 @@ fn build_metric(
 enum OptimizeOutcome {
     Completed(String),
     BudgetExhausted,
+    /// The optimizer failed with a model-class error; the run is recorded.
+    Failed(String),
 }
 
 /// Construct the constrained proposer and run the injected optimizer.
@@ -970,6 +1179,10 @@ fn optimize_candidate(
     match optimizer.optimize(&mut request) {
         Ok(body) => Ok(OptimizeOutcome::Completed(body)),
         Err(PipelineError::BudgetExhausted(_)) => Ok(OptimizeOutcome::BudgetExhausted),
+        Err(PipelineError::Optimizer(_)) => {
+            Ok(OptimizeOutcome::Failed("OptimizerError".to_owned()))
+        }
+        Err(PipelineError::Judge(_)) => Ok(OptimizeOutcome::Failed("JudgeError".to_owned())),
         Err(error) => Err(error),
     }
 }
@@ -1002,6 +1215,8 @@ struct RunState<'a> {
     prepared: &'a PreparedRun,
     run: &'a RunDirectory,
     base_metrics: Map<String, Value>,
+    run_start: Instant,
+    stages: &'a StageRecorder,
 }
 
 impl RunState<'_> {
@@ -1013,7 +1228,12 @@ impl RunState<'_> {
         }
         metrics.insert(
             "lm_budget".to_owned(),
-            serde_json::to_value(self.prepared.factory.budget().snapshot())?,
+            budget_value(self.prepared, self.stages)?,
+        );
+        // Only reporting needs floats: measure the whole run, not one stage.
+        metrics.insert(
+            "elapsed_seconds".to_owned(),
+            json_f64(elapsed_seconds(self.run_start)?, "elapsed_seconds")?,
         );
         metrics.insert(
             "status".to_owned(),
@@ -1054,10 +1274,12 @@ impl RunState<'_> {
 
     /// Record a failed holdout evaluation and return the fatal error.
     fn holdout_failed(&self, type_name: &str) -> Result<EvolveResult> {
-        self.finish(
-            RunStatus::EvaluationFailed,
-            value_map([("failure_type", Value::String(type_name.to_owned()))]),
-        )?;
+        let mut extra = value_map([
+            ("failure_stage", Value::String("holdout".to_owned())),
+            ("failure_type", Value::String(type_name.to_owned())),
+        ]);
+        insert_null_scores(&mut extra);
+        self.finish(RunStatus::EvaluationFailed, extra)?;
         Err(PipelineError::IncompleteHoldout {
             type_name: type_name.to_owned(),
         })
@@ -1082,12 +1304,30 @@ impl RunState<'_> {
     }
 }
 
-/// Write metrics for a budget stop that occurred before base metrics existed.
-fn early_budget_result(
+/// Serialize the budget snapshot with the per-stage call deltas attached.
+fn budget_value(prepared: &PreparedRun, stages: &StageRecorder) -> Result<Value> {
+    let snapshot = prepared.factory.budget().snapshot();
+    let mut value = serde_json::to_value(&snapshot)?;
+    if let Some(map) = value.as_object_mut() {
+        map.insert(
+            "calls_by_stage".to_owned(),
+            Value::Object(stages.calls_by_stage(&snapshot.calls)),
+        );
+    }
+    Ok(value)
+}
+
+/// Write metrics for an early stop that occurred before base metrics existed.
+///
+/// `failure_type` records a model-failure class; without one the stop is a
+/// budget exhaustion at `stage`.
+fn early_stop_result(
     prepared: &PreparedRun,
     run: &RunDirectory,
+    stages: &StageRecorder,
     stage: &str,
     elapsed: f64,
+    failure_type: Option<&str>,
 ) -> Result<EvolveResult> {
     let mut metrics = Map::new();
     metrics.insert(
@@ -1118,31 +1358,38 @@ fn early_budget_result(
         "models".to_owned(),
         serde_json::to_value(prepared.factory.describe())?,
     );
-    metrics.insert(
-        "lm_budget".to_owned(),
-        serde_json::to_value(prepared.factory.budget().snapshot())?,
-    );
+    metrics.insert("seed".to_owned(), Value::from(prepared.config.seed));
+    metrics.insert("lm_budget".to_owned(), budget_value(prepared, stages)?);
     metrics.insert(
         "elapsed_seconds".to_owned(),
         json_f64(elapsed, "elapsed_seconds")?,
     );
+    let status = if failure_type.is_some() {
+        RunStatus::EvaluationFailed
+    } else {
+        RunStatus::BudgetExhausted
+    };
     metrics.insert(
         "status".to_owned(),
-        Value::String(RunStatus::BudgetExhausted.as_str().to_owned()),
+        Value::String(status.as_str().to_owned()),
     );
-    metrics.insert("budget_stage".to_owned(), Value::String(stage.to_owned()));
-    metrics.insert("candidate_preserved".to_owned(), Value::Bool(false));
-    let mut extras = Map::new();
-    insert_null_scores(&mut extras);
-    for (key, value) in extras {
-        metrics.insert(key, value);
+    if let Some(type_name) = failure_type {
+        metrics.insert("failure_stage".to_owned(), Value::String(stage.to_owned()));
+        metrics.insert(
+            "failure_type".to_owned(),
+            Value::String(type_name.to_owned()),
+        );
+    } else {
+        metrics.insert("budget_stage".to_owned(), Value::String(stage.to_owned()));
     }
+    metrics.insert("candidate_preserved".to_owned(), Value::Bool(false));
+    insert_null_scores(&mut metrics);
     let document = Value::Object(metrics.clone());
     validate_metric_numbers(&document, 0)?;
     let text = serde_json::to_string_pretty(&document)?;
     run.write_metrics(&text)?;
     Ok(EvolveResult {
-        status: RunStatus::BudgetExhausted,
+        status,
         skill_path: prepared.skill_path.clone(),
         output_dir: Some(run.path().to_path_buf()),
         metrics,
@@ -1154,7 +1401,7 @@ fn base_metrics(
     prepared: &PreparedRun,
     run: &RunDirectory,
     dataset: &DatasetSplit,
-    elapsed: f64,
+    optimization_seconds: f64,
     evolved_body: &str,
     evolved_full: &str,
 ) -> Result<Map<String, Value>> {
@@ -1195,6 +1442,7 @@ fn base_metrics(
         "models".to_owned(),
         serde_json::to_value(prepared.factory.describe())?,
     );
+    metrics.insert("seed".to_owned(), Value::from(prepared.config.seed));
     metrics.insert(
         "train_examples".to_owned(),
         json_count(dataset.train.len())?,
@@ -1205,8 +1453,12 @@ fn base_metrics(
         json_count(dataset.holdout.len())?,
     );
     metrics.insert(
-        "elapsed_seconds".to_owned(),
-        json_f64(elapsed, "elapsed_seconds")?,
+        "optimization_seconds".to_owned(),
+        json_f64(optimization_seconds, "optimization_seconds")?,
+    );
+    metrics.insert(
+        "near_duplicate_pairs_by_split".to_owned(),
+        serde_json::to_value(split_overlap_counts(dataset)?)?,
     );
     metrics.insert(
         "baseline_sha256".to_owned(),
@@ -1242,6 +1494,7 @@ fn collect_constraints(
     predictor: &dyn SkillPredictor,
     test_gate: Option<&mut dyn CandidateTestGate>,
     probe_responder: Option<&mut dyn Responder>,
+    stages: &StageRecorder,
 ) -> Result<ConstraintOutcome> {
     let mut results = prepared.validator.validate_all_named(
         evolved_full,
@@ -1264,6 +1517,7 @@ fn collect_constraints(
         all_pass = results.iter().all(|result| result.passed);
     }
     if prepared.probes.is_some() && all_pass {
+        stages.start("lesson_probes", prepared.factory.budget());
         match run_probe_gate(
             prepared.probes.as_ref(),
             &prepared.baseline_body,

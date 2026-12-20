@@ -437,10 +437,9 @@ fn as_text(value: Option<&Value>) -> String {
 /// Parses generated `test_cases` JSON into deduplicated synthetic examples.
 pub fn parse_synthetic_examples(output: &str) -> Result<Vec<EvalExample>> {
     let Some(cases) = extract_json_array(output) else {
-        let preview: String = output.chars().take(200).collect();
-        return Err(IngestError::Validation(format!(
-            "Could not parse test cases from LLM output: {preview}"
-        )));
+        return Err(IngestError::Validation(
+            "Could not parse test cases from LLM output".to_owned(),
+        ));
     };
     let mut examples = Vec::new();
     for case in cases {
@@ -515,7 +514,11 @@ impl SyntheticDatasetBuilder {
 
     /// Converts already-generated model output into a split dataset.
     pub fn generate_from_output(&self, test_cases_output: &str) -> Result<EvalDataset> {
-        let examples = parse_synthetic_examples(test_cases_output)?;
+        let examples =
+            parse_synthetic_examples(test_cases_output).map_err(|error| match error {
+                IngestError::Validation(message) => IngestError::SyntheticDataset(message),
+                other => other,
+            })?;
         Ok(split_examples(
             &examples,
             self.config.train_ratio,
@@ -1251,8 +1254,36 @@ fn sorted_split_pair(left: &str, right: &str) -> Vec<String> {
     splits
 }
 
+fn cross_split_matches(
+    named: &[(usize, &EvalExample)],
+    threshold: f64,
+) -> Result<Vec<(usize, usize, f64)>> {
+    let normalized: Vec<String> = named
+        .iter()
+        .map(|(_, example)| normalize_text(&example.task_input))
+        .collect();
+    let tokens: Vec<BTreeSet<String>> = named
+        .iter()
+        .map(|(_, example)| token_set(&example.task_input))
+        .collect();
+    let mut matches = Vec::new();
+    for pair in near_pairs(&tokens, threshold)? {
+        if named[pair.left].0 != named[pair.right].0
+            && normalized[pair.left] != normalized[pair.right]
+        {
+            matches.push((pair.left, pair.right, pair.similarity));
+        }
+    }
+    Ok(matches)
+}
+
 /// Lists cross-split leaks: shared ids/groups, identical or near-identical inputs.
-pub fn audit_leakage(dataset: &EvalDataset, threshold: f64) -> Result<Vec<LeakageFinding>> {
+///
+/// Pass `None` for hard errors only, without running the similarity join.
+pub fn audit_leakage(
+    dataset: &EvalDataset,
+    threshold: impl Into<Option<f64>>,
+) -> Result<Vec<LeakageFinding>> {
     let split_names = ["train", "val", "holdout"];
     let mut named: Vec<(usize, &EvalExample)> = Vec::new();
     for (slot, split) in [&dataset.train, &dataset.val, &dataset.holdout]
@@ -1314,25 +1345,45 @@ pub fn audit_leakage(dataset: &EvalDataset, threshold: f64) -> Result<Vec<Leakag
             });
         }
     }
-    let tokens: Vec<BTreeSet<String>> = named
-        .iter()
-        .map(|(_, example)| token_set(&example.task_input))
-        .collect();
-    for pair in near_pairs(&tokens, threshold)? {
-        let (left_slot, left_example) = named[pair.left];
-        let (right_slot, right_example) = named[pair.right];
-        if left_slot != right_slot
-            && normalize_text(&left_example.task_input) != normalize_text(&right_example.task_input)
-        {
+    if let Some(threshold) = threshold.into() {
+        for (left, right, similarity) in cross_split_matches(&named, threshold)? {
             findings.push(LeakageFinding {
                 kind: "near_duplicate".to_owned(),
-                key: format!("{} / {}", location(pair.left), location(pair.right)),
-                splits: sorted_split_pair(split_names[left_slot], split_names[right_slot]),
-                similarity: Some(round_decimals(pair.similarity, 3)),
+                key: format!("{} / {}", location(left), location(right)),
+                splits: sorted_split_pair(split_names[named[left].0], split_names[named[right].0]),
+                similarity: Some(round_decimals(similarity, 3)),
             });
         }
     }
     Ok(findings)
+}
+
+/// Count near-matching cross-split pairs without storing findings or task text.
+pub fn split_overlap_counts(dataset: &EvalDataset) -> Result<BTreeMap<String, usize>> {
+    let split_names = ["train", "val", "holdout"];
+    let mut named: Vec<(usize, &EvalExample)> = Vec::new();
+    for (slot, split) in [&dataset.train, &dataset.val, &dataset.holdout]
+        .into_iter()
+        .enumerate()
+    {
+        for example in split {
+            named.push((slot, example));
+        }
+    }
+    let mut counts = BTreeMap::new();
+    for (left, right) in [("train", "val"), ("train", "holdout"), ("val", "holdout")] {
+        counts.insert(format!("{left}/{right}"), 0usize);
+    }
+    for (left, right, _) in cross_split_matches(&named, NEAR_DUPLICATE)? {
+        let key = format!(
+            "{}/{}",
+            split_names[named[left].0], split_names[named[right].0]
+        );
+        if let Some(count) = counts.get_mut(&key) {
+            *count = count.saturating_add(1);
+        }
+    }
+    Ok(counts)
 }
 
 /// Filters a finding list down to hard leakage errors.
@@ -1429,8 +1480,74 @@ impl DiversityReport {
     }
 }
 
+/// Pairwise token distance with an optional triangular cache.
+struct PairDistance {
+    tokens: Vec<BTreeSet<String>>,
+    indices: HashMap<String, usize>,
+    cache: Option<Vec<Vec<f64>>>,
+}
+
+impl PairDistance {
+    fn new(examples: &[EvalExample], reuse: bool) -> Self {
+        let mut tokens: Vec<BTreeSet<String>> = Vec::new();
+        let mut indices: HashMap<String, usize> = HashMap::new();
+        for example in examples {
+            if !indices.contains_key(&example.task_input) {
+                indices.insert(example.task_input.clone(), tokens.len());
+                tokens.push(token_set(&example.task_input));
+            }
+        }
+        // At most 256 * 255 / 2 doubles per comparison. Larger pools still reuse tokens.
+        let cache = if reuse && examples.len() <= 256 {
+            Some(vec![vec![f64::NAN; tokens.len()]; tokens.len()])
+        } else {
+            None
+        };
+        Self {
+            tokens,
+            indices,
+            cache,
+        }
+    }
+
+    fn distance(&mut self, left: &EvalExample, right: &EvalExample) -> f64 {
+        let (Some(&first), Some(&other)) = (
+            self.indices.get(&left.task_input),
+            self.indices.get(&right.task_input),
+        ) else {
+            return 1.0 - jaccard(&token_set(&left.task_input), &token_set(&right.task_input));
+        };
+        if first == other {
+            return 0.0;
+        }
+        let (high, low) = if first > other {
+            (first, other)
+        } else {
+            (other, first)
+        };
+        if let Some(cache) = self.cache.as_mut() {
+            let cached = cache[high][low];
+            if !cached.is_nan() {
+                return cached;
+            }
+            let value = 1.0 - jaccard(&self.tokens[high], &self.tokens[low]);
+            cache[high][low] = value;
+            return value;
+        }
+        1.0 - jaccard(&self.tokens[first], &self.tokens[other])
+    }
+}
+
 /// Computes category entropy and pairwise token diversity metrics.
 pub fn diversity_report(examples: &[EvalExample]) -> Result<DiversityReport> {
+    let mut distance = PairDistance::new(examples, false);
+    diversity_report_with_distance(examples, &mut distance)
+}
+
+fn diversity_report_with_distance(
+    examples: &[EvalExample],
+    distance: &mut PairDistance,
+) -> Result<DiversityReport> {
     let n = examples.len();
     if n > MAX_DIVERSITY_ITEMS {
         return Err(cap_exceeded("diversity items", MAX_DIVERSITY_ITEMS));
@@ -1459,23 +1576,19 @@ pub fn diversity_report(examples: &[EvalExample]) -> Result<DiversityReport> {
     } else {
         0.0
     };
-    let tokens: Vec<BTreeSet<String>> = examples
-        .iter()
-        .map(|example| token_set(&example.task_input))
-        .collect();
     let mut pair_count = 0usize;
     let mut sum = 0.0_f64;
     let mut min_distance = f64::INFINITY;
     let mut near_duplicate_pairs = 0usize;
-    for (i, left) in tokens.iter().enumerate() {
-        for right in tokens.iter().skip(i + 1) {
-            let distance = 1.0 - jaccard(left, right);
+    for left in 0..n {
+        for right in (left + 1)..n {
+            let value = distance.distance(&examples[left], &examples[right]);
             pair_count += 1;
-            sum += distance;
-            if distance < min_distance {
-                min_distance = distance;
+            sum += value;
+            if value < min_distance {
+                min_distance = value;
             }
-            if distance <= 1.0 - NEAR_DUPLICATE {
+            if value <= 1.0 - NEAR_DUPLICATE {
                 near_duplicate_pairs += 1;
             }
         }
@@ -1508,6 +1621,19 @@ pub fn select_diverse(examples: &[EvalExample], k: usize, seed: i64) -> Vec<Eval
         return Vec::new();
     }
     let examples = &examples[..examples.len().min(MAX_DIVERSITY_ITEMS)];
+    let mut distance = PairDistance::new(examples, false);
+    select_diverse_with_distance(examples, k, seed, &mut distance)
+}
+
+fn select_diverse_with_distance(
+    examples: &[EvalExample],
+    k: usize,
+    seed: i64,
+    distance: &mut PairDistance,
+) -> Vec<EvalExample> {
+    if k == 0 || examples.is_empty() {
+        return Vec::new();
+    }
     let n = examples.len();
     let mut rng = PyRandom::from_seed_i64(seed);
     let mut order: Vec<usize> = (0..n).collect();
@@ -1526,10 +1652,6 @@ pub fn select_diverse(examples: &[EvalExample], k: usize, seed: i64) -> Vec<Eval
         };
         buckets[slot].push(index);
     }
-    let tokens: Vec<BTreeSet<String>> = examples
-        .iter()
-        .map(|example| token_set(&example.task_input))
-        .collect();
     let mut min_distances = vec![1.0_f64; n];
     let mut chosen: Vec<usize> = Vec::new();
     let limit = k.min(n);
@@ -1548,11 +1670,10 @@ pub fn select_diverse(examples: &[EvalExample], k: usize, seed: i64) -> Vec<Eval
             }
             let best = bucket.remove(best_position);
             chosen.push(best);
-            let best_tokens = &tokens[best];
-            for (token, min_distance) in tokens.iter().zip(min_distances.iter_mut()) {
-                let distance = 1.0 - jaccard(token, best_tokens);
-                if distance < *min_distance {
-                    *min_distance = distance;
+            for index in 0..n {
+                let value = distance.distance(&examples[index], &examples[best]);
+                if value < min_distances[index] {
+                    min_distances[index] = value;
                 }
             }
         }
@@ -1753,18 +1874,20 @@ pub fn compare_sampling(
             "trials must be positive".to_owned(),
         ));
     }
+    let distance_examples: &[EvalExample] = if k > 0 { examples } else { &[] };
+    let mut distance = PairDistance::new(distance_examples, trials > 1);
     let mut diverse_reports = Vec::with_capacity(trials);
     let mut random_reports = Vec::with_capacity(trials);
     for seed in 0..trials {
         let seed_i64 = i64::try_from(seed).unwrap_or(i64::MAX);
-        let selected = select_diverse(examples, k, seed_i64);
-        diverse_reports.push(diversity_report(&selected)?);
+        let selected = select_diverse_with_distance(examples, k, seed_i64, &mut distance);
+        diverse_reports.push(diversity_report_with_distance(&selected, &mut distance)?);
         let indices = random_sample_indices(examples.len(), k, seed_i64)?;
         let baseline: Vec<EvalExample> = indices
             .iter()
             .map(|&index| examples[index].clone())
             .collect();
-        random_reports.push(diversity_report(&baseline)?);
+        random_reports.push(diversity_report_with_distance(&baseline, &mut distance)?);
     }
     Ok(CompareSamplingReport {
         k,
@@ -1987,8 +2110,7 @@ impl GoldenDatasetLoader {
                     }
                 }
             }
-            let findings = audit_leakage(&dataset, NEAR_DUPLICATE)?;
-            let errors = leakage_errors(&findings);
+            let errors = audit_leakage(&dataset, None::<f64>)?;
             if strict && !errors.is_empty() {
                 let preview = errors
                     .iter()

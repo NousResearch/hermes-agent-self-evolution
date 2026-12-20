@@ -39,7 +39,7 @@ pub(crate) struct CommandOutput {
 /// Execute one parsed command.
 pub(crate) fn execute(cli: &Cli) -> Result<CommandOutput, CliError> {
     match &cli.command {
-        Command::Skill(args) => run_skill(args, cli.json),
+        Command::Skill(args) => run_skill(args.as_ref(), cli.json),
         Command::Report(args) => run_report(args, cli.json),
         Command::Validate(args) => run_validate(args, cli.json),
         Command::Verify(args) => Ok(run_verify(args)),

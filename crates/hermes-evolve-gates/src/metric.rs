@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GatesError, Result};
-use crate::fitness::{at_least_zero, at_most, canonical_object, exact_target, heuristic_score};
+use crate::fitness::{
+    Fraction, at_least_zero, at_most, canonical_object, exact_target, heuristic_score,
+};
 use crate::judge::LLMJudge;
 use crate::pycompat::trim_python;
 
@@ -65,6 +67,7 @@ pub struct SkillMetric {
     artifact_size: Option<usize>,
     max_size: Option<usize>,
     exact: bool,
+    holdout: bool,
 }
 
 impl SkillMetric {
@@ -80,6 +83,7 @@ impl SkillMetric {
             artifact_size,
             max_size,
             exact,
+            holdout: false,
         }
     }
 
@@ -115,8 +119,45 @@ impl SkillMetric {
         self
     }
 
+    /// Enable exact judge-only holdout scoring through [`Self::holdout_score`].
+    pub fn with_holdout(mut self, holdout: bool) -> Self {
+        self.holdout = holdout;
+        self
+    }
+
+    /// Score a judge prediction exactly, without mixing in a heuristic fallback.
+    pub fn holdout_score(&self, gold: &GoldExample, prediction: &Prediction) -> Result<Fraction> {
+        if !self.holdout || self.exact || self.judge.is_none() {
+            return Err(GatesError::Value(
+                "Holdout scoring requires a judge metric".to_owned(),
+            ));
+        }
+        if trim_python(&prediction.output).is_empty() {
+            return Ok(Fraction::zero());
+        }
+        let Some(judge) = &self.judge else {
+            return Err(GatesError::Value(
+                "Holdout scoring requires a judge metric".to_owned(),
+            ));
+        };
+        judge
+            .score(
+                &gold.task_input,
+                &gold.expected_behavior,
+                &prediction.output,
+                self.artifact_size,
+                self.max_size,
+            )?
+            .holdout_composite()
+    }
+
     /// Score one prediction, returning both the clamped score and feedback.
     pub fn evaluate(&self, gold: &GoldExample, prediction: &Prediction) -> Result<MetricScore> {
+        if self.holdout {
+            return Err(GatesError::Value(
+                "Holdout metrics require holdout_score; optimization scoring is refused".to_owned(),
+            ));
+        }
         let agent_output = prediction.output.as_str();
         if self.exact {
             return Self::evaluate_exact(&gold.expected_behavior, agent_output);
@@ -195,6 +236,15 @@ pub fn make_skill_metric(
     exact: bool,
 ) -> SkillMetric {
     SkillMetric::new(judge, artifact_size, max_size, exact)
+}
+
+/// Build an exact judge-only holdout metric; never use it for optimization.
+pub fn make_skill_metric_holdout(
+    judge: Option<LLMJudge>,
+    artifact_size: Option<usize>,
+    max_size: Option<usize>,
+) -> SkillMetric {
+    SkillMetric::new(judge, artifact_size, max_size, false).with_holdout(true)
 }
 
 /// Return the backwards-compatible heuristic metric without model calls.

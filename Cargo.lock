@@ -498,6 +498,7 @@ name = "hermes-evolve-routing"
 version = "0.1.0"
 dependencies = [
  "hermes-evolve-core",
+ "hermes-evolve-lm",
  "hermes-evolve-stats",
  "serde",
  "serde_json",

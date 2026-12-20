@@ -108,13 +108,28 @@ fn atomic_store(target: &Path, data: &[u8]) -> Result<()> {
 
 /// Capture an eligible workspace edit under a content address.
 pub fn capture(work: &Path, snapshot: &Path, store: &Path, step: i64) -> Result<Value> {
+    capture_scoped(work, snapshot, store, step, None)
+}
+
+/// Capture an eligible workspace edit under an explicit source scope.
+///
+/// `allowed_files` replaces the default `agent/` Python scope and must name a
+/// nonempty set of existing Python files in the snapshot. One out-of-scope
+/// edit rejects the whole capture.
+pub fn capture_scoped(
+    work: &Path,
+    snapshot: &Path,
+    store: &Path,
+    step: i64,
+    allowed_files: Option<&BTreeSet<String>>,
+) -> Result<Value> {
     if step < 0 {
         return Err(VerificationError::Value(
             "expected nonnegative decision index".to_owned(),
         ));
     }
     must_be_separate(work, snapshot, store)?;
-    let result = crate::repair_edits::collect(work, snapshot);
+    let result = crate::repair_edits::collect_scoped(work, snapshot, allowed_files)?;
     let Some(result_object) = result.as_object() else {
         return Err(VerificationError::Integrity(
             "invalid collect result".to_owned(),
@@ -227,6 +242,82 @@ fn identity(receipt: &Value, contract: &str) -> Result<(String, String)> {
         ));
     }
     Ok((digest.to_owned(), contract.to_owned()))
+}
+
+/// Regrade distinct prior edits newest first without accepting a submission.
+///
+/// Pass one stopped attempt's trusted capture history, not a worker-provided
+/// list. Eligible receipts are tried newest first, skipping repeated content
+/// addresses, up to `max_checks` distinct candidates. The verifier must grade
+/// the whole edit in a fresh isolated sandbox against the supplied current
+/// contract and return an explicit boolean; no historical verdict is reused.
+pub fn recover_verified<F>(
+    snapshot: &Path,
+    store: &Path,
+    receipts: &Value,
+    contract: &str,
+    verify: F,
+    max_checks: i64,
+) -> Result<Option<Value>>
+where
+    F: Fn(&BTreeMap<String, String>, &str) -> Result<bool>,
+{
+    if max_checks < 1 {
+        return Err(VerificationError::Value(
+            "expected a positive recovery budget".to_owned(),
+        ));
+    }
+    let receipt_message = "expected ordered capture receipts";
+    let Some(items) = receipts.as_array() else {
+        return Err(VerificationError::Value(receipt_message.to_owned()));
+    };
+    let mut previous = -1_i64;
+    let mut candidates: Vec<(i64, String)> = Vec::new();
+    for row in items {
+        let Some(object) = row.as_object() else {
+            return Err(VerificationError::Value(receipt_message.to_owned()));
+        };
+        let Some(step) = object.get("step").and_then(strict_i64) else {
+            return Err(VerificationError::Value(receipt_message.to_owned()));
+        };
+        let Some(eligible) = object.get("eligible").and_then(Value::as_bool) else {
+            return Err(VerificationError::Value(receipt_message.to_owned()));
+        };
+        if step <= previous {
+            return Err(VerificationError::Value(receipt_message.to_owned()));
+        }
+        previous = step;
+        if eligible {
+            let (digest, _) = identity(row, contract)?;
+            candidates.push((step, digest));
+        }
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (step, digest) in candidates.iter().rev() {
+        if !seen.insert(digest.clone()) {
+            continue;
+        }
+        let edits = recover(snapshot, store, digest)?;
+        if verify(&edits, contract)? {
+            if recover(snapshot, store, digest)? != edits {
+                return Err(VerificationError::Value(
+                    "verifier modified the candidate".to_owned(),
+                ));
+            }
+            let checks = u64::try_from(seen.len()).unwrap_or(u64::MAX);
+            return Ok(Some(json!({
+                "decision": "candidate_only",
+                "sha256": digest,
+                "step": step,
+                "contract": contract,
+                "checks": checks,
+            })));
+        }
+        if i64::try_from(seen.len()).ok() == Some(max_checks) {
+            break;
+        }
+    }
+    Ok(None)
 }
 
 type GradeFn = dyn Fn(&BTreeMap<String, String>, &str) -> Result<Value> + Send + Sync;

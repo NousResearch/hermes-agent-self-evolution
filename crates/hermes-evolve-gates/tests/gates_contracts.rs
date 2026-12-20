@@ -1195,7 +1195,7 @@ fn llm_judge_selects_model_and_scores_with_length_penalty() {
             ..EvolutionConfig::default()
         },
         ScriptedJudge::with_log(Ok(JudgeResult {
-            correctness: ScoreValue::Bool(true),
+            correctness: ScoreValue::Text("1.0".to_owned()),
             procedure_following: ScoreValue::Text("0.8".to_owned()),
             conciseness: ScoreValue::Number(0.0),
             feedback: None,
@@ -1261,7 +1261,8 @@ fn judge_rejects_out_of_range_and_unparseable_dimensions() {
         let error = score_judge_result(&result, None, None).unwrap_err();
         assert_eq!(
             error,
-            GatesError::Value(format!("could not convert string to float: '{invalid}'"))
+            GatesError::Value("Judge dimensions must be numeric".to_owned()),
+            "{invalid}"
         );
     }
 }

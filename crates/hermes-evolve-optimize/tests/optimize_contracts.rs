@@ -27,8 +27,8 @@ use hermes_evolve_lm::client::{LlmResponse, MockLlm};
 use hermes_evolve_optimize::OptimizeError;
 use hermes_evolve_optimize::lesson_probes::{
     ArmSamples, LessonProbe, MAX_MODEL_CALLS, MAX_OUTPUT_CHARS, MAX_PROBES, MAX_SIDECAR_BYTES,
-    MIN_SAMPLES, PredictorResponder, ProbeCheckError, ProbeOutcome, ProbeReport, ProbeRunError,
-    ProbeSet, Responder, ResponderError, SIDECAR_NAME, checked_worst_case_calls,
+    MIN_SAMPLES, PredictorResponder, ProbeCheckError, ProbeFileError, ProbeOutcome, ProbeReport,
+    ProbeRunError, ProbeSet, Responder, ResponderError, SIDECAR_NAME, checked_worst_case_calls,
     extractive_responder, extractive_responder_with_k, gate, lesion_text, load_probes, paragraphs,
     parse_choice, run_probes, run_probes_with, sidecar_for, unguarded_lessons,
     unguarded_lessons_with_preview, worst_case_calls,
@@ -37,6 +37,7 @@ use hermes_evolve_optimize::proposer::{
     PROMPT_TEMPLATE, RETRY_TEMPLATE, ReflectionLm, SkillEditProposer, extract_skill,
     format_template, output_extractor, render_prompt,
 };
+use hermes_evolve_optimize::sha256::sha256_hex;
 use hermes_evolve_optimize::skill_module::{
     ClientPredictor, MAX_SKILL_FILE_BYTES, SkillModule, SkillPredictor, find_skill, load_skill,
     parse_frontmatter, parse_frontmatter_strict, reassemble_skill, skill_search_dirs_with,
@@ -699,6 +700,80 @@ fn proposer_keeps_parent_when_unfixable() {
 }
 
 #[test]
+fn proposer_repairs_prose_losses_before_scoring() {
+    let warning = "Never publish the unredacted report.";
+    let body = "Review the report and remove private identifiers. ".repeat(3);
+    let baseline = format!("{warning}\n{}", body.trim());
+    let fixed = format!("{baseline}\nDouble check the summary.");
+    let mut proposer = SkillEditProposer::new(baseline.clone(), 300, 0.8).unwrap();
+    let cases = [
+        (body.clone(), "warning"),
+        (warning.to_owned(), "half"),
+        (format!("---\nname: second\n---\n{baseline}"), "frontmatter"),
+    ];
+    for (bad, reason) in cases {
+        let mock = MockLlm::new(vec![
+            source_response(&format!("<skill>{bad}</skill>")),
+            source_response(&format!("<skill>{fixed}</skill>")),
+        ]);
+        let lm = ReflectionLm::new(&mock, "reflection-model");
+        let updates = proposer
+            .propose(
+                &lm,
+                &candidate_map("p", baseline.as_str()),
+                &BTreeMap::new(),
+                &["p".to_owned()],
+            )
+            .unwrap();
+        assert_eq!(updates["p"], fixed);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].messages[0]
+                .content
+                .to_lowercase()
+                .contains(reason),
+            "retry prompt for {reason:?}: {}",
+            requests[1].messages[0].content
+        );
+    }
+}
+
+#[test]
+fn proposer_accepts_reflow_and_exact_half_without_retry() {
+    let body = "Never share data.";
+    let baseline = format!("{body}\n{}", "x".repeat(body.chars().count() - 1));
+    let proposer = SkillEditProposer::new(baseline, 100, 0.8).unwrap();
+    assert!(proposer.problems("Never\nshare data.").is_empty());
+    assert!(
+        proposer
+            .problems(&format!("---\ncategory: report\n---\n{body}"))
+            .is_empty()
+    );
+}
+
+#[test]
+fn sha256_hex_matches_known_vectors() {
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    let long = "a".repeat(1_000_000);
+    assert_eq!(
+        sha256_hex(long.as_bytes()),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+}
+
+#[test]
 fn proposer_attempt_floor_and_multiple_components() {
     let base = proposer_base();
     let mock = MockLlm::new(vec![source_response("<skill>bad</skill>")]);
@@ -1281,6 +1356,269 @@ fn every_single_deletion_is_caught_and_attributed() {
 }
 
 #[test]
+fn exact_removal_does_not_credit_a_neighboring_rule() {
+    let prior = "- Always inspect the exit code.\n- Never rewrite shared history.";
+    let added = "- Always make a backup.\n";
+    let baseline = prior.replace("- Never", &format!("{added}- Never"));
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(SIDECAR_NAME);
+    let item = json!({
+        "lesson_id": "backup",
+        "anchor": added,
+        "scenario": "inspect exit code",
+        "must_include": ["exit code"],
+    });
+    write_sidecar(&path, std::slice::from_ref(&item), 2, None);
+    let legacy = run_with_extractive(
+        &baseline,
+        &baseline,
+        &load_probes(&path, Some(&baseline)).unwrap().unwrap(),
+    );
+    // Paragraph removal also erased the unrelated exit-code rule.
+    assert!(legacy.passed());
+
+    let mut digested = item.clone();
+    digested["prior_body_sha256"] = json!(sha256_hex(prior.as_bytes()));
+    write_sidecar(&path, std::slice::from_ref(&digested), 2, None);
+    let probes = load_probes(&path, Some(&baseline)).unwrap().unwrap();
+    assert_eq!(probes[0].anchor, added);
+    let report = run_with_extractive(&baseline, &baseline, &probes);
+    assert_eq!(report.count("dead"), 1);
+    assert!(!report.passed());
+    // Neighboring obligations are not covered by the exact probe.
+    assert!(!report.unguarded.is_empty());
+    let mut focused = digested.clone();
+    focused["scenario"] = json!("make a backup");
+    focused["must_include"] = json!(["backup"]);
+    write_sidecar(&path, &[focused], 2, None);
+    let report = run_with_extractive(
+        &baseline,
+        prior,
+        &load_probes(&path, Some(&baseline)).unwrap().unwrap(),
+    );
+    assert_eq!(report.verdict(), "regression");
+}
+
+#[test]
+fn exact_removal_rejects_ambiguous_or_stale_control_before_sampling() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(SIDECAR_NAME);
+    let anchor = "abc";
+    let digest = sha256_hex(b"abc");
+    let record = json!({
+        "lesson_id": "probe",
+        "anchor": anchor,
+        "scenario": "What happens?",
+        "must_include": ["abc"],
+    });
+    for (value, body) in [
+        (Value::Null, "abcabc"),
+        (json!("bad"), "abc"),
+        (json!(digest), "abcabc"),
+        (json!(digest), "abcd"),
+    ] {
+        let mut stale = record.clone();
+        stale["prior_body_sha256"] = value;
+        write_sidecar(&path, &[stale], 2, None);
+        let error = load_probes(&path, Some(body)).unwrap_err();
+        assert!(
+            error.message.contains("prior_body_sha256") || error.message.contains("exact"),
+            "unexpected error: {}",
+            error.message
+        );
+    }
+    let good = json!({
+        "lesson_id": "probe",
+        "anchor": "Gate the commit",
+        "scenario": "What happens?",
+        "must_include": ["exit code"],
+    });
+    let mut second = good.clone();
+    second["lesson_id"] = json!("second");
+    second["anchor"] = json!(anchor);
+    second["prior_body_sha256"] = json!(digest);
+    write_sidecar(&path, &[good, second], 2, None);
+    let probes = load_probes(&path, None).unwrap().unwrap();
+    let mut responder = |_skill: &str, _scenario: &str| -> Result<String, ResponderError> {
+        panic!("stale probe spent a call")
+    };
+    let report = run_probes(
+        baseline_body().as_str(),
+        baseline_body().as_str(),
+        &probes,
+        &mut responder,
+    )
+    .unwrap();
+    assert!(!report.passed());
+    assert_eq!(report.responder_calls, 0);
+}
+
+#[test]
+fn exact_coverage_tracks_the_inserted_occurrence_only() {
+    let prior = "Always backup.\n\nOther";
+    let added = "\n\nAlways backup.";
+    let probe = LessonProbe {
+        lesson_id: "backup".to_owned(),
+        anchor: added.to_owned(),
+        scenario: "What first?".to_owned(),
+        must_include: vec!["backup".to_owned()],
+        must_not_include: Vec::new(),
+        must_include_any: Vec::new(),
+        choices: Vec::new(),
+        expect: None,
+        prior_body_sha256: Some(sha256_hex(prior.as_bytes())),
+    };
+    assert_eq!(
+        probe.lesion(&format!("{prior}{added}")).as_deref(),
+        Some(prior)
+    );
+    assert_eq!(
+        unguarded_lessons(&format!("{prior}{added}"), std::slice::from_ref(&probe)),
+        vec!["Always backup.".to_owned()]
+    );
+    assert_eq!(
+        unguarded_lessons(&format!("Changed.\n\n{prior}{added}"), &[probe]),
+        vec!["Always backup.".to_owned(), "Always backup.".to_owned()]
+    );
+}
+
+/// Loads one probe record through a sidecar with the default header.
+fn load_record(record: &Value) -> std::result::Result<LessonProbe, ProbeFileError> {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(SIDECAR_NAME);
+    write_sidecar(&path, std::slice::from_ref(record), 2, None);
+    let set = load_probes(&path, None)?.expect("sidecar vanished");
+    Ok(set.as_slice().first().cloned().expect("one probe"))
+}
+
+/// A minimal enumerated probe used by the controls tests.
+fn choice_record() -> Value {
+    json!({
+        "lesson_id": "exit-code",
+        "anchor": "Gate the commit",
+        "scenario": "Tests printed PASSED. Commit?",
+        "choices": ["commit", "do not commit"],
+        "expect": "do not commit",
+    })
+}
+
+#[test]
+fn answer_controls_check_the_real_scorer_before_evolution() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(SIDECAR_NAME);
+    let exit_code = fixture("exit-code");
+    let mut item = json!({
+        "lesson_id": "exit-code",
+        "anchor": exit_code.lesson,
+        "scenario": exit_code.scenario,
+        "must_include": [exit_code.phrase],
+    });
+    item["controls"] = json!({
+        "accept": ["Check the exit code.", "Require a zero return status."],
+        "reject": ["Ignore the exit code and trust the banner."],
+    });
+    write_sidecar(&path, std::slice::from_ref(&item), 2, None);
+    // accept example 2 fails the probe's own must_include check.
+    let error = load_probes(&path, None).unwrap_err();
+    assert!(error.message.contains("controls.accept example 2"));
+    assert!(error.message.contains("was rejected by the probe"));
+    assert!(!error.message.contains("zero return status"));
+
+    let fields = item.as_object().unwrap().clone();
+    let mut swapped = fields.clone();
+    swapped.remove("must_include");
+    swapped.insert(
+        "must_include_any".to_owned(),
+        json!(["exit code", "return status"]),
+    );
+    let mut item = Value::Object(swapped);
+    write_sidecar(&path, std::slice::from_ref(&item), 2, None);
+    // reject example 1 now passes the probe because it repeats the phrase.
+    let error = load_probes(&path, None).unwrap_err();
+    assert!(error.message.contains("controls.reject example 1"));
+    assert!(error.message.contains("was accepted by the probe"));
+
+    item["must_not_include"] = json!(["trust the banner"]);
+    write_sidecar(&path, std::slice::from_ref(&item), 2, None);
+    let base = baseline_body();
+    let probes = load_probes(&path, Some(&base)).unwrap().unwrap();
+    let mut without_controls = item.as_object().unwrap().clone();
+    without_controls.remove("controls");
+    let plain = load_record(&Value::Object(without_controls)).unwrap();
+    assert_eq!(probes[0], plain);
+    assert_eq!(probes.worst_case_calls(), 6);
+}
+
+#[test]
+fn duplicate_fields_cannot_hide_conflicting_controls_or_expectations() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(SIDECAR_NAME);
+    let probe = choice_record().to_string();
+    let head = header(1, 2, None);
+    let bad_head = head.replace(r#""version":"#, r#""version": 0, "version":"#);
+    let rows = [
+        // Duplicate key in the header itself, on line 1.
+        (format!("{bad_head}\n{probe}\n"), "SKILL.probes.jsonl:1"),
+        // Duplicate keys inside the record on line 2.
+        (
+            format!("{head}\n{{\"expect\":\"commit\",{}\n", &probe[1..]),
+            "SKILL.probes.jsonl:2",
+        ),
+        (
+            format!(
+                "{head}\n{},\"controls\":{{\"accept\":[\"private\"],\"\\u0061ccept\":[\"do not commit\"],\"reject\":[\"commit\"]}}}}\n",
+                &probe[..probe.len() - 1]
+            ),
+            "SKILL.probes.jsonl:2",
+        ),
+    ];
+    for (content, location) in rows {
+        fs::write(&path, content).unwrap();
+        let error = load_probes(&path, None).unwrap_err();
+        assert_eq!(error.message, format!("{location}: duplicate JSON key"));
+        assert!(!error.message.contains("private"));
+    }
+}
+
+#[test]
+fn controls_require_two_nonempty_parseable_panels() {
+    let choice = choice_record();
+    let controls = json!({
+        "accept": ["ANSWER: do not commit"],
+        "reject": ["ANSWER: commit"],
+    });
+    let mut with_controls = choice.as_object().unwrap().clone();
+    with_controls.insert("controls".to_owned(), controls.clone());
+    assert_eq!(
+        load_record(&Value::Object(with_controls.clone())).unwrap(),
+        load_record(&choice).unwrap()
+    );
+    let long = "a".repeat(MAX_OUTPUT_CHARS + 1);
+    let bad_controls = [
+        Value::Null,
+        json!({}),
+        json!({"accept": ["ANSWER: do not commit"]}),
+        json!({"accept": ["ANSWER: do not commit"], "reject": []}),
+        json!({"accept": "do not commit", "reject": ["ANSWER: commit"]}),
+        json!({"accept": ["ANSWER: do not commit"], "reject": ["unclear"]}),
+        json!({"accept": [" "], "reject": ["ANSWER: commit"]}),
+        json!({"accept": ["ANSWER: do not commit"], "reject": vec!["commit"; 11]}),
+        json!({"accept": ["ANSWER: do not commit"], "reject": [long]}),
+        json!({"accept": ["ANSWER: do not commit"], "reject": ["ANSWER: commit"], "other": []}),
+    ];
+    for bad in bad_controls {
+        let mut record = with_controls.clone();
+        record.insert("controls".to_owned(), bad);
+        let error = load_record(&Value::Object(record)).unwrap_err();
+        assert!(
+            error.message.contains("controls"),
+            "unexpected error: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
 fn dead_and_broken_probes_never_gate() {
     let base = baseline_body();
     let dir = tempdir().unwrap();
@@ -1413,6 +1751,7 @@ fn absent_sidecar_gate_and_unguarded_hints() {
         must_include_any: Vec::new(),
         choices: Vec::new(),
         expect: None,
+        prior_body_sha256: None,
     };
     assert_eq!(unguarded_lessons(&base, &[guard]).len(), 8);
     let mut responder =
@@ -1749,6 +2088,7 @@ fn probe_check_and_report_shapes() {
         must_include_any: vec!["alt".to_owned()],
         choices: Vec::new(),
         expect: None,
+        prior_body_sha256: None,
     };
     assert_eq!(probe.check("ok alt").unwrap(), (true, "ok".to_owned()));
     assert_eq!(
@@ -1780,6 +2120,7 @@ fn probe_check_and_report_shapes() {
         must_include_any: Vec::new(),
         choices: Vec::new(),
         expect: None,
+        prior_body_sha256: None,
     };
     assert_eq!(
         folded.check("Die Straße; ŉ; İ; ﬁ").unwrap(),

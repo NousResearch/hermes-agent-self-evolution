@@ -15,7 +15,7 @@ use crate::pycompat::trim_python;
 pub use hermes_evolve_text::constraints::{
     ArtifactType, ConstraintLimits, ConstraintResult, char_count, check_content_retention,
     check_growth, check_non_empty, check_size, check_skill_constraints, check_skill_structure,
-    code_span_retention, extract_code_spans,
+    code_span_retention, extract_code_spans, has_nested_frontmatter, prose_retention_failure,
 };
 
 /// Identifier of the test-suite gate.

@@ -183,19 +183,68 @@ pub struct AssembledCompletion {
     pub text: String,
     /// Finish reasons observed in order.
     pub finishes: Vec<String>,
-    /// Last truthy usage object observed.
+    /// Merged truthy usage snapshots observed in the stream.
     pub usage: Value,
+}
+
+/// Tolerant assembly result that retains billing evidence across failures.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamAssembly {
+    /// Fully validated completion when the stream assembled without error.
+    pub completion: Option<AssembledCompletion>,
+    /// Last merged non-empty usage object observed before any failure.
+    pub usage: Option<Value>,
+    /// Distinct non-negative reported costs in first-seen order.
+    pub costs: Vec<f64>,
+    /// Model identifiers observed before any failure.
+    pub models: Vec<String>,
+    /// Finish reasons observed before any failure.
+    pub finishes: Vec<String>,
+    /// Concatenated text observed before any failure.
+    pub text: String,
+    /// Error that stopped assembly, if any.
+    pub error: Option<LmError>,
+}
+
+impl StreamAssembly {
+    /// Return the completed assembly or its first failure.
+    pub fn into_result(self) -> Result<AssembledCompletion> {
+        let Self {
+            completion, error, ..
+        } = self;
+        completion.ok_or_else(|| {
+            error.unwrap_or_else(|| invalid("missing Nous usage; check billing before retrying"))
+        })
+    }
 }
 
 /// Parse SSE lines and assemble one streamed completion.
 pub fn assemble_stream<'a>(
     lines: impl IntoIterator<Item = &'a str>,
 ) -> Result<AssembledCompletion> {
+    assemble_stream_tracking(lines).into_result()
+}
+
+/// Assemble a stream while retaining usage and costs observed before a failure.
+///
+/// A stream error, an explicit `event: error`, a missing usage object, or more
+/// than one distinct reported cost fails the completion. The partial usage,
+/// models, text, finishes, and costs remain available for a billing receipt.
+pub fn assemble_stream_tracking<'a>(lines: impl IntoIterator<Item = &'a str>) -> StreamAssembly {
     let mut models = BTreeSet::new();
     let mut text = String::new();
     let mut finishes = Vec::new();
     let mut usage = None;
+    let mut costs = Vec::new();
+    let mut error = None;
     for line in lines {
+        if line
+            .strip_prefix("event:")
+            .is_some_and(|rest| rest.trim() == "error")
+        {
+            error = Some(invalid("Nous stream reported an error"));
+            break;
+        }
         let Some(rest) = line.strip_prefix("data:") else {
             continue;
         };
@@ -203,23 +252,45 @@ pub fn assemble_stream<'a>(
         if payload == "[DONE]" {
             break;
         }
-        let event: Value =
-            serde_json::from_str(payload).map_err(|error| invalid(error.to_string()))?;
-        let object = event
-            .as_object()
-            .ok_or_else(|| invalid("expected a completion event object"))?;
-        collect_model(object, &mut models)?;
-        collect_usage(object, &mut usage);
-        collect_choices(object, &mut text, &mut finishes)?;
+        let parsed = serde_json::from_str::<Value>(payload)
+            .map_err(|parse| invalid(parse.to_string()))
+            .and_then(|event| {
+                let object = event
+                    .as_object()
+                    .ok_or_else(|| invalid("expected a completion event object"))?;
+                collect_usage(object, &mut usage, &mut costs);
+                collect_model(object, &mut models)?;
+                collect_choices(object, &mut text, &mut finishes)
+            });
+        if let Err(failure) = parsed {
+            error = Some(failure);
+            break;
+        }
     }
-    let usage =
-        usage.ok_or_else(|| invalid("missing Nous usage; check billing before retrying"))?;
-    Ok(AssembledCompletion {
-        models: models.into_iter().collect(),
-        text,
-        finishes,
+    if error.is_none() && usage.is_none() {
+        error = Some(invalid("missing Nous usage; check billing before retrying"));
+    }
+    if error.is_none() && costs.len() > 1 {
+        error = Some(invalid(
+            "conflicting Nous charges; reconcile billing before retrying",
+        ));
+    }
+    let models: Vec<String> = models.into_iter().collect();
+    let completion = error.is_none().then(|| AssembledCompletion {
+        models: models.clone(),
+        text: text.clone(),
+        finishes: finishes.clone(),
+        usage: usage.clone().unwrap_or(Value::Null),
+    });
+    StreamAssembly {
+        completion,
         usage,
-    })
+        costs,
+        models,
+        finishes,
+        text,
+        error,
+    }
 }
 
 fn collect_model(object: &Map<String, Value>, models: &mut BTreeSet<String>) -> Result<()> {
@@ -236,13 +307,37 @@ fn collect_model(object: &Map<String, Value>, models: &mut BTreeSet<String>) -> 
     Ok(())
 }
 
-fn collect_usage(object: &Map<String, Value>, usage: &mut Option<Value>) {
+fn collect_usage(
+    object: &Map<String, Value>,
+    usage: &mut Option<Value>,
+    observed_costs: &mut Vec<f64>,
+) {
     let Some(value) = object.get("usage") else {
         return;
     };
-    if is_truthy(value) {
-        *usage = Some(value.clone());
+    if !is_truthy(value) {
+        return;
     }
+    let Some(snapshot) = value.as_object() else {
+        *usage = Some(value.clone());
+        return;
+    };
+    if let Some(cost) = snapshot
+        .get("cost")
+        .and_then(Value::as_f64)
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+        && !observed_costs.contains(&cost)
+    {
+        observed_costs.push(cost);
+    }
+    let mut merged = match usage.take() {
+        Some(Value::Object(existing)) => existing,
+        _ => Map::new(),
+    };
+    for (key, item) in snapshot {
+        merged.insert(key.clone(), item.clone());
+    }
+    *usage = Some(Value::Object(merged));
 }
 
 fn collect_choices(
@@ -788,6 +883,25 @@ pub struct MeterSummary {
     pub bound: bool,
 }
 
+/// Refuse failed-stream receipts and receipts without one unambiguous cost.
+fn reject_unbillable_receipts(receipts: &[Value]) -> Result<()> {
+    if receipts
+        .iter()
+        .any(|receipt| receipt.get("stream_failed").is_some_and(is_truthy))
+    {
+        return Err(invalid(
+            "failed stream: retain usage for billing, not episode scoring",
+        ));
+    }
+    let ambiguous = receipts.iter().any(|receipt| {
+        receipt.get("reported_costs").is_some() || receipt.get("cost").is_none_or(Value::is_null)
+    });
+    if ambiguous {
+        return Err(invalid("ambiguous reported cost; check provider billing"));
+    }
+    Ok(())
+}
+
 /// Reconcile episode rows with ordered receipt records.
 pub fn verify_meter(rows: &[Value], receipts: &[Value]) -> Result<MeterSummary> {
     let expected_calls = rows.iter().try_fold(0_usize, |total, row| {
@@ -797,6 +911,7 @@ pub fn verify_meter(rows: &[Value], receipts: &[Value]) -> Result<MeterSummary> 
     if receipts.len() != expected_calls {
         return Err(invalid("incomplete or extra Nous receipts"));
     }
+    reject_unbillable_receipts(receipts)?;
     let bound = receipts
         .iter()
         .any(|receipt| receipt.get("request_sha256").is_some())
