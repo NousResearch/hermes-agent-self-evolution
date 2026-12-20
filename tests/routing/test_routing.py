@@ -152,6 +152,29 @@ def test_gate_refuses_vacuous_or_unmeasured_edits():
     assert not unseen.accepted and any("maps" in r for r in unseen.reasons)
 
 
+def test_forwarded_predictions_are_still_replay_not_fresh_votes():
+    from functools import partial, wraps
+
+    held = DS.split("test")
+    live = LexicalSelector()
+    saved = PredictionsSelector({e.query: live(e.query, CAT).outcome_label for e in held.examples})
+    candidate = CAT.with_descriptions({"maps": "Nearby places."})
+
+    @wraps(saved)
+    def traced(q, c):
+        return saved(q, c)
+
+    for selector in (traced, partial(saved), saved.__call__, lambda q, c: saved(q, c),
+                     lambda q, c: live(q, c) if c is CAT else saved(q, c)):
+        assert evaluate(held, CAT, selector) == evaluate(held, CAT, live)
+        gate = regression_gate(DS, CAT, candidate, selector, check_reverse=True)
+        assert not gate.accepted and not gate.checks and "prediction" in gate.reasons[0]
+        with pytest.raises(ValueError, match="prediction"):
+            compare(held, CAT, candidate, selector)
+
+    assert compare(held, CAT, CAT, partial(live)) == compare(held, CAT, CAT, live)
+
+
 def test_single_catalog_predictions_cannot_certify_an_edit():
     test = DS.split("test")
     selector = LexicalSelector()

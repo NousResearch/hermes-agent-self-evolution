@@ -15,7 +15,7 @@ import json
 import math
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Optional, Protocol
 
@@ -31,6 +31,9 @@ class Decision:
     abstained: bool = False
     unknown: Optional[str] = None
     scores: tuple = field(default=(), compare=False)  # top-k (name, score)
+
+    # Forwarding wrappers can hide the selector type, but not the returned evidence.
+    replayed: bool = field(default=False, compare=False, repr=False, kw_only=True)
 
     @property
     def outcome_label(self) -> str:
@@ -253,14 +256,16 @@ class PredictionsSelector:
         outputs = self._id_outputs.get(example.query)
         if outputs is None:
             return self(example.query, catalog)
-        if example.id not in outputs:
-            return Decision(None, unknown="<missing prediction>")
-        return parse_selection(outputs[example.id], catalog)
+        return self._recorded(outputs, example.id, catalog)
 
     def __call__(self, query: str, catalog: SkillCatalog) -> Decision:
-        if query not in self.rows:
-            return Decision(None, unknown="<missing prediction>")
-        return parse_selection(self.rows[query], catalog)
+        return self._recorded(self.rows, query, catalog)
+
+    @staticmethod
+    def _recorded(rows, key, catalog):
+        if key not in rows:
+            return Decision(None, unknown="<missing prediction>", replayed=True)
+        return replace(parse_selection(rows[key], catalog), replayed=True)
 
 
 def selection_prompt(query: str, catalog: SkillCatalog) -> str:
