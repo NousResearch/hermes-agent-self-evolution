@@ -6,6 +6,85 @@ import pytest
 from evolution.verification.repair_checkpoint import capture, recover, speculative_grade
 
 
+def test_host_file_scope_replaces_default_and_rejects_whole_outside_edit(tmp_path):
+    base, work, store = (tmp_path / p for p in ("base", "work", "private"))
+    files = {"tools/args.py", "tools/device/dispatch.py"}
+    for name in files | {"agent/other.py", "tools/config.txt"}:
+        (base / name).parent.mkdir(parents=True, exist_ok=True)
+        (base / name).write_text("original")
+    shutil.copytree(base, work)
+    for name in files:
+        (work / name).write_text("fixed")
+    assert not capture(work, base, store, step=0)["eligible"]
+    receipt = capture(work, base, store, step=1, allowed_files=files)
+    assert recover(base, store, receipt["sha256"]) == dict.fromkeys(files, "fixed")
+    (work / "agent/other.py").write_text("extra")
+    rejected = capture(work, base, store, step=2, allowed_files=files)
+    assert rejected["rejected"] == {"outside": 1} and "sha256" not in rejected
+    for invalid in [set(), {"tools/missing.py"}, {"tools/config.txt"}, {"../args.py"}]:
+        with pytest.raises(ValueError, match="allowed_files"):
+            capture(work, base, store, step=3, allowed_files=invalid)
+
+
+def test_recovery_budget_counts_distinct_candidates_not_repeated_captures(tmp_path):
+    from evolution.verification.repair_checkpoint import recover_verified
+
+    base, work, store = (tmp_path / p for p in ("base", "work", "private"))
+    (base / "agent").mkdir(parents=True)
+    path = "agent/a.py"
+    (base / path).write_text("original")
+    shutil.copytree(base, work)
+    rows = []
+    for step, value in enumerate(("old", "working", "bad", "bad")):
+        (work / path).write_text(value)
+        rows.append(capture(work, base, store, step=step))
+    (work / "unexpected").touch()
+    rows.append(capture(work, base, store, step=4))
+    shutil.rmtree(work)
+    calls = []
+
+    def verify(edits, digest):
+        calls.append((edits[path], digest))
+        return edits[path] == "working" and digest == "a" * 64
+
+    def run(budget, contract="a" * 64):
+        return recover_verified(base, store, rows, contract, verify, max_checks=budget)
+
+    assert run(1) is None
+    found = run(2)
+    assert found == {"decision": "candidate_only", "sha256": rows[1]["sha256"],
+                     "step": 1, "contract": "a" * 64, "checks": 2}
+    assert [x for x, _ in calls] == ["bad", "bad", "working"]
+    assert run(3, "b" * 64) is None
+    rows.reverse()
+    with pytest.raises(ValueError):
+        run(2)
+
+
+def test_recovery_requires_explicit_pass_and_rechecks_the_blob(tmp_path):
+    from evolution.verification.repair_checkpoint import recover_verified
+
+    base, work, store = (tmp_path / p for p in ("base", "work", "private"))
+    (base / "agent").mkdir(parents=True)
+    (base / "agent/a.py").write_text("original")
+    shutil.copytree(base, work)
+    (work / "agent/a.py").write_text("changed")
+    row = capture(work, base, store, step=1)
+
+    def run(verify):
+        return recover_verified(base, store, [row], "a" * 64, verify, max_checks=1)
+
+    with pytest.raises(ValueError):
+        run(lambda *_: {"decision": "hold"})
+
+    def damaged(*_):
+        (store / row["sha256"]).write_bytes(b"tampered")
+        return True
+
+    with pytest.raises(ValueError, match="content changed"):
+        run(damaged)
+
+
 def test_recover_whole_edit_after_worker_exit(tmp_path):
     base, work, store = (tmp_path / p for p in ("base", "work", "private"))
     (base / "agent").mkdir(parents=True)
