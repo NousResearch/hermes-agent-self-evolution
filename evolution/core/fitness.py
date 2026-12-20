@@ -17,6 +17,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import Callable, Optional
 
@@ -74,18 +75,50 @@ class JudgeSignature(dspy.Signature):
     feedback: str = dspy.OutputField(desc="Specific, actionable feedback on what could be improved")
 
 
+class InvalidJudgeScore(ValueError):
+    """A malformed judge field; never include the response in reports."""
+
+
 def _judge_dimension(value) -> float:
     text = str(value).strip()
     # Chat replies may quote a numeric field even outside JSON.
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
         text = text[1:-1]
     try:
-        score = float(text)
-    except ValueError:
-        raise ValueError("Judge dimensions must be numeric") from None
-    if not 0 <= score <= 1:
-        raise ValueError("Judge dimensions must be in [0, 1]")
-    return score
+        # Check before binary rounding can turn an invalid value into 1 or -0.
+        score = Decimal(text)
+    except InvalidOperation:
+        raise InvalidJudgeScore("Judge dimensions must be numeric") from None
+    if not score.is_finite() or not 0 <= score <= 1:
+        raise InvalidJudgeScore("Judge dimensions must be in [0, 1]")
+    return float(score)
+
+
+class _JudgeJSON(dspy.JSONAdapter):
+    def parse(self, signature, completion):
+        # DSPy's JSON repair parser otherwise rounds bare numbers before
+        # string fields see them. Require one unambiguous JSON object.
+        def unique(pairs):
+            if len(dict(pairs)) != len(pairs):
+                raise InvalidJudgeScore("Duplicate judge field")
+            return dict(pairs)
+
+        text = completion.strip()
+        if text.startswith(("```json\n", "```\n")) and text.endswith("```"):
+            text = text.split("\n", 1)[1][:-3]
+        try:
+            fields = json.loads(text, parse_float=str, object_pairs_hook=unique)
+        except (ValueError, RecursionError):
+            raise InvalidJudgeScore("Invalid judge JSON") from None
+        if not isinstance(fields, dict):
+            raise InvalidJudgeScore("Expected a judge JSON object")
+        return super().parse(signature, json.dumps(fields))
+
+
+class _JudgeChat(dspy.ChatAdapter):
+    def _make_json_adapter_fallback(self):
+        return _JudgeJSON(use_native_function_calling=self.use_native_function_calling,
+                          parallel_tool_calls=self.parallel_tool_calls)
 
 
 class LLMJudge:
@@ -116,7 +149,20 @@ class LLMJudge:
     ) -> FitnessScore:
         """Score an agent output using LLM-as-judge."""
         try:
-            with dspy.context(lm=self.lm):
+            adapter = dspy.settings.adapter
+            if adapter is None:
+                adapter = _JudgeChat()
+            elif type(adapter) is dspy.JSONAdapter:
+                adapter = _JudgeJSON(callbacks=adapter.callbacks,
+                                     use_native_function_calling=adapter.use_native_function_calling,
+                                     parallel_tool_calls=adapter.parallel_tool_calls)
+            elif type(adapter) is dspy.ChatAdapter:
+                adapter = _JudgeChat(callbacks=adapter.callbacks,
+                                     use_native_function_calling=adapter.use_native_function_calling,
+                                     native_response_types=adapter.native_response_types,
+                                     use_json_adapter_fallback=adapter.use_json_adapter_fallback,
+                                     parallel_tool_calls=adapter.parallel_tool_calls)
+            with dspy.context(lm=self.lm, adapter=adapter):
                 result = self.judge(
                     task_input=task_input,
                     expected_behavior=expected_behavior,

@@ -38,7 +38,7 @@ from evolution.core.dataset_builder import (
     EvalDataset, GoldenCaseError, GoldenDatasetLoader, SyntheticDatasetBuilder, SyntheticDatasetError, split_overlap_counts, task_vote_key,
 )
 from evolution.core.external_importers import RelevanceScoreError, build_dataset_from_external
-from evolution.core.fitness import LLMJudge, exact_target, make_skill_metric
+from evolution.core.fitness import InvalidJudgeScore, LLMJudge, exact_target, make_skill_metric
 from evolution.core.models import (
     DEFAULT_NUM_RETRIES,
     DEFAULT_TIMEOUT_SECONDS,
@@ -598,7 +598,7 @@ def evolve(
     try:
         with dspy.context(lm=task_lm):
             optimized_module = opt.compile(baseline_module, **compile_kwargs)
-    except (BudgetExhausted, IncompleteGeneration, ModelIdentityError, dspy.LMError, dspy.AdapterParseError) as exc:
+    except (InvalidJudgeScore, BudgetExhausted, IncompleteGeneration, ModelIdentityError, dspy.LMError, dspy.AdapterParseError) as exc:
         return early_stop("optimization", exc)
     optimization_seconds = time.monotonic() - optimization_start
     console.print(f"\n  Optimization completed in {optimization_seconds:.1f}s")
