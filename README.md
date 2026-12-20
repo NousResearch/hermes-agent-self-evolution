@@ -6,7 +6,7 @@ This is a standalone research toolkit for [Hermes Agent](https://github.com/Nous
 
 We also use it to improve the evaluation process itself. When a test misses a regression, the next experiment should be able to catch it.
 
-This repository carries a Rust port of the original Python toolkit: the `evolve` binary implements the offline command surface. [Status of the Rust port](#status-of-the-rust-port) states exactly what it does today.
+This repository carries a Rust port of the original Python toolkit: the `evolve` binary implements both offline commands and guarded live OpenAI-compatible HTTP evolution, without spawning subprocesses. [Status of the Rust port](#status-of-the-rust-port) states exactly what it does today.
 
 [Try it offline](#try-it-offline) · [Evolve a skill](#evolve-a-skill) · [Research guides](#research-guides)
 
@@ -51,23 +51,23 @@ The [demo skill](examples/hermes-agent-fixture/skills/testing/demo-skill/SKILL.m
   --dry-run
 ```
 
-The dry run checks local setup, not provider access or model quality. The dataset audit behind it is library code with no command; [docs/rust-cli.md](docs/rust-cli.md) records the mapping.
+The dry run checks local setup, not provider access or model quality. `evolve dataset {audit,split}` exposes bounded dataset audits and deterministic group-aware splitting; [docs/rust-cli.md](docs/rust-cli.md) records the mapping.
 
-By default the source stays untouched. `--apply` would replace the local skill only after a qualifying improved run, which the offline pipeline cannot produce, so nothing rewrites the source today. The CLI does not commit changes, open a PR or deploy to Hermes Agent. [Skill evaluation reference](docs/skills.md) · [Models, caching and budgets](docs/models.md)
+By default the source stays untouched. `--apply` can replace the local skill after a qualifying improved live run. The CLI never commits changes, opens a PR or deploys to Hermes Agent. [Skill evaluation reference](docs/skills.md) · [Models, caching and budgets](docs/models.md)
 
 > **Data boundary:** Start with public or synthetic examples. Building a dataset from local session history requires explicit consent (`--consent-sessions`) and can save sensitive artifacts locally. Filtering secrets is not anonymization. Never publish private trajectories, raw session data or credentials.
 
 ## Status of the Rust port
 
-The `evolve` binary is the command surface of a Rust port of the Python toolkit. Until the port grows a live path:
+The `evolve` binary is the command surface of a Rust port of the Python toolkit:
 
-- `evolve skill` runs the preflight only and requires `--dry-run`. It refuses `--test-cmd` and never runs an optimizer.
-- No `evolve` command makes a model call or opens a network connection.
+- `evolve skill` supports offline preflight with `--dry-run` and live OpenAI-compatible HTTP evolution using `--api-base`, `--eval-model` and `--optimizer-model`. Public remote HTTPS endpoints also require `--allow-remote-endpoint`; `--run-tests` and `--test-cmd` are always refused.
+- Offline commands and `evolve skill --dry-run` make no network calls. Guarded live HTTP permits plain HTTP for loopback and private LAN endpoints by default; public remote endpoints require HTTPS and `--allow-remote-endpoint`. Link-local and metadata endpoints are refused, proxies and redirects are disabled, and API keys are read only from environment variables named by key flags, never directly from flag values.
 - `evolve verify` serves all 47 verification subcommands, with the same names as the Python module.
-- The routing, targets, continuation and monitor command lines are library code that `evolve` does not expose yet.
+- `evolve routing {catalog,evaluate,order,shortlist,benchmark}`, `evolve targets [args...]`, `evolve continuation [args...]`, `evolve monitor {inventory,duplicates,inspect,snapshot,diff-snapshots,portable}` and `evolve dataset {audit,split}` are exposed; code-evolution commands are not exposed yet.
 - One crate, `hermes-evolve-code`, runs `python3` for its differential tests and is not linked into the binary.
 
-The remaining commands are `evolve report --run-dir`, which inspects a saved run directory, `evolve validate --file`, which checks a skill document or target suite JSON file, `evolve continuation`, which verifies the embedded continuation manifest, and `evolve version`, which prints the workspace status.
+`evolve report --run-dir` inspects a saved run directory, `evolve validate --file` checks a skill document or target suite JSON file, and `evolve version` prints the binary version and workspace crate status. `evolve continuation` without arguments verifies and summarizes the embedded continuation manifest; arguments are forwarded to its `freeze`, `verify`, `run` and `report` command surface.
 
 Every command exits with one of six codes, defined in `crates/hermes-evolve-cli/src/lib.rs`:
 
