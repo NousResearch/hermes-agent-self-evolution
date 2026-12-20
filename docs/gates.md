@@ -1144,6 +1144,22 @@ folder handling always change together, one can disappear from a minimum
 panel and leave a folder-only defect invisible. Pin at least one real
 case for each independently required contract before reducing the panel.
 
+### Preserve repair decisions on an observed panel
+
+`placement.separate(rows, preserve_failures=True)` accepts only `"P"` and `"F"`
+for each observation. Use it to audit a fixed set of already graded revisions
+when a repair must fix something without losing any passing case. For example,
+`FP` and `PF` are distinguishable by the first check alone. That check makes
+the second revision look better even though the second check regressed.
+
+The selector keeps a witness for each direction in which a pass became a
+failure, plus a failure for every non-clean revision. This preserves equality,
+strict inclusion and incomparability of failure sets on those rows, not the
+number or identity of all failures. Required probes, context coverage and the
+16-split search limit still apply. Identical all-pass rows can yield no probes;
+that is not a passing verification run. Do not supply the reduced panel as the
+acceptance contract for a new repair. Grade unseen revisions on the full suite.
+
 ### Check both sides of ordered transitions
 
 For a reviewed discrete sweep, call `placement.transition_pairs(axis, baseline)`
