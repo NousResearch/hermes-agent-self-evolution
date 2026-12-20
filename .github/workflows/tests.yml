@@ -31,3 +31,36 @@ jobs:
           export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
           cargo test --workspace --locked
+
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Install audit tools
+        run: cargo install --locked cargo-audit@0.23.0 cargo-deny@0.22.3
+      - name: Audit advisories
+        # Unmaintained advisories are warnings, so RUSTSEC-2024-0449 does not fail the gate.
+        run: cargo audit
+      - name: Check policy
+        run: cargo deny check
+
+  cpython-reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Verify CPython
+        run: python3 --version
+      - name: Reference-parity tests
+        run: cargo test -p hermes-evolve-code --features cpython-reference --locked
