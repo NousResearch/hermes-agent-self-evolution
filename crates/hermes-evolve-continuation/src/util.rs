@@ -191,53 +191,46 @@ pub(crate) fn open_append(path: &Path) -> Result<File> {
 /// swapped for a symbolic link between the component check and the rename is
 /// refused rather than followed.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    ensure_no_symlink_components(path)?;
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let parent_metadata = std::fs::symlink_metadata(parent)?;
-    if !parent_metadata.file_type().is_dir() {
-        return Err(ContinuationError::Io(std::io::Error::new(
+    hermes_evolve_core::fs::write_atomic_detailed(path, bytes).map_err(core_write_error)
+}
+
+/// Convert a shared atomic-write error into the continuation error type.
+fn core_write_error(error: hermes_evolve_core::fs::WriteAtomicError) -> ContinuationError {
+    use hermes_evolve_core::fs::WriteAtomicError;
+
+    let invalid_input = |message| {
+        ContinuationError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("{}: refusing non-directory parent", parent.display()),
-        )));
-    }
-    let Some(file_name) = path.file_name() else {
-        return Err(ContinuationError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{}: target path has no file name", path.display()),
-        )));
+            message,
+        ))
     };
-    let base_name = file_name.to_string_lossy().into_owned();
-    let process = std::process::id();
-    let mut last_error: Option<std::io::Error> = None;
-    for _ in 0..100 {
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(".{base_name}.{process}.{counter}.tmp"));
-        verify_parent(parent, &parent_metadata)?;
-        match open_exclusive_regular(&temporary, parent, &parent_metadata) {
-            Ok(mut file) => {
-                if let Err(error) =
-                    write_and_rename(&mut file, &temporary, path, parent, &parent_metadata, bytes)
-                {
-                    remove_temporary(&temporary, parent, &parent_metadata);
-                    return Err(error);
-                }
-                return Ok(());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                last_error = Some(error);
-            }
-            Err(error) => return Err(ContinuationError::Io(error)),
+    match error {
+        WriteAtomicError::MissingFileName(path) => {
+            invalid_input(format!("{}: target path has no file name", path.display()))
         }
-    }
-    Err(ContinuationError::Io(last_error.unwrap_or_else(|| {
-        std::io::Error::new(
+        WriteAtomicError::Symlink(path) => {
+            ContinuationError::value(format!("refusing symlink: {}", path.display()))
+        }
+        WriteAtomicError::NotRegularFile(path) => {
+            invalid_input(format!("{}: refusing non-regular file", path.display()))
+        }
+        WriteAtomicError::NonDirectoryParent(path) => {
+            invalid_input(format!("{}: refusing non-directory parent", path.display()))
+        }
+        WriteAtomicError::ParentChanged(path) => invalid_input(format!(
+            "{}: directory changed during atomic write",
+            path.display()
+        )),
+        WriteAtomicError::TempChanged(path) => invalid_input(format!(
+            "{}: temporary file changed during atomic write",
+            path.display()
+        )),
+        WriteAtomicError::TempCollision(_) => ContinuationError::Io(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "temporary file collision",
-        )
-    })))
+        )),
+        WriteAtomicError::Io(error) => ContinuationError::Io(error),
+    }
 }
 
 /// Write fresh bytes atomically without replacing an existing target.
@@ -345,25 +338,6 @@ fn open_exclusive_regular(
     Ok(file)
 }
 
-/// Write, sync, and rename a verified temporary file over the target.
-fn write_and_rename(
-    file: &mut File,
-    temporary: &Path,
-    path: &Path,
-    parent: &Path,
-    parent_metadata: &std::fs::Metadata,
-    bytes: &[u8],
-) -> Result<()> {
-    file.write_all(bytes)?;
-    file.flush()?;
-    file.sync_all()?;
-    verify_parent(parent, parent_metadata)?;
-    verify_temporary_is_opened_file(temporary, file)?;
-    validate_target_path(path)?;
-    std::fs::rename(temporary, path)?;
-    Ok(())
-}
-
 /// Write, sync, verify, and hard-link a fresh temporary file into place.
 fn write_fresh_and_link(
     file: &mut File,
@@ -449,26 +423,6 @@ fn symlink_error(path: &Path) -> std::io::Error {
         std::io::ErrorKind::InvalidInput,
         format!("refusing symlink: {}", path.display()),
     )
-}
-
-/// Reject a target path that is a symlink or a non-regular file.
-fn validate_target_path(path: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(ContinuationError::value(format!(
-                    "refusing symlink: {}",
-                    path.display()
-                )));
-            }
-            if !metadata.file_type().is_file() {
-                return Err(not_regular_file(path));
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(ContinuationError::Io(error)),
-    }
 }
 
 /// Report whether two metadata snapshots describe the same file on Unix.
@@ -557,6 +511,36 @@ pub(crate) fn read_text_bounded(path: &Path, max_bytes: usize) -> Result<String>
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::io;
+    use std::path::PathBuf;
+
+    use hermes_evolve_core::fs::WriteAtomicError;
+
+    use crate::error::ContinuationError;
+
+    fn assert_invalid_input(error: ContinuationError, expected: &str) {
+        match error {
+            ContinuationError::Io(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                assert_eq!(error.to_string(), expected);
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn atomic_write_errors_preserve_continuation_contract() {
+        let path = PathBuf::from("artifact.txt");
+        assert_invalid_input(
+            super::core_write_error(WriteAtomicError::NotRegularFile(path.clone())),
+            &format!("{}: refusing non-regular file", path.display()),
+        );
+        assert_invalid_input(
+            super::core_write_error(WriteAtomicError::MissingFileName(path.clone())),
+            &format!("{}: target path has no file name", path.display()),
+        );
+    }
+
     #[test]
     fn o_nofollow_flag_matches_target_architecture() {
         #[cfg(all(

@@ -1,15 +1,11 @@
 //! Bounded reads, symbolic-link refusal, atomic writes, and timestamp helpers.
 
 use std::ffi::OsStr;
-use std::fs::{DirBuilder, File, Metadata, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::fs::{DirBuilder, File, Metadata};
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{PipelineError, Result};
-
-/// Counter used to build unique sibling temporary names for atomic writes.
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Device and inode identity of a file.
 ///
@@ -270,204 +266,44 @@ fn verify_directory_metadata(path: &Path, metadata: &Metadata) -> Result<()> {
 /// temp creation and immediately before rename.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure_no_symlink_components(path)?;
-    let existing_mode = existing_target_mode(path)?;
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
     create_dir_all_checked(parent)?;
-    ensure_no_symlink_components(parent)?;
-    let parent_metadata = std::fs::symlink_metadata(parent)?;
-    verify_directory_metadata(parent, &parent_metadata)?;
-    let Some(file_name) = path.file_name() else {
-        return Err(PipelineError::Value(
-            "target path has no file name".to_owned(),
-        ));
-    };
-    let base_name = file_name.to_string_lossy().into_owned();
-    let process = std::process::id();
-    let mut last_error: Option<std::io::Error> = None;
-    for _ in 0..100 {
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(".{base_name}.{process}.{counter}.tmp"));
-        ensure_no_symlink_components(&temporary)?;
-        verify_parent(parent, &parent_metadata)?;
-        validate_target_path(path)?;
-        match temp_open_options().open(&temporary) {
-            Ok(file) => {
-                let outcome = finish_atomic_write(
-                    file,
-                    &temporary,
-                    path,
-                    parent,
-                    &parent_metadata,
-                    existing_mode,
-                    bytes,
-                );
-                if let Err(error) = outcome {
-                    remove_temporary(&temporary, parent, &parent_metadata);
-                    return Err(error);
-                }
-                return Ok(());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                last_error = Some(error);
-            }
-            Err(error) => return Err(PipelineError::Io(error)),
+    hermes_evolve_core::fs::write_atomic_detailed(path, bytes).map_err(core_write_error)
+}
+
+/// Convert a shared atomic-write error into the pipeline error type.
+fn core_write_error(error: hermes_evolve_core::fs::WriteAtomicError) -> PipelineError {
+    use hermes_evolve_core::fs::WriteAtomicError;
+
+    match error {
+        WriteAtomicError::MissingFileName(_) => {
+            PipelineError::Value("target path has no file name".to_owned())
         }
-    }
-    let error = last_error.unwrap_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "temporary file collision",
-        )
-    });
-    Err(PipelineError::Io(error))
-}
-
-/// Open options that create an exclusive owner-only temporary file on Unix.
-fn temp_open_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-}
-
-/// Return the existing target file mode on Unix, rejecting links and non-files.
-fn existing_target_mode(path: &Path) -> Result<Option<u32>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(refuse_symlink(path));
-            }
-            if !metadata.file_type().is_file() {
-                return Err(not_regular_file(path));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                Ok(Some(metadata.permissions().mode() & 0o7777))
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = metadata;
-                Ok(None)
-            }
+        WriteAtomicError::Symlink(path) => {
+            PipelineError::Value(format!("refusing symlink: {}", path.display()))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(PipelineError::Io(error)),
-    }
-}
-
-/// Apply a preserved target mode to the opened temporary file.
-#[cfg(unix)]
-fn apply_file_mode(file: &File, mode: Option<u32>) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    if let Some(mode) = mode {
-        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-    }
-    Ok(())
-}
-
-/// Non-Unix platforms keep their default temporary permissions.
-#[cfg(not(unix))]
-fn apply_file_mode(_file: &File, _mode: Option<u32>) -> Result<()> {
-    Ok(())
-}
-
-/// Write, flush, sync, and rename a verified temporary file.
-fn finish_atomic_write(
-    mut file: File,
-    temporary: &Path,
-    path: &Path,
-    parent: &Path,
-    parent_metadata: &Metadata,
-    existing_mode: Option<u32>,
-    bytes: &[u8],
-) -> Result<()> {
-    verify_parent(parent, parent_metadata)?;
-    let opened = file.metadata()?;
-    if !opened.is_file() {
-        return Err(not_regular_file(temporary));
-    }
-    let temporary_identity = FileIdentity::from_metadata(&opened);
-    verify_temporary(temporary, temporary_identity)?;
-    apply_file_mode(&file, existing_mode)?;
-    let written = file.write_all(bytes);
-    let written = written.and_then(|()| file.flush());
-    let written = written.and_then(|()| file.sync_all());
-    drop(file);
-    written.map_err(PipelineError::Io)?;
-    verify_parent(parent, parent_metadata)?;
-    ensure_no_symlink_components(path)?;
-    verify_temporary(temporary, temporary_identity)?;
-    validate_target_path(path)?;
-    std::fs::rename(temporary, path).map_err(PipelineError::Io)?;
-    if let Ok(directory) = File::open(parent) {
-        let _ = directory.sync_all();
-    }
-    Ok(())
-}
-
-/// Verify the parent directory still resolves to the same real directory.
-fn verify_parent(parent: &Path, expected: &Metadata) -> Result<()> {
-    ensure_no_symlink_components(parent)?;
-    let current = std::fs::symlink_metadata(parent)?;
-    if current.file_type().is_symlink() {
-        return Err(refuse_symlink(parent));
-    }
-    if !current.file_type().is_dir() || !same_file_identity(expected, &current) {
-        return Err(PipelineError::Value(format!(
+        WriteAtomicError::NotRegularFile(path) => {
+            PipelineError::Value(format!("{}: not a regular file", path.display()))
+        }
+        WriteAtomicError::NonDirectoryParent(path) => {
+            PipelineError::Value(format!("{}: not a directory", path.display()))
+        }
+        WriteAtomicError::ParentChanged(path) => PipelineError::Value(format!(
             "{}: directory changed during atomic write",
-            parent.display()
-        )));
-    }
-    Ok(())
-}
-
-/// Verify the temporary path is still the regular file we opened.
-fn verify_temporary(path: &Path, expected: FileIdentity) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() {
-        return Err(refuse_symlink(path));
-    }
-    if !metadata.file_type().is_file() {
-        return Err(not_regular_file(path));
-    }
-    if !FileIdentity::from_metadata(&metadata).same_as(expected) {
-        return Err(PipelineError::Value(format!(
+            path.display()
+        )),
+        WriteAtomicError::TempChanged(path) => PipelineError::Value(format!(
             "{}: temporary file changed during atomic write",
             path.display()
-        )));
-    }
-    Ok(())
-}
-
-/// Reject a target path that is a symlink or a non-regular file.
-fn validate_target_path(path: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(refuse_symlink(path));
-            }
-            if !metadata.file_type().is_file() {
-                return Err(not_regular_file(path));
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(PipelineError::Io(error)),
-    }
-}
-
-/// Remove a temporary file only while the parent directory is unchanged.
-fn remove_temporary(temporary: &Path, parent: &Path, parent_metadata: &Metadata) {
-    if verify_parent(parent, parent_metadata).is_ok() {
-        let _ = std::fs::remove_file(temporary);
+        )),
+        WriteAtomicError::TempCollision(_) => PipelineError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "temporary file collision",
+        )),
+        WriteAtomicError::Io(error) => PipelineError::Io(error),
     }
 }
 

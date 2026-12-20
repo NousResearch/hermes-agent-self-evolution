@@ -1,0 +1,596 @@
+//! Atomic file writes through exclusive sibling temporary files.
+//!
+//! The canonical `write_atomic` helper merges the security contracts of the
+//! former per-crate copies: full symbolic-link refusal for the target and its
+//! ancestors, `O_NOFOLLOW` on the temporary-file open where supported, an
+//! owner-only default mode with existing-mode preservation on Unix, identity
+//! re-verification around the temporary file and parent directory, an atomic
+//! rename, best-effort parent-directory sync after rename, and temporary-file
+//! cleanup on failure.
+
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::EvolutionError;
+
+/// A structured failure from an atomic file write.
+#[derive(Debug)]
+pub enum WriteAtomicError {
+    /// The target path has no final file name.
+    MissingFileName(PathBuf),
+    /// The target, a temporary path, or an ancestor is a symbolic link.
+    Symlink(PathBuf),
+    /// A target or temporary path does not name a regular file.
+    NotRegularFile(PathBuf),
+    /// The target's parent is not a directory.
+    NonDirectoryParent(PathBuf),
+    /// The parent directory changed during the write.
+    ParentChanged(PathBuf),
+    /// The temporary file changed during the write.
+    TempChanged(PathBuf),
+    /// Temporary-file creation exhausted its retries without an I/O error.
+    TempCollision(PathBuf),
+    /// An underlying filesystem operation failed.
+    Io(io::Error),
+}
+
+impl From<io::Error> for WriteAtomicError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+type Result<T> = std::result::Result<T, WriteAtomicError>;
+
+/// Counter used to build unique sibling temporary names for atomic writes.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )
+))]
+const O_NOFOLLOW: Option<i32> = Some(0x8000);
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )
+))]
+const O_NOFOLLOW: Option<i32> = Some(0x2_0000);
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW: Option<i32> = Some(0x0100);
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW: Option<i32> = None;
+
+/// Return the exact no-follow open flag, or `None` on unsupported Unix targets.
+#[cfg(unix)]
+const fn o_nofollow_flag() -> Option<i32> {
+    O_NOFOLLOW
+}
+
+/// Apply `O_NOFOLLOW`, failing closed when its platform value is unknown.
+#[cfg(unix)]
+fn apply_no_follow(options: &mut OpenOptions) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let flag = o_nofollow_flag().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "O_NOFOLLOW is unsupported on this Unix target",
+        )
+    })?;
+    options.custom_flags(flag);
+    Ok(())
+}
+
+/// Report whether `path` is a symbolic link, including dangling links.
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
+/// Reports whether `path` or any existing ancestor is a symbolic link.
+///
+/// Relative paths are anchored against the process working directory, and
+/// components are walked incrementally so `..` components re-check the
+/// physical prefix they resolve through. Symbolic links in the working
+/// directory's own ancestors, or introduced by a `..`-traversing symlink, are
+/// therefore refused too. Missing components are ignored, so the check also
+/// covers output paths that do not exist yet. An unreadable working directory
+/// and a `..` walk that loses its anchor both report a symbolic link, so every
+/// caller fails closed instead of walking an unanchored path.
+fn has_symlink_component(path: &Path) -> bool {
+    let anchored = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let Ok(current) = std::env::current_dir() else {
+            return true;
+        };
+        current.join(path)
+    };
+    let mut current = PathBuf::new();
+    for component in anchored.components() {
+        match component {
+            Component::ParentDir => {
+                if is_symlink(&current) {
+                    return true;
+                }
+                if !current.pop() && !current.has_root() {
+                    return true;
+                }
+                if is_symlink(&current) {
+                    return true;
+                }
+            }
+            Component::CurDir => {}
+            component => current.push(component.as_os_str()),
+        }
+        if is_symlink(&current) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Refuse `path` when any existing component is a symbolic link.
+fn ensure_no_symlink_components(path: &Path) -> Result<()> {
+    if has_symlink_component(path) {
+        return Err(refuse_symlink(path));
+    }
+    Ok(())
+}
+
+/// Build the error reported when a path or ancestor is a symbolic link.
+fn refuse_symlink(path: &Path) -> WriteAtomicError {
+    WriteAtomicError::Symlink(path.to_path_buf())
+}
+
+/// Build the error reported when a path is not a regular file.
+fn not_regular_file(path: &Path) -> WriteAtomicError {
+    WriteAtomicError::NotRegularFile(path.to_path_buf())
+}
+
+/// Device and inode identity of a file.
+///
+/// Values are populated on Unix. Other platforms use zeros so identity
+/// comparisons remain total while symbolic-link and regular-file checks still
+/// apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileIdentity {
+    /// Capture the identity reported by `metadata`.
+    fn from_metadata(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            Self { dev: 0, ino: 0 }
+        }
+    }
+
+    /// Report whether two identities refer to the same file.
+    fn same_as(self, other: Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+}
+
+/// Report whether two metadata snapshots describe the same file on Unix.
+fn same_file_identity(left: &Metadata, right: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        left.dev() == right.dev() && left.ino() == right.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (left, right);
+        true
+    }
+}
+
+/// Write `bytes` atomically using the core error contract.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> crate::Result<()> {
+    write_atomic_detailed(path, bytes).map_err(into_evolution_error)
+}
+
+/// Preserve the original pipeline error variant and message for each failure.
+fn into_evolution_error(error: WriteAtomicError) -> EvolutionError {
+    match error {
+        WriteAtomicError::MissingFileName(_) => {
+            EvolutionError::Value("target path has no file name".to_owned())
+        }
+        WriteAtomicError::Symlink(path) => {
+            EvolutionError::Value(format!("refusing symlink: {}", path.display()))
+        }
+        WriteAtomicError::NotRegularFile(path) => {
+            EvolutionError::Value(format!("{}: not a regular file", path.display()))
+        }
+        WriteAtomicError::NonDirectoryParent(path) => {
+            EvolutionError::Value(format!("{}: not a directory", path.display()))
+        }
+        WriteAtomicError::ParentChanged(path) => EvolutionError::Value(format!(
+            "{}: directory changed during atomic write",
+            path.display()
+        )),
+        WriteAtomicError::TempChanged(path) => EvolutionError::Value(format!(
+            "{}: temporary file changed during atomic write",
+            path.display()
+        )),
+        WriteAtomicError::TempCollision(_) => EvolutionError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "temporary file collision",
+        )),
+        WriteAtomicError::Io(error) => EvolutionError::Io(error),
+    }
+}
+
+/// Write `bytes` atomically by creating a sibling temporary file and renaming.
+///
+/// Existing symbolic links and non-regular targets are refused, and the parent
+/// directory must already exist as a real directory. On Unix the existing
+/// target mode is preserved and new files default to `0o600`; the temporary
+/// file is opened exclusively with `O_NOFOLLOW` where supported, synced before
+/// rename, and the parent directory is synced best-effort after rename.
+/// Ancestor symlinks, the parent directory identity, and the temporary file
+/// identity are re-verified around temp creation and immediately before
+/// rename.
+pub fn write_atomic_detailed(path: &Path, bytes: &[u8]) -> Result<()> {
+    ensure_no_symlink_components(path)?;
+    let existing_mode = existing_target_mode(path)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let parent_metadata = std::fs::symlink_metadata(parent)?;
+    verify_directory_metadata(parent, &parent_metadata)?;
+    let Some(file_name) = path.file_name() else {
+        return Err(WriteAtomicError::MissingFileName(path.to_path_buf()));
+    };
+    let base_name = file_name.to_string_lossy().into_owned();
+    let process = std::process::id();
+    let mut last_error: Option<std::io::Error> = None;
+    for _ in 0..100 {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temporary = parent.join(format!(".{base_name}.{process}.{counter}.tmp"));
+        ensure_no_symlink_components(&temporary)?;
+        verify_parent(parent, &parent_metadata)?;
+        validate_target_path(path)?;
+        match temp_open_options().and_then(|options| options.open(&temporary)) {
+            Ok(file) => {
+                let outcome = finish_atomic_write(
+                    file,
+                    &temporary,
+                    path,
+                    parent,
+                    &parent_metadata,
+                    existing_mode,
+                    bytes,
+                );
+                if let Err(error) = outcome {
+                    remove_temporary(&temporary, parent, &parent_metadata);
+                    return Err(error);
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(WriteAtomicError::Io(error)),
+        }
+    }
+    match last_error {
+        Some(error) => Err(WriteAtomicError::Io(error)),
+        None => Err(WriteAtomicError::TempCollision(path.to_path_buf())),
+    }
+}
+
+/// Open options that create an exclusive owner-only temporary file on Unix.
+///
+/// `O_NOFOLLOW` is applied where its platform value is known, failing closed
+/// otherwise, so a temporary path swapped for a symbolic link is never
+/// followed.
+fn temp_open_options() -> std::io::Result<OpenOptions> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    apply_no_follow(&mut options)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options)
+}
+
+/// Return the existing target file mode on Unix, rejecting links and non-files.
+fn existing_target_mode(path: &Path) -> Result<Option<u32>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(refuse_symlink(path));
+            }
+            if !metadata.file_type().is_file() {
+                return Err(not_regular_file(path));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                Ok(Some(metadata.permissions().mode() & 0o7777))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = metadata;
+                Ok(None)
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(WriteAtomicError::Io(error)),
+    }
+}
+
+/// Apply a preserved target mode to the opened temporary file.
+#[cfg(unix)]
+fn apply_file_mode(file: &File, mode: Option<u32>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(mode) = mode {
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+/// Non-Unix platforms keep their default temporary permissions.
+#[cfg(not(unix))]
+fn apply_file_mode(_file: &File, _mode: Option<u32>) -> Result<()> {
+    Ok(())
+}
+
+/// Write, flush, sync, and rename a verified temporary file.
+fn finish_atomic_write(
+    mut file: File,
+    temporary: &Path,
+    path: &Path,
+    parent: &Path,
+    parent_metadata: &Metadata,
+    existing_mode: Option<u32>,
+    bytes: &[u8],
+) -> Result<()> {
+    verify_parent(parent, parent_metadata)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(not_regular_file(temporary));
+    }
+    let temporary_identity = FileIdentity::from_metadata(&opened);
+    verify_temporary(temporary, temporary_identity)?;
+    apply_file_mode(&file, existing_mode)?;
+    let written = file.write_all(bytes);
+    let written = written.and_then(|()| file.flush());
+    let written = written.and_then(|()| file.sync_all());
+    drop(file);
+    written.map_err(WriteAtomicError::Io)?;
+    verify_parent(parent, parent_metadata)?;
+    ensure_no_symlink_components(path)?;
+    verify_temporary(temporary, temporary_identity)?;
+    validate_target_path(path)?;
+    std::fs::rename(temporary, path).map_err(WriteAtomicError::Io)?;
+    if let Ok(directory) = File::open(parent) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+/// Verify the parent directory still resolves to the same real directory.
+fn verify_parent(parent: &Path, expected: &Metadata) -> Result<()> {
+    ensure_no_symlink_components(parent)?;
+    let current = std::fs::symlink_metadata(parent)?;
+    if current.file_type().is_symlink() {
+        return Err(refuse_symlink(parent));
+    }
+    if !current.file_type().is_dir() || !same_file_identity(expected, &current) {
+        return Err(WriteAtomicError::ParentChanged(parent.to_path_buf()));
+    }
+    Ok(())
+}
+
+/// Verify the temporary path is still the regular file we opened.
+fn verify_temporary(path: &Path, expected: FileIdentity) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(refuse_symlink(path));
+    }
+    if !metadata.file_type().is_file() {
+        return Err(not_regular_file(path));
+    }
+    if !FileIdentity::from_metadata(&metadata).same_as(expected) {
+        return Err(WriteAtomicError::TempChanged(path.to_path_buf()));
+    }
+    Ok(())
+}
+
+/// Reject a target path that is a symlink or a non-regular file.
+fn validate_target_path(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(refuse_symlink(path));
+            }
+            if !metadata.file_type().is_file() {
+                return Err(not_regular_file(path));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(WriteAtomicError::Io(error)),
+    }
+}
+
+/// Reject symbolic links and non-directories for an existing parent path.
+fn verify_directory_metadata(path: &Path, metadata: &Metadata) -> Result<()> {
+    if metadata.file_type().is_symlink() {
+        return Err(refuse_symlink(path));
+    }
+    if !metadata.file_type().is_dir() {
+        return Err(WriteAtomicError::NonDirectoryParent(path.to_path_buf()));
+    }
+    Ok(())
+}
+
+/// Remove a temporary file only while the parent directory is unchanged.
+fn remove_temporary(temporary: &Path, parent: &Path, parent_metadata: &Metadata) {
+    if verify_parent(parent, parent_metadata).is_ok() {
+        let _ = std::fs::remove_file(temporary);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+
+    use super::write_atomic;
+    use crate::EvolutionError;
+
+    /// Assert no sibling temporary files remain next to `name`.
+    fn assert_no_temp_files(parent: &Path, name: &str) {
+        let prefix = format!(".{name}.");
+        let leftovers = fs::read_dir(parent)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(prefix.as_str())
+            })
+            .count();
+        assert_eq!(leftovers, 0, "temporary files left behind for {name}");
+    }
+
+    #[test]
+    fn write_atomic_creates_and_overwrites() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("artifact.txt");
+        write_atomic(&target, b"first").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        write_atomic(&target, b"second").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        assert_no_temp_files(temp.path(), "artifact.txt");
+    }
+
+    #[test]
+    fn write_atomic_rejects_missing_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("missing").join("artifact.txt");
+        let error = write_atomic(&target, b"payload").unwrap_err();
+        assert!(matches!(
+            error,
+            EvolutionError::Io(error) if error.kind() == io::ErrorKind::NotFound
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_refuses_symlink_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination.txt");
+        fs::write(&destination, "unchanged").unwrap();
+        let link = temp.path().join("link.txt");
+        std::os::unix::fs::symlink(&destination, &link).unwrap();
+        let error = write_atomic(&link, b"blocked").unwrap_err();
+        assert!(error.to_string().contains("refusing symlink"));
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "unchanged");
+        assert_no_temp_files(temp.path(), "link.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_refuses_symlinked_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let actual = temp.path().join("actual");
+        fs::create_dir(&actual).unwrap();
+        let linked = temp.path().join("linked");
+        std::os::unix::fs::symlink(&actual, &linked).unwrap();
+        let error = write_atomic(&linked.join("artifact.txt"), b"blocked").unwrap_err();
+        assert!(error.to_string().contains("refusing symlink"));
+        assert!(!actual.join("artifact.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_preserves_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("artifact.txt");
+        fs::write(&target, b"first").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o604)).unwrap();
+        write_atomic(&target, b"second").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o604);
+        assert_no_temp_files(temp.path(), "artifact.txt");
+    }
+}

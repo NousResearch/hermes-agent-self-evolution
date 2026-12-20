@@ -1,10 +1,11 @@
-//! Shared primitives for configuration, canonical encoding, diagnostics, and random streams.
+//! Shared primitives for configuration, canonical encoding, diagnostics, atomic file writes, and random streams.
 
 #![forbid(unsafe_code)]
 
 pub mod config;
 pub mod digest;
 pub mod error;
+pub mod fs;
 pub mod local_probe;
 pub mod process_outcome;
 pub mod pyrand;
