@@ -17,6 +17,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Callable, Optional
 
 import dspy
@@ -32,6 +33,12 @@ class FitnessScore:
     conciseness: float = 0.0  # Was it appropriately concise? (0-1)
     length_penalty: float = 0.0  # Penalty for being too verbose (0-1, 0 = no penalty)
     feedback: str = ""  # Textual feedback for GEPA's reflective analysis
+
+    def holdout_composite(self) -> Fraction:
+        """Weight the parsed decimal scores without splitting ties before the paired test."""
+        c, p, q, penalty = (Fraction(str(x)) for x in (
+            self.correctness, self.procedure_following, self.conciseness, self.length_penalty))
+        return max(Fraction(0), (5 * c + 3 * p + 2 * q) / 10 - penalty)
 
     @property
     def composite(self) -> float:
@@ -206,7 +213,7 @@ def make_skill_metric(
     judge: Optional[LLMJudge] = None,
     artifact_size: Optional[int] = None,
     max_size: Optional[int] = None,
-    *, exact: bool = False,
+    *, exact: bool = False, holdout: bool = False,
 ) -> Callable:
     """Build a DSPy/GEPA-compatible metric.
 
@@ -214,7 +221,8 @@ def make_skill_metric(
     heuristic scorer unless exact=True selects literal golden answers. When GEPA asks for predictor-level feedback
     (``pred_name`` is set) the metric returns ``dspy.Prediction(score,
     feedback)``; otherwise it returns a bare float, which is what MIPROv2 and
-    holdout evaluation expect.
+    holdout evaluation expect. For judge-only ``holdout=True``, return a Fraction
+    instead; never pass that metric to the optimizer.
     """
 
     def metric(gold, pred, trace=None, pred_name=None, pred_trace=None, *args, **kwargs):
@@ -250,6 +258,8 @@ def make_skill_metric(
             # not mix a fallback proxy with rubric scores on the holdout.
             fs = judge.score(task_input=task, expected_behavior=expected, agent_output=agent_output,
                              artifact_size=artifact_size, max_size=max_size)
+            if holdout:
+                return fs.holdout_composite()
             score, feedback = fs.composite, fs.feedback
         else:
             score, feedback = heuristic_score(expected, agent_output)
