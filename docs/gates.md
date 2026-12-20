@@ -2100,9 +2100,11 @@ as groundwork for issue #116.
   Treat the public fixture as a smoke test only; the paper universe is known.
   Year is derivable from the identifier. Pin the manifest and freeze record externally.
   Reuse of a holdout for adaptive search invalidates its p-value.
-- Only arXiv retrieval facts are covered (new-style IDs only). There is no
-  code-patch target, patch/revert trace, rejection cache or curriculum yet
-  (#118 items, needed for #116).
+- Only arXiv retrieval facts are covered (new-style IDs only). The code-patch
+  target, patch/revert trace and rejection cache items of #118 are now covered
+  by the two-stage sealed verifier in `evolution/code/verified_search.py`
+  (see `docs/verified-repair.md`); a residue-driven curriculum is still open
+  (#118 item, needed for #116).
 - Not yet wired into `evolve_skill.py` fitness.
 - Seeds are deterministic, so whoever can choose the seed can choose the
   split. Fix the seed before looking at candidates.
