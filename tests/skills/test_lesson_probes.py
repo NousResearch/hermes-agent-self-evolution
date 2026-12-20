@@ -104,6 +104,56 @@ def test_every_single_deletion_is_caught_and_attributed(tmp_path):
         assert [o.lesson_id for o in r.regressions] == [lid]
 
 
+def test_answer_controls_check_the_real_scorer_before_evolution(tmp_path):
+    from evolution.skills.evolve_skill import EvolutionError, evolve
+
+    skill = _skill(tmp_path)
+    path = skill.parent / lp.SIDECAR_NAME
+    item = {**probe_dicts(["exit-code"])[0], "controls": {
+        "accept": ["Check the exit code.", "Require a zero return status."],
+        "reject": ["Ignore the exit code and trust the banner."]}}
+    write_sidecar(path, [item])
+    with pytest.raises(EvolutionError, match="accept.*2") as error:
+        evolve(str(skill), dry_run=True, hermes_repo=str(tmp_path))
+    assert "zero return status" not in str(error.value)
+    item.pop("must_include")
+    item["must_include_any"] = ["exit code", "return status"]
+    write_sidecar(path, [item])
+    with pytest.raises(ProbeFileError, match="reject.*1"):
+        load_probes(path)
+    item["must_not_include"] = ["trust the banner"]
+    write_sidecar(path, [item])
+    probes = load_probes(path, baseline_body())
+    assert probes[0] == lp._probe({k: v for k, v in item.items() if k != "controls"}, "legacy")
+    assert probes.worst_case_calls == 6
+
+
+def test_duplicate_fields_cannot_hide_conflicting_controls_or_expectations(tmp_path):
+    path = tmp_path / lp.SIDECAR_NAME
+    probe = json.dumps(CHOICE)
+    for head, row in (
+        (header(1).replace('"version":', '"version": 0, "version":'), probe),
+        (header(1), '{"expect":"commit",' + probe[1:]),
+        (header(1), probe[:-1] + r',"controls":{"accept":["private"],"\u0061ccept":["do not commit"],'
+                                  '"reject":["commit"]}}'),
+    ):
+        path.write_text(head + "\n" + row + "\n", encoding="utf-8")
+        with pytest.raises(ProbeFileError, match="duplicate JSON key") as error:
+            load_probes(path)
+        assert "private" not in str(error.value)
+
+
+def test_controls_require_two_nonempty_parseable_panels():
+    controls = {"accept": ["ANSWER: do not commit"], "reject": ["ANSWER: commit"]}
+    assert lp._probe({**CHOICE, "controls": controls}, "test") == lp._probe(CHOICE, "legacy")
+    for bad in (None, {}, {"accept": ["do not commit"]}, {**controls, "reject": []},
+                {**controls, "accept": "do not commit"}, {**controls, "reject": ["unclear"]},
+                {**controls, "accept": [" "]}, {**controls, "reject": ["commit"] * 11},
+                {**controls, "reject": ["a" * (lp.MAX_OUTPUT_CHARS + 1)]}, {**controls, "other": []}):
+        with pytest.raises(ProbeFileError, match="controls"):
+            lp._probe({**CHOICE, "controls": bad}, "test")
+
+
 def test_dead_and_broken_never_gate_and_all_dead_fails_closed(tmp_path):
     base = baseline_body()
     dead = {"lesson_id": "dead", "anchor": LESSONS[0][1], "scenario": "Prefer short summaries",

@@ -153,6 +153,32 @@ def parse_choice(output: str, choices: tuple[str, ...]) -> Optional[str]:
 
 
 def _probe(obj, where: str) -> LessonProbe:
+    if not isinstance(obj, dict) or "controls" not in obj:
+        return _parse_probe(obj, where)
+    fields = obj.copy()
+    controls = fields.pop("controls")
+    probe = _parse_probe(fields, where)
+    # Keep examples local: they test the scorer and must never enter the prompt.
+    if not isinstance(controls, dict) or set(controls) != {"accept", "reject"}:
+        raise ProbeFileError(f"{where}: controls require exactly accept and reject")
+    for group, expected in (("accept", True), ("reject", False)):
+        answers = controls[group]
+        if not isinstance(answers, list) or not 1 <= len(answers) <= MAX_PHRASES:
+            raise ProbeFileError(f"{where}: controls.{group} needs 1-{MAX_PHRASES} answers")
+        for index, answer in enumerate(answers, 1):
+            label = f"{where}: controls.{group} example {index}"
+            if not isinstance(answer, str) or not answer.strip() or len(answer) > MAX_OUTPUT_CHARS:
+                raise ProbeFileError(f"{label} must be a nonempty answer of at most {MAX_OUTPUT_CHARS} characters")
+            try:
+                passed, _ = probe.check(answer)
+            except UnparseableChoice:
+                raise ProbeFileError(f"{label} is not a recognized choice") from None
+            if passed != expected:
+                raise ProbeFileError(f"{label} was {'accepted' if passed else 'rejected'} by the probe")
+    return probe
+
+
+def _parse_probe(obj, where: str) -> LessonProbe:
     if not isinstance(obj, dict):
         raise ProbeFileError(f"{where}: expected a JSON object")
     unknown = set(obj) - _KEYS
@@ -240,12 +266,20 @@ def load_probes(path: Path, baseline_body: Optional[str] = None) -> Optional[lis
     probes: list[LessonProbe] = []
     seen: set[str] = set()
     header: Optional[tuple[int, int]] = None
+
+    def unique_object(pairs):
+        # A later field must not silently replace a control, label or budget.
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ProbeFileError(f"{where}: duplicate JSON key")
+        return obj
+
     for n, line in enumerate(text.splitlines(), start=1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         where = f"{path.name}:{n}"
         try:
-            obj = json.loads(line)
+            obj = json.loads(line, object_pairs_hook=unique_object)
         except json.JSONDecodeError as e:
             raise ProbeFileError(f"{where}: invalid JSON ({e.msg})") from None
         if header is None:
