@@ -97,6 +97,10 @@ def main(argv=None) -> int:
     paired.add_argument("panel")
     timing = sub.add_parser("instruction-timing", help="check prerequisites before tool batches")
     timing.add_argument("panel")
+    delivery = sub.add_parser("instruction-delivery", help="check exact skill delivery for one decision")
+    delivery.add_argument("ledger")
+    delivery.add_argument("capture")
+    delivery.add_argument("--sha256", required=True)
     divergence = sub.add_parser("action-divergence", help="locate the first changed tool batch")
     divergence.add_argument("panel")
     fresh = sub.add_parser("pytest-freshness", help="compare declared inputs with a fresh collection")
@@ -166,6 +170,15 @@ def main(argv=None) -> int:
     sub.add_parser("page-coverage", help="reconcile read-only page receipts").add_argument("panel")
     a = p.parse_args(argv)
     try:
+        if a.cmd == "instruction-delivery":
+            from hashlib import sha256
+            from .instruction_delivery import verify
+            raw = Path(a.ledger).read_bytes()
+            if sha256(raw).hexdigest() != a.sha256:
+                raise ValueError("dispatch ledger digest mismatch")
+            result = verify(json.loads(raw, object_pairs_hook=_unique), _read(a.capture))
+            print(json.dumps(result, sort_keys=True))
+            return int(result["decision"] == "hold")
         if a.cmd == "trace-audit":
             from .trace_audit import audit
             result = audit(**_read(a.panel))
