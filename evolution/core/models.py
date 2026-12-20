@@ -37,6 +37,7 @@ import math
 import os
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
@@ -154,6 +155,7 @@ class CallBudget:
         self._start = clock()
         self._lock = threading.Lock()
         self.calls: dict[str, int] = {}
+        self._usage: dict[str, dict[str, int]] = {}
         self.failures: dict[str, dict[str, int]] = {}
         self.exhausted_reason: Optional[str] = None
         self.refused = 0
@@ -187,6 +189,27 @@ class CallBudget:
                 raise BudgetExhausted(self.exhausted_reason, role)
             self.calls[role] = self.calls.get(role, 0) + 1
 
+    def record_usage(self, role: str, entry: dict) -> None:
+        # DSPy includes cache tokens in prompt_tokens. Preserve field coverage:
+        # an omitted counter isn't a reported zero, even on the same endpoint.
+        details = entry.get("prompt_tokens_details")
+        if not isinstance(details, dict):
+            details = {}
+        counters = {
+            "prompt_tokens": entry.get("prompt_tokens"),
+            "completion_tokens": entry.get("completion_tokens"),
+            "cache_read_tokens": details.get("cached_tokens"),
+            "cache_write_tokens": details.get("cache_creation_tokens"),
+        }
+        with self._lock:
+            totals = self._usage.setdefault(role, {})
+            totals["entries"] = totals.get("entries", 0) + 1
+            for field, value in counters.items():
+                if type(value) is int and value >= 0:
+                    totals[field] = totals.get(field, 0) + value
+                    key = field + "_entries"
+                    totals[key] = totals.get(key, 0) + 1
+
     def record_failure(self, role: str, exc: BaseException) -> None:
         with self._lock:
             per_role = self.failures.setdefault(role, {})
@@ -199,6 +222,7 @@ class CallBudget:
                 "max_calls": self.max_calls,
                 "max_seconds": self.max_seconds,
                 "calls": dict(self.calls),
+                "observed_usage": {role: dict(v) for role, v in self._usage.items()},
                 "total_calls": sum(self.calls.values()),
                 "failures": {k: dict(v) for k, v in self.failures.items()},
                 "refused_calls": self.refused,
@@ -239,21 +263,29 @@ class BudgetedLM(dspy.LM):
         self.role = role
         self.budget = budget
 
-    def __call__(self, *args, **kwargs):
+    @contextmanager
+    def _meter(self):
+        # Start inside each worker: DSPy copies outer usage trackers. A nested
+        # tracker still rolls its entries into the caller's tracker on exit.
         self.budget.charge(self.role)
-        try:
+        with dspy.track_usage() as tracker:
+            try:
+                yield
+            except BaseException as exc:
+                self.budget.record_failure(self.role, exc)
+                raise
+            finally:
+                for entries in tracker.usage_data.values():
+                    for entry in entries:
+                        self.budget.record_usage(self.role, entry)
+
+    def __call__(self, *args, **kwargs):
+        with self._meter():
             return _check_generation(super().__call__(*args, **kwargs))
-        except BaseException as exc:
-            self.budget.record_failure(self.role, exc)
-            raise
 
     async def acall(self, *args, **kwargs):
-        self.budget.charge(self.role)
-        try:
+        with self._meter():
             return _check_generation(await super().acall(*args, **kwargs))
-        except BaseException as exc:
-            self.budget.record_failure(self.role, exc)
-            raise
 
     def __repr__(self) -> str:
         return f"BudgetedLM(role={self.role!r}, model={self.model!r})"

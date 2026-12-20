@@ -251,6 +251,48 @@ def test_budget_refuses_before_io_and_is_shared_by_copies():
     assert snap["exhausted"] and snap["refused_calls"] == 1 and snap["total_calls"] == 2
 
 
+def test_observed_usage_distinguishes_zero_from_absence_and_counts_clipped_async(monkeypatch):
+    import asyncio
+    from dspy.lm15 import Message, Request
+    from tests.core import openai_fixture
+    from evolution.core.models import IncompleteGeneration
+
+    original = openai_fixture.completion
+
+    def respond(text, model):
+        result = original(text, model)
+        if text == "missing":
+            del result["usage"]
+        elif text == "clipped":
+            result["choices"][0]["finish_reason"] = "length"
+            result["usage"] = {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13,
+                               "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 4}}
+        return result
+
+    monkeypatch.setattr(openai_fixture, "completion", respond)
+    with OpenAIFixture() as fx:
+        fx.script = [("ok", text) for text in ("ok", "missing", "clipped")]
+        factory = evolution_factory(optimizer_model=_uid(), eval_model=_uid(), endpoint=Endpoint(fx.base_url))
+        lm = factory.lm("task")
+
+        async def run():
+            for prompt in ("first", "first", "second"):
+                await lm.acall(Request(model=lm.model, messages=(Message.user(prompt),)))
+            with pytest.raises(IncompleteGeneration):
+                await lm.acall(Request(model=lm.model, messages=(Message.user("third"),)))
+
+        asyncio.run(run())
+        assert len(fx.requests) == 3
+    budget = factory.budget.snapshot()
+    assert budget["total_calls"] == 4
+    assert budget["observed_usage"]["task"] == {
+        "entries": 2, "prompt_tokens": 11, "completion_tokens": 4,
+        "prompt_tokens_entries": 2, "completion_tokens_entries": 2,
+        "cache_read_tokens": 0, "cache_read_tokens_entries": 1,
+        "cache_write_tokens": 4, "cache_write_tokens_entries": 1,
+    }
+
+
 def test_wall_clock_budget_is_cooperative():
     now = [0.0]
     budget = CallBudget(max_seconds=10, clock=lambda: now[0])
@@ -342,6 +384,12 @@ def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypat
     # Every LM call either reached the fixture or was a DSPy cache hit (the
     # budget charges both); none failed, so none went to a default provider.
     assert metrics["lm_budget"]["total_calls"] >= len(fx.requests) > 0
+    # Fixture reports one token each way per POST. GEPA workers copy the
+    # parent DSPy tracker; charging from that tracker loses their usage.
+    usage = metrics["lm_budget"]["observed_usage"]
+    assert set(usage) == {"task", "judge", "reflection"}
+    for key in ("prompt_tokens", "completion_tokens", "entries"):
+        assert sum(row[key] for row in usage.values()) == len(fx.requests)
     assert metrics["lm_budget"]["failures"] == {}
     assert {r["body"]["model"] for r in fx.requests} == {
         metrics["models"]["roles"][role]["model"].split("/", 1)[1] for role in ("task", "reflection")}

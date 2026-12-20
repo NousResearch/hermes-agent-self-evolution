@@ -144,6 +144,19 @@ punctuation around words when identifying repeats. If different answers share
 one visible task, include the missing evidence or remove the ambiguity; changing
 case IDs alone cannot distinguish the inputs.
 
+### Observed token usage
+
+`metrics.json` → `lm_budget.observed_usage` reports DSPy usage by role, including
+usage returned before a failure. `entries` counts nonempty usage records, not
+requests. Each token sum has its own coverage count: `cache_read_tokens: 0`
+with `cache_read_tokens_entries: 1` means one explicit zero. A missing field
+means no observation. Cache reads and writes are part of `prompt_tokens`.
+
+These are partial observations, **not a bill**. Replayed responses and fresh
+responses without usage can both have no entry. DSPy may combine several
+candidates into one entry, even when some lack usage. Do not infer request
+counts, complete coverage, or provider charges from these sums.
+
 ### Literal answers without a model judge
 
 For tasks with one canonical answer, use `--eval-source golden --metric exact`.
