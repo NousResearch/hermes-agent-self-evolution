@@ -119,7 +119,7 @@ def main(argv=None) -> int:
             json.dump(saved, f)
         a.out.touch(exist_ok=False)
         run_grid(specs, pols, model, budget, a.out, alternate=a.alternate, permute=a.permute)
-        rows = [load_record(line) for line in a.out.read_text().splitlines()]
+        rows = [load_record(line) for line in a.out.read_text(encoding="utf-8").splitlines()]
         verify_episodes(rows, **plan)
         report = paired_report(rows)
         if remote:
@@ -136,7 +136,7 @@ def main(argv=None) -> int:
         return 0
     if a.cmd == "report":
         try:
-            plan = load_record(a.results.with_suffix(".plan.json").read_text())
+            plan = load_record(a.results.with_suffix(".plan.json").read_text(encoding="utf-8"))
             receipts = a.results.with_suffix(".receipts.jsonl")
             remote = plan["model"] in nous.MODELS
             expected = "nous" if remote else "ollama" if plan["model"] in LOCAL_MODELS else "reference"
@@ -149,7 +149,7 @@ def main(argv=None) -> int:
             tagged = "receipt_binding" in plan
             if tagged and (not remote or plan.pop("receipt_binding") != "sha256-v1"):
                 raise ValueError("unknown continuation receipt binding")
-            eps = [load_record(ln) for ln in a.results.read_text().splitlines() if ln.strip()]
+            eps = [load_record(ln) for ln in a.results.read_text(encoding="utf-8").splitlines() if ln.strip()]
             verify_episodes(eps, **plan)
             if remote:
                 meter = nous.verify_meter(eps, receipts)
