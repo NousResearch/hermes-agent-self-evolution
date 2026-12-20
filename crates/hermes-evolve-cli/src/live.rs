@@ -9,7 +9,9 @@ use hermes_evolve_ingest::external_importers::{Importers, RelevanceJudge, Scorin
 use hermes_evolve_lm::LmError;
 use hermes_evolve_lm::budget::{CallBudget, MAX_NUM_RETRIES};
 use hermes_evolve_lm::client::{ChatMessage, LlmClient, LlmRequest};
-use hermes_evolve_lm::roles::{BudgetedLm, Endpoint, FactoryOptions, ModelFactory, Role, RoleSpec};
+use hermes_evolve_lm::roles::{
+    BudgetedLm, Endpoint, FactoryOptions, ModelFactory, Role, RoleSpec, SecretKey,
+};
 use hermes_evolve_optimize::proposer::ReflectionLm;
 use hermes_evolve_optimize::skill_module::ClientPredictor;
 use hermes_evolve_pipeline::dataset::{
@@ -31,7 +33,11 @@ use crate::CliError;
 
 const MAX_CLI_TIMEOUT_SECONDS: f64 = 300.0;
 
-pub(crate) fn run_live_skill(options: &PipelineOptions) -> Result<EvolveResult, CliError> {
+pub(crate) fn run_live_skill(
+    options: &PipelineOptions,
+    api_key: Option<&SecretKey>,
+    reflection_api_key: Option<SecretKey>,
+) -> Result<EvolveResult, CliError> {
     if options
         .api_base
         .as_deref()
@@ -42,13 +48,18 @@ pub(crate) fn run_live_skill(options: &PipelineOptions) -> Result<EvolveResult, 
         ));
     }
 
+    let reflection_key = if options.reflection_api_base.is_some() {
+        reflection_api_key
+    } else {
+        api_key.cloned()
+    };
     let factory = preflight_model_factory(options)?;
     let task_model = role_model(&factory, Role::Task)?;
-    let task_client = skill_role_client(&factory, Role::Task)?;
+    let task_client = skill_role_client(&factory, Role::Task, api_key.cloned())?;
     let predictor = ClientPredictor::new(&task_client, task_model);
 
     let reflection_model = role_model(&factory, Role::Reflection)?;
-    let reflection_client = skill_role_client(&factory, Role::Reflection)?;
+    let reflection_client = skill_role_client(&factory, Role::Reflection, reflection_key)?;
     let reflection_lm = ReflectionLm::new(&reflection_client, reflection_model);
     let mut optimizer = ReflectiveOptimizer::new(reflection_lm);
 
@@ -56,7 +67,7 @@ pub(crate) fn run_live_skill(options: &PipelineOptions) -> Result<EvolveResult, 
         EvalSource::Golden => Box::new(GoldenDatasetProvider),
         EvalSource::Synthetic => {
             let model = role_model(&factory, Role::Dataset)?;
-            let client = skill_role_client(&factory, Role::Dataset)?;
+            let client = skill_role_client(&factory, Role::Dataset, api_key.cloned())?;
             Box::new(SyntheticDatasetProvider::new(HttpSyntheticGenerator {
                 client,
                 model,
@@ -64,7 +75,7 @@ pub(crate) fn run_live_skill(options: &PipelineOptions) -> Result<EvolveResult, 
         }
         EvalSource::SessionDb => {
             let model = role_model(&factory, Role::Relevance)?;
-            let client = skill_role_client(&factory, Role::Relevance)?;
+            let client = skill_role_client(&factory, Role::Relevance, api_key.cloned())?;
             let judge = Arc::new(HttpRelevanceJudge { client, model });
             Box::new(SessionDatasetProvider::new(Importers::default(), judge))
         }
@@ -72,7 +83,7 @@ pub(crate) fn run_live_skill(options: &PipelineOptions) -> Result<EvolveResult, 
 
     let judge = if options.metric == MetricKind::Judge {
         let model = role_model(&factory, Role::Judge)?;
-        let client = skill_role_client(&factory, Role::Judge)?;
+        let client = skill_role_client(&factory, Role::Judge, api_key.cloned())?;
         let judge: Arc<dyn RubricJudge> =
             Arc::new(ClientJudge::new(client, model, JudgeAdapter::default()));
         Some(judge)
@@ -99,8 +110,12 @@ fn role_model(factory: &ModelFactory, role: Role) -> Result<String, CliError> {
 fn skill_role_client(
     factory: &ModelFactory,
     role: Role,
+    api_key: Option<SecretKey>,
 ) -> Result<BudgetedLm<HttpLlmClient>, CliError> {
-    let binding = factory.kwargs_for(role).map_err(cli_lm_error)?;
+    let mut binding = factory.kwargs_for(role).map_err(cli_lm_error)?;
+    if let Some(api_key) = api_key {
+        binding.api_key = Some(api_key);
+    }
     let client = HttpLlmClient::from_binding(&binding).map_err(cli_lm_error)?;
     factory.lm(role, client).map_err(cli_lm_error)
 }
@@ -174,6 +189,8 @@ impl RelevanceJudge for HttpRelevanceJudge {
 pub(crate) struct HttpTargetsBackend {
     endpoint: Endpoint,
     reflection_endpoint: Option<Endpoint>,
+    api_key: Option<SecretKey>,
+    reflection_api_key: Option<SecretKey>,
     timeout_seconds: f64,
     num_retries: u32,
     budget: CallBudget,
@@ -181,19 +198,49 @@ pub(crate) struct HttpTargetsBackend {
 
 impl HttpTargetsBackend {
     pub(crate) fn new(args: &TargetCliArgs) -> TargetsResult<Self> {
-        if args.api_key_env.is_some() && args.api_base.is_none() {
-            return Err(TargetsError::Contract(
-                "--api-key-env needs --api-base".to_owned(),
-            ));
+        for (env, file, message) in [
+            (
+                args.api_key_env.is_some(),
+                args.api_key_file.is_some(),
+                "--api-key-env and --api-key-file conflict; choose one",
+            ),
+            (
+                args.reflection_api_key_env.is_some(),
+                args.reflection_api_key_file.is_some(),
+                "--reflection-api-key-env and --reflection-api-key-file conflict; choose one",
+            ),
+        ] {
+            if env && file {
+                return Err(TargetsError::Contract(message.to_owned()));
+            }
+        }
+        for (flag, configured) in [
+            ("--api-key-env", args.api_key_env.is_some()),
+            ("--api-key-file", args.api_key_file.is_some()),
+        ] {
+            if configured && args.api_base.is_none() {
+                return Err(TargetsError::Contract(format!("{flag} needs --api-base")));
+            }
         }
         let base = args
             .api_base
             .as_deref()
             .ok_or_else(|| TargetsError::Contract("live targets requires --api-base".to_owned()))?;
-        if args.reflection_api_key_env.is_some() && args.reflection_api_base.is_none() {
-            return Err(TargetsError::Contract(
-                "--reflection-api-key-env needs --reflection-api-base".to_owned(),
-            ));
+        for (flag, configured) in [
+            (
+                "--reflection-api-key-env",
+                args.reflection_api_key_env.is_some(),
+            ),
+            (
+                "--reflection-api-key-file",
+                args.reflection_api_key_file.is_some(),
+            ),
+        ] {
+            if configured && args.reflection_api_base.is_none() {
+                return Err(TargetsError::Contract(format!(
+                    "{flag} needs --reflection-api-base"
+                )));
+            }
         }
         if !args.request_timeout.is_finite()
             || args.request_timeout <= 0.0
@@ -208,6 +255,11 @@ impl HttpTargetsBackend {
                 "retries must be an integer in [0, {MAX_NUM_RETRIES}]"
             )));
         }
+        let api_key = read_target_api_key(args.api_key_file.as_deref(), "--api-key-file")?;
+        let reflection_api_key = read_target_api_key(
+            args.reflection_api_key_file.as_deref(),
+            "--reflection-api-key-file",
+        )?;
         let endpoint = Endpoint::new(
             base,
             args.api_key_env.as_deref(),
@@ -231,6 +283,8 @@ impl HttpTargetsBackend {
         Ok(Self {
             endpoint,
             reflection_endpoint,
+            api_key,
+            reflection_api_key,
             timeout_seconds: args.request_timeout,
             num_retries: args.lm_retries,
             budget,
@@ -252,7 +306,15 @@ impl HttpTargetsBackend {
             .with_budget(self.budget.clone())
             .with_cache(false);
         let factory = ModelFactory::new(roles, options).map_err(target_lm_error)?;
-        let binding = factory.kwargs_for(role).map_err(target_lm_error)?;
+        let mut binding = factory.kwargs_for(role).map_err(target_lm_error)?;
+        let file_key = if role == Role::Reflection && self.reflection_endpoint.is_some() {
+            &self.reflection_api_key
+        } else {
+            &self.api_key
+        };
+        if let Some(file_key) = file_key {
+            binding.api_key = Some(file_key.clone());
+        }
         let client = HttpLlmClient::from_binding(&binding).map_err(target_lm_error)?;
         let client = factory.lm(role, client).map_err(target_lm_error)?;
         Ok(TargetHttpLm {
@@ -260,6 +322,18 @@ impl HttpTargetsBackend {
             model: model.to_owned(),
         })
     }
+}
+
+fn read_target_api_key(
+    path: Option<&std::path::Path>,
+    flag: &str,
+) -> TargetsResult<Option<SecretKey>> {
+    path.map(|path| {
+        hermes_evolve_core::fs::read_api_key_file(path)
+            .map(SecretKey::new)
+            .map_err(|error| TargetsError::Contract(format!("invalid {flag}: {error}")))
+    })
+    .transpose()
 }
 
 impl LiveBackend for HttpTargetsBackend {

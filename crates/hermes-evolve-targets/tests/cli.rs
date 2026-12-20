@@ -160,6 +160,10 @@ fn parser_handles_defaults_inline_values_and_errors() {
             "r",
             "--reflection-max-tokens",
             "55",
+            "--api-key-file",
+            "shared-key",
+            "--reflection-api-key-file",
+            "reflection-key",
         ]))
         .unwrap();
     assert_eq!(parsed.suite, PathBuf::from("suite.json"));
@@ -176,6 +180,11 @@ fn parser_handles_defaults_inline_values_and_errors() {
     assert_eq!(parsed.served_reflection_model.as_deref(), Some("rs"));
     assert_eq!(parsed.reflection_model.as_deref(), Some("r"));
     assert_eq!(parsed.reflection_max_tokens, Some(55));
+    assert_eq!(parsed.api_key_file, Some(PathBuf::from("shared-key")));
+    assert_eq!(
+        parsed.reflection_api_key_file,
+        Some(PathBuf::from("reflection-key"))
+    );
 
     let positional = parser
         .parse_args(&strings(&["--", "--weird.json"]))
@@ -221,6 +230,26 @@ fn parser_handles_defaults_inline_values_and_errors() {
         (
             vec!["-x".to_owned(), "s.json".to_owned()],
             "unrecognized arguments: -x",
+        ),
+        (
+            strings(&[
+                "s.json",
+                "--api-key-env",
+                "LOCAL_TEST_KEY",
+                "--api-key-file",
+                "key",
+            ]),
+            "--api-key-env and --api-key-file conflict",
+        ),
+        (
+            strings(&[
+                "s.json",
+                "--reflection-api-key-env",
+                "LOCAL_TEST_KEY",
+                "--reflection-api-key-file",
+                "key",
+            ]),
+            "--reflection-api-key-env and --reflection-api-key-file conflict",
         ),
     ] {
         let error = parser.parse_args(&arguments).unwrap_err();

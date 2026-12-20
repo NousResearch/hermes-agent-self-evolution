@@ -513,6 +513,34 @@ fn skill_validates_live_numeric_and_credential_options() {
 }
 
 #[test]
+fn skill_rejects_conflicting_api_key_sources() {
+    for (env_flag, file_flag) in [
+        ("--api-key-env", "--api-key-file"),
+        ("--reflection-api-key-env", "--reflection-api-key-file"),
+    ] {
+        let args: Vec<String> = [
+            "skill",
+            "--skill",
+            "synthetic-skill",
+            env_flag,
+            "LOCAL_TEST_KEY",
+            file_flag,
+            "key-file",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let Err(error) = parse_args(&args) else {
+            panic!("expected {env_flag} and {file_flag} to conflict");
+        };
+        let message = error.to_string();
+        assert!(message.contains("cannot be used with"), "{message}");
+        assert!(message.contains(env_flag), "{message}");
+        assert!(message.contains(file_flag), "{message}");
+    }
+}
+
+#[test]
 fn skill_wires_upstream_role_cache_and_trial_flags() {
     let args: Vec<String> = [
         "skill",

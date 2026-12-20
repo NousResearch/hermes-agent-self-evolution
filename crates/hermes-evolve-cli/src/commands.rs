@@ -11,7 +11,7 @@ use hermes_evolve_dataset::split::{link_related, split_examples};
 use hermes_evolve_dataset::types::{DatasetSplit, Split};
 use hermes_evolve_gates::ConstraintValidator;
 use hermes_evolve_lm::budget::{DEFAULT_NUM_RETRIES, DEFAULT_TIMEOUT_SECONDS, MAX_NUM_RETRIES};
-use hermes_evolve_lm::roles::Endpoint;
+use hermes_evolve_lm::roles::{Endpoint, SecretKey};
 use hermes_evolve_pipeline::fsutil;
 use hermes_evolve_pipeline::mock::{ScriptedPredictor, StaticDatasetProvider, StaticOptimizer};
 use hermes_evolve_pipeline::{PipelineDependencies, evolve};
@@ -94,6 +94,11 @@ fn run_skill(args: &SkillArgs, json: bool) -> Result<CommandOutput, CliError> {
         ));
     }
     validate_skill_options(args)?;
+    let api_key = read_file_api_key(args.api_key_file.as_deref(), "--api-key-file")?;
+    let reflection_api_key = read_file_api_key(
+        args.reflection_api_key_file.as_deref(),
+        "--reflection-api-key-file",
+    )?;
     let options = args.pipeline_options();
     let result = if args.dry_run {
         let predictor = ScriptedPredictor::new();
@@ -104,7 +109,7 @@ fn run_skill(args: &SkillArgs, json: bool) -> Result<CommandOutput, CliError> {
             PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
         )?
     } else {
-        crate::live::run_live_skill(&options)?
+        crate::live::run_live_skill(&options, api_key.as_ref(), reflection_api_key)?
     };
     let code = ExitCode::from_status(result.status_str());
     let stdout = if json {
@@ -121,6 +126,15 @@ fn run_skill(args: &SkillArgs, json: bool) -> Result<CommandOutput, CliError> {
         stdout,
         stderr: String::new(),
     })
+}
+
+fn read_file_api_key(path: Option<&Path>, flag: &str) -> Result<Option<SecretKey>, CliError> {
+    path.map(|path| {
+        hermes_evolve_core::fs::read_api_key_file(path)
+            .map(SecretKey::new)
+            .map_err(|error| CliError::message(format!("invalid {flag}: {error}")))
+    })
+    .transpose()
 }
 
 fn validate_skill_options(args: &SkillArgs) -> Result<(), CliError> {
@@ -155,6 +169,14 @@ fn validate_skill_options(args: &SkillArgs) -> Result<(), CliError> {
     {
         return Err(CliError::message(
             "--max-wall-seconds must be a positive finite number",
+        ));
+    }
+    if args.api_key_file.is_some() && args.api_base.is_none() {
+        return Err(CliError::message("--api-key-file needs --api-base"));
+    }
+    if args.reflection_api_key_file.is_some() && args.reflection_api_base.is_none() {
+        return Err(CliError::message(
+            "--reflection-api-key-file needs --reflection-api-base",
         ));
     }
     for (flag, name) in [

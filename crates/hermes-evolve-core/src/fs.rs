@@ -9,7 +9,7 @@
 //! cleanup on failure.
 
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -133,6 +133,134 @@ fn apply_no_follow(options: &mut OpenOptions) -> std::io::Result<()> {
     })?;
     options.custom_flags(flag);
     Ok(())
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "mips", target_arch = "mips64")
+))]
+const O_NONBLOCK: Option<i32> = Some(0x0080);
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const O_NONBLOCK: Option<i32> = Some(0x4000);
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))
+))]
+const O_NONBLOCK: Option<i32> = Some(0x0800);
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NONBLOCK: Option<i32> = Some(0x0004);
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NONBLOCK: Option<i32> = None;
+
+/// Maximum accepted size of an API key file.
+pub const MAX_API_KEY_FILE_BYTES: u64 = 4096;
+
+/// Apply `O_NOFOLLOW | O_NONBLOCK` in a single `custom_flags` call.
+///
+/// `OpenOptionsExt::custom_flags` replaces prior custom flags instead of
+/// OR-ing them, so both flags must be combined here.
+#[cfg(unix)]
+fn apply_no_follow_and_nonblocking(options: &mut OpenOptions) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let no_follow = O_NOFOLLOW.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "O_NOFOLLOW is unsupported on this Unix target",
+        )
+    })?;
+    let nonblock = O_NONBLOCK.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "O_NONBLOCK is unsupported on this Unix target",
+        )
+    })?;
+    options.custom_flags(no_follow | nonblock);
+    Ok(())
+}
+
+/// Read a bounded UTF-8 API key from an owner-only regular file.
+///
+/// Trailing CR/LF characters are removed. Every other whitespace or control
+/// character is rejected, and errors never include the file contents.
+pub fn read_api_key_file(path: &Path) -> crate::Result<String> {
+    ensure_no_symlink_components(path).map_err(into_evolution_error)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    apply_no_follow_and_nonblocking(&mut options)?;
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(into_evolution_error(not_regular_file(path)));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(invalid_api_key_file(
+                path,
+                "permissions must be owner-only (0600 or 0400)",
+            ));
+        }
+    }
+    if metadata.len() > MAX_API_KEY_FILE_BYTES {
+        return Err(invalid_api_key_file(path, "file exceeds 4096 bytes"));
+    }
+
+    let mut bytes = Vec::new();
+    file.take(MAX_API_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_API_KEY_FILE_BYTES {
+        return Err(invalid_api_key_file(path, "file exceeds 4096 bytes"));
+    }
+    let mut key = String::from_utf8(bytes)
+        .map_err(|_| invalid_api_key_file(path, "contents must be valid UTF-8"))?;
+    let key_len = key.trim_end_matches(&['\r', '\n'][..]).len();
+    key.truncate(key_len);
+    if key.is_empty()
+        || key
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(invalid_api_key_file(
+            path,
+            "key must be non-empty and contain no whitespace or control characters",
+        ));
+    }
+    Ok(key)
+}
+
+/// Build an API key validation error without exposing file contents.
+fn invalid_api_key_file(path: &Path, reason: &str) -> EvolutionError {
+    EvolutionError::Value(format!("invalid API key file {}: {reason}", path.display()))
 }
 
 /// Report whether `path` is a symbolic link, including dangling links.
@@ -511,7 +639,114 @@ mod tests {
     use std::path::Path;
 
     use super::write_atomic;
+    #[cfg(unix)]
+    use super::{MAX_API_KEY_FILE_BYTES, read_api_key_file};
     use crate::EvolutionError;
+
+    #[cfg(unix)]
+    fn write_api_key(path: &Path, contents: &[u8], mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::write(path, contents).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn assert_api_key_error_without_secret(path: &Path, secret: &str) {
+        let message = read_api_key_file(path).unwrap_err().to_string();
+        assert!(
+            !message.contains(secret),
+            "API key error exposed key material"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_api_key_file_accepts_owner_only_files_and_trims_newlines() {
+        let temp = tempfile::tempdir().unwrap();
+        for (name, mode, contents) in [
+            ("read-write", 0o600, &b"test-api-key\r\n"[..]),
+            ("read-only", 0o400, &b"test-api-key\n"[..]),
+        ] {
+            let path = temp.path().join(name);
+            write_api_key(&path, contents, mode);
+            assert_eq!(read_api_key_file(&path).unwrap(), "test-api-key");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_api_key_file_rejects_symlink_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        write_api_key(&target, b"secret-marker\n", 0o600);
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_api_key_error_without_secret(&link, "secret-marker");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_api_key_file_rejects_symlink_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let actual = temp.path().join("actual");
+        fs::create_dir(&actual).unwrap();
+        let target = actual.join("key");
+        write_api_key(&target, b"secret-marker\n", 0o600);
+        let linked = temp.path().join("linked");
+        std::os::unix::fs::symlink(&actual, &linked).unwrap();
+        assert_api_key_error_without_secret(&linked.join("key"), "secret-marker");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_api_key_file_rejects_group_and_world_access() {
+        let temp = tempfile::tempdir().unwrap();
+        for mode in [0o644, 0o640, 0o666] {
+            let path = temp.path().join(format!("key-{mode:o}"));
+            write_api_key(&path, b"secret-marker\n", mode);
+            assert_api_key_error_without_secret(&path, "secret-marker");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_api_key_file_rejects_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let error = read_api_key_file(temp.path()).unwrap_err();
+        assert!(error.to_string().contains("not a regular file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_api_key_file_rejects_empty_whitespace_and_control_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("empty");
+        write_api_key(&path, b"", 0o600);
+        assert_api_key_error_without_secret(&path, "secret-marker");
+
+        for (name, contents) in [
+            ("whitespace", &b" \t\r\n"[..]),
+            ("embedded-newline", &b"secret-marker\nsuffix"[..]),
+            ("control", &b"secret-marker\0suffix"[..]),
+        ] {
+            let path = temp.path().join(name);
+            write_api_key(&path, contents, 0o600);
+            assert_api_key_error_without_secret(&path, "secret-marker");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_api_key_file_rejects_oversized_contents_without_echoing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("oversized");
+        let max_bytes = usize::try_from(MAX_API_KEY_FILE_BYTES).unwrap();
+        let contents = "secret-marker".repeat(max_bytes);
+        assert!(contents.len() > max_bytes);
+        write_api_key(&path, contents.as_bytes(), 0o600);
+        assert_api_key_error_without_secret(&path, "secret-marker");
+    }
 
     /// Assert no sibling temporary files remain next to `name`.
     fn assert_no_temp_files(parent: &Path, name: &str) {

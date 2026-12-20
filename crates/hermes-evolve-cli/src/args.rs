@@ -103,12 +103,26 @@ pub struct SkillArgs {
     /// Environment variable name holding the shared endpoint credential.
     #[arg(long = "api-key-env", value_name = "ENV_NAME")]
     pub api_key_env: Option<String>,
+    /// Owner-only regular file holding the shared endpoint credential.
+    #[arg(
+        long = "api-key-file",
+        value_name = "PATH",
+        conflicts_with = "api_key_env"
+    )]
+    pub api_key_file: Option<PathBuf>,
     /// Optional separate endpoint for the reflection role.
     #[arg(long = "reflection-api-base", value_name = "URL")]
     pub reflection_api_base: Option<String>,
     /// Environment variable name holding the reflection endpoint credential.
     #[arg(long = "reflection-api-key-env", value_name = "ENV_NAME")]
     pub reflection_api_key_env: Option<String>,
+    /// Owner-only regular file holding the reflection endpoint credential.
+    #[arg(
+        long = "reflection-api-key-file",
+        value_name = "PATH",
+        conflicts_with = "reflection_api_key_env"
+    )]
+    pub reflection_api_key_file: Option<PathBuf>,
     /// Permit remote endpoints; remote routes still require HTTPS and public addresses.
     #[arg(long = "allow-remote-endpoint")]
     pub allow_remote_endpoint: bool,

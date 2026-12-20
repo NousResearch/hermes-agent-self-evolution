@@ -43,8 +43,9 @@ The full upstream control surface is available and mapped into `PipelineOptions`
 
 - `--optimizer gepa|mipro`, `--judge-model MODEL`, `--dataset-model MODEL`, and
   the existing `--optimizer-model`, `--eval-model`, and role identity pins.
-- `--api-base URL`, `--api-key-env ENV_NAME`, `--reflection-api-base URL`,
-  `--reflection-api-key-env ENV_NAME`, and `--allow-remote-endpoint`.
+- `--api-base URL`, `--api-key-env ENV_NAME` or `--api-key-file PATH`,
+  `--reflection-api-base URL`, `--reflection-api-key-env ENV_NAME` or
+  `--reflection-api-key-file PATH`, and `--allow-remote-endpoint`.
 - `--request-timeout SECS` (finite, greater than zero, at most 300; default 120),
   `--lm-retries N` (default 2, bounded by the shared retry limit),
   `--max-lm-calls N` (at least one), and `--max-wall-seconds SECS` (positive and
@@ -77,12 +78,14 @@ permission. Public remote endpoints require explicit
 addresses, so mixed local-HTTP plus remote-HTTPS endpoint pairs work while
 remote `http://` is always refused. Transport disables proxies and redirects,
 filters every DNS answer, enforces the strict IPv6 allowlist, and applies the
-configured timeout and retry bounds. A key flag names an environment variable;
+configured timeout and retry bounds. An environment key flag names a variable;
 it never accepts a secret value: credential-shaped values are rejected before
 any lookup without echoing them, and ambient host, cloud, and CI variables —
-including CI job tokens — are blocked. Credential values are not emitted in
-standard output, standard error, JSON, metrics, run artifacts, or debug
-representations.
+including CI job tokens — are blocked. The corresponding file flag reads a
+bounded, non-symlink regular file with owner-only `0400` or `0600` permissions;
+environment and file sources conflict on the same endpoint. Credential values
+are not emitted in standard output, standard error, JSON, metrics, run
+artifacts, or debug representations.
 
 Skill, dataset, and output paths refuse symbolic-link components, and a leading
 `~` is expanded against the home directory before the check, so
@@ -106,7 +109,8 @@ an exclusive temporary file and rename inside the verified parent directory.
 
 `--mode live` uses the same guarded `HttpLlmClient` transport as live skill runs.
 It requires `--task-model`, `--reflection-model`, and `--api-base`, and supports
-`--api-key-env`, `--reflection-api-base`, `--reflection-api-key-env`,
+`--api-key-env` or `--api-key-file`, `--reflection-api-base`,
+`--reflection-api-key-env` or `--reflection-api-key-file`,
 `--allow-remote-endpoint`, `--request-timeout`, `--lm-retries`, `--max-lm-calls`,
 and `--max-wall-seconds`. Both target model roles share call and wall-clock
 budgets. Existing `--direct`, token-limit, split, significance, and served-model

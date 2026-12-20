@@ -80,10 +80,14 @@ pub struct CliArgs {
     pub api_base: Option<String>,
     /// Environment variable name holding the shared endpoint credential.
     pub api_key_env: Option<String>,
+    /// Owner-only regular file holding the shared endpoint credential.
+    pub api_key_file: Option<PathBuf>,
     /// Optional separate reflection endpoint.
     pub reflection_api_base: Option<String>,
     /// Environment variable name holding the reflection endpoint credential.
     pub reflection_api_key_env: Option<String>,
+    /// Owner-only regular file holding the reflection endpoint credential.
+    pub reflection_api_key_file: Option<PathBuf>,
     /// Permit remote HTTPS endpoints explicitly.
     pub allow_remote_endpoint: bool,
     /// Per-request timeout in seconds.
@@ -109,8 +113,10 @@ const USAGE: &str = "usage: evolution.targets.cli [-h] [--mode {offline,live}]\n
                [--reflection-model REFLECTION_MODEL]\n\
                [--reflection-max-tokens REFLECTION_MAX_TOKENS]\n\
                [--api-base API_BASE] [--api-key-env API_KEY_ENV]\n\
+               [--api-key-file API_KEY_FILE]\n\
                [--reflection-api-base REFLECTION_API_BASE]\n\
                [--reflection-api-key-env REFLECTION_API_KEY_ENV]\n\
+               [--reflection-api-key-file REFLECTION_API_KEY_FILE]\n\
                [--allow-remote-endpoint] [--request-timeout REQUEST_TIMEOUT]\n\
                [--lm-retries LM_RETRIES] [--max-lm-calls MAX_LM_CALLS]\n\
                [--max-wall-seconds MAX_WALL_SECONDS]\n\
@@ -148,8 +154,10 @@ impl CliParser {
              --reflection-max-tokens REFLECTION_MAX_TOKENS\n  \
              --api-base API_BASE\n  \
              --api-key-env API_KEY_ENV\n  \
+             --api-key-file API_KEY_FILE\n  \
              --reflection-api-base REFLECTION_API_BASE\n  \
              --reflection-api-key-env REFLECTION_API_KEY_ENV\n  \
+             --reflection-api-key-file REFLECTION_API_KEY_FILE\n  \
              --allow-remote-endpoint\n  \
              --request-timeout REQUEST_TIMEOUT\n  \
              --lm-retries LM_RETRIES\n  \
@@ -232,8 +240,10 @@ fn parse_cli(argv: &[String]) -> std::result::Result<CliArgs, String> {
         reflection_max_tokens: None,
         api_base: None,
         api_key_env: None,
+        api_key_file: None,
         reflection_api_base: None,
         reflection_api_key_env: None,
+        reflection_api_key_file: None,
         allow_remote_endpoint: false,
         request_timeout: 120.0,
         lm_retries: 2,
@@ -319,6 +329,11 @@ fn parse_cli(argv: &[String]) -> std::result::Result<CliArgs, String> {
                 "--api-key-env" => {
                     parsed.api_key_env = Some(take_option_value(name, inline, argv, &mut index)?);
                 }
+                "--api-key-file" => {
+                    parsed.api_key_file = Some(PathBuf::from(take_option_value(
+                        name, inline, argv, &mut index,
+                    )?));
+                }
                 "--reflection-api-base" => {
                     parsed.reflection_api_base =
                         Some(take_option_value(name, inline, argv, &mut index)?);
@@ -326,6 +341,11 @@ fn parse_cli(argv: &[String]) -> std::result::Result<CliArgs, String> {
                 "--reflection-api-key-env" => {
                     parsed.reflection_api_key_env =
                         Some(take_option_value(name, inline, argv, &mut index)?);
+                }
+                "--reflection-api-key-file" => {
+                    parsed.reflection_api_key_file = Some(PathBuf::from(take_option_value(
+                        name, inline, argv, &mut index,
+                    )?));
                 }
                 "--allow-remote-endpoint" => {
                     if inline.is_some() {
@@ -365,6 +385,22 @@ fn parse_cli(argv: &[String]) -> std::result::Result<CliArgs, String> {
             return Err(format!("unrecognized arguments: {argument}"));
         }
         index += 1;
+    }
+    for (env, file, message) in [
+        (
+            parsed.api_key_env.is_some(),
+            parsed.api_key_file.is_some(),
+            "--api-key-env and --api-key-file conflict; choose one",
+        ),
+        (
+            parsed.reflection_api_key_env.is_some(),
+            parsed.reflection_api_key_file.is_some(),
+            "--reflection-api-key-env and --reflection-api-key-file conflict; choose one",
+        ),
+    ] {
+        if env && file {
+            return Err(message.to_owned());
+        }
     }
     let Some(suite) = suite else {
         return Err("the following arguments are required: suite".to_owned());
