@@ -353,6 +353,44 @@ def test_cli_withholds_holdout_when_judge_hits_output_limit(tmp_path, monkeypatc
     assert metrics["baseline_score"] is metrics["evolved_score"] is metrics["improvement"] is None
 
 
+@pytest.mark.parametrize("failure", ["length", "auth"])
+def test_dataset_model_error_keeps_baseline_and_failure_ledger(tmp_path, monkeypatch, failure):
+    from tests.core import openai_fixture
+
+    original = openai_fixture.completion
+
+    def clipped(text, model):
+        payload = original(text, model)
+        payload["choices"][0]["finish_reason"] = "length"
+        return payload
+
+    monkeypatch.setattr(openai_fixture, "completion", clipped)
+    with OpenAIFixture(_pipeline_responder) as fx:
+        if failure == "auth":
+            fx.script = [("status", 401)]
+        result, metrics, skill = _run_cli(tmp_path, fx, "--eval-source", "synthetic",
+                                          "--max-lm-calls", "1", "--no-response-cache", "--trial-id", "probe")
+    assert result.exit_code == evolve_skill.EXIT_ERROR and len(fx.requests) == 1
+    assert metrics is not None
+    assert metrics["status"] == "evaluation_failed" and metrics["failure_stage"] == "dataset"
+    assert metrics["lm_budget"]["failures"]["dataset"] == {metrics["failure_type"]: 1}
+    assert metrics["trial_id"] == "probe" and not metrics["models"]["response_cache_enabled"]
+    assert all(metrics[k] is None for k in ("baseline_score", "evolved_score", "improvement", "p_value"))
+    run = tmp_path / "out" / "arith" / metrics["timestamp"]
+    assert (run / "baseline_skill.md").read_bytes() == skill.read_bytes()
+    assert not (run / "evolved_skill.md").exists()
+
+
+@pytest.mark.parametrize("payload", ["not-json-private-marker", '[{"foo": 1}]'])
+def test_invalid_generated_cases_have_a_record_without_model_text(tmp_path, payload):
+    with OpenAIFixture(lambda body: fields_answer(plan="r", test_cases=payload)) as fx:
+        result, metrics, _ = _run_cli(tmp_path, fx, "--eval-source", "synthetic")
+    assert result.exit_code == evolve_skill.EXIT_ERROR
+    assert metrics and metrics["failure_type"] == "SyntheticDatasetError"
+    assert metrics["failure_stage"] == "dataset" and metrics["p_value"] is None
+    assert payload not in result.output + json.dumps(metrics)
+
+
 def test_dataset_budget_refusal_is_not_an_optimizer_error(tmp_path):
     with OpenAIFixture(_pipeline_responder) as fx:
         result, metrics, _ = _run_cli(tmp_path, fx, "--eval-source", "synthetic",

@@ -193,6 +193,10 @@ def _as_text(value) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+class SyntheticDatasetError(ValueError):
+    """The generator answered, but its output cannot form an evaluation dataset."""
+
+
 class SyntheticDatasetBuilder:
     """Generate evaluation datasets using a strong LLM.
 
@@ -242,7 +246,7 @@ class SyntheticDatasetBuilder:
 
         cases_raw = _extract_json_array(result.test_cases)
         if cases_raw is None:
-            raise ValueError(f"Could not parse test cases from LLM output: {str(result.test_cases)[:200]}")
+            raise SyntheticDatasetError("Could not parse test cases from LLM output")
 
         examples = []
         for c in cases_raw:
@@ -261,7 +265,7 @@ class SyntheticDatasetBuilder:
                 source="synthetic",
             ))
         if not examples:
-            raise ValueError("LLM returned no usable test cases (each needs task_input and expected_behavior)")
+            raise SyntheticDatasetError("LLM returned no usable test cases (each needs task_input and expected_behavior)")
         # Generators collapse onto near-identical scenarios; keep the first of
         # each near-duplicate cluster so one scenario can't sit in train and
         # holdout at once.
