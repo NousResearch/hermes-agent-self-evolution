@@ -74,6 +74,18 @@ def test_exact_removal_rejects_ambiguous_or_stale_control_before_sampling(tmp_pa
     assert not report.passed and report.responder_calls == 0
 
 
+def test_exact_coverage_tracks_the_inserted_occurrence_only():
+    import hashlib
+
+    prior = "Always backup.\n\nOther"
+    added = "\n\nAlways backup."
+    probe = lp.LessonProbe("backup", added, "What first?", must_include=("backup",),
+                           prior_body_sha256=hashlib.sha256(prior.encode()).hexdigest())
+    assert probe.lesion(prior + added) == prior
+    assert lp.unguarded_lessons(prior + added, [probe]) == ["Always backup."]
+    assert lp.unguarded_lessons("Changed.\n\n" + prior + added, [probe]) == ["Always backup."] * 2
+
+
 def test_planted_controls(tmp_path):
     probes, base = _probes(tmp_path), baseline_body()
     same = run_probes(base, base, probes, extractive_responder)

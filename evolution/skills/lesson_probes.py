@@ -472,13 +472,22 @@ _MARKERS = re.compile(
 def unguarded_lessons(body: str, probes: list[LessonProbe], preview: int = 90) -> list[str]:
     """Lesson-like paragraphs no probe anchors (visibility only, never a verdict)."""
     out = []
+    legacy = [p.anchor for p in probes if p.prior_body_sha256 is None]
+    spans = []
+    for p in probes:
+        if p.prior_body_sha256 is not None and p.lesion(body) is not None:
+            start = body.index(p.anchor)
+            spans.append((start, start + len(p.anchor)))
+    cursor = 0
     for para in paragraphs(body):
+        # Advance even over ignored paragraphs: identical text can occur elsewhere.
+        start = body.index(para, cursor)
+        cursor = start + len(para)
         lines = [ln for ln in para.strip().splitlines() if not ln.lstrip().startswith("#")]
         text = " ".join(" ".join(lines).split())
         if not text or text.startswith("```") or not _MARKERS.search(text):
             continue
-        if any((p.anchor in para if p.prior_body_sha256 is None else para == p.anchor.strip())
-               for p in probes):
+        if any(anchor in para for anchor in legacy) or any(lo <= start and cursor <= hi for lo, hi in spans):
             continue
         out.append(text if len(text) <= preview else text[: preview - 1] + "…")
     return out
