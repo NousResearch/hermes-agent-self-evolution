@@ -420,6 +420,45 @@ def test_offline_commands_without_site_packages(command):
     assert json.loads(result.stdout) == json.loads(_cli(command, "golden/intel-bot").stdout)
 
 
+def test_cli_audit_previous_exposure_is_directional_and_private(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    EvalDataset(train=[_g("private text", group="secret-family")],
+                val=[_g("development", case_id="private-id")], holdout=[_g("retained")]).save(old)
+    current = EvalDataset(train=[_g("other")], val=[_g("check")], holdout=[_g("retained")])
+    current.save(new)
+    assert _cli("audit", new, "--previous", old).returncode == 0
+    current.holdout.extend([_g("PRIVATE text!"), _g("variant", group="secret-family"),
+                            _g("reworded", case_id="private-id")])
+    current.save(new)
+    assert _cli("audit", new).returncode == 0
+    result = _cli("audit", new, "--previous", old)
+    assert result.returncode == 1 and not result.stderr
+    assert "private" not in result.stdout.lower() and "secret-family" not in result.stdout
+    report = json.loads(result.stdout)
+    assert not report["ok"]
+    assert report["previous_exposure"] == [
+        {"holdout": 2, "previous": "train:1", "kind": "task"},
+        {"holdout": 3, "previous": "train:1", "kind": "group"},
+        {"holdout": 4, "previous": "val:1", "kind": "id"},
+    ]
+
+
+def test_cli_audit_previous_requires_evidence_not_row_positions(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    EvalDataset(train=[_g("past", group="linked:0:")]).save(old)
+    EvalDataset(train=[_g("fresh")], holdout=[_g("independent", group="linked:0:")]).save(new)
+    assert _cli("audit", new, "--previous", old).returncode == 0
+    (old / "val.jsonl").unlink()
+    for invalid in (old, old / "train.jsonl"):
+        result = _cli("audit", new, "--previous", invalid)
+        assert result.returncode == 1 and not json.loads(result.stdout)["ok"]
+    EvalDataset().save(old)
+    assert _cli("audit", new, "--previous", old).returncode == 1
+    EvalDataset(train=[_g("past")]).save(old)
+    EvalDataset(train=[_g("fresh")]).save(new)
+    assert _cli("audit", new, "--previous", old).returncode == 1
+
+
 def test_cli_audit_ok_and_failure(tmp_path):
     ok = _cli("audit", "golden/research-bot", "--skill", "research-bot")
     assert ok.returncode == 0, ok.stderr
