@@ -33,6 +33,47 @@ def test_malformed_probe_cannot_spend_a_second_lm_call():
     assert len(calls) == 1
 
 
+def test_exact_removal_does_not_credit_a_neighboring_rule(tmp_path):
+    import hashlib
+
+    prior = "- Always inspect the exit code.\n- Never rewrite shared history."
+    added = "- Always make a backup.\n"
+    baseline = prior.replace("- Never", added + "- Never")
+    path = tmp_path / lp.SIDECAR_NAME
+    item = dict(lesson_id="backup", anchor=added, scenario="inspect exit code", must_include=["exit code"])
+    write_sidecar(path, [item])
+    legacy = run_probes(baseline, baseline, load_probes(path, baseline), extractive_responder)
+    assert legacy.passed  # paragraph removal also erased the unrelated exit-code rule
+
+    item["prior_body_sha256"] = hashlib.sha256(prior.encode()).hexdigest()
+    write_sidecar(path, [item])
+    probes = load_probes(path, baseline)
+    assert probes[0].anchor == added
+    report = run_probes(baseline, baseline, probes, extractive_responder)
+    assert report.count("dead") == 1 and not report.passed
+    assert report.unguarded  # neighboring obligations are not covered by the exact probe
+    item.update(scenario="make a backup", must_include=["backup"])
+    write_sidecar(path, [item])
+    report = run_probes(baseline, prior, load_probes(path, baseline), extractive_responder)
+    assert report.verdict == "regression"
+
+
+def test_exact_removal_rejects_ambiguous_or_stale_control_before_sampling(tmp_path):
+    import hashlib
+
+    path = tmp_path / lp.SIDECAR_NAME
+    anchor = "abc"
+    digest = hashlib.sha256(anchor.encode()).hexdigest()
+    for value, body in [(None, "abcabc"), ("bad", "abc"), (digest, "abcabc"), (digest, "abcd")]:
+        write_sidecar(path, [{**GOOD, "anchor": anchor, "prior_body_sha256": value}])
+        with pytest.raises(ProbeFileError, match="prior_body_sha256|exact"):
+            load_probes(path, body)
+    write_sidecar(path, [GOOD, {**GOOD, "lesson_id": "second", "anchor": anchor, "prior_body_sha256": digest}])
+    report = run_probes(baseline_body(), baseline_body(), load_probes(path),
+                        lambda *_: pytest.fail("stale probe spent a call"))
+    assert not report.passed and report.responder_calls == 0
+
+
 def test_planted_controls(tmp_path):
     probes, base = _probes(tmp_path), baseline_body()
     same = run_probes(base, base, probes, extractive_responder)

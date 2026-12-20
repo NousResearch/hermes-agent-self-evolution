@@ -6,8 +6,8 @@ as "more concise" and scores higher. Text retention checks cannot tell whether a
 lesson ever changed what the agent does.
 
 A *probe* is a scenario that reproduces the original incident plus an
-expectation on the agent's output. A *lesion* is the baseline skill with the one
-paragraph holding the lesson removed. A probe is trusted only if it
+expectation on the agent's output. A *lesion* removes the anchored paragraph
+or a verified insertion from the baseline skill. A probe is trusted only if it
 discriminates — baseline passes, lesion fails — and only discriminating probes
 gate the candidate:
 
@@ -38,6 +38,7 @@ is an offline deterministic stand-in used for tests and ``--responder extractive
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -54,7 +55,7 @@ MAX_FIELD_CHARS = 2000
 MAX_PHRASES = 10
 MAX_OUTPUT_CHARS = 20_000
 _KEYS = {"lesson_id", "anchor", "scenario", "must_include", "must_not_include", "must_include_any",
-         "choices", "expect", "note"}
+         "choices", "expect", "note", "prior_body_sha256"}
 _HEADER_KEYS = {"version", "samples", "max_model_calls"}
 MIN_SAMPLES, MAX_SAMPLES = 2, 5
 MAX_MODEL_CALLS = MAX_PROBES * 3 * MAX_SAMPLES
@@ -80,6 +81,17 @@ class LessonProbe:
     must_include_any: tuple[str, ...] = ()
     choices: tuple[str, ...] = ()
     expect: Optional[str] = None
+    prior_body_sha256: Optional[str] = None
+
+    def lesion(self, baseline: str) -> Optional[str]:
+        if self.prior_body_sha256 is None:
+            return lesion_text(baseline, self.anchor)
+        # The exact span includes its delimiters. Reject even overlapping matches.
+        pos = baseline.find(self.anchor)
+        if pos < 0 or pos != baseline.rfind(self.anchor):
+            return None
+        prior = baseline[:pos] + baseline[pos + len(self.anchor):]
+        return prior if hashlib.sha256(prior.encode()).hexdigest() == self.prior_body_sha256 else None
 
     @property
     def prompt(self) -> str:
@@ -152,6 +164,11 @@ def _probe(obj, where: str) -> LessonProbe:
         if not isinstance(val, str) or not val.strip() or len(val) > MAX_FIELD_CHARS:
             raise ProbeFileError(f"{where}: {key} must be a non-empty string (≤{MAX_FIELD_CHARS} chars)")
         fields[key] = val.strip()
+    if "prior_body_sha256" in obj:
+        digest = obj["prior_body_sha256"]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ProbeFileError(f"{where}: prior_body_sha256 must be a lowercase SHA-256 hex digest")
+        fields.update(anchor=obj["anchor"], prior_body_sha256=digest)
     inc = _strings(obj.get("must_include"), where, "must_include")
     exc = _strings(obj.get("must_not_include"), where, "must_not_include")
     alternatives = _strings(obj.get("must_include_any"), where, "must_include_any")
@@ -207,8 +224,8 @@ def _header(obj, where: str) -> tuple[int, int]:
 def load_probes(path: Path, baseline_body: Optional[str] = None) -> Optional[list[LessonProbe]]:
     """Load a sidecar. Returns None when absent; raises ProbeFileError when untrustworthy.
 
-    With ``baseline_body`` the anchors are checked too: each must occur in
-    exactly one paragraph of the baseline (orphaned or ambiguous anchors fail).
+    With ``baseline_body`` check each paragraph anchor or exact insertion
+    before sending any probe to the responder.
     """
     if not path.exists() and not path.is_symlink():
         return None
@@ -250,6 +267,10 @@ def load_probes(path: Path, baseline_body: Optional[str] = None) -> Optional[lis
                              f"max_model_calls is {probes.max_model_calls}")
     if baseline_body is not None:
         for p in probes:
+            if p.prior_body_sha256 is not None:
+                if p.lesion(baseline_body) is None:
+                    raise ProbeFileError(f"{path.name}: exact removal for {p.lesson_id!r} is ambiguous or stale")
+                continue
             hits = sum(p.anchor in para for para in paragraphs(baseline_body))
             if hits != 1:
                 kind = "not found in" if hits == 0 else "ambiguous in"
@@ -370,6 +391,12 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
     if budget is None or need > budget:
         raise ProbeFileError(f"preflight: up to {need} model calls needed, budget {budget}")
     report = ProbeReport(call_budget=need, samples=samples)
+    # Callers can supply a ProbeSet loaded without a baseline. Check the whole
+    # exact-control set before the first responder call, not one probe at a time.
+    for p in probes:
+        if p.prior_body_sha256 is not None and p.lesion(baseline) is None:
+            report.error = f"exact removal for {p.lesson_id!r} is ambiguous or stale"
+            return report
     identical = candidate == baseline
 
     def ask(text: str, prompt: str) -> str:
@@ -392,7 +419,7 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
     for p in probes:
         o = ProbeOutcome(p.lesson_id, "error")
         report.outcomes.append(o)
-        lesion = lesion_text(baseline, p.anchor)
+        lesion = p.lesion(baseline)
         if lesion is None:
             o.detail = "anchor not unique in baseline"
             continue
@@ -450,7 +477,8 @@ def unguarded_lessons(body: str, probes: list[LessonProbe], preview: int = 90) -
         text = " ".join(" ".join(lines).split())
         if not text or text.startswith("```") or not _MARKERS.search(text):
             continue
-        if any(p.anchor in para for p in probes):
+        if any((p.anchor in para if p.prior_body_sha256 is None else para == p.anchor.strip())
+               for p in probes):
             continue
         out.append(text if len(text) <= preview else text[: preview - 1] + "…")
     return out
