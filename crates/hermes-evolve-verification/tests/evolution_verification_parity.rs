@@ -163,24 +163,24 @@ fn property_builds(safe: bool) -> Value {
 
 #[test]
 fn patch_union_tracks_properties_across_composed_repairs() -> TestResult {
-    let lost = patch_union::screen_panel(&property_builds(false))?;
+    let lost = patch_union::screen_panel(&property_builds(false), false)?;
     assert_eq!(lost.get("lost"), Some(&json!([["a/b", "cap"]])));
     assert_eq!(lost.get("joint_only"), Some(&json!([["a/b", "marker"]])));
     assert_eq!(lost.get("hold").and_then(Value::as_bool), Some(true));
-    let safe = patch_union::screen_panel(&property_builds(true))?;
+    let safe = patch_union::screen_panel(&property_builds(true), false)?;
     assert_eq!(safe.get("lost"), Some(&json!([])));
     assert_eq!(safe.get("joint_only"), Some(&json!([["a/b", "marker"]])));
     assert_eq!(safe.get("hold").and_then(Value::as_bool), Some(false));
     let plan = json!({"p": ["base", "left", "right", "joint"]});
     assert_eq!(
-        patch_union::grades(&plan, &property_builds(false))?,
+        patch_union::grades(&plan, &property_builds(false), false)?,
         json!({"p": false})
     );
     assert_eq!(
-        patch_union::grades(&plan, &property_builds(true))?,
+        patch_union::grades(&plan, &property_builds(true), false)?,
         json!({"p": true})
     );
-    assert_eq!(patch_union::grades(&plan, &json!({}))?, json!({}));
+    assert_eq!(patch_union::grades(&plan, &json!({}), false)?, json!({}));
     assert!(
         patch_union::grades(
             &plan,
@@ -190,7 +190,8 @@ fn patch_union_tracks_properties_across_composed_repairs() -> TestResult {
                 "right": {"a": true},
                 "joint": {"a": true},
                 "extra": {"a": true}
-            })
+            }),
+            false
         )
         .is_err()
     );
@@ -201,7 +202,7 @@ fn patch_union_tracks_properties_across_composed_repairs() -> TestResult {
         "right": {"a": false, "b": true},
         "joint": {"a": true, "b": false}
     });
-    let flat_report = patch_union::screen_panel(&flat)?;
+    let flat_report = patch_union::screen_panel(&flat, false)?;
     assert_eq!(flat_report.get("lost"), Some(&json!(["b"])));
     assert_eq!(flat_report.get("hold").and_then(Value::as_bool), Some(true));
     let scored = json!({
@@ -218,7 +219,7 @@ fn patch_union_tracks_properties_across_composed_repairs() -> TestResult {
         "d": {"x": true}
     });
     assert_eq!(
-        patch_union::grades(&scored, &scored_builds)?,
+        patch_union::grades(&scored, &scored_builds, false)?,
         json!({"wins": true, "ties": false})
     );
 
@@ -239,7 +240,7 @@ fn patch_union_tracks_properties_across_composed_repairs() -> TestResult {
             "joint".to_owned(),
             json!({"a/b": bad, "a": {"b/cap": true, "rows": true}}),
         );
-        assert!(patch_union::screen_panel(&Value::Object(builds)).is_err());
+        assert!(patch_union::screen_panel(&Value::Object(builds), false).is_err());
     }
     let mixed = json!({
         "base": {"a": true},
@@ -247,7 +248,139 @@ fn patch_union_tracks_properties_across_composed_repairs() -> TestResult {
         "right": {"a": true},
         "joint": {"a": {"cap": true}}
     });
-    assert!(patch_union::screen_panel(&mixed).is_err());
+    assert!(patch_union::screen_panel(&mixed, false).is_err());
+    Ok(())
+}
+
+#[test]
+fn complete_cases_distinguish_partial_gains_from_solved_tasks() -> TestResult {
+    let plan = serde_json::to_string(&json!({"p": ["base", "left", "right", "joint"]}))?;
+    let mut arms = Map::new();
+    for arm in ["base", "left", "right", "joint"] {
+        arms.insert(
+            arm.to_owned(),
+            json!({"reply": {"fence": arm == "joint", "cap": false}}),
+        );
+    }
+    let panel = serde_json::to_string(&Value::Object(arms.clone()))?;
+    let transported =
+        MemoryTransport::new(&[("panel.json", panel.as_str()), ("plan.json", plan.as_str())]);
+    let outcome = run_with_transport(&arguments(&["patch-union", "panel.json"]), &transported);
+    assert_eq!(outcome.exit_code, 0);
+    let report = parse_unique(&outcome.stdout)?;
+    assert!(report.get("completed_over").is_none());
+
+    for complete in [false, true] {
+        if let Some(reply) = arms
+            .get_mut("joint")
+            .and_then(|arm| arm.get_mut("reply"))
+            .and_then(Value::as_object_mut)
+        {
+            reply.insert("cap".to_owned(), json!(complete));
+        }
+        let panel = serde_json::to_string(&Value::Object(arms.clone()))?;
+        let transported =
+            MemoryTransport::new(&[("panel.json", panel.as_str()), ("plan.json", plan.as_str())]);
+        let outcome = run_with_transport(
+            &arguments(&["patch-union", "panel.json", "--require-complete-gain"]),
+            &transported,
+        );
+        assert_eq!(outcome.exit_code, i32::from(!complete));
+        let report = parse_unique(&outcome.stdout)?;
+        assert!(report.get("completed_over").is_some());
+        let gained = if complete {
+            json!(["reply"])
+        } else {
+            json!([])
+        };
+        for name in ["base", "left", "right"] {
+            assert_eq!(
+                report.get("completed_over").and_then(|over| over.get(name)),
+                Some(&gained)
+            );
+        }
+        let outcome = run_with_transport(
+            &arguments(&[
+                "union-grades",
+                "plan.json",
+                "panel.json",
+                "--require-complete-gain",
+            ]),
+            &transported,
+        );
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(parse_unique(&outcome.stdout)?, json!({"p": complete}));
+    }
+
+    let strict_panel = Value::Object(arms);
+    let strict = patch_union::screen_panel(&strict_panel, true)?;
+    assert_eq!(
+        strict.get("completed_over"),
+        Some(&json!({"base": ["reply"], "left": ["reply"], "right": ["reply"]}))
+    );
+    let lenient = patch_union::screen_panel(&strict_panel, false)?;
+    assert!(lenient.get("completed_over").is_none());
+    let plan_value = json!({"p": ["base", "left", "right", "joint"]});
+    assert_eq!(
+        patch_union::grades(&plan_value, &strict_panel, true)?,
+        json!({"p": true})
+    );
+    Ok(())
+}
+
+#[test]
+fn complete_gain_needs_each_parent_but_not_a_joint_only_case() -> TestResult {
+    let plan = serde_json::to_string(&json!({"p": ["base", "left", "right", "joint"]}))?;
+    let cases = json!({
+        "a": {"ok": true},
+        "b": {"ok": false},
+        "c": {"old": true, "new": false}
+    });
+    let mut builds = Map::new();
+    builds.insert("base".to_owned(), cases.clone());
+    builds.insert("left".to_owned(), cases);
+    builds.insert(
+        "right".to_owned(),
+        json!({"a": {"ok": false}, "b": {"ok": true}, "c": {"old": true, "new": false}}),
+    );
+    builds.insert(
+        "joint".to_owned(),
+        json!({"a": {"ok": true}, "b": {"ok": true}, "c": {"old": true, "new": false}}),
+    );
+    for preserve in [true, false] {
+        if let Some(old) = builds
+            .get_mut("joint")
+            .and_then(|arm| arm.get_mut("c"))
+            .and_then(Value::as_object_mut)
+        {
+            old.insert("old".to_owned(), json!(preserve));
+        }
+        let panel = serde_json::to_string(&Value::Object(builds.clone()))?;
+        let transported =
+            MemoryTransport::new(&[("panel.json", panel.as_str()), ("plan.json", plan.as_str())]);
+        let outcome = run_with_transport(
+            &arguments(&["patch-union", "panel.json", "--require-complete-gain"]),
+            &transported,
+        );
+        assert_eq!(outcome.exit_code, i32::from(!preserve));
+        let report = parse_unique(&outcome.stdout)?;
+        assert_eq!(
+            report.get("completed_over"),
+            Some(&json!({"base": ["b"], "left": ["b"], "right": ["a"]}))
+        );
+        assert_eq!(report.get("joint_only"), Some(&json!([])));
+        let outcome = run_with_transport(
+            &arguments(&[
+                "union-grades",
+                "plan.json",
+                "panel.json",
+                "--require-complete-gain",
+            ]),
+            &transported,
+        );
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(parse_unique(&outcome.stdout)?, json!({"p": preserve}));
+    }
     Ok(())
 }
 

@@ -1464,11 +1464,14 @@ fn dispatch_instruments_extra(
             &["model", "provider", "pairs"],
         )?,
         "patch-union" => {
-            let args = parse_args(rest, &[], &[])?;
+            let args = parse_args(rest, &[], &["--require-complete-gain"])?;
             let panel = read_doc(transport, positional(&args, 0, 1)?, false)?;
             let object = doc_object(&panel, "expected a panel object")?;
             allow_fields(object, &[], &["base", "left", "right", "joint"])?;
-            let result = crate::patch_union::screen_panel(&panel)?;
+            let result = crate::patch_union::screen_panel(
+                &panel,
+                args.flags.contains("--require-complete-gain"),
+            )?;
             CliOutcome {
                 exit_code: exit_flag(result.get("hold").and_then(Value::as_bool) == Some(true)),
                 stdout: pretty_line(&result)?,
@@ -1516,12 +1519,16 @@ fn dispatch_instruments_extra(
             &["revisions", "reference", "candidate"],
         )?,
         "union-grades" => {
-            let args = parse_args(rest, &[], &[])?;
+            let args = parse_args(rest, &[], &["--require-complete-gain"])?;
             let plan_path = positional(&args, 0, 2)?;
             let builds_path = positional(&args, 1, 2)?;
             let plan_doc = read_doc(transport, plan_path, false)?;
             let builds = read_doc(transport, builds_path, false)?;
-            let result = crate::patch_union::grades(&plan_doc, &builds)?;
+            let result = crate::patch_union::grades(
+                &plan_doc,
+                &builds,
+                args.flags.contains("--require-complete-gain"),
+            )?;
             CliOutcome {
                 exit_code: 0,
                 stdout: pretty_line(&result)?,

@@ -101,10 +101,7 @@ fn passes(arms: &Map<String, Value>) -> Result<BTreeMap<String, BTreeSet<CheckId
     Ok(passed)
 }
 
-fn improves(
-    joint: &BTreeSet<CheckId>,
-    comparators: impl Iterator<Item = BTreeSet<CheckId>>,
-) -> bool {
+fn improves<T: Ord>(joint: &BTreeSet<T>, comparators: impl Iterator<Item = BTreeSet<T>>) -> bool {
     for checks in comparators {
         if !checks.is_subset(joint) || checks.len() >= joint.len() {
             return false;
@@ -113,12 +110,47 @@ fn improves(
     true
 }
 
+/// Collect the fully passing cases of every arm.
+///
+/// Only call this after `passes` validated every value and the shared roster:
+/// a case is complete when every listed property passes, or when the flat
+/// whole-case boolean is true.
+fn complete_cases(arms: &Map<String, Value>) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut complete = BTreeMap::new();
+    for (name, arm) in arms {
+        let checks = checks(arm)?;
+        let mut finished: BTreeMap<String, bool> = BTreeMap::new();
+        for (check, passed) in &checks {
+            let case = match check {
+                CheckId::Case(case) | CheckId::Property(case, _) => case,
+            };
+            let state = finished.entry(case.clone()).or_insert(true);
+            *state = *state && *passed;
+        }
+        let done: BTreeSet<String> = finished
+            .into_iter()
+            .filter(|(_, passed)| *passed)
+            .map(|(case, _)| case)
+            .collect();
+        complete.insert(name.clone(), done);
+    }
+    Ok(complete)
+}
+
 /// Screen a joint repair against its base and both parents.
 ///
 /// Every arm must contain the same nonempty set of checks. A property panel
 /// reports losses as `[case, property]` pairs so delimiters in identifiers are
-/// unambiguous.
-pub fn screen(base: &Value, left: &Value, right: &Value, joint: &Value) -> Result<Value> {
+/// unambiguous. With `require_complete_gain` the joint arm must additionally
+/// finish at least one more whole case than every comparator, and the newly
+/// completed case IDs per comparator are reported in `completed_over`.
+pub fn screen(
+    base: &Value,
+    left: &Value,
+    right: &Value,
+    joint: &Value,
+    require_complete_gain: bool,
+) -> Result<Value> {
     let mut arms = Map::new();
     arms.insert("base".to_owned(), base.clone());
     arms.insert("left".to_owned(), left.clone());
@@ -153,8 +185,24 @@ pub fn screen(base: &Value, left: &Value, right: &Value, joint: &Value) -> Resul
         lost_from.insert(name.clone(), Value::Array(lost_ids));
         gained_over.insert(name.clone(), Value::Array(gained_ids));
     }
-    let hold = !improves(&combined, passed.values().cloned());
+    // Complementary fixes can beat both parents without a joint-only pass.
+    let mut hold = !improves(&combined, passed.values().cloned());
     let mut result = Map::new();
+    if require_complete_gain {
+        let mut complete = complete_cases(&arms)?;
+        let Some(done) = complete.remove("joint") else {
+            return Err(VerificationError::Value(
+                "expected the same checks in every arm".to_owned(),
+            ));
+        };
+        let mut completed_over = Map::new();
+        for (name, old) in &complete {
+            let gained: Vec<Value> = done.difference(old).cloned().map(Value::String).collect();
+            completed_over.insert(name.clone(), Value::Array(gained));
+        }
+        hold |= !improves(&done, complete.values().cloned());
+        result.insert("completed_over".to_owned(), Value::Object(completed_over));
+    }
     result.insert("lost".to_owned(), Value::Array(lost));
     result.insert("joint_only".to_owned(), Value::Array(joint_only));
     result.insert("lost_from".to_owned(), Value::Object(lost_from));
@@ -164,7 +212,7 @@ pub fn screen(base: &Value, left: &Value, right: &Value, joint: &Value) -> Resul
 }
 
 /// Screen a panel object with `base`, `left`, `right`, and `joint` arms.
-pub fn screen_panel(panel: &Value) -> Result<Value> {
+pub fn screen_panel(panel: &Value, require_complete_gain: bool) -> Result<Value> {
     let Some(object) = panel.as_object() else {
         return Err(VerificationError::Value(
             "expected a panel object".to_owned(),
@@ -175,16 +223,17 @@ pub fn screen_panel(panel: &Value) -> Result<Value> {
     let left = object.get("left").ok_or_else(missing)?;
     let right = object.get("right").ok_or_else(missing)?;
     let joint = object.get("joint").ok_or_else(missing)?;
-    screen(base, left, right, joint)
+    screen(base, left, right, joint, require_complete_gain)
 }
 
 /// Derive proposal grades from shared check sets.
 ///
 /// A joint verdict is reused only inside the comparison it was produced for.
 /// Plans naming build IDs that are absent from the supplied build map are
-/// skipped rather than credited.
+/// skipped rather than credited. With `require_complete_gain` a proposal must
+/// also strictly grow the set of fully passing cases over every comparator.
 #[allow(clippy::cognitive_complexity)]
-pub fn grades(plan: &Value, builds: &Value) -> Result<Value> {
+pub fn grades(plan: &Value, builds: &Value, require_complete_gain: bool) -> Result<Value> {
     let message = "expected a nonempty comparison map and a build map";
     let Some(plan_object) = plan.as_object().filter(|object| !object.is_empty()) else {
         return Err(VerificationError::Value(message.to_owned()));
@@ -224,6 +273,11 @@ pub fn grades(plan: &Value, builds: &Value) -> Result<Value> {
         return Err(VerificationError::Value("unplanned build".to_owned()));
     }
     let passing_map = passes(build_map)?;
+    let complete_map = if require_complete_gain {
+        Some(complete_cases(build_map)?)
+    } else {
+        None
+    };
     let mut results = Map::new();
     for (key, ids) in parsed {
         if !ids.iter().all(|id| passing_map.contains_key(id)) {
@@ -236,7 +290,18 @@ pub fn grades(plan: &Value, builds: &Value) -> Result<Value> {
             .iter()
             .take(3)
             .filter_map(|id| passing_map.get(id).cloned());
-        results.insert(key, Value::Bool(improves(joint, comparators)));
+        let mut graded = improves(joint, comparators);
+        if let Some(complete) = complete_map.as_ref() {
+            let Some(done) = complete.get(&ids[3]) else {
+                continue;
+            };
+            let done_comparators = ids
+                .iter()
+                .take(3)
+                .filter_map(|id| complete.get(id).cloned());
+            graded &= improves(done, done_comparators);
+        }
+        results.insert(key, Value::Bool(graded));
     }
     Ok(Value::Object(results))
 }

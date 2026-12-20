@@ -634,6 +634,18 @@ are unambiguous. Flat panels still return string IDs. Record each result
 independently: a single pass/fail bit cannot recover a lost requirement.
 A gain on one property is not proof the entire case passes.
 
+For selection by solved cases, add `--require-complete-gain` to `patch-union`
+or `union-grades`. The joint build must retain all previous property passes
+**and** complete at least one more case than each comparator. A case is complete
+when every listed property passes. If both parents fail a two-check case and
+the joint build fixes only one check, the default screen can clear it; the
+stricter mode holds it if there are no other gains. Conversely, combining the
+parents' complementary successes can qualify without solving a case new to
+both. `patch-union` reports the newly completed case IDs by comparator in
+`completed_over`. Flat panels have one check per case and the same verdict
+in either mode. Missing builds remain ungraded. This does not license using
+an incomplete panel or skipping independent validation.
+
 ## Does a child keep only its own Python state?
 
 In a **fresh disposable worker** with a trusted target Hermes checkout on
