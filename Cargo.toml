@@ -20,6 +20,7 @@ members = [
     "crates/hermes-evolve-report",
     "crates/hermes-evolve-pipeline",
     "crates/hermes-evolve-cli",
+    "crates/hermes-evolve-http",
 ]
 
 [workspace.package]
@@ -65,6 +66,9 @@ tempfile = "3.27"
 thiserror = "2.0"
 time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 unicode_names2 = "4.0"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 zeroize = { version = "1.9", features = ["derive"] }
 
 hermes-evolve-cli = { path = "crates/hermes-evolve-cli" }

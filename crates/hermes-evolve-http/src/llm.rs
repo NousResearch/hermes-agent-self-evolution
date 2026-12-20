@@ -1,0 +1,289 @@
+//! Blocking chat-completions client with bounded responses and retries.
+
+use std::fmt;
+use std::time::Duration;
+
+use hermes_evolve_lm::budget::{MAX_NUM_RETRIES, UsageSnapshot, validate_timeout_seconds};
+use hermes_evolve_lm::client::{ChatMessage, LlmClient, LlmRequest, LlmResponse};
+use hermes_evolve_lm::roles::{Endpoint, LOCAL_PLACEHOLDER_KEY, RoleBinding};
+use hermes_evolve_lm::{LmError, Result};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::{build_agent, native_tls_config};
+
+const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+const RETRY_BASE_MILLIS: u64 = 50;
+const RETRY_MAX_MILLIS: u64 = 2_000;
+
+/// A direct HTTP client bound to one validated endpoint and resolved credential.
+pub struct HttpLlmClient {
+    agent: ureq::Agent,
+    url: String,
+    host: String,
+    api_key: Zeroizing<String>,
+    timeout_seconds: f64,
+    num_retries: u32,
+}
+
+impl HttpLlmClient {
+    /// Build a client from a role binding without consulting the process environment.
+    pub fn from_binding(binding: &RoleBinding) -> Result<Self> {
+        let configured = binding.endpoint.as_ref().ok_or_else(|| {
+            LmError::Config("an explicit endpoint is required for the HTTP client".to_owned())
+        })?;
+        let endpoint = Endpoint::new(
+            configured.api_base(),
+            configured.api_key_env(),
+            configured.allow_remote(),
+        )?;
+        let timeout_seconds = validate_timeout_seconds(binding.timeout_seconds)?;
+        if binding.num_retries > MAX_NUM_RETRIES {
+            return Err(LmError::Config(format!(
+                "retries must be an integer in [0, {MAX_NUM_RETRIES}]"
+            )));
+        }
+        let timeout = Duration::try_from_secs_f64(timeout_seconds)
+            .map_err(|_| LmError::Config("invalid request timeout".to_owned()))?;
+        let uri: ureq::http::Uri = endpoint
+            .api_base()
+            .parse()
+            .map_err(|_| LmError::Config("endpoint URL could not be parsed".to_owned()))?;
+        let host = uri
+            .authority()
+            .map(|authority| authority.host().to_owned())
+            .filter(|host| !host.is_empty())
+            .ok_or_else(|| LmError::Config("endpoint URL has no host".to_owned()))?;
+        let api_key = match binding.api_key.as_ref() {
+            Some(key) => Zeroizing::new(key.expose().to_owned()),
+            None if endpoint.api_key_env().is_none() => {
+                Zeroizing::new(LOCAL_PLACEHOLDER_KEY.to_owned())
+            }
+            None => {
+                return Err(LmError::Config(
+                    "the resolved endpoint credential is missing".to_owned(),
+                ));
+            }
+        };
+        let url = format!(
+            "{}/chat/completions",
+            endpoint.api_base().trim_end_matches('/')
+        );
+        let tls_config = native_tls_config().map_err(|_| {
+            LmError::Client(format!(
+                "could not load platform trust roots for requests to {host}"
+            ))
+        })?;
+
+        Ok(Self {
+            agent: build_agent(&tls_config, timeout, false),
+            url,
+            host,
+            api_key,
+            timeout_seconds,
+            num_retries: binding.num_retries,
+        })
+    }
+
+    fn complete_attempt(&self, body: &[u8]) -> std::result::Result<LlmResponse, AttemptError> {
+        let authorization = Zeroizing::new(format!("Bearer {}", self.api_key.as_str()));
+        let mut response = self
+            .agent
+            .post(self.url.as_str())
+            .header("Authorization", authorization.as_str())
+            .content_type("application/json")
+            .send(body)
+            .map_err(|error| {
+                if is_retryable_transport(&error) {
+                    AttemptError::RetryableTransport
+                } else {
+                    AttemptError::Transport
+                }
+            })?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(AttemptError::Status(status));
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BYTES)
+            .read_to_vec()
+            .map_err(|error| match error {
+                ureq::Error::BodyExceedsLimit(_) => AttemptError::ResponseTooLarge,
+                error if is_retryable_body_read(&error) => AttemptError::RetryableTransport,
+                _ => AttemptError::Transport,
+            })?;
+        parse_response(&bytes).map_err(|()| AttemptError::InvalidResponse)
+    }
+
+    fn request_body(&self, request: &LlmRequest) -> Result<Vec<u8>> {
+        let outbound = OutboundRequest {
+            model: &request.model,
+            messages: &request.messages,
+            stream: false,
+            max_tokens: request.max_tokens,
+            temperature: request.temperature,
+            reasoning_effort: request.reasoning_effort.as_deref(),
+        };
+        serde_json::to_vec(&outbound)
+            .map_err(|_| LmError::Client(format!("could not encode the request for {}", self.host)))
+    }
+
+    fn error(&self, error: AttemptError) -> LmError {
+        match error {
+            AttemptError::Status(status) => LmError::HttpStatus {
+                provider: self.host.clone(),
+                status,
+            },
+            AttemptError::ResponseTooLarge => LmError::Client(format!(
+                "response from {} exceeds {MAX_RESPONSE_BYTES} bytes",
+                self.host
+            )),
+            AttemptError::InvalidResponse => LmError::Client(format!(
+                "response from {} is not a valid completion",
+                self.host
+            )),
+            AttemptError::RetryableTransport | AttemptError::Transport => LmError::Client(format!(
+                "request to {} failed because of a transport error",
+                self.host
+            )),
+        }
+    }
+}
+
+impl fmt::Debug for HttpLlmClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HttpLlmClient")
+            .field("host", &self.host)
+            .field("api_key", &"<redacted>")
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("num_retries", &self.num_retries)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LlmClient for HttpLlmClient {
+    fn complete(&self, request: &LlmRequest) -> Result<LlmResponse> {
+        let body = self.request_body(request)?;
+        for attempt in 0..=self.num_retries {
+            match self.complete_attempt(&body) {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    let retryable = matches!(
+                        error,
+                        AttemptError::RetryableTransport
+                            | AttemptError::Status(408 | 429 | 500..=599)
+                    );
+                    if !retryable || attempt == self.num_retries {
+                        return Err(self.error(error));
+                    }
+                    std::thread::sleep(retry_delay(attempt));
+                }
+            }
+        }
+        Err(LmError::Client(format!(
+            "request to {} failed because of a transport error",
+            self.host
+        )))
+    }
+}
+
+#[derive(Serialize)]
+struct OutboundRequest<'a> {
+    model: &'a str,
+    messages: &'a [ChatMessage],
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct CompletionResponse {
+    model: Option<String>,
+    choices: Vec<CompletionChoice>,
+    usage: Option<CompletionUsage>,
+}
+
+#[derive(Deserialize)]
+struct CompletionChoice {
+    message: CompletionMessage,
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CompletionMessage {
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[allow(clippy::struct_field_names)]
+struct CompletionUsage {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum AttemptError {
+    RetryableTransport,
+    Transport,
+    Status(u16),
+    ResponseTooLarge,
+    InvalidResponse,
+}
+
+fn parse_response(bytes: &[u8]) -> std::result::Result<LlmResponse, ()> {
+    let completion: CompletionResponse = serde_json::from_slice(bytes).map_err(|_| ())?;
+    let choice = completion.choices.into_iter().next().ok_or(())?;
+    let usage = completion
+        .usage
+        .map_or_else(UsageSnapshot::default, |usage| {
+            let mut snapshot =
+                UsageSnapshot::from_token_counts(usage.prompt_tokens, usage.completion_tokens);
+            if let Some(total) = usage.total_tokens {
+                snapshot.total_tokens = total;
+            }
+            snapshot
+        });
+    let mut response = LlmResponse::new(choice.message.content, usage);
+    if let Some(model) = completion.model {
+        response = response.with_model(model);
+    }
+    Ok(response.with_optional_finish_reason(choice.finish_reason))
+}
+
+/// Transport failures observed before the response status line arrived: the
+/// upstream has not committed to the request, so replaying the attempt is safe.
+fn is_retryable_transport(error: &ureq::Error) -> bool {
+    matches!(
+        error,
+        ureq::Error::Io(_)
+            | ureq::Error::Timeout(_)
+            | ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+    )
+}
+
+/// Failures observed while reading the response body, after the status line
+/// arrived. The upstream already processed the request, so only a read
+/// timeout may be replayed; any other body-read failure (reset connection,
+/// truncated body) surfaces because a replay could duplicate a completion
+/// the upstream already produced.
+fn is_retryable_body_read(error: &ureq::Error) -> bool {
+    matches!(error, ureq::Error::Timeout(_))
+}
+
+fn retry_delay(attempt: u32) -> Duration {
+    let multiplier = 1_u64 << attempt.min(6);
+    Duration::from_millis(
+        RETRY_BASE_MILLIS
+            .saturating_mul(multiplier)
+            .min(RETRY_MAX_MILLIS),
+    )
+}

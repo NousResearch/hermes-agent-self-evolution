@@ -1,0 +1,22 @@
+[package]
+name = "hermes-evolve-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+hermes-evolve-continuation.workspace = true
+hermes-evolve-lm.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
