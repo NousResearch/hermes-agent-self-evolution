@@ -817,7 +817,12 @@ conjunctive requirements. For a reference, add `file_path` to `args` and set
 arrive before the reference is dispatched and precede the child call in the
 captured request. IDs are unique per dispatch within this episode. A missing
 or duplicated pair in a complete stream, mismatched text, or a late receipt
-cannot qualify. Only exact successful string results are supported.
+cannot qualify. Only exact successful string results are supported. Result strings are compared
+byte-for-byte, including blank or whitespace-only strings. A truncated empty
+result cannot block an independently verified alternative. Supply only the
+capture keys shown above. Even rows unrelated to the approved ledger must
+use the documented schema and may not repeat an event kind for the same ID.
+Duplicate evidence for a required ID withholds credit for that ID.
 
 Exit 0 means `evidence_only`, 1 `hold` (including unknown), 2 invalid input or
 ledger pin. The output counts rules, never tokens. This checks consistency of

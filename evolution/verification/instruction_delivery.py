@@ -7,14 +7,39 @@ import re
 from .instruction_timing import _count, _name
 
 
-def _index(rows):
+def _text(row):
+    value = row["text"]
+    if not isinstance(value, str):
+        raise ValueError("expected result string")
+    return value.encode("utf-8")
+
+
+def _index(rows, calls, *, receipts=False):
     if rows is None:
         return None
     if not isinstance(rows, list):
         raise ValueError("expected rows or null")
     index = defaultdict(list)
     for position, row in enumerate(rows):
-        index[_name(row["id"])].append((position, row))
+        cid = _name(row["id"])
+        if receipts:
+            _count(row["batch"])
+            _text(row)
+            fields = {"id", "batch", "text"}
+        elif row["kind"] == "call":
+            _name(row["tool"])
+            if not isinstance(row["args"], dict):
+                raise ValueError("expected call arguments")
+            fields = {"kind", "id", "tool", "args"}
+        elif row["kind"] == "result":
+            _text(row)
+            fields = {"kind", "id", "text"}
+        else:
+            raise ValueError("invalid event kind")
+        if cid not in calls:
+            if set(row) != fields or any(receipts or r["kind"] == row["kind"] for _, r in index[cid]):
+                raise ValueError("malformed unrelated evidence")
+        index[cid].append((position, row))
     return index
 
 
@@ -54,7 +79,7 @@ def _grade(call, receipts, events, decision):
             return "not_exact"
         if not call["batch"] <= _count(receipt["batch"]) < decision:
             return "not_exact"
-        if sha256(_name(receipt["text"]).encode()).hexdigest() != call["sha256"]:
+        if sha256(_text(receipt)).hexdigest() != call["sha256"]:
             return "not_exact"
     if events is None:
         return "unknown"
@@ -65,7 +90,7 @@ def _grade(call, receipts, events, decision):
     if (request != dict(id=cid, kind="call", tool="skill_view", args=call["args"])
             or set(result) != {"id", "kind", "text"} or result["kind"] != "result"):
         return "not_exact"
-    if sha256(_name(result["text"]).encode()).hexdigest() != call["sha256"]:
+    if sha256(_text(result)).hexdigest() != call["sha256"]:
         return "not_exact"
     return "unknown" if receipts is None else "available"
 
@@ -79,7 +104,10 @@ def verify(ledger, capture):
     if decision != _count(capture["decision"]):
         raise ValueError("wrong decision")
     calls = _inventory(ledger)
-    receipts, events = _index(capture["receipts"]), _index(capture["events"])
+    if set(capture) != {"case", "model", "provider", "decision", "receipts", "events"}:
+        raise ValueError("invalid capture fields")
+    receipts = _index(capture["receipts"], calls, receipts=True)
+    events = _index(capture["events"], calls)
     status = {}
     for cid, call in calls.items():
         state = _grade(call, receipts, events, decision)

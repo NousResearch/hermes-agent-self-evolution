@@ -50,5 +50,12 @@ def test_decision_bound_delivery(tmp_path, capsys):
     run(0)  # explicitly allowed substitute
     assert main(["instruction-delivery", str(plan), str(trace), "--sha256", "0" * 64]) == 2
     assert "digest mismatch" in capsys.readouterr().err
+    run(0, receipts=delivered, events=events + [child[0], dict(child[1], text="")])
+    run(1, events=[events[0], dict(events[1], text="")])
+    run(1, receipts=[dict(receipt, text="")])
+    run(2, events=events + [{"id": "unknown"}])
+    run(2, receipts=[receipt, {"id": "unknown"}])
+    run(2, complete=False)
+    run(2, events=events + [dict(events[0], id="x")] * 2)
     ledger["calls"].append(call)
     run(2)
