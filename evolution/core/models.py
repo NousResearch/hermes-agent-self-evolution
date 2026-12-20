@@ -443,9 +443,7 @@ class ModelFactory:
         for role, spec in self.roles.items():
             if not spec.model or not isinstance(spec.model, str):
                 raise ModelConfigError(f"{role} model must be a non-empty string")
-            pin = spec.expected_served_model
-            if pin is not None and (not isinstance(pin, str) or not pin.strip() or pin != pin.strip()):
-                raise ModelConfigError(f"{role} served model ID must be nonempty without surrounding whitespace")
+            self._validate_pin(role, spec.expected_served_model)
             if spec.max_tokens is not None and spec.max_tokens < 1:
                 raise ModelConfigError(f"{role} max_tokens must be positive")
             if self._endpoint_for(spec) is not None and "/" not in spec.model:
@@ -453,6 +451,11 @@ class ModelFactory:
                 raise ModelConfigError(
                     f"{role} model {spec.model!r} needs a provider prefix with a custom endpoint, e.g. openai/{spec.model}"
                 )
+
+    @staticmethod
+    def _validate_pin(role, pin):
+        if pin is not None and (not isinstance(pin, str) or not pin.strip() or pin != pin.strip()):
+            raise ModelConfigError(f"{role} served model ID must be nonempty without surrounding whitespace")
 
     def _endpoint_for(self, spec: RoleSpec) -> Optional[Endpoint]:
         return spec.endpoint or self.endpoint
@@ -496,8 +499,7 @@ class ModelFactory:
         trial_id = self.trial_id if role in TRIAL_ROLES else None
         # Keep the shared budget, but do not reuse an LM with stale cache settings.
         current = self._built.get(role)
-        if current is not None and current.expected_served_model != spec.expected_served_model:
-            self.__post_init__()  # Revalidate the changed pin before rebuilding the role.
+        self._validate_pin(role, spec.expected_served_model)
         if (current is None or current.trial_id != trial_id or current.cache != self.cache
                 or current.expected_served_model != self.roles[role].expected_served_model):
             kwargs = self.kwargs_for(role)  # validates the role first
