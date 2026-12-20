@@ -22,7 +22,7 @@ use hermes_evolve_code::{CodeError, Result};
 use hermes_evolve_core::digest::sha256_str;
 use num_bigint::BigInt;
 use serde_json::{Value, json};
-#[cfg(unix)]
+#[cfg(all(unix, feature = "cpython-reference"))]
 use std::os::unix::fs::PermissionsExt;
 
 fn expect_value<T: Debug>(result: Result<T>, expected: &str) {
@@ -45,7 +45,7 @@ fn reference_path(relative: &str) -> PathBuf {
         .join(relative)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "cpython-reference"))]
 fn write_script(path: &Path, body: &str) -> Result<()> {
     fs::write(path, body)?;
     let mut permissions = fs::metadata(path)?.permissions();
@@ -54,7 +54,7 @@ fn write_script(path: &Path, body: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "cpython-reference"))]
 fn fake_lean_script(mode: &str) -> String {
     r##"#!/usr/bin/env python3
 import json
@@ -131,7 +131,7 @@ sys.exit(0)
     .replace("__MODE__", mode)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "cpython-reference"))]
 fn write_fake_lean(directory: &Path, mode: &str) -> Result<PathBuf> {
     let path = directory.join(format!("fake_lean_{mode}.py"));
     write_script(&path, &fake_lean_script(mode))?;
@@ -994,6 +994,7 @@ fn int_bridge_random_cases_match_reference() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cpython-reference")]
 #[test]
 fn int_bridge_cpython_runner_matches_reference() -> Result<()> {
     let unit = int_bridge::translate(
@@ -1130,7 +1131,7 @@ fn int_bridge_check_reports_unsupported_and_bridge_errors() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "cpython-reference"))]
 #[test]
 fn int_bridge_audit_reads_positioned_axioms() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -1197,7 +1198,7 @@ fn int_bridge_audit_reads_positioned_axioms() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "cpython-reference"))]
 #[test]
 fn int_bridge_check_with_fake_lean_verifies_refutes_and_detects_mismatch() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -1339,7 +1340,7 @@ fn int_bridge_check_with_fake_lean_verifies_refutes_and_detects_mismatch() -> Re
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "cpython-reference"))]
 #[test]
 fn summary_certify_stages_and_checks_lean_output() -> Result<()> {
     let directory = tempfile::tempdir()?;

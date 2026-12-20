@@ -988,3 +988,32 @@ fn parse_cli(argv: &[String]) -> Result<CliArguments> {
 fn head_chars(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
+
+#[cfg(all(test, not(feature = "cpython-reference")))]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::{CheckOptions, VerdictStatus, check};
+    use serde_json::Value;
+
+    #[test]
+    fn check_reports_unavailable_reference_interpreter() {
+        let source = "def f(x: int) -> int:\n    return x + 1";
+        let verdict = check(
+            source,
+            source,
+            &CheckOptions {
+                n_cases: 1,
+                ..CheckOptions::default()
+            },
+        )
+        .expect("bridge verdict");
+        assert_eq!(verdict.status, VerdictStatus::BridgeError);
+        assert!(
+            verdict
+                .detail
+                .get("reason")
+                .and_then(Value::as_str)
+                .is_some_and(|reason| reason.contains("reference interpreter not built in"))
+        );
+    }
+}

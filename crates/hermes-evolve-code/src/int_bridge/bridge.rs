@@ -14,8 +14,10 @@ use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use serde_json::Value;
 
+#[cfg(feature = "cpython-reference")]
 use crate::fsutil::resolve_executable;
 use crate::int_bridge::translate::Unit;
+#[cfg(feature = "cpython-reference")]
 use crate::json::write_json_string_ascii;
 use crate::process::{decode_utf8, run_command};
 use crate::util::{split_python_lines, tail_chars};
@@ -24,6 +26,7 @@ use crate::{CodeError, Result};
 /// Maximum bytes generated for a Lean difference program.
 const MAX_GENERATED_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum bytes generated for a CPython job document.
+#[cfg(feature = "cpython-reference")]
 const MAX_CPYTHON_JOB_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum translated units accepted by one bridge invocation.
 const MAX_UNITS: usize = 64;
@@ -41,6 +44,7 @@ static LEAN_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const FORBIDDEN_LEAN_TOKENS: [&str; 5] = ["#eval", "IO.", "extern", "@[extern]", "unsafe"];
 
 /// Script executed by the isolated CPython child process.
+#[cfg(feature = "cpython-reference")]
 const RUNNER: &str = r#"
 # compile() inherits this flag: validated type names need not be sandbox builtins.
 from __future__ import annotations
@@ -287,48 +291,75 @@ pub(crate) fn case_to_json(case: &[InputValue]) -> Value {
 /// Run validated sources in an isolated CPython child process.
 ///
 /// Units are `(key, unit, constants)` triples in the order they should be
-/// executed. The child uses `-I -S`, a minimal environment, an isolated
-/// working directory, and a 60 second timeout.
+/// executed. The child uses `-I -S`, a cleared environment with a fixed
+/// minimal `PATH`, an isolated working directory, and a 60 second timeout.
+/// There is no filesystem sandbox.
+///
+/// This function requires the `cpython-reference` feature. Without that
+/// feature it returns a [`CodeError::Subprocess`] error whose message contains
+/// `reference interpreter not built in`, and it neither resolves nor spawns an
+/// interpreter.
 pub fn run_cpython(
     units: &[(String, Unit, BTreeMap<String, BigInt>)],
     cases: &[Vec<InputValue>],
 ) -> Result<BTreeMap<String, Vec<String>>> {
-    let executable = require_resolved_executable(resolve_executable("python3"), "python3")?;
-    run_cpython_with(&executable, units, cases)
+    #[cfg(feature = "cpython-reference")]
+    {
+        let executable = require_resolved_executable(resolve_executable("python3"), "python3")?;
+        run_cpython_with(&executable, units, cases)
+    }
+    #[cfg(not(feature = "cpython-reference"))]
+    {
+        let _ = (units, cases);
+        Err(reference_interpreter_not_built_in())
+    }
 }
 
 /// Run validated sources using an explicit interpreter path.
+///
+/// This function requires the `cpython-reference` feature. Without that
+/// feature it returns a [`CodeError::Subprocess`] error whose message contains
+/// `reference interpreter not built in`, and it does not spawn a process.
 pub fn run_cpython_with(
     executable: &Path,
     units: &[(String, Unit, BTreeMap<String, BigInt>)],
     cases: &[Vec<InputValue>],
 ) -> Result<BTreeMap<String, Vec<String>>> {
-    validate_bridge_counts(units.len(), cases)?;
-    validate_cpython_units(units)?;
-    let job = build_cpython_job(units, cases)?;
-    let mut command = Command::new(executable);
-    command
-        .arg("-I")
-        .arg("-S")
-        .arg("-c")
-        .arg(RUNNER)
-        .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .current_dir("/");
-    let output = run_command(&mut command, Some(job.as_bytes()), Duration::from_secs(60))?;
-    let stderr = decode_utf8(&output.stderr, "cpython runner")?;
-    if output.code != 0 {
-        return Err(CodeError::Subprocess(format!(
-            "cpython runner failed: {}",
-            tail_chars(&stderr, 500)
-        )));
+    #[cfg(feature = "cpython-reference")]
+    {
+        validate_bridge_counts(units.len(), cases)?;
+        validate_cpython_units(units)?;
+        let job = build_cpython_job(units, cases)?;
+        let mut command = Command::new(executable);
+        command
+            .arg("-I")
+            .arg("-S")
+            .arg("-c")
+            .arg(RUNNER)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .current_dir("/");
+        let output = run_command(&mut command, Some(job.as_bytes()), Duration::from_secs(60))?;
+        let stderr = decode_utf8(&output.stderr, "cpython runner")?;
+        if output.code != 0 {
+            return Err(CodeError::Subprocess(format!(
+                "cpython runner failed: {}",
+                tail_chars(&stderr, 500)
+            )));
+        }
+        let stdout = decode_utf8(&output.stdout, "cpython runner")?;
+        let parsed: BTreeMap<String, Vec<String>> = serde_json::from_str(&stdout)?;
+        Ok(parsed)
     }
-    let stdout = decode_utf8(&output.stdout, "cpython runner")?;
-    let parsed: BTreeMap<String, Vec<String>> = serde_json::from_str(&stdout)?;
-    Ok(parsed)
+    #[cfg(not(feature = "cpython-reference"))]
+    {
+        let _ = (executable, units, cases);
+        Err(reference_interpreter_not_built_in())
+    }
 }
 
 /// Build the JSON job document passed to the CPython child.
+#[cfg(feature = "cpython-reference")]
 fn build_cpython_job(
     units: &[(String, Unit, BTreeMap<String, BigInt>)],
     cases: &[Vec<InputValue>],
@@ -337,6 +368,7 @@ fn build_cpython_job(
 }
 
 /// Build a CPython job while enforcing an explicit size ceiling.
+#[cfg(feature = "cpython-reference")]
 fn build_cpython_job_with_limit(
     units: &[(String, Unit, BTreeMap<String, BigInt>)],
     cases: &[Vec<InputValue>],
@@ -398,6 +430,7 @@ fn build_cpython_job_with_limit(
 }
 
 /// Reject a job document once its bounded output crosses the ceiling.
+#[cfg(feature = "cpython-reference")]
 fn ensure_cpython_job_limit(output: &str, limit: usize) -> Result<()> {
     if output.len() > limit {
         return Err(CodeError::Limit(format!(
@@ -408,6 +441,7 @@ fn ensure_cpython_job_limit(output: &str, limit: usize) -> Result<()> {
 }
 
 /// Estimate the encoded job size before allocating the output string.
+#[cfg(feature = "cpython-reference")]
 fn estimate_cpython_job_size(
     units: &[(String, Unit, BTreeMap<String, BigInt>)],
     cases: &[Vec<InputValue>],
@@ -437,6 +471,7 @@ fn estimate_cpython_job_size(
 }
 
 /// Return the exact maximum encoded length of one JSON string.
+#[cfg(feature = "cpython-reference")]
 fn json_encoded_len(text: &str) -> usize {
     let mut total = 2_usize;
     for character in text.chars() {
@@ -473,6 +508,7 @@ fn validate_bridge_counts(unit_count: usize, cases: &[Vec<InputValue>]) -> Resul
 }
 
 /// Validate translated CPython units before any child process is spawned.
+#[cfg(feature = "cpython-reference")]
 fn validate_cpython_units(units: &[(String, Unit, BTreeMap<String, BigInt>)]) -> Result<()> {
     for (key, unit, _) in units {
         if !is_strict_identifier(key) || !is_strict_identifier(&unit.fn_name) {
@@ -486,6 +522,7 @@ fn validate_cpython_units(units: &[(String, Unit, BTreeMap<String, BigInt>)]) ->
 }
 
 /// Reject dunder traversal and import statements in restricted Python source.
+#[cfg(feature = "cpython-reference")]
 fn validate_untrusted_python_source(source: &str) -> Result<()> {
     if source.contains("__") {
         return Err(CodeError::Reject(
@@ -514,9 +551,16 @@ fn is_strict_identifier(value: &str) -> bool {
 }
 
 /// Require an executable resolved from the current search path.
+#[cfg(feature = "cpython-reference")]
 fn require_resolved_executable(candidate: Option<PathBuf>, name: &str) -> Result<PathBuf> {
     candidate
         .ok_or_else(|| CodeError::Subprocess(format!("required executable '{name}' was not found")))
+}
+
+/// Build the typed error returned when the reference runner is not compiled in.
+#[cfg(not(feature = "cpython-reference"))]
+fn reference_interpreter_not_built_in() -> CodeError {
+    CodeError::Subprocess("reference interpreter not built in".to_owned())
 }
 
 /// Execute translated units with `lean --run` on the same cases.
@@ -839,6 +883,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "cpython-reference")]
     #[test]
     fn cpython_job_limit_is_checked_before_building() {
         let mut unit = sample_unit("def f (x : Int) : Int := x");
@@ -858,6 +903,7 @@ mod tests {
         assert_eq!(text.as_bytes(), &b"abc"[..]);
     }
 
+    #[cfg(feature = "cpython-reference")]
     #[test]
     fn python_source_rejects_dunder_and_import_statements() {
         for source in [
@@ -877,6 +923,7 @@ mod tests {
         assert!(validate_untrusted_python_source("def f(x):\n    return x + 1").is_ok());
     }
 
+    #[cfg(feature = "cpython-reference")]
     #[test]
     fn cpython_units_require_strict_identifiers() {
         let mut unit = sample_unit("def f (x : Int) : Int := x");
@@ -888,12 +935,14 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "cpython-reference")]
     #[test]
     fn cpython_runner_sets_process_resource_limits() {
         assert!(RUNNER.contains("RLIMIT_NOFILE"));
         assert!(RUNNER.contains("RLIMIT_NPROC"));
     }
 
+    #[cfg(feature = "cpython-reference")]
     #[test]
     fn resolved_interpreter_lookup_fails_closed() {
         let error = require_resolved_executable(None, "python3")
@@ -903,6 +952,18 @@ mod tests {
         assert_eq!(
             require_resolved_executable(Some(path.clone()), "python3").expect("resolved"),
             path
+        );
+    }
+
+    #[cfg(not(feature = "cpython-reference"))]
+    #[test]
+    fn run_cpython_reports_missing_reference_interpreter() {
+        let error = run_cpython(&[], &[]).expect_err("reference runner must be unavailable");
+        assert!(matches!(error, CodeError::Subprocess(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("reference interpreter not built in")
         );
     }
 

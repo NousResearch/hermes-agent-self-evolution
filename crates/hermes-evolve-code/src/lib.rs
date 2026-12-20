@@ -1,4 +1,11 @@
 //! Code search: counterexample-guided synthesis, replay, and proof contract fingerprinting.
+//!
+//! # Feature flags
+//!
+//! No feature is enabled by default. The `cpython-reference` feature builds the
+//! CPython differential runner used by the integer bridge. With the feature
+//! disabled, [`int_bridge::run_cpython`] returns a typed error before resolving
+//! or spawning an interpreter.
 
 #![forbid(unsafe_code)]
 

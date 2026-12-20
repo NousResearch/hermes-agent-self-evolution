@@ -57,6 +57,15 @@ in `PipelineOptions`, hyphenated on the upstream command line).
 `--seed` and `--significance-alpha` exist only in the port, as does the global
 `--json` flag that selects machine-readable output.
 
+## Code-evolution commands
+
+Code-evolution commands are not exposed yet: no `evolve` subcommand reaches the
+code-evolution library. Once wired, the command that reaches proof verification
+will require the `cpython-reference` feature, because the equivalence pipeline
+compares translated functions against a reference interpreter. The feature is
+off by default; with it disabled, the bridge returns an error before starting a
+process.
+
 ## Exit codes
 
 Every command exits with one of six codes: 0 success (pipeline `improved` or
