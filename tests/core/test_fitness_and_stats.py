@@ -21,7 +21,9 @@ def test_judge_rejects_invalid_dimensions_before_numeric_coercion(adapter):
     def predict(**kwargs):
         reply = (json.dumps(fields) if adapter is dspy.JSONAdapter else
                  "\n\n".join(f"[[ ## {k} ## ]]\n{v}" for k, v in fields.items()))
-        parser = dspy.settings.adapter or dspy.ChatAdapter()
+        parser = dspy.settings.adapter
+        if adapter is dspy.ChatAdapter:
+            parser = dspy.ChatAdapter()
         if adapter is dspy.JSONAdapter:
             parser = parser._make_json_adapter_fallback()
             reply = reply.replace('"RAW"', '1.00000000000000001')

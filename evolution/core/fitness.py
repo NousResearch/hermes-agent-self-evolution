@@ -115,10 +115,23 @@ class _JudgeJSON(dspy.JSONAdapter):
         return super().parse(signature, json.dumps(fields))
 
 
-class _JudgeChat(dspy.ChatAdapter):
-    def _make_json_adapter_fallback(self):
-        return _JudgeJSON(use_native_function_calling=self.use_native_function_calling,
-                          parallel_tool_calls=self.parallel_tool_calls)
+def _judge_adapter():
+    # Preserve the configured adapter and DSPy's implicit XML wire format.
+    from copy import copy
+    from functools import partial
+
+    adapter = dspy.settings.adapter
+    if adapter is None:
+        adapter = dspy.XMLAdapter(use_native_function_calling=True)
+    if type(adapter) is dspy.JSONAdapter:
+        return _JudgeJSON(callbacks=adapter.callbacks, use_native_function_calling=adapter.use_native_function_calling,
+                          parallel_tool_calls=adapter.parallel_tool_calls)
+    if type(adapter) in (dspy.ChatAdapter, dspy.XMLAdapter):
+        adapter = copy(adapter)
+        adapter._make_json_adapter_fallback = partial(
+            _JudgeJSON, use_native_function_calling=adapter.use_native_function_calling,
+            parallel_tool_calls=adapter.parallel_tool_calls)
+    return adapter
 
 
 class LLMJudge:
@@ -149,20 +162,7 @@ class LLMJudge:
     ) -> FitnessScore:
         """Score an agent output using LLM-as-judge."""
         try:
-            adapter = dspy.settings.adapter
-            if adapter is None:
-                adapter = _JudgeChat()
-            elif type(adapter) is dspy.JSONAdapter:
-                adapter = _JudgeJSON(callbacks=adapter.callbacks,
-                                     use_native_function_calling=adapter.use_native_function_calling,
-                                     parallel_tool_calls=adapter.parallel_tool_calls)
-            elif type(adapter) is dspy.ChatAdapter:
-                adapter = _JudgeChat(callbacks=adapter.callbacks,
-                                     use_native_function_calling=adapter.use_native_function_calling,
-                                     native_response_types=adapter.native_response_types,
-                                     use_json_adapter_fallback=adapter.use_json_adapter_fallback,
-                                     parallel_tool_calls=adapter.parallel_tool_calls)
-            with dspy.context(lm=self.lm, adapter=adapter):
+            with dspy.context(lm=self.lm, adapter=_judge_adapter()):
                 result = self.judge(
                     task_input=task_input,
                     expected_behavior=expected_behavior,
