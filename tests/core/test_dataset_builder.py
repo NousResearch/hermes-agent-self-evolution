@@ -345,6 +345,38 @@ def test_dedupe_near_duplicates_keeps_first():
     assert diversity_report(rows)["near_duplicate_pairs"] == 1
 
 
+def test_synthetic_groups_survive_deduplication_and_reload(tmp_path):
+    from types import SimpleNamespace
+    from evolution.core.config import EvolutionConfig
+    from evolution.core.dataset_builder import GoldenDatasetLoader, SyntheticDatasetBuilder
+
+    # A duplicate belongs to both families. Dropping it before linking loses the bridge.
+    rows = [("alpha", "left"), ("beta", "left"), ("alpha", "right"), ("gamma", "right"),
+            ("delta", " other "), ("epsilon", "other"), ("zeta", "")]
+    cases = [{"task_input": t, "expected_behavior": "rubric", "group": g} for t, g in rows]
+    builder = SyntheticDatasetBuilder(EvolutionConfig(), lm=object())
+    builder.generator = lambda **kwargs: SimpleNamespace(test_cases=json.dumps(cases))
+    data = builder.generate("fixture")
+    data.save(tmp_path)
+    for ds in (data, GoldenDatasetLoader.load(tmp_path)):
+        assert len(ds.all_examples) == 6
+        assert {e.group for e in ds.all_examples if e.task_input in ("delta", "epsilon")} == {"other"}
+        assert sorted(sorted(e.task_input for e in part) for part in (ds.train, ds.val, ds.holdout)) == [
+            ["alpha", "beta", "gamma"], ["delta", "epsilon"], ["zeta"]]
+
+
+def test_synthetic_invalid_group_is_not_silently_ungrouped():
+    from types import SimpleNamespace
+    from evolution.core.config import EvolutionConfig
+    from evolution.core.dataset_builder import SyntheticDatasetBuilder, SyntheticDatasetError
+
+    builder = SyntheticDatasetBuilder(EvolutionConfig(), lm=object())
+    cases = [{"task_input": "example", "expected_behavior": "rubric", "group": 0}]
+    builder.generator = lambda **kwargs: SimpleNamespace(test_cases=json.dumps(cases))
+    with pytest.raises(SyntheticDatasetError, match="group must be a string"):
+        builder.generate("fixture")
+
+
 def test_synthetic_generate_dedupes_and_parses_singleton(monkeypatch):
     import dspy
     from evolution.core.config import EvolutionConfig

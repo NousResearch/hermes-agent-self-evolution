@@ -12,6 +12,12 @@ Run `python -m evolution.skills.evolve_skill --help` for the full option list. P
 
 - `--eval-source golden --dataset-path PATH` loads saved examples. [Audit the splits](dataset.md) before using them.
 - `--eval-source synthetic` asks a model to write examples. `--dataset-model` defaults to the judge model. The judge defaults to `--eval-model`. Record when the same model writes and grades examples.
+  Give variants of one scenario the same `group` string, not a shared category.
+  The builder links declared families before removing near-duplicates, so even
+  a discarded example can connect two groups. Missing, null or blank groups
+  declare no family; other non-string values fail generation. A model can omit
+  or mislabel relationships. Inspect saved groups before claiming transfer:
+  a clean overlap audit alone cannot establish independent examples.
 - `--eval-source sessiondb --allow-session-data` can expose session text to providers and write local artifacts. Use only approved data. [Session sources, ranking and provenance](import.md). The separate external importer requires `--model` for scoring.
 
 Use `--eval-model` for the task and `--optimizer-model` for reflection. Use provider-qualified [LiteLLM model strings](https://docs.litellm.ai/docs/providers). For an explicit endpoint, pass the key **variable name** with `--api-key-env`, never a secret on the command line. See [routing, served model checks and cache controls](models.md).
