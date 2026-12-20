@@ -109,3 +109,29 @@ python -m evolution.core.dataset_builder compare-sampling golden/intel-bot --k 9
 
 `audit` prints the split sizes, the number of linked groups, diversity metrics and
 leakage findings. It exits 1 on a validation error or a hard leak.
+
+### Check a rebuilt holdout against an earlier run
+
+```bash
+python -S -m evolution.core.dataset_builder audit datasets/current --previous datasets/previous
+```
+
+A fixed seed does not freeze assignments when the roster changes. Keep the
+actual split files from each run. `--previous` requires the previous directory's
+`train.jsonl` and `val.jsonl` (either may be empty, not both), and a nonempty
+current holdout. It never recreates the old split from a golden file. Run it
+once per earlier dataset used to develop the candidate. Use one ID namespace.
+
+The ordinary audit still runs. A current holdout row matching an earlier train
+or validation row by normalized task, case ID or stable group makes the command
+exit 1. `previous_exposure` gives the first prior location for each matching key
+and a one-based holdout position. Count distinct holdout positions, not findings.
+The report does not print matched values. An unchanged holdout alone does not
+trigger this check. This is an offline diagnostic, not an automatic promotion
+rule or a record of which examples a model actually saw.
+
+Group checks use the resulting current group and saved prior group. Positional
+labels such as `linked:3` or `linked:3:` are local to one build and ignored.
+Keep stable source IDs: missing or rewritten groups, dependencies that cross
+only through a reference, semantic paraphrases and repeated evaluation on the
+same holdout can escape this comparison. Passing is not proof of independence.

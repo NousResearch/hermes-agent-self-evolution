@@ -677,6 +677,29 @@ class GoldenDatasetLoader:
         return split_examples(examples, seed=seed)
 
 
+def _previous_exposure(dataset: EvalDataset, previous: Path, skill: Optional[str]) -> list[dict]:
+    """Compare the holdout to actual past development rows, never a reconstructed split."""
+    def keys(row):
+        yield "task", task_vote_key(row.task_input)
+        if row.case_id:
+            yield "id", row.case_id
+        # link_related generates these from row positions, not durable identities.
+        if row.group and not re.fullmatch(r"linked:[0-9]+:*", row.group):
+            yield "group", row.group
+
+    seen = {}
+    for split in ("train", "val"):
+        path = previous / f"{split}.jsonl"
+        rows = GoldenDatasetLoader.read_examples(path, skill, allow_empty=True)
+        for index, row in enumerate(rows, 1):
+            for key in keys(row):
+                seen.setdefault(key, f"{split}:{index}")
+    if not seen or not dataset.holdout:
+        raise GoldenCaseError("History audit needs previous development rows and a current holdout")
+    return [{"holdout": i, "previous": seen[key], "kind": key[0]}
+            for i, row in enumerate(dataset.holdout, 1) for key in keys(row) if key in seen]
+
+
 def _main(argv: Optional[list[str]] = None) -> int:
     import argparse
 
@@ -686,6 +709,7 @@ def _main(argv: Optional[list[str]] = None) -> int:
     a = sub.add_parser("audit", help="validate, split, and report leakage/diversity")
     a.add_argument("path", type=Path)
     a.add_argument("--skill")
+    a.add_argument("--previous", type=Path, help="check holdout against a saved train/val directory")
     a.add_argument("--seed", type=int, default=0)
     c = sub.add_parser("compare-sampling", help="seeded diverse selection vs random baseline")
     c.add_argument("path", type=Path)
@@ -696,7 +720,9 @@ def _main(argv: Optional[list[str]] = None) -> int:
     try:
         dataset = GoldenDatasetLoader.load(args.path, getattr(args, "skill", None),
                                            seed=getattr(args, "seed", 0))
-    except (GoldenCaseError, FileNotFoundError) as e:
+        if args.cmd == "audit" and args.previous is not None:
+            exposure = _previous_exposure(dataset, args.previous, args.skill)
+    except (GoldenCaseError, OSError) as e:
         print(json.dumps({"ok": False, "error": str(e)}))
         return 1
     if args.cmd == "compare-sampling":
@@ -712,6 +738,9 @@ def _main(argv: Optional[list[str]] = None) -> int:
         "diversity": diversity_report(dataset.all_examples),
         "leakage": findings,
     }
+    if args.previous is not None:
+        report["previous_exposure"] = exposure
+        report["ok"] = report["ok"] and not exposure
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 
