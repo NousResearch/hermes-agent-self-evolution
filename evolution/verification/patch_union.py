@@ -1,17 +1,37 @@
 """Screen a composed repair against its base and both standalone repairs."""
 
 
-def _passes(arms):
-    if not arms:
-        return {}
-    base = next(iter(arms.values()))
-    for arm in arms.values():
-        if not isinstance(arm, dict) or not arm or arm.keys() != base.keys():
-            raise ValueError("expected the same nonempty case roster in every arm")
-        if any(not isinstance(k, str) or not k.strip() or type(v) is not bool for k, v in arm.items()):
-            raise ValueError("expected nonempty case IDs and boolean outcomes")
+def _checks(arm):
+    if not isinstance(arm, dict) or not arm:
+        raise ValueError("expected a nonempty case roster")
+    nested = isinstance(next(iter(arm.values())), dict)
+    for case, result in arm.items():
+        if not isinstance(case, str) or not case.strip():
+            raise ValueError("expected nonempty case IDs")
+        if not nested:
+            if type(result) is not bool:
+                raise ValueError("expected boolean outcomes")
+            yield case, result
+            continue
+        if not isinstance(result, dict) or not result:
+            raise ValueError("expected a nonempty property map for every case")
+        for prop, passed in result.items():
+            if not isinstance(prop, str) or not prop.strip() or type(passed) is not bool:
+                raise ValueError("expected nonempty property IDs and boolean outcomes")
+            yield (case, prop), passed
 
-    return {name: {k for k, ok in arm.items() if ok} for name, arm in arms.items()}
+
+def _passes(arms):
+    roster = None
+    passed = {}
+    for name, arm in arms.items():
+        checks = dict(_checks(arm))
+        if roster is None:
+            roster = checks.keys()
+        elif checks.keys() != roster:
+            raise ValueError("expected the same checks in every arm")
+        passed[name] = {key for key, ok in checks.items() if ok}
+    return passed
 
 
 def _improves(joint, comparators):
