@@ -281,6 +281,41 @@ def test_foreign_or_unsupported_evidence_is_refused(tmp_path, monkeypatch):
     assert _replay(run_dir).exit_code == 1
 
 
+def test_replay_accepts_unicode_line_separators_in_response(tmp_path, monkeypatch):
+    """U+2028/U+0085 inside a response must not split the evidence line."""
+    skill = _skill(tmp_path)
+    rows = _rows("heuristic")
+    data = tmp_path / "data"
+    EvalDataset(train=rows[:2], val=rows[2:4], holdout=rows[4:]).save(data)
+    candidate = cli.SkillModule(BODY.replace("decimal sum", "rubric text"))
+    separator_response = "decimal sum\u2028without\u0085explanation"
+
+    def answer(self, task_input):
+        a, _, b = task_input.split()
+        output = str(int(a) + int(b)) if self.skill_text == BODY else separator_response
+        return SimpleNamespace(output=output)
+
+    monkeypatch.setattr(cli.SkillModule, "forward", answer)
+    monkeypatch.setattr(cli, "_make_optimizer",
+                        lambda *a, **k: SimpleNamespace(compile=lambda student, **kw: candidate))
+    CliRunner().invoke(cli.main, ["--skill", str(skill), "--metric", "heuristic",
+        "--optimizer-model", "openai/refl", "--eval-model", "openai/task", "--eval-source", "golden",
+        "--dataset-path", str(data), "--output-dir", str(tmp_path / "out"), "--record-holdout"],
+        catch_exceptions=False)
+    metrics = json.loads(next(tmp_path.rglob("metrics.json")).read_text())
+    run_dir = next(tmp_path.rglob("metrics.json")).parent
+    assert metrics["holdout_evidence"]["complete"] is True
+    raw = (run_dir / cli.EVIDENCE_FILENAME).read_text(encoding="utf-8")
+    assert "\u2028" in raw and "\u0085" in raw  # written literally, not escaped
+    assert len(raw.splitlines()) > len(raw.split("\n"))
+    result = _replay(run_dir)
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["replayed"] is True
+    for key in ("baseline_score", "evolved_score", "improvement", "p_value", "status"):
+        assert report[key] == metrics[key]
+
+
 def test_replay_never_touches_a_model(tmp_path, monkeypatch):
     _, run_dir, _ = _run(tmp_path, monkeypatch)
 

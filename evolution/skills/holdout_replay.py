@@ -154,7 +154,7 @@ def replay(run_dir: Path) -> dict:
                           "(edited score, deleted row or truncated response)")
     try:
         records = [json.loads(line, object_pairs_hook=_unique_object)
-                   for line in raw.decode("utf-8").splitlines() if line.strip()]
+                   for line in raw.decode("utf-8").split("\n") if line.strip()]
     except (ValueError, RecursionError, UnicodeDecodeError) as exc:
         raise ReplayError("Unreadable evidence file") from exc
     if not records or not isinstance(records[0], dict) or records[0].get("record") != "header":
@@ -213,6 +213,9 @@ def replay(run_dir: Path) -> dict:
         raise ReplayError("Inference unit IDs are not dense first-appearance indices")
     expected_order = _holdout_order(unit_ids, header["seed"])
     if order != [expected_order[u] for u in unit_ids] or order != metrics.get("holdout_first_arm"):
+        if "holdout_first_arm" not in metrics:
+            raise ReplayError("metrics.json recorded no holdout verdict fields (the run ended before a verdict, "
+                              "e.g. source_changed); arm order cannot be verified against the run")
         raise ReplayError("Arm order does not reproduce from the recorded seed")
 
     verdict = _holdout_verdict(unit_ids, scores[0], scores[1], seed=header["seed"], alpha=alpha,
