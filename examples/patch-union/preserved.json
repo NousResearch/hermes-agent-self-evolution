@@ -1,0 +1,30 @@
+{
+  "base": {
+    "reply": {
+      "fence": false,
+      "size": true,
+      "payload": false
+    }
+  },
+  "left": {
+    "reply": {
+      "fence": true,
+      "size": true,
+      "payload": false
+    }
+  },
+  "right": {
+    "reply": {
+      "fence": false,
+      "size": true,
+      "payload": true
+    }
+  },
+  "joint": {
+    "reply": {
+      "fence": true,
+      "size": true,
+      "payload": true
+    }
+  }
+}

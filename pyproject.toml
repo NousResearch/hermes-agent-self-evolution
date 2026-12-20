@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hermes-agent-self-evolution"
 version = "0.1.0"
-description = "Evolutionary self-improvement for Hermes Agent — optimize skills, prompts, tool descriptions, and code using DSPy + GEPA"
+description = "A research toolkit for improving Hermes Agent. Evolve skills, tool descriptions and prompts, then test what changed against held-out tasks and regression checks."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
@@ -32,6 +32,7 @@ darwinian = [
 ]
 
 [project.urls]
+Documentation = "https://github.com/NousResearch/hermes-agent-self-evolution#research-guides"
 Homepage = "https://github.com/NousResearch/hermes-agent-self-evolution"
 Repository = "https://github.com/NousResearch/hermes-agent-self-evolution"
 
