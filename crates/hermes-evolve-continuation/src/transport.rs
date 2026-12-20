@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::{ContinuationError, Result};
 
@@ -18,6 +18,10 @@ use crate::error::{ContinuationError, Result};
 pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum response body size accepted by the transport.
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum wall-clock timeout accepted by the transport.
+const MAX_HTTP_TIMEOUT_SECONDS: f64 = 3600.0;
+/// Read buffer size used while enforcing the response deadline.
+const READ_BUFFER_BYTES: usize = 8192;
 /// Explicit error for remote HTTPS endpoints reached through the loopback transport.
 pub(crate) const HTTPS_TRANSPORT_REQUIRED_MESSAGE: &str = "remote HTTPS endpoints require an HTTPS Transport implementation supplied by the caller \
      (BuiltinTransport is loopback-only for Ollama and no TLS crate is linked)";
@@ -114,7 +118,7 @@ fn request_timeout(seconds: f64) -> Result<Duration> {
             "request timeout must be a positive finite number",
         ));
     }
-    Duration::try_from_secs_f64(seconds)
+    Duration::try_from_secs_f64(seconds.min(MAX_HTTP_TIMEOUT_SECONDS))
         .map_err(|_| ContinuationError::value("request timeout must be a positive finite number"))
 }
 
@@ -144,16 +148,25 @@ fn send_loopback_http(request: &HttpRequest<'_>, addresses: &[IpAddr]) -> Result
     stream.write_all(head.as_bytes())?;
     stream.write_all(request.body)?;
     stream.flush()?;
-    let response_bytes = read_bounded_response(stream)?;
+    let response_bytes = read_bounded_response(stream, timeout)?;
     parse_response(&response_bytes)
 }
 
 /// Build the request line and headers for one loopback request.
 fn build_request_head(request: &HttpRequest<'_>) -> Result<String> {
-    if has_line_break(request.path) {
+    if !request.path.starts_with('/') || contains_whitespace_or_control(request.path) {
         return Err(ContinuationError::value(
-            "request path must not contain line breaks",
+            "request path must start with '/' and contain no whitespace or control characters",
         ));
+    }
+    if request.host.is_empty()
+        || request.host.chars().any(|character| {
+            character.is_whitespace()
+                || character.is_ascii_control()
+                || matches!(character, '\\' | '/' | '@' | '?' | '#')
+        })
+    {
+        return Err(ContinuationError::value("request host is invalid"));
     }
     let host = if request.host == "::1" {
         "[::1]"
@@ -165,10 +178,24 @@ fn build_request_head(request: &HttpRequest<'_>) -> Result<String> {
     let _ = write!(head, "Host: {host}:{}\r\n", request.port);
     head.push_str("Connection: close\r\n");
     for (name, value) in request.headers {
-        if has_line_break(name) || has_line_break(value) {
+        if !is_header_name_token(name) {
             return Err(ContinuationError::value(
-                "request headers must not contain line breaks",
+                "request header names must be RFC 9110 tokens",
             ));
+        }
+        if value.bytes().any(|byte| byte <= 0x1f || byte == 0x7f) {
+            return Err(ContinuationError::value(
+                "request header values must not contain control characters",
+            ));
+        }
+        let lowered = name.to_ascii_lowercase();
+        if matches!(
+            lowered.as_str(),
+            "host" | "content-length" | "transfer-encoding" | "connection"
+        ) {
+            return Err(ContinuationError::value(format!(
+                "request header '{name}' is managed by the transport"
+            )));
         }
         let _ = write!(head, "{name}: {value}\r\n");
     }
@@ -176,22 +203,85 @@ fn build_request_head(request: &HttpRequest<'_>) -> Result<String> {
     Ok(head)
 }
 
-/// Reports whether text contains a carriage return or line feed.
-fn has_line_break(text: &str) -> bool {
+/// Report whether text contains whitespace or an ASCII control character.
+fn contains_whitespace_or_control(text: &str) -> bool {
     text.chars()
-        .any(|character| character == '\r' || character == '\n')
+        .any(|character| character.is_whitespace() || character.is_ascii_control())
 }
 
-/// Read the full response with a hard byte cap.
-fn read_bounded_response(stream: TcpStream) -> Result<Vec<u8>> {
-    let limit = u64::try_from(MAX_HTTP_RESPONSE_BYTES).unwrap_or(u64::MAX);
-    let mut limited = stream.take(limit.saturating_add(1));
+/// Validate an RFC 9110 token used as a header field name.
+fn is_header_name_token(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(is_tchar)
+}
+
+/// Report whether a byte is an RFC 9110 `tchar`.
+fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Read the full response with a hard byte cap and one wall-clock deadline.
+fn read_bounded_response(mut stream: TcpStream, timeout: Duration) -> Result<Vec<u8>> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| ContinuationError::value("request timeout is too large"))?;
     let mut bytes = Vec::new();
-    limited.read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_HTTP_RESPONSE_BYTES {
-        return Err(ContinuationError::FileTooLarge(format!(
-            "HTTP response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
-        )));
+    let mut buffer = [0_u8; READ_BUFFER_BYTES];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ContinuationError::runtime(
+                "HTTP response read deadline exceeded",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let available = MAX_HTTP_RESPONSE_BYTES
+            .saturating_add(1)
+            .saturating_sub(bytes.len())
+            .min(buffer.len());
+        if available == 0 {
+            return Err(ContinuationError::FileTooLarge(format!(
+                "HTTP response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
+            )));
+        }
+        match stream.read(&mut buffer[..available]) {
+            Ok(0) => break,
+            Ok(count) => {
+                bytes.extend_from_slice(&buffer[..count]);
+                if bytes.len() > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(ContinuationError::FileTooLarge(format!(
+                        "HTTP response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
+                    )));
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(ContinuationError::runtime(
+                    "HTTP response read deadline exceeded",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(bytes)
 }
@@ -221,30 +311,63 @@ fn parse_response(bytes: &[u8]) -> Result<HttpResponse> {
         .next()
         .and_then(|text| text.parse::<u16>().ok())
         .ok_or_else(|| ContinuationError::runtime("invalid HTTP response: invalid status code"))?;
+    let mut transfer_encoding = false;
     let mut chunked = false;
     let mut content_length: Option<usize> = None;
     for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
+        if line.is_empty() {
             continue;
-        };
-        let lowered = name.trim().to_ascii_lowercase();
-        let trimmed = value.trim();
-        if lowered == "transfer-encoding" && trimmed.to_ascii_lowercase().contains("chunked") {
-            chunked = true;
-        } else if lowered == "content-length" {
-            content_length = trimmed.parse::<usize>().ok();
         }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(ContinuationError::runtime(
+                "invalid HTTP response: malformed header field",
+            ));
+        };
+        if !is_header_name_token(name) {
+            return Err(ContinuationError::runtime(
+                "invalid HTTP response: malformed header name",
+            ));
+        }
+        let lowered = name.to_ascii_lowercase();
+        let trimmed = value.trim();
+        if lowered == "transfer-encoding" {
+            transfer_encoding = true;
+            if trimmed
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+            {
+                chunked = true;
+            }
+        } else if lowered == "content-length" {
+            let parsed = trimmed.parse::<usize>().map_err(|_| {
+                ContinuationError::runtime("invalid HTTP response: invalid content-length")
+            })?;
+            if let Some(existing) = content_length {
+                if existing != parsed {
+                    return Err(ContinuationError::runtime(
+                        "invalid HTTP response: conflicting content-length headers",
+                    ));
+                }
+            } else {
+                content_length = Some(parsed);
+            }
+        }
+    }
+    if transfer_encoding && content_length.is_some() {
+        return Err(ContinuationError::runtime(
+            "invalid HTTP response: both transfer-encoding and content-length are present",
+        ));
     }
     let raw_body = bytes.get(boundary.saturating_add(4)..).unwrap_or(&[]);
     let body = if chunked {
         decode_chunked(raw_body)?
     } else if let Some(length) = content_length {
-        let Some(truncated) = raw_body.get(..length) else {
+        if raw_body.len() != length {
             return Err(ContinuationError::runtime(
-                "invalid HTTP response: incomplete body",
+                "invalid HTTP response: content-length does not match body",
             ));
-        };
-        truncated.to_vec()
+        }
+        raw_body.to_vec()
     } else {
         raw_body.to_vec()
     };
@@ -275,7 +398,8 @@ fn decode_chunked(data: &[u8]) -> Result<Vec<u8>> {
             .and_then(|value| value.checked_add(2))
             .ok_or_else(invalid)?;
         if size == 0 {
-            break;
+            finish_chunked(data, position)?;
+            return Ok(out);
         }
         let end = position.checked_add(size).ok_or_else(invalid)?;
         let chunk = data.get(position..end).ok_or_else(invalid)?;
@@ -286,5 +410,155 @@ fn decode_chunked(data: &[u8]) -> Result<Vec<u8>> {
         }
         position = end.checked_add(2).ok_or_else(invalid)?;
     }
-    Ok(out)
+}
+
+/// Require a chunked stream to end with an empty or valid trailer terminator.
+fn finish_chunked(data: &[u8], position: usize) -> Result<()> {
+    let invalid = || ContinuationError::runtime("invalid HTTP response: malformed chunked body");
+    let rest = data.get(position..).ok_or_else(invalid)?;
+    if rest == b"\r\n" {
+        return Ok(());
+    }
+    let Some(terminator) = rest.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return Err(invalid());
+    };
+    if terminator.saturating_add(4) != rest.len() {
+        return Err(invalid());
+    }
+    let trailer_bytes = rest.get(..terminator).ok_or_else(invalid)?;
+    let trailer_text = std::str::from_utf8(trailer_bytes).map_err(|_| invalid())?;
+    if trailer_text.is_empty() {
+        return Err(invalid());
+    }
+    for line in trailer_text.split("\r\n") {
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(invalid());
+        };
+        if !is_header_name_token(name) || value.bytes().any(|byte| byte <= 0x1f || byte == 0x7f) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn request(headers: &BTreeMap<String, String>) -> HttpRequest<'_> {
+        HttpRequest {
+            scheme: "http",
+            host: "127.0.0.1",
+            port: 11_434,
+            path: "/api/chat",
+            headers,
+            body: b"{}",
+            timeout_seconds: 30.0,
+        }
+    }
+
+    #[test]
+    fn request_path_must_be_absolute_and_single_line() {
+        let headers = BTreeMap::new();
+        for path in [
+            "api/chat",
+            "/api chat",
+            "/api\tchat",
+            "/api\rchat",
+            "/api\0chat",
+        ] {
+            let mut request = request(&headers);
+            request.path = path;
+            assert!(build_request_head(&request).is_err(), "{path:?}");
+        }
+        assert!(build_request_head(&request(&headers)).is_ok());
+    }
+
+    #[test]
+    fn request_headers_enforce_tokens_controls_and_transport_ownership() {
+        for (name, value) in [
+            ("Bad Header", "value"),
+            ("Bad\r\nName", "value"),
+            ("X-Test", "bad\0value"),
+            ("X-Test", "bad\rvalue"),
+        ] {
+            let headers = BTreeMap::from([(name.to_owned(), value.to_owned())]);
+            assert!(build_request_head(&request(&headers)).is_err(), "{name:?}");
+        }
+        for managed in ["Host", "content-length", "Transfer-Encoding", "connection"] {
+            let headers = BTreeMap::from([(managed.to_owned(), "caller".to_owned())]);
+            assert!(build_request_head(&request(&headers)).is_err(), "{managed}");
+        }
+        let headers = BTreeMap::from([("Authorization".to_owned(), "Bearer token".to_owned())]);
+        assert!(build_request_head(&request(&headers)).is_ok());
+    }
+
+    #[test]
+    fn response_rejects_transfer_encoding_with_content_length() {
+        let raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n";
+        assert!(parse_response(raw).is_err());
+    }
+
+    #[test]
+    fn response_rejects_conflicting_content_lengths_and_inexact_bodies() {
+        let conflict = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nx";
+        assert!(parse_response(conflict).is_err());
+
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx";
+        assert!(parse_response(short).is_err());
+        let long = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nxy";
+        assert!(parse_response(long).is_err());
+        let exact = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx";
+        assert_eq!(
+            parse_response(exact).expect("exact body").body,
+            b"x".to_vec()
+        );
+    }
+
+    #[test]
+    fn chunked_response_requires_a_clean_terminator() {
+        let valid = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+        assert_eq!(
+            parse_response(valid).expect("valid chunks").body,
+            b"Wikipedia".to_vec()
+        );
+        let missing = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+        assert!(parse_response(missing).is_err());
+        let trailing = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\njunk";
+        assert!(parse_response(trailing).is_err());
+        let trailer =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Checksum: abc\r\n\r\n";
+        assert!(parse_response(trailer).is_ok());
+        let invalid_trailer =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nnot-a-header\r\n\r\n";
+        assert!(parse_response(invalid_trailer).is_err());
+    }
+
+    #[test]
+    fn request_timeout_is_capped() {
+        assert_eq!(
+            request_timeout(10_000.0).expect("capped timeout"),
+            Duration::from_secs(3600)
+        );
+    }
+
+    #[test]
+    fn response_read_enforces_total_wall_clock_deadline() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().expect("accept");
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let stream = TcpStream::connect(address).expect("client");
+        let started = Instant::now();
+        let error = read_bounded_response(stream, Duration::from_millis(50))
+            .expect_err("read must time out");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(error.to_string().contains("deadline"));
+        server.join().expect("server");
+    }
 }

@@ -193,11 +193,7 @@ impl Endpoint {
         validate_api_base(&api_base, allow_remote)?;
         let api_key_env = match api_key_env {
             Some(name) => {
-                if !is_env_var_name(name) {
-                    return Err(LmError::Config(
-                        "api_key_env must be an environment variable name".to_owned(),
-                    ));
-                }
+                validate_api_key_env(name)?;
                 Some(name.to_owned())
             }
             None => None,
@@ -234,6 +230,7 @@ impl Endpoint {
         let Some(name) = self.api_key_env.as_deref() else {
             return Ok(SecretKey::new(LOCAL_PLACEHOLDER_KEY));
         };
+        validate_api_key_env(name)?;
         match lookup(name) {
             Some(value) if !value.is_empty() => Ok(SecretKey::new(value)),
             _ => Err(LmError::Config(format!(
@@ -652,6 +649,12 @@ impl ModelFactory {
 
     /// Resolve constructor settings for a role, including credential material.
     pub fn kwargs_for(&self, role: Role) -> Result<RoleBinding> {
+        validate_timeout_seconds(self.options.timeout_seconds)?;
+        if self.options.num_retries > MAX_NUM_RETRIES {
+            return Err(LmError::Config(format!(
+                "retries must be an integer in [0, {MAX_NUM_RETRIES}]"
+            )));
+        }
         let spec = self.checked_role(role)?;
         let endpoint = self.endpoint_for(spec).cloned();
         let api_key = match &endpoint {
@@ -818,6 +821,9 @@ impl ModelFactory {
     }
 
     fn resolve_endpoint_key(&self, endpoint: &Endpoint) -> Result<SecretKey> {
+        if let Some(name) = endpoint.api_key_env() {
+            validate_api_key_env(name)?;
+        }
         match &self.options.environ {
             Some(environ) => endpoint.resolve_key_from(|name| environ.get(name).cloned()),
             None => endpoint.resolve_key(),
@@ -930,6 +936,7 @@ pub struct BudgetedLm<C> {
     role_temperature: Option<f64>,
     role_max_tokens: Option<u32>,
     api_base_override: Option<String>,
+    allow_remote_endpoint: bool,
     default_rollout_id: Option<String>,
 }
 
@@ -949,6 +956,7 @@ impl<C> BudgetedLm<C> {
             role_temperature: None,
             role_max_tokens: None,
             api_base_override: None,
+            allow_remote_endpoint: false,
             default_rollout_id: None,
         }
     }
@@ -959,6 +967,10 @@ impl<C> BudgetedLm<C> {
         route: CacheRoute,
         response_cache: ResponseCache,
     ) -> Self {
+        self.allow_remote_endpoint = binding
+            .endpoint
+            .as_ref()
+            .is_some_and(Endpoint::allow_remote);
         self.cache = binding.cache;
         self.trial_id = binding.trial_id;
         self.expected_served_model = binding.expected_served_model;
@@ -1000,7 +1012,7 @@ impl<C> BudgetedLm<C> {
         self.client
     }
 
-    /// Copy this client with an explicit endpoint for dispatch and cache scope.
+    /// Copy this client with an endpoint override that is validated before dispatch.
     pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
         let api_base = api_base.into();
         self.api_base_override = if api_base.is_empty() {
@@ -1028,7 +1040,7 @@ impl<C> BudgetedLm<C> {
         self
     }
 
-    fn effective_request(&self, request: &LlmRequest) -> LlmRequest {
+    fn effective_request(&self, request: &LlmRequest) -> Result<LlmRequest> {
         let mut effective = request.clone();
         if let Some(model) = &self.role_model {
             effective.model.clone_from(model);
@@ -1042,7 +1054,13 @@ impl<C> BudgetedLm<C> {
         if effective.api_base.is_none() {
             effective.api_base.clone_from(&self.api_base_override);
         }
-        effective
+        for api_base in [effective.api_base.as_deref(), effective.base_url.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            validate_api_base(api_base, self.allow_remote_endpoint)?;
+        }
+        Ok(effective)
     }
 
     fn validate_response(&self, response: LlmResponse) -> Result<LlmResponse> {
@@ -1064,8 +1082,8 @@ impl<C> BudgetedLm<C> {
 
 impl<C: LlmClient> LlmClient for BudgetedLm<C> {
     fn complete(&self, request: &LlmRequest) -> Result<LlmResponse> {
+        let request = self.effective_request(request)?;
         self.budget.charge(self.role.as_str())?;
-        let request = self.effective_request(request);
         let role = crate::cache::RoleCacheIdentity::new(
             self.role,
             self.role_model.as_deref().unwrap_or_default(),
@@ -1224,32 +1242,56 @@ fn non_empty_or(value: Option<&str>, fallback: &str) -> String {
 }
 
 fn invalid_url(raw: &str) -> LmError {
-    LmError::Config(format!("api_base must be an http(s) URL, got '{raw}'"))
+    LmError::Config(format!(
+        "api_base must be an http(s) URL, got '{}'",
+        redact_userinfo(raw)
+    ))
+}
+
+fn redact_userinfo(raw: &str) -> String {
+    let (prefix, remainder) = raw
+        .split_once("://")
+        .map_or((String::new(), raw), |(scheme, remainder)| {
+            (format!("{scheme}://"), remainder)
+        });
+    let authority_end = remainder.find(['/', '?', '#']).unwrap_or(remainder.len());
+    let authority = remainder.get(..authority_end).unwrap_or(remainder);
+    let Some(at) = authority.rfind('@') else {
+        return raw.to_owned();
+    };
+    format!("{prefix}[redacted]{}", &remainder[at..])
 }
 
 fn validate_api_base(raw: &str, allow_remote: bool) -> Result<()> {
     let Some((scheme, remainder)) = raw.split_once("://") else {
         return Err(invalid_url(raw));
     };
-    let scheme = scheme.to_ascii_lowercase();
-    let authority = authority_of(remainder);
-    let (userinfo, host_port) = authority
-        .rsplit_once('@')
-        .map_or((None, authority), |(userinfo, host_port)| {
-            (Some(userinfo), host_port)
-        });
-    let Some(host) = host_from_host_port(host_port) else {
+    if raw.chars().any(|character| {
+        character == '\\' || character.is_ascii_control() || character.is_whitespace()
+    }) {
         return Err(invalid_url(raw));
-    };
+    }
+    let scheme = scheme.to_ascii_lowercase();
     if !matches!(scheme.as_str(), "http" | "https") {
         return Err(invalid_url(raw));
     }
-    if has_credentials(userinfo) {
+    let authority_end = remainder.find(['/', '?', '#']).unwrap_or(remainder.len());
+    let raw_authority = remainder.get(..authority_end).unwrap_or(remainder);
+    if has_credentials(raw_authority.split_once('@').map(|(userinfo, _)| userinfo)) {
         return Err(LmError::Config(
             "api_base must not embed credentials; use --api-key-env".to_owned(),
         ));
     }
-    if has_query_or_fragment(remainder) {
+    let authority = authority_of(remainder).ok_or_else(|| invalid_url(raw))?;
+    let Some(host) = host_from_host_port(authority) else {
+        return Err(invalid_url(raw));
+    };
+    if is_forbidden_special_host(host.as_str()) {
+        return Err(LmError::Config(format!(
+            "{host} uses a disallowed special-purpose or transition IP address"
+        )));
+    }
+    if remainder.contains(['?', '#']) {
         return Err(LmError::Config(
             "api_base must not carry a query string or fragment".to_owned(),
         ));
@@ -1269,21 +1311,46 @@ fn validate_api_base(raw: &str, allow_remote: bool) -> Result<()> {
     Ok(())
 }
 
-fn authority_of(remainder: &str) -> &str {
-    remainder
+fn authority_of(remainder: &str) -> Option<&str> {
+    let authority = remainder
         .find(['/', '?', '#'])
-        .map_or(remainder, |index| &remainder[..index])
+        .map_or(remainder, |index| &remainder[..index]);
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.chars().any(|character| {
+            character == '\\' || character.is_ascii_control() || character.is_whitespace()
+        })
+    {
+        None
+    } else {
+        Some(authority)
+    }
 }
 
 fn host_from_host_port(host_port: &str) -> Option<String> {
     let host = if let Some(rest) = host_port.strip_prefix('[') {
-        let (host, _) = rest.split_once(']')?;
+        let (host, after_bracket) = rest.split_once(']')?;
+        if host.is_empty() || host.contains('%') || host.parse::<Ipv6Addr>().is_err() {
+            return None;
+        }
+        if !after_bracket.is_empty() {
+            let port = after_bracket.strip_prefix(':')?;
+            valid_port(port)?;
+        }
         host
     } else {
-        host_port
-            .split_once(':')
-            .map_or(host_port, |(host, _)| host)
+        if host_port.contains('@') || host_port.contains('%') {
+            return None;
+        }
+        match host_port.split_once(':') {
+            Some((host, port)) => {
+                valid_port(port)?;
+                host
+            }
+            None => host_port,
+        }
     };
+    let host = host.trim_end_matches('.');
     if host.is_empty() {
         None
     } else {
@@ -1291,37 +1358,68 @@ fn host_from_host_port(host_port: &str) -> Option<String> {
     }
 }
 
-fn has_credentials(userinfo: Option<&str>) -> bool {
-    let Some(userinfo) = userinfo else {
-        return false;
-    };
-    let (username, password) = userinfo
-        .split_once(':')
-        .map_or((userinfo, None), |(username, password)| {
-            (username, Some(password))
-        });
-    !username.is_empty() || password.is_some_and(|value| !value.is_empty())
+fn valid_port(port: &str) -> Option<u16> {
+    let parsed = port.parse::<u16>().ok()?;
+    (parsed != 0).then_some(parsed)
 }
 
-fn has_query_or_fragment(remainder: &str) -> bool {
-    let (before_fragment, fragment) = if let Some((before, fragment)) = remainder.split_once('#') {
-        (before, fragment)
-    } else {
-        (remainder, "")
-    };
-    let query = before_fragment
-        .split_once('?')
-        .map_or("", |(_, query)| query);
-    !query.is_empty() || !fragment.is_empty()
+fn has_credentials(userinfo: Option<&str>) -> bool {
+    userinfo.is_some()
+}
+
+const DANGEROUS_ENV_EXACT: [&str; 10] = [
+    "PATH",
+    "HOME",
+    "SHELL",
+    "USER",
+    "SSLKEYLOGFILE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "KUBECONFIG",
+];
+
+const DANGEROUS_ENV_PREFIXES: [&str; 11] = [
+    "AWS_", "GCP_", "GOOGLE_", "AZURE_", "GITHUB_", "GH_", "GITLAB_", "SSH_", "KUBE", "DOCKER_",
+    "LD_",
+];
+
+fn validate_api_key_env(name: &str) -> Result<()> {
+    if !is_env_var_name(name) {
+        return Err(LmError::Config(
+            "api_key_env must be an environment variable name".to_owned(),
+        ));
+    }
+    let normalized = name.to_ascii_uppercase();
+    if normalized.starts_with("DYLD_")
+        || DANGEROUS_ENV_EXACT.contains(&normalized.as_str())
+        || DANGEROUS_ENV_PREFIXES
+            .iter()
+            .any(|prefix| normalized.starts_with(*prefix))
+    {
+        return Err(LmError::Config(
+            "api_key_env must not reference ambient host, cloud, CI, or credential variables"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn is_env_var_name(name: &str) -> bool {
-    let mut saw_alphanumeric = false;
-    for character in name.chars() {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    if first != '_' && !first.is_ascii_alphabetic() {
+        return false;
+    }
+    let mut saw_alphanumeric = first.is_ascii_alphanumeric();
+    for character in characters {
         if character == '_' {
             continue;
         }
-        if !character.is_alphanumeric() {
+        if !character.is_ascii_alphanumeric() {
             return false;
         }
         saw_alphanumeric = true;
@@ -1331,15 +1429,21 @@ fn is_env_var_name(name: &str) -> bool {
 
 fn parse_host(raw: &str) -> Option<String> {
     let (_, remainder) = raw.split_once("://")?;
-    let authority = authority_of(remainder);
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host_port)| host_port);
-    host_from_host_port(host_port)
+    let authority = authority_of(remainder)?;
+    if authority.contains('@') {
+        return None;
+    }
+    host_from_host_port(authority)
 }
 
 fn is_local_host(host: &str) -> bool {
-    if matches!(host, "localhost" | "localhost.localdomain") || host.ends_with(".localhost") {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.contains('%') {
+        return false;
+    }
+    if matches!(host.as_str(), "localhost" | "localhost.localdomain")
+        || host.ends_with(".localhost")
+    {
         return true;
     }
     if let Ok(address) = host.parse::<Ipv4Addr>() {
@@ -1351,14 +1455,61 @@ fn is_local_host(host: &str) -> bool {
     false
 }
 
+fn is_forbidden_special_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.contains('%') {
+        return false;
+    }
+    if let Ok(address) = host.parse::<Ipv4Addr>() {
+        return ipv4_is_forbidden(address);
+    }
+    if let Ok(address) = host.parse::<Ipv6Addr>() {
+        return ipv6_is_forbidden(address);
+    }
+    false
+}
+
+fn ipv4_is_forbidden(address: Ipv4Addr) -> bool {
+    let first = address.octets()[0];
+    first == 0 || (first & 0xf0) == 224 || (first & 0xf0) == 240
+}
+
 fn ipv4_is_local(address: Ipv4Addr) -> bool {
+    address.is_loopback() || address.is_private() || address.is_link_local()
+}
+
+fn ipv6_is_forbidden(address: Ipv6Addr) -> bool {
     let octets = address.octets();
-    address.is_loopback() || address.is_private() || address.is_link_local() || octets[0] == 0
+    if address.is_unspecified() {
+        return true;
+    }
+    if octets[..12].iter().all(|byte| *byte == 0) && !address.is_loopback() {
+        return true;
+    }
+    if octets[0] == 0xff {
+        return true;
+    }
+    if octets[0] == 0x20 && octets[1] == 0x02 {
+        return true;
+    }
+    if octets[0] == 0x20 && octets[1] == 0x01 && octets[2] == 0 && octets[3] == 0 {
+        return true;
+    }
+    if octets[..12] == [0u8, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0] {
+        return true;
+    }
+    let mapped_v4 =
+        octets[..10].iter().all(|byte| *byte == 0) && octets[10] == 0xff && octets[11] == 0xff;
+    if mapped_v4 {
+        let mapped = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
+        return ipv4_is_forbidden(mapped);
+    }
+    false
 }
 
 fn ipv6_is_local(address: Ipv6Addr) -> bool {
     let octets = address.octets();
-    if address.is_loopback() || address.is_unspecified() {
+    if address.is_loopback() {
         return true;
     }
     if (octets[0] & 0xfe) == 0xfc {
@@ -1374,4 +1525,288 @@ fn ipv6_is_local(address: Ipv6Addr) -> bool {
         return ipv4_is_local(mapped);
     }
     false
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::client::{ChatMessage, LlmRequest, MockLlm};
+    use crate::error::LmError;
+
+    fn request() -> LlmRequest {
+        LlmRequest::new(
+            "openai/test-model",
+            vec![ChatMessage::user("bounded input")],
+        )
+    }
+
+    fn guard() -> BudgetGuard {
+        BudgetGuard::new(CallBudget::unbounded(), None).expect("guard")
+    }
+
+    #[test]
+    fn endpoint_validation_rejects_unsafe_authority_characters() {
+        for raw in [
+            "http://local\\host/v1",
+            "http://local host/v1",
+            "http://local\nhost/v1",
+            "http://local\thost/v1",
+            "http://@localhost/v1",
+            "http://:@localhost/v1",
+            "http://user:secret@localhost/v1",
+            "http://localhost/v1?",
+            "http://localhost/v1#",
+        ] {
+            assert!(validate_api_base(raw, false).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn invalid_url_errors_redact_userinfo() {
+        for raw in [
+            "http://user:secret@bad\\host/v1",
+            "user:secret@bad\\host/v1",
+        ] {
+            let error = validate_api_base(raw, false)
+                .expect_err("must reject")
+                .to_string();
+            assert!(!error.contains("secret"), "{raw}");
+            assert!(error.contains("[redacted]"), "{raw}");
+        }
+    }
+
+    #[test]
+    fn host_port_validation_bounds_brackets_and_ports() {
+        assert_eq!(host_from_host_port("[::1]:443").as_deref(), Some("::1"));
+        assert_eq!(
+            host_from_host_port("LOCALHOST.:443").as_deref(),
+            Some("localhost")
+        );
+        for invalid in [
+            "[::1]evil.com",
+            "[::1]:",
+            "[::1]:0",
+            "[::1]:abc",
+            "[::1]:65536",
+            "[fe80::1%eth0]",
+            "localhost:",
+            "localhost:0",
+            "localhost:65536",
+            "localhost:not-a-port",
+        ] {
+            assert!(host_from_host_port(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn trailing_dot_hostnames_are_local() {
+        assert!(is_local_host("localhost."));
+        assert!(Endpoint::new("http://localhost.:8080/v1", None, false).is_ok());
+    }
+
+    fn api_base_url(host: &str, scheme: &str) -> String {
+        if host.contains(':') {
+            format!("{scheme}://[{host}]/v1")
+        } else {
+            format!("{scheme}://{host}/v1")
+        }
+    }
+
+    #[test]
+    fn strict_local_hosts_are_local_and_accepted_over_plain_http() {
+        for host in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.1.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+            "localhost",
+            "localhost.",
+            "localhost.localdomain",
+            "worker.localhost",
+        ] {
+            assert!(is_local_host(host), "{host}");
+            let api_base = api_base_url(host, "http");
+            assert!(validate_api_base(&api_base, false).is_ok(), "{api_base}");
+        }
+        for host in [
+            "8.8.8.8",
+            "203.0.113.1",
+            "100.128.0.1",
+            "198.20.0.1",
+            "2001:db8::1",
+            "2003::1",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(!is_local_host(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn forbidden_special_hosts_fail_closed_across_scheme_and_remote_flags() {
+        for host in [
+            "0.0.0.0",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::c000:201",
+            "::ffff:0.0.0.0",
+            "::ffff:224.0.0.1",
+            "ff02::1",
+            "2002::1",
+            "2002:0808:0808::1",
+            "2001::1",
+            "64:ff9b::8.8.8.8",
+        ] {
+            assert!(!is_local_host(host), "{host}");
+            assert!(is_forbidden_special_host(host), "{host}");
+            for (scheme, allow_remote) in [
+                ("http", false),
+                ("http", true),
+                ("https", false),
+                ("https", true),
+            ] {
+                let api_base = api_base_url(host, scheme);
+                assert!(
+                    validate_api_base(&api_base, allow_remote).is_err(),
+                    "{api_base}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_private_special_hosts_require_https_and_remote_permission() {
+        for host in [
+            "192.0.0.9",
+            "192.0.0.10",
+            "100.64.0.1",
+            "198.18.0.1",
+            "::ffff:192.0.0.9",
+            "::ffff:100.64.0.1",
+        ] {
+            assert!(!is_local_host(host), "{host}");
+            assert!(!is_forbidden_special_host(host), "{host}");
+            assert!(
+                validate_api_base(&api_base_url(host, "http"), true).is_err(),
+                "{host}"
+            );
+            assert!(
+                validate_api_base(&api_base_url(host, "https"), false).is_err(),
+                "{host}"
+            );
+            assert!(
+                validate_api_base(&api_base_url(host, "https"), true).is_ok(),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn api_key_env_rejects_ambient_host_and_ci_variables() {
+        for name in [
+            "AWS_SECRET_ACCESS_KEY",
+            "GCP_TOKEN",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "AZURE_CLIENT_SECRET",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "GITLAB_TOKEN",
+            "SSH_AUTH_SOCK",
+            "KUBECONFIG",
+            "KUBERNETES_SERVICE_HOST",
+            "DOCKER_HOST",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "PATH",
+            "HOME",
+            "SHELL",
+            "USER",
+            "SSLKEYLOGFILE",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+        ] {
+            assert!(
+                Endpoint::new("http://localhost:8080/v1", Some(name), false).is_err(),
+                "{name}"
+            );
+        }
+        for name in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENROUTER_API_KEY",
+            "TEST_KEY",
+            "LOCAL_LLM_KEY",
+        ] {
+            assert!(
+                Endpoint::new("http://localhost:8080/v1", Some(name), false).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_resolution_revalidates_environment_names() {
+        let endpoint = Endpoint {
+            api_base: "http://localhost:8080/v1".to_owned(),
+            api_key_env: Some("AWS_SECRET_ACCESS_KEY".to_owned()),
+            allow_remote: false,
+        };
+        let error = endpoint
+            .resolve_key_from(|_| Some("must-not-be-read".to_owned()))
+            .expect_err("ambient variable must be rejected");
+        assert!(matches!(error, LmError::Config(_)));
+    }
+
+    #[test]
+    fn kwargs_for_revalidates_mutated_timeout_and_retry_bounds() {
+        let roles = BTreeMap::from([(Role::Task, RoleSpec::new("openai/test-model"))]);
+        let mut factory = ModelFactory::new(roles, FactoryOptions::new()).expect("factory");
+        factory.options_mut().timeout_seconds = 0.0;
+        assert!(matches!(
+            factory.kwargs_for(Role::Task),
+            Err(LmError::Config(_))
+        ));
+        factory.options_mut().timeout_seconds = DEFAULT_TIMEOUT_SECONDS;
+        factory.options_mut().num_retries = MAX_NUM_RETRIES.saturating_add(1);
+        assert!(matches!(
+            factory.kwargs_for(Role::Task),
+            Err(LmError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn budgeted_client_validates_request_and_override_endpoints() {
+        let client = MockLlm::default();
+        let lm = BudgetedLm::new(client, Role::Task, guard());
+        let bad_request = request().with_api_base("http://[::1]evil.example/v1");
+        assert!(matches!(lm.complete(&bad_request), Err(LmError::Config(_))));
+        assert_eq!(lm.inner().requests(), [] as [LlmRequest; 0]);
+
+        let lm = lm.with_api_base("http://user:secret@localhost/v1");
+        assert!(matches!(lm.complete(&request()), Err(LmError::Config(_))));
+        assert_eq!(lm.inner().requests(), [] as [LlmRequest; 0]);
+
+        let lm = lm.with_api_base("http://127.0.0.1:11434/v1");
+        assert!(lm.effective_request(&request()).is_ok());
+    }
+
+    #[test]
+    fn authority_credentials_and_zone_ids_fail_closed() {
+        assert!(authority_of("local host").is_none());
+        assert!(authority_of("local\\host").is_none());
+        assert!(authority_of("user@host").is_none());
+        assert!(has_credentials(Some("")));
+        assert!(!has_credentials(None));
+        assert!(!is_local_host("fe80::1%eth0"));
+        assert!(parse_host("http://user:secret@localhost/v1").is_none());
+    }
 }
