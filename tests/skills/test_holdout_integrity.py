@@ -95,3 +95,24 @@ def test_judge_holdout_preserves_decimal_ties_through_grouping_and_sign_flips():
     new = scores(*[(0.2,) * 3] * 7)
     assert paired_permutation_pvalue(_means(units, base), _means(units, new)) == 7 / 64
     assert scores((0, 0, 1e-16))[0] > 0
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_split_overlap_warning_is_private_and_advisory(tmp_path, capsys, overlap):
+    from evolution.skills import evolve_skill as cli
+
+    path = tmp_path / "SKILL.md"
+    path.write_text("---\nname: manual\ndescription: docs\n---\n\nReview the saved records.")
+    root = "private_marker review all archived deployment logs for the latest configuration change on staging"
+    data = tmp_path / "data"
+    # A small dataset stops after preflight, before any model call.
+    EvalDataset(train=[EvalExample(root, "review")], val=[EvalExample(root + " please", "review")],
+                holdout=[EvalExample(root + " now" if overlap else "unrelated task", "review")]).save(data)
+    result = cli.evolve(str(path), eval_source="golden", dataset_path=str(data),
+                        optimizer_model="openai/opt", eval_model="openai/task")
+    assert result["status"] == "too_few_examples"
+    output = capsys.readouterr().out
+    assert "private_marker" not in output
+    assert "train/val: 1" in output
+    assert f"train/holdout: {int(overlap)}" in output
+    assert "val/holdout: 0" in output

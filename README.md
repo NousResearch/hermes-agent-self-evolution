@@ -103,7 +103,11 @@ python -m evolution.skills.evolve_skill --skill arxiv \
    same warning appears but the run continues. Five votes are a minimum,
    not a guarantee that a real gain will be detected.
    Repeated normalized tasks and overlapping conversation
-   groups are rejected. Keep a fresh holdout for each independent claim;
+   groups are rejected. Before optimization, the CLI warns about pairs of tasks across splits
+   with token-set Jaccard similarity ≥ 0.90. Check these for repeated requests before trusting
+   a gain. Similar wording can mean opposite things, so the warning never moves or drops rows.
+   `near_duplicate_pairs_by_split` in completed run metrics counts pairs, not individual tasks.
+   A zero count does not rule out paraphrases. Keep a fresh holdout for each independent claim;
    reusing it to select among runs invalidates the nominal significance.
    An incomplete holdout gives no verdict. For non-streaming Chat Completions,
    the skill pipeline requires an explicit `finish_reason: "stop"` on the

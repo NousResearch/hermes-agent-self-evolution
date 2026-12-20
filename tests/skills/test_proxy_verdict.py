@@ -53,6 +53,10 @@ def test_keyword_win_is_not_a_quality_verdict(tmp_path, monkeypatch, metric):
     metrics = json.loads(next(tmp_path.rglob("metrics.json")).read_text())
     assert metrics["elapsed_seconds"] == 3 + 2 + 2 * len(rows[4:])
     assert metrics["optimization_seconds"] == 2
+
+
+    assert metrics["near_duplicate_pairs_by_split"] == {"train/val": 0, "train/holdout": 0, "val/holdout": 0}
+    assert "Possible task overlap" not in run.output
     if metric == "exact":
         assert metrics["baseline_scores"] == [1.0] * 8 and metrics["evolved_scores"] == [0.0] * 8
         assert metrics["status"] == "not_improved"

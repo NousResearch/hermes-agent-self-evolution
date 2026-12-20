@@ -450,11 +450,29 @@ def link_related(examples: list[EvalExample], threshold: Optional[float] = NEAR_
     return out
 
 
-def audit_leakage(dataset: EvalDataset, threshold: float = NEAR_DUPLICATE) -> list[dict]:
+def _cross_split_matches(named, threshold):
+    normalized = [_norm(ex.task_input) for _, ex in named]
+    toks = [frozenset(text.split()) for text in normalized]
+    for i, j, sim in _near_pairs(toks, threshold):
+        if named[i][0] != named[j][0] and normalized[i] != normalized[j]:
+            yield i, j, sim
+
+
+def split_overlap_counts(dataset: EvalDataset) -> dict[str, int]:
+    """Count near-matching pairs without storing findings or emitting task text."""
+    named = [(s, ex) for s in ("train", "val", "holdout") for ex in getattr(dataset, s)]
+    counts = {"train/val": 0, "train/holdout": 0, "val/holdout": 0}
+    for i, j, _ in _cross_split_matches(named, NEAR_DUPLICATE):
+        counts[f"{named[i][0]}/{named[j][0]}"] += 1
+    return counts
+
+
+def audit_leakage(dataset: EvalDataset, threshold: Optional[float] = NEAR_DUPLICATE) -> list[dict]:
     """List cross-split leaks: shared ids/groups, identical or near-identical inputs.
 
     ``kind`` is one of duplicate_id, shared_group, duplicate_input, case_reference (errors)
     or near_duplicate (a warning: lexical overlap is not proof of leakage).
+    Pass threshold=None for hard errors only, without running the similarity join.
     """
     named = [(s, ex) for s in ("train", "val", "holdout") for ex in getattr(dataset, s)]
     # Keep match values local: the CLI prints findings even on validation failure.
@@ -482,13 +500,11 @@ def audit_leakage(dataset: EvalDataset, threshold: float = NEAR_DUPLICATE) -> li
         if named[i][0] != named[j][0]:
             findings.append({"kind": "case_reference", "key": f"{location(i)} / {location(j)}",
                              "splits": sorted((named[i][0], named[j][0]))})
-    toks = [_tokens(ex.task_input) for _, ex in named]
-    for i, j, sim in _near_pairs(toks, threshold):
-        si, ei = named[i]
-        sj, ej = named[j]
-        if si != sj and _norm(ei.task_input) != _norm(ej.task_input):
-            findings.append({"kind": "near_duplicate", "key": f"{location(i)} / {location(j)}",
-                             "splits": sorted({si, sj}), "similarity": round(sim, 3)})
+    if threshold is None:
+        return findings
+    for i, j, sim in _cross_split_matches(named, threshold):
+        findings.append({"kind": "near_duplicate", "key": f"{location(i)} / {location(j)}",
+                         "splits": sorted({named[i][0], named[j][0]}), "similarity": round(sim, 3)})
     return findings
 
 
@@ -643,7 +659,7 @@ class GoldenDatasetLoader:
                 split_file = path / f"{name}.jsonl"
                 if split_file.exists():
                     setattr(dataset, name, GoldenDatasetLoader.read_examples(split_file, skill, allow_empty=True))
-            errors = leakage_errors(audit_leakage(dataset))
+            errors = audit_leakage(dataset, threshold=None)
             if strict and errors:
                 raise GoldenCaseError(f"{path}: train/val/holdout leak: {errors[:3]}")
             # Preserve assignments. Reconstruct hard dependencies for paired
