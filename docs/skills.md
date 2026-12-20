@@ -2,7 +2,7 @@
 
 [Quick start](../README.md#evolve-a-skill) · [API example](../examples/README.md) · [Provider configuration](models.md)
 
-Run `python -m evolution.skills.evolve_skill --help` for the full option list. Paths below are relative to the checkout root.
+Run `evolve skill --help` for the full option list. Paths below are relative to the checkout root.
 
 `--skill` takes a skill name (searched in the hermes-agent `skills/` and
 `optional-skills/` trees, then `$HERMES_HOME/skills`) or a path to a
@@ -12,14 +12,20 @@ Run `python -m evolution.skills.evolve_skill --help` for the full option list. P
 
 - `--eval-source golden --dataset-path PATH` loads saved examples. [Audit the splits](dataset.md) before using them.
 - `--eval-source synthetic` asks a model to write examples. `--dataset-model` defaults to the judge model. The judge defaults to `--eval-model`. Record when the same model writes and grades examples.
-- `--eval-source sessiondb --allow-session-data` can expose session text to providers and write local artifacts. Use only approved data. [Session sources, ranking and provenance](import.md). The separate external importer requires `--model` for scoring.
+  Give variants of one scenario the same `group` string, not a shared category.
+  The builder links declared families before removing near-duplicates, so even
+  a discarded example can connect two groups. Missing, null or blank groups
+  declare no family; other non-string values fail generation. A model can omit
+  or mislabel relationships. Inspect saved groups before claiming transfer:
+  a clean overlap audit alone cannot establish independent examples.
+- `--eval-source sessiondb --allow-session-data` can expose session text to providers and write local artifacts. Use only approved data. [Session sources, ranking and provenance](import.md). Relevance scoring uses the evaluation model.
 
-Use `--eval-model` for the task and `--optimizer-model` for reflection. Use provider-qualified [LiteLLM model strings](https://docs.litellm.ai/docs/providers). For an explicit endpoint, pass the key **variable name** with `--api-key-env`, never a secret on the command line. See [routing, served model checks and cache controls](models.md).
+Use `--eval-model` for the task and `--optimizer-model` for reflection. Use model IDs accepted by your OpenAI-compatible endpoint and set `--api-base` explicitly. For an explicit endpoint, pass the key **variable name** with `--api-key-env`, never a secret on the command line. See [routing, served model checks and cache controls](models.md) and the [Rust CLI reference](rust-cli.md).
 
 ## What a run does
 
 1. Builds a train/val/holdout dataset (`synthetic`, `sessiondb`, or `golden`).
-2. Installs the skill body as the instructions of a DSPy module and runs
+2. Installs the skill body as the instructions of the Rust prediction module and runs
    **GEPA** (default) or **MIPROv2** (`--optimizer mipro`) on it. Fitness is
    an LLM judge scoring each response against the example's rubric, and its
    written feedback is what GEPA reflects on (`--metric heuristic` is a free,
@@ -76,25 +82,26 @@ Use a dedicated factory per concurrent run to keep the breakdown attributable.
 | 4 | Skipped: need ≥2 train and ≥1 holdout row; `--apply` also needs ≥5 independent holdout votes at α=0.05 |
 | 5 | Model call or wall-time budget exhausted |
 
-`python -m evolution.core.dataset_builder audit PATH` exits nonzero for repeated
-skill tasks even within one split. `repeated_tasks` gives one-based positions
-in the loaded splits, not source line numbers. The optimizer ignores case and
-punctuation around words when identifying repeats. If different answers share
-one visible task, include the missing evidence or remove the ambiguity; changing
-case IDs alone cannot distinguish the inputs.
+`evolve dataset audit PATH` exits nonzero for repeated skill tasks even within
+one split. `repeated_tasks` gives one-based positions in the loaded splits, not
+source line numbers. The optimizer ignores case and punctuation around words
+when identifying repeats. If different answers share one visible task, include
+the missing evidence or remove the ambiguity; changing case IDs alone cannot
+distinguish the inputs.
 
 ### Observed token usage
 
-`metrics.json` → `lm_budget.observed_usage` reports DSPy usage by role, including
-usage returned before a failure. `entries` counts nonempty usage records, not
-requests. Each token sum has its own coverage count: `cache_read_tokens: 0`
-with `cache_read_tokens_entries: 1` means one explicit zero. A missing field
-means no observation. Cache reads and writes are part of `prompt_tokens`.
+`metrics.json` → `lm_budget.observed_usage` reports model-response usage by role,
+including usage returned before a failure. `entries` counts nonempty usage
+records, not requests. Each token sum has its own coverage count:
+`cache_read_tokens: 0` with `cache_read_tokens_entries: 1` means one explicit
+zero. A missing field means no observation. Cache reads and writes are part of
+`prompt_tokens`.
 
 These are partial observations, **not a bill**. Replayed responses and fresh
-responses without usage can both have no entry. DSPy may combine several
-candidates into one entry, even when some lack usage. Do not infer request
-counts, complete coverage, or provider charges from these sums.
+responses without usage can both have no entry. A response may also contain
+incomplete usage. Do not infer request counts, complete coverage, or provider
+charges from these sums.
 
 ### Literal answers without a model judge
 
@@ -124,13 +131,13 @@ one fixed dataset does not establish generalization.
 
 The default skill limits are 15,000 characters and 20% growth. The checks protect at least 80% of tracked commands, flags, paths and code spans, at least half the body, and marked warning lines. The candidate must have valid frontmatter, a nonempty body and no nested header. These checks cannot establish that the remaining prose still means the same thing.
 
-`--run-tests` runs the target repository tests with the evolved skill in a disposable clone of HEAD. The skill must match a tracked file. Only use trusted repositories: this is not a sandbox. Tests may never exercise the skill's meaning. See [lesson probes](probes.md) for behavioral checks.
+`--run-tests` and `--test-cmd` are recognized for upstream command-line compatibility, but the pure-Rust CLI always refuses them because it never spawns test subprocesses. See [lesson probes](probes.md) for behavioral checks.
 
 ## File-tool replication
 
 **Four demonstrations did not improve file argument accuracy on either modern
-route tested.** On the 12 existing `tests.skills.check_file_contract.transfer()`
-requests, the same `BASE` vs `DEMOS` comparison gave:
+route tested.** On the 12 requests in the historical upstream file-contract
+control, the same `BASE` vs `DEMOS` comparison gave:
 
 | Nous API model | JSON matches (base → demos) | Prompt tokens | Output tokens | Reported USD |
 | --- | --- | --- | --- | --- |
@@ -154,7 +161,7 @@ within each route, not vendors, native tool selection or end-to-end tasks.
 
 ## Historical judge calibration
 
-The historical `tests.skills.check_judge_calibration` control used 32 judgments through the DSPy judge with caching off. DSPy adapter fallbacks
+The historical upstream judge-calibration control used 32 judgments through the DSPy judge with caching off. DSPy adapter fallbacks
 can issue additional requests. On Qwen 2.5 3B Instruct, both the correct sum and
 an off-by-one answer received maximum correctness on all 16 inputs. Exact scoring
 accepted 16/16 correct strings and 0/16 distractors. Synthetic arithmetic only;

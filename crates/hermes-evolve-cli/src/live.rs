@@ -138,7 +138,7 @@ impl SyntheticGenerator for HttpSyntheticGenerator {
         num_cases: usize,
     ) -> Result<String, PipelineError> {
         let prompt = format!(
-            "Generate exactly {num_cases} diverse evaluation cases for this {artifact_type}. Return one JSON object with a `test_cases` array. Every case needs nonempty `task_input`, `expected_behavior`, `difficulty`, and `category` fields.\n\n{artifact_text}"
+            "Generate exactly {num_cases} diverse evaluation cases for this {artifact_type}. Return one JSON object with a `test_cases` array. Every case needs nonempty `task_input`, `expected_behavior`, `difficulty`, and `category` fields, plus a `group` string shared by variants of the same source scenario. Use an empty group for standalone cases; do not group unrelated tasks by category.\n\n{artifact_text}"
         );
         let request = LlmRequest::new(self.model.clone(), vec![ChatMessage::user(prompt)])
             .with_temperature(0.0);

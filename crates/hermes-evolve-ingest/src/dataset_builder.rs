@@ -451,6 +451,14 @@ pub fn parse_synthetic_examples(output: &str) -> Result<Vec<EvalExample>> {
         if task_input.is_empty() || expected_behavior.is_empty() {
             continue;
         }
+        if matches!(
+            object.get("group"),
+            Some(value) if !value.is_null() && !value.is_string()
+        ) {
+            return Err(IngestError::Validation(
+                "Synthetic case group must be a string".to_owned(),
+            ));
+        }
         let difficulty_raw = as_text(object.get("difficulty")).to_lowercase();
         let difficulty = if VALID_DIFFICULTIES.contains(&difficulty_raw.as_str()) {
             difficulty_raw
@@ -469,6 +477,7 @@ pub fn parse_synthetic_examples(output: &str) -> Result<Vec<EvalExample>> {
             difficulty,
             category,
             source: "synthetic".to_owned(),
+            group: as_text(object.get("group")),
             ..EvalExample::default()
         });
     }
@@ -478,6 +487,11 @@ pub fn parse_synthetic_examples(output: &str) -> Result<Vec<EvalExample>> {
                 .to_owned(),
         ));
     }
+    let examples = if examples.iter().any(|example| !example.group.is_empty()) {
+        link_related(&examples, Some(NEAR_DUPLICATE))?
+    } else {
+        examples
+    };
     dedupe_near_duplicates(&examples, NEAR_DUPLICATE)
 }
 

@@ -9,8 +9,8 @@ use crate::error::{DatasetError, Result};
 use crate::types::{
     AuditReport, DatasetSplit, DiversityReport, EvalExample, KIND_CASE_REFERENCE,
     KIND_DUPLICATE_ID, KIND_DUPLICATE_INPUT, KIND_NEAR_DUPLICATE, KIND_SHARED_GROUP, LabelCoverage,
-    LabelKind, LeakageFinding, RepeatedTask, SamplingComparison, SamplingSummary, Split,
-    SplitBalance, exact_target, label_kind,
+    LabelKind, LeakageFinding, PreviousExposure, RepeatedTask, SamplingComparison, SamplingSummary,
+    Split, SplitBalance, exact_target, label_kind,
 };
 
 /// Default token Jaccard threshold for near-duplicate detection.
@@ -332,6 +332,66 @@ pub fn repeated_tasks(dataset: &DatasetSplit) -> Vec<RepeatedTask> {
     repeats
 }
 
+/// Compare the current holdout with actual prior train and validation rows.
+///
+/// Matching uses normalized task identity, case ID, and stable group. Generated
+/// positional groups such as `linked:3` and `linked:3:` are ignored. Findings
+/// contain only locations and key kinds, never the matched values.
+pub fn previous_exposure(
+    dataset: &DatasetSplit,
+    previous: &DatasetSplit,
+) -> Result<Vec<PreviousExposure>> {
+    let mut seen: BTreeMap<(&'static str, String), String> = BTreeMap::new();
+    for split in [Split::Train, Split::Val] {
+        for (offset, example) in previous.split(split).iter().enumerate() {
+            for (kind, value) in exposure_keys(example) {
+                seen.entry((kind, value)).or_insert_with(|| {
+                    let name = split.as_str();
+                    format!("{name}:{}", offset + 1)
+                });
+            }
+        }
+    }
+    if seen.is_empty() || dataset.holdout.is_empty() {
+        return Err(DatasetError::Validation(
+            "History audit needs previous development rows and a current holdout".to_owned(),
+        ));
+    }
+
+    let mut findings = Vec::new();
+    for (offset, example) in dataset.holdout.iter().enumerate() {
+        for (kind, value) in exposure_keys(example) {
+            if let Some(previous) = seen.get(&(kind, value)) {
+                findings.push(PreviousExposure {
+                    holdout: offset + 1,
+                    previous: previous.clone(),
+                    kind: kind.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(findings)
+}
+
+fn exposure_keys(example: &EvalExample) -> Vec<(&'static str, String)> {
+    let mut keys = vec![("task", task_vote_key(&example.task_input))];
+    if !example.case_id.is_empty() {
+        keys.push(("id", example.case_id.clone()));
+    }
+    if !example.group.is_empty() && !is_positional_group(&example.group) {
+        keys.push(("group", example.group.clone()));
+    }
+    keys
+}
+
+fn is_positional_group(group: &str) -> bool {
+    let Some(suffix) = group.strip_prefix("linked:") else {
+        return false;
+    };
+    let digits = suffix.trim_end_matches(':');
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Return explicit group names that appear in more than one split, sorted.
 pub fn straddling_groups(dataset: &DatasetSplit) -> Vec<String> {
     let mut first_split: BTreeMap<String, Split> = BTreeMap::new();
@@ -551,6 +611,7 @@ pub fn audit_dataset(dataset: &DatasetSplit) -> AuditReport {
         linked_groups: dataset.linked_groups(),
         diversity: diversity_report(&dataset.all_examples()),
         leakage,
+        previous_exposure: None,
     }
 }
 

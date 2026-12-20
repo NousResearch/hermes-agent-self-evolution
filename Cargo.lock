@@ -394,6 +394,7 @@ name = "hermes-evolve-dataset"
 version = "0.1.0"
 dependencies = [
  "hermes-evolve-core",
+ "hermes-evolve-ingest",
  "serde",
  "serde_json",
  "tempfile",

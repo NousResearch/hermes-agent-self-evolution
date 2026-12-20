@@ -256,6 +256,20 @@ pub fn load_dataset_dir(path: &Path) -> Result<DatasetSplit> {
     Ok(dataset)
 }
 
+/// Load the saved development splits required by a holdout history audit.
+///
+/// Both `train.jsonl` and `val.jsonl` must exist. Either may be empty. No split
+/// is reconstructed from a golden file, and any previous holdout is ignored.
+pub fn load_previous_development(path: &Path, skill: Option<&str>) -> Result<DatasetSplit> {
+    let train = load_jsonl_with_skill(&path.join(Split::Train.file_name()), skill, true)?;
+    let val = load_jsonl_with_skill(&path.join(Split::Val.file_name()), skill, true)?;
+    Ok(DatasetSplit {
+        train,
+        val,
+        holdout: Vec::new(),
+    })
+}
+
 /// Save all three splits into `train.jsonl`, `val.jsonl`, and `holdout.jsonl`.
 pub fn save_dataset(path: &Path, dataset: &DatasetSplit) -> Result<()> {
     std::fs::create_dir_all(path)?;

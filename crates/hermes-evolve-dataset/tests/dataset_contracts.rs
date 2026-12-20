@@ -589,3 +589,191 @@ fn split_names_and_dataset_directory_round_trip() {
     assert_eq!(load_split(dir.path(), Split::Val).unwrap().len(), 1);
     assert!(load_split_named(dir.path(), "bogus").is_err());
 }
+
+#[test]
+fn previous_exposure_is_directional_and_private() {
+    let dir = tempdir().unwrap();
+    let old = dir.path().join("old");
+    let new = dir.path().join("new");
+    let mut private = grouped_example("private text", "secret-family");
+    private.case_id = "old-case".to_owned();
+    let mut development = sample("development");
+    development.case_id = "private-id".to_owned();
+    let previous = DatasetSplit {
+        train: vec![private],
+        val: vec![development],
+        holdout: vec![sample("retained")],
+    };
+    save_dataset(&old, &previous).unwrap();
+    let mut current = DatasetSplit {
+        train: vec![sample("other")],
+        val: vec![sample("check")],
+        holdout: vec![sample("retained")],
+    };
+    save_dataset(&new, &current).unwrap();
+
+    let development = hermes_evolve_dataset::io::load_previous_development(&old, None).unwrap();
+    let clean = hermes_evolve_dataset::audit::previous_exposure(&current, &development).unwrap();
+    assert!(clean.is_empty());
+
+    current.holdout.extend([
+        sample("PRIVATE text!"),
+        grouped_example("variant", "secret-family"),
+        {
+            let mut example = sample("reworded");
+            example.case_id = "private-id".to_owned();
+            example
+        },
+    ]);
+    save_dataset(&new, &current).unwrap();
+    let current = load_dataset_dir(&new).unwrap();
+    let ordinary = audit_dataset(&current);
+    assert!(ordinary.ok);
+    let exposure = hermes_evolve_dataset::audit::previous_exposure(&current, &development).unwrap();
+    assert_eq!(
+        serde_json::to_value(&exposure).unwrap(),
+        json!([
+            {"holdout": 2, "previous": "train:1", "kind": "task"},
+            {"holdout": 3, "previous": "train:1", "kind": "group"},
+            {"holdout": 4, "previous": "val:1", "kind": "id"},
+        ])
+    );
+    let mut report = ordinary;
+    report.ok &= exposure.is_empty();
+    report.previous_exposure = Some(exposure);
+    let rendered = serde_json::to_string(&report).unwrap();
+    assert!(!report.ok);
+    assert!(!rendered.to_lowercase().contains("private"));
+    assert!(!rendered.contains("secret-family"));
+}
+
+#[test]
+fn previous_exposure_requires_evidence_not_row_positions() {
+    let dir = tempdir().unwrap();
+    let old = dir.path().join("old");
+    let new = dir.path().join("new");
+    let previous = DatasetSplit {
+        train: vec![grouped_example("past", "linked:0:")],
+        ..DatasetSplit::default()
+    };
+    save_dataset(&old, &previous).unwrap();
+    let current = DatasetSplit {
+        train: vec![sample("fresh")],
+        holdout: vec![grouped_example("independent", "linked:0:")],
+        ..DatasetSplit::default()
+    };
+    save_dataset(&new, &current).unwrap();
+    let development = hermes_evolve_dataset::io::load_previous_development(&old, None).unwrap();
+    assert!(
+        hermes_evolve_dataset::audit::previous_exposure(&current, &development)
+            .unwrap()
+            .is_empty()
+    );
+
+    fs::remove_file(old.join("val.jsonl")).unwrap();
+    for invalid in [&old, &old.join("train.jsonl")] {
+        assert!(hermes_evolve_dataset::io::load_previous_development(invalid, None).is_err());
+    }
+    save_dataset(&old, &DatasetSplit::default()).unwrap();
+    let empty = hermes_evolve_dataset::io::load_previous_development(&old, None).unwrap();
+    assert!(hermes_evolve_dataset::audit::previous_exposure(&current, &empty).is_err());
+
+    let previous = DatasetSplit {
+        train: vec![sample("past")],
+        ..DatasetSplit::default()
+    };
+    save_dataset(&old, &previous).unwrap();
+    let current = DatasetSplit {
+        train: vec![sample("fresh")],
+        ..DatasetSplit::default()
+    };
+    save_dataset(&new, &current).unwrap();
+    let development = hermes_evolve_dataset::io::load_previous_development(&old, None).unwrap();
+    assert!(hermes_evolve_dataset::audit::previous_exposure(&current, &development).is_err());
+}
+
+#[test]
+fn synthetic_groups_survive_deduplication_and_reload() {
+    use std::collections::BTreeSet;
+
+    use hermes_evolve_core::config::EvolutionConfig;
+    use hermes_evolve_ingest::dataset_builder::{EvalDataset, SyntheticDatasetBuilder};
+
+    let rows = [
+        ("alpha", "left"),
+        ("beta", "left"),
+        ("alpha", "right"),
+        ("gamma", "right"),
+        ("delta", " other "),
+        ("epsilon", "other"),
+        ("zeta", ""),
+    ];
+    let cases: Vec<Value> = rows
+        .iter()
+        .map(|(task_input, group)| {
+            json!({
+                "task_input": task_input,
+                "expected_behavior": "rubric",
+                "group": group,
+            })
+        })
+        .collect();
+    let payload = json!({"test_cases": cases}).to_string();
+    let builder = SyntheticDatasetBuilder::new(EvolutionConfig::default());
+    let generated = builder.generate_from_output(&payload).unwrap();
+    let temporary = tempdir().unwrap();
+    generated.save(temporary.path()).unwrap();
+    let reloaded = EvalDataset::load(temporary.path()).unwrap();
+
+    for dataset in [&generated, &reloaded] {
+        let examples = dataset.all_examples();
+        assert_eq!(examples.len(), 6);
+        let groups: BTreeSet<&str> = examples
+            .iter()
+            .filter(|example| ["delta", "epsilon"].contains(&example.task_input.as_str()))
+            .map(|example| example.group.as_str())
+            .collect();
+        assert_eq!(groups, BTreeSet::from(["other"]));
+
+        let mut partitions: Vec<Vec<&str>> = [&dataset.train, &dataset.val, &dataset.holdout]
+            .into_iter()
+            .map(|split| {
+                let mut tasks: Vec<&str> = split
+                    .iter()
+                    .map(|example| example.task_input.as_str())
+                    .collect();
+                tasks.sort_unstable();
+                tasks
+            })
+            .collect();
+        partitions.sort();
+        assert_eq!(
+            partitions,
+            vec![
+                vec!["alpha", "beta", "gamma"],
+                vec!["delta", "epsilon"],
+                vec!["zeta"],
+            ]
+        );
+    }
+}
+
+#[test]
+fn synthetic_invalid_group_is_not_silently_ungrouped() {
+    use hermes_evolve_core::config::EvolutionConfig;
+    use hermes_evolve_ingest::IngestError;
+    use hermes_evolve_ingest::dataset_builder::SyntheticDatasetBuilder;
+
+    let builder = SyntheticDatasetBuilder::new(EvolutionConfig::default());
+    let payload = json!([{
+        "task_input": "example",
+        "expected_behavior": "rubric",
+        "group": 0,
+    }])
+    .to_string();
+    let error = builder
+        .generate("fixture", "skill", Some(1), |_, _, _| Ok(payload.clone()))
+        .unwrap_err();
+    assert!(matches!(&error, IngestError::SyntheticDataset(_)));
+    assert!(error.to_string().contains("group must be a string"));
+}

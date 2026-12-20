@@ -614,6 +614,179 @@ fn dataset_audits_and_splits_bounded_jsonl_inputs() {
     }
 }
 
+#[test]
+fn dataset_audit_previous_exposure_is_directional_and_private() {
+    use hermes_evolve_dataset::io::save_dataset;
+    use hermes_evolve_dataset::types::{DatasetSplit, EvalExample};
+
+    let temp = temp_dir();
+    let old = fixture_root(&temp).join("old");
+    let new = fixture_root(&temp).join("new");
+    let mut private = EvalExample::new("private text", "rubric");
+    private.group = "secret-family".to_owned();
+    let mut development = EvalExample::new("development", "rubric");
+    development.case_id = "private-id".to_owned();
+    let previous = DatasetSplit {
+        train: vec![private],
+        val: vec![development],
+        holdout: vec![EvalExample::new("retained", "rubric")],
+    };
+    assert!(save_dataset(&old, &previous).is_ok());
+    let mut current = DatasetSplit {
+        train: vec![EvalExample::new("other", "rubric")],
+        val: vec![EvalExample::new("check", "rubric")],
+        holdout: vec![EvalExample::new("retained", "rubric")],
+    };
+    assert!(save_dataset(&new, &current).is_ok());
+    let old_text = path_text(&old);
+    let new_text = path_text(&new);
+
+    let clean = invoke(&[
+        "--json",
+        "dataset",
+        "audit",
+        new_text.as_str(),
+        "--previous",
+        old_text.as_str(),
+    ]);
+    assert_eq!(clean.code, 0);
+    assert_eq!(clean.stderr, "");
+    let clean_report = parse_json(&clean.stdout);
+    assert_eq!(clean_report["ok"].as_bool(), Some(true));
+    assert_eq!(clean_report["previous_exposure"], serde_json::json!([]));
+
+    let mut variant = EvalExample::new("variant", "rubric");
+    variant.group = "secret-family".to_owned();
+    let mut reworded = EvalExample::new("reworded", "rubric");
+    reworded.case_id = "private-id".to_owned();
+    current.holdout.extend([
+        EvalExample::new("PRIVATE text!", "rubric"),
+        variant,
+        reworded,
+    ]);
+    assert!(save_dataset(&new, &current).is_ok());
+    let ordinary = invoke(&["--json", "dataset", "audit", new_text.as_str()]);
+    assert_eq!(ordinary.code, 0);
+    assert!(
+        parse_json(&ordinary.stdout)
+            .get("previous_exposure")
+            .is_none()
+    );
+
+    let exposed = invoke(&[
+        "--json",
+        "dataset",
+        "audit",
+        new_text.as_str(),
+        "--previous",
+        old_text.as_str(),
+    ]);
+    assert_eq!(exposed.code, 1);
+    assert_eq!(exposed.stderr, "");
+    assert!(!exposed.stdout.to_lowercase().contains("private"));
+    assert!(!exposed.stdout.contains("secret-family"));
+    let report = parse_json(&exposed.stdout);
+    assert_eq!(report["ok"].as_bool(), Some(false));
+    assert!(report.get("splits").is_some());
+    assert!(report.get("leakage").is_some());
+    assert_eq!(
+        report["previous_exposure"],
+        serde_json::json!([
+            {"holdout": 2, "previous": "train:1", "kind": "task"},
+            {"holdout": 3, "previous": "train:1", "kind": "group"},
+            {"holdout": 4, "previous": "val:1", "kind": "id"},
+        ])
+    );
+}
+
+#[test]
+fn dataset_audit_previous_requires_evidence_not_row_positions() {
+    use hermes_evolve_dataset::io::save_dataset;
+    use hermes_evolve_dataset::types::{DatasetSplit, EvalExample};
+
+    let temp = temp_dir();
+    let old = fixture_root(&temp).join("old");
+    let new = fixture_root(&temp).join("new");
+    let mut past = EvalExample::new("past", "rubric");
+    past.group = "linked:0:".to_owned();
+    let previous = DatasetSplit {
+        train: vec![past],
+        ..DatasetSplit::default()
+    };
+    assert!(save_dataset(&old, &previous).is_ok());
+    let mut independent = EvalExample::new("independent", "rubric");
+    independent.group = "linked:0:".to_owned();
+    let mut current = DatasetSplit {
+        train: vec![EvalExample::new("fresh", "rubric")],
+        holdout: vec![independent],
+        ..DatasetSplit::default()
+    };
+    assert!(save_dataset(&new, &current).is_ok());
+    let old_text = path_text(&old);
+    let new_text = path_text(&new);
+
+    let clean = invoke(&[
+        "--json",
+        "dataset",
+        "audit",
+        new_text.as_str(),
+        "--previous",
+        old_text.as_str(),
+    ]);
+    assert_eq!(clean.code, 0);
+    assert_eq!(clean.stderr, "");
+    assert_eq!(
+        parse_json(&clean.stdout)["previous_exposure"],
+        serde_json::json!([])
+    );
+
+    assert!(std::fs::remove_file(old.join("val.jsonl")).is_ok());
+    let old_train = path_text(&old.join("train.jsonl"));
+    for invalid in [old_text.as_str(), old_train.as_str()] {
+        let rejected = invoke(&[
+            "--json",
+            "dataset",
+            "audit",
+            new_text.as_str(),
+            "--previous",
+            invalid,
+        ]);
+        assert_eq!(rejected.code, 1);
+        assert_eq!(rejected.stdout, "");
+        assert_ne!(rejected.stderr, "");
+    }
+
+    assert!(save_dataset(&old, &DatasetSplit::default()).is_ok());
+    let empty = invoke(&[
+        "--json",
+        "dataset",
+        "audit",
+        new_text.as_str(),
+        "--previous",
+        old_text.as_str(),
+    ]);
+    assert_eq!(empty.code, 1);
+    assert!(empty.stderr.contains("History audit needs"));
+
+    let previous = DatasetSplit {
+        train: vec![EvalExample::new("past", "rubric")],
+        ..DatasetSplit::default()
+    };
+    assert!(save_dataset(&old, &previous).is_ok());
+    current.holdout.clear();
+    assert!(save_dataset(&new, &current).is_ok());
+    let no_holdout = invoke(&[
+        "--json",
+        "dataset",
+        "audit",
+        new_text.as_str(),
+        "--previous",
+        old_text.as_str(),
+    ]);
+    assert_eq!(no_holdout.code, 1);
+    assert!(no_holdout.stderr.contains("History audit needs"));
+}
+
 #[cfg(unix)]
 #[test]
 fn targets_refuses_symlinked_input_and_output_components() {

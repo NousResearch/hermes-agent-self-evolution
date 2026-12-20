@@ -164,16 +164,24 @@ inside a skill root, and portable output writes refuse a symlinked target.
 
 ## Dataset commands
 
-`evolve dataset audit INPUT` accepts a pre-split directory or one JSONL file.
-Single files are linked and deterministically split before the audit. The
-report covers split counts, repeated tasks, leakage findings, linked groups, and
-diversity. A blocking finding exits `1`; malformed or oversized input exits `1`;
-invalid flags exit `2`.
+`evolve dataset audit INPUT [--seed N] [--previous DIR]` accepts a pre-split
+directory or one JSONL file. Single files are linked and deterministically split
+before the audit. The report covers split counts, repeated tasks, leakage
+findings, linked groups, and diversity. A blocking finding exits `1`; malformed
+or oversized input exits `1`; invalid flags exit `2`.
+
+With `--previous DIR`, the ordinary audit also compares the current holdout with
+the saved `train.jsonl` and `val.jsonl` in `DIR`. Both files must exist, at least
+one must be nonempty, and the current holdout must be nonempty. Normalized task,
+case-ID, and stable-group matches add location-only `previous_exposure` findings
+and make the audit fail. Generated positional groups such as `linked:3:` are
+ignored; previous holdout rows are never used and matched values are not printed.
 
 `evolve dataset split INPUT --out DIR [--seed N] [--train-ratio RATIO]
 [--val-ratio RATIO]` reads one bounded JSONL file, links related cases, writes
 `train.jsonl`, `val.jsonl`, and `holdout.jsonl`, and validates the result before
-writing. Input and output paths refuse symbolic links.
+writing. Input and output paths refuse symbolic links. Previous development
+directories receive the same input checks.
 
 ## Code-evolution commands
 

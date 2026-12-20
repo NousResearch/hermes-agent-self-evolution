@@ -438,10 +438,21 @@ pub struct SplitBalance {
     pub holdout_ratio: f64,
 }
 
+/// One current holdout row exposed in an earlier development split.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviousExposure {
+    /// One-based position in the current holdout.
+    pub holdout: usize,
+    /// First prior location as `train:index` or `val:index`.
+    pub previous: String,
+    /// Matching key kind: `task`, `id`, or `group`.
+    pub kind: String,
+}
+
 /// Summary produced by a dataset audit.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AuditReport {
-    /// Whether the dataset has no hard leakage and no repeated tasks.
+    /// Whether the dataset has no hard leakage, repeated tasks, or prior exposure.
     pub ok: bool,
     /// Repeated task occurrences across all splits.
     #[serde(default)]
@@ -458,6 +469,9 @@ pub struct AuditReport {
     /// Cross-split leakage findings, including near-duplicate warnings.
     #[serde(default)]
     pub leakage: Vec<LeakageFinding>,
+    /// Holdout exposure findings when a previous development split was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_exposure: Option<Vec<PreviousExposure>>,
 }
 
 /// Averaged diversity metrics over several seeds.

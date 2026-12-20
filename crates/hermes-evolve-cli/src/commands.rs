@@ -1237,7 +1237,20 @@ fn run_dataset_audit(args: &DatasetAuditArgs, json: bool) -> Result<CommandOutpu
         .input_path()
         .ok_or_else(|| CliError::Usage("dataset audit needs an INPUT path".to_owned()))?;
     let dataset = load_dataset_input(input, args.seed)?;
-    let report = audit_dataset(&dataset);
+    let mut report = audit_dataset(&dataset);
+    if let Some(previous_path) = args.previous.as_deref() {
+        validate_directory(previous_path, "previous dataset directory")?;
+        for split in [Split::Train, Split::Val] {
+            validate_file(
+                &previous_path.join(split.file_name()),
+                "previous dataset split",
+            )?;
+        }
+        let previous = hermes_evolve_dataset::io::load_previous_development(previous_path, None)?;
+        let exposure = hermes_evolve_dataset::audit::previous_exposure(&dataset, &previous)?;
+        report.ok &= exposure.is_empty();
+        report.previous_exposure = Some(exposure);
+    }
     let stdout = if json {
         json_output(&report)?
     } else {
@@ -1250,11 +1263,7 @@ fn run_dataset_audit(args: &DatasetAuditArgs, json: bool) -> Result<CommandOutpu
             ExitCode::Error
         },
         stdout,
-        stderr: if report.ok {
-            String::new()
-        } else {
-            "error: dataset audit found blocking issues\n".to_owned()
-        },
+        stderr: String::new(),
     })
 }
 
@@ -1408,6 +1417,15 @@ fn render_audit_plain(report: &hermes_evolve_dataset::types::AuditReport) -> Str
             "repeated_task: {}:{} / {}:{}",
             repeat.first_split, repeat.first, repeat.split, repeat.repeat
         ));
+    }
+    if let Some(exposure) = &report.previous_exposure {
+        lines.push(format!("previous_exposure: {}", exposure.len()));
+        for finding in exposure {
+            lines.push(format!(
+                "previous_exposure: {} holdout:{} {}",
+                finding.kind, finding.holdout, finding.previous
+            ));
+        }
     }
     format!("{}\n", lines.join("\n"))
 }

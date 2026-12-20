@@ -8,7 +8,7 @@
 
 Scope: PAR-01 through PAR-50.
 
-Upstream reference: `61e1d3b985e88`. This revision ports commit `61e1d3b985e88` (#497), which adds `--require-complete-gain` to the upstream `patch-union` and `union-grades` subcommands, complete-case gating to `patch_union` grading and screening, the `completed_over` report key, and two regression tests. The Rust port keeps `verification::patch_union` and `verification::cli` at parity: both subcommands accept the flag, the default mode omits `completed_over` entirely while the strict mode reports sorted newly completed case IDs per comparator and tightens `hold`/grades to also require a strictly larger complete-case set over `base`, `left`, and `right`, and both upstream tests are ported to `evolution_verification_parity` (PAR-37, PAR-38); the `docs/gates.md` guidance rides along with the merge.
+Upstream reference: `36f02aafcfbe9`. This revision ports `36f02aafcfbe9` (#500 synthetic scenario family preservation before deduplication/splitting, #501 `evolve dataset audit --previous DIR` holdout exposure auditing with 6 regression tests), on top of `61e1d3b985e88` (#497), which adds `--require-complete-gain` to the upstream `patch-union` and `union-grades` subcommands, complete-case gating to `patch_union` grading and screening, the `completed_over` report key, and two regression tests. The Rust port keeps `verification::patch_union` and `verification::cli` at parity: both subcommands accept the flag, the default mode omits `completed_over` entirely while the strict mode reports sorted newly completed case IDs per comparator and tightens `hold`/grades to also require a strictly larger complete-case set over `base`, `left`, and `right`, and both upstream tests are ported to `evolution_verification_parity` (PAR-37, PAR-38); the `docs/gates.md` guidance rides along with the merge.
 
 ### Gate results
 
@@ -16,7 +16,7 @@ Upstream reference: `61e1d3b985e88`. This revision ports commit `61e1d3b985e88` 
 |---|---|
 | format | PASS — `cargo fmt --all -- --check` |
 | lint | PASS — `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings across 20 library crates and the root package) |
-| tests | PASS — `cargo test --workspace --locked` (825 passed, 0 failed, 0 ignored across 81 suites), plus `cargo test -p hermes-evolve-code --features cpython-reference --locked` (32 passed) and zero-Python `PATH` smoke check on `evolve` |
+| tests | PASS — `cargo test --workspace --locked` (839 passed, 0 failed, 0 ignored across 81 suites), plus `cargo test -p hermes-evolve-code --features cpython-reference --locked` (32 passed) and zero-Python `PATH` smoke check on `evolve` |
 | advisories | PASS — `cargo audit` (0 vulnerabilities across 158 crate dependencies; 1 unmaintained warning: `unsafe-libyaml 0.2.11`, `RUSTSEC-2024-0449`) |
 | policy | PASS — `cargo deny check` (`advisories ok, bans ok, licenses ok, sources ok`) |
 

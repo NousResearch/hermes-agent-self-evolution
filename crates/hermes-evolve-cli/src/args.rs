@@ -561,6 +561,9 @@ pub struct DatasetAuditArgs {
     /// Split seed used when the input is a single JSONL file.
     #[arg(long = "seed", default_value_t = 0)]
     pub seed: i64,
+    /// Check the holdout against saved earlier train and validation splits.
+    #[arg(long = "previous", value_name = "DIR")]
+    pub previous: Option<PathBuf>,
 }
 
 /// Dataset split inputs.
