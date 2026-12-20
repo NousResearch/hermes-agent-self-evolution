@@ -644,7 +644,8 @@ class GoldenDatasetLoader:
         return examples
 
     @staticmethod
-    def load(path: Path, skill: Optional[str] = None, seed: int = 0, strict: bool = True) -> EvalDataset:
+    def load(path: Path, skill: Optional[str] = None, seed: int = 0, strict: bool = True,
+             *, require_complete_splits: bool = False) -> EvalDataset:
         """Load a golden dataset. If no splits exist, auto-split the single file.
 
         Single files are split group-aware after linking related cases, so
@@ -653,11 +654,23 @@ class GoldenDatasetLoader:
         (shared id/group, case reference or identical input across splits) raises.
         """
         path = Path(path)
-        if path.is_dir() and (path / "train.jsonl").exists():
+        names = ("train", "val", "holdout")
+        if require_complete_splits and path.is_dir():
+            # Even a dangling split symlink signals a saved assignment. Never
+            # replace it with a different split reconstructed from golden.jsonl.
+            files = {f"{name}.jsonl" for name in names}
+            saved = files.intersection(p.name for p in path.iterdir())
+            if saved and saved != files:
+                missing = ", ".join(sorted(files - saved))
+                raise GoldenCaseError(f"Incomplete current split directory: missing {missing}")
+            use_splits = bool(saved)
+        else:
+            use_splits = path.is_dir() and (path / "train.jsonl").exists()
+        if use_splits:
             dataset = EvalDataset()
-            for name in ("train", "val", "holdout"):
+            for name in names:
                 split_file = path / f"{name}.jsonl"
-                if split_file.exists():
+                if require_complete_splits or split_file.exists():
                     setattr(dataset, name, GoldenDatasetLoader.read_examples(split_file, skill, allow_empty=True))
             errors = audit_leakage(dataset, threshold=None)
             if strict and errors:
@@ -709,7 +722,7 @@ def _main(argv: Optional[list[str]] = None) -> int:
     a = sub.add_parser("audit", help="validate, split, and report leakage/diversity")
     a.add_argument("path", type=Path)
     a.add_argument("--skill")
-    a.add_argument("--previous", type=Path, help="check holdout against a saved train/val directory")
+    a.add_argument("--previous", type=Path, action="append", help="check holdout against a saved train/val directory")
     a.add_argument("--seed", type=int, default=0)
     c = sub.add_parser("compare-sampling", help="seeded diverse selection vs random baseline")
     c.add_argument("path", type=Path)
@@ -717,11 +730,15 @@ def _main(argv: Optional[list[str]] = None) -> int:
     c.add_argument("--trials", type=int, default=50)
     args = parser.parse_args(argv)
 
+    histories = getattr(args, "previous", None) or []
     try:
+        if len(histories) > 1:
+            raise GoldenCaseError("Use --previous once per audit; run separately for each history")
         dataset = GoldenDatasetLoader.load(args.path, getattr(args, "skill", None),
-                                           seed=getattr(args, "seed", 0))
-        if args.cmd == "audit" and args.previous is not None:
-            exposure = _previous_exposure(dataset, args.previous, args.skill)
+                                           seed=getattr(args, "seed", 0),
+                                           require_complete_splits=bool(histories))
+        if histories:
+            exposure = _previous_exposure(dataset, histories[0], args.skill)
     except (GoldenCaseError, OSError) as e:
         print(json.dumps({"ok": False, "error": str(e)}))
         return 1
@@ -738,7 +755,7 @@ def _main(argv: Optional[list[str]] = None) -> int:
         "diversity": diversity_report(dataset.all_examples),
         "leakage": findings,
     }
-    if args.previous is not None:
+    if histories:
         report["previous_exposure"] = exposure
         report["ok"] = report["ok"] and not exposure
     print(json.dumps(report, indent=2))

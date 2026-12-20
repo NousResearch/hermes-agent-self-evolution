@@ -459,6 +459,35 @@ def test_cli_audit_previous_requires_evidence_not_row_positions(tmp_path):
     assert _cli("audit", new, "--previous", old).returncode == 1
 
 
+@pytest.mark.parametrize("missing", ["train", "val", "holdout"])
+def test_history_audit_never_substitutes_a_rebuilt_holdout(tmp_path, missing):
+    old, new = tmp_path / "old", tmp_path / "new"
+    EvalDataset(train=[_g("prior")]).save(old)
+    EvalDataset(holdout=[_g("prior")]).save(new)
+    golden = new / "golden.jsonl"
+    golden.write_text("".join(json.dumps(_g(f"fresh{i}").to_dict()) + "\n" for i in range(12)))
+    assert _cli("audit", new, "--previous", old).returncode == 1
+    (new / f"{missing}.jsonl").unlink()
+    result = _cli("audit", new, "--previous", old)
+    assert result.returncode == 1 and not result.stderr
+    assert f"{missing}.jsonl" in json.loads(result.stdout)["error"]
+    assert _cli("audit", golden, "--previous", old).returncode == 0
+    assert _cli("audit", new).returncode == 0
+    for path in new.glob("*.jsonl"):
+        if path != golden:
+            path.unlink()
+    assert _cli("audit", new, "--previous", old).returncode == 0
+
+
+def test_history_audit_does_not_silently_ignore_first_history(tmp_path):
+    old, other, new = tmp_path / "old", tmp_path / "other", tmp_path / "new"
+    EvalDataset(train=[_g("seen")]).save(old)
+    EvalDataset(train=[_g("unrelated")]).save(other)
+    EvalDataset(holdout=[_g("seen")]).save(new)
+    result = _cli("audit", new, "--previous", old, "--previous", other)
+    assert result.returncode == 1 and "--previous" in json.loads(result.stdout)["error"]
+
+
 def test_cli_audit_ok_and_failure(tmp_path):
     ok = _cli("audit", "golden/research-bot", "--skill", "research-bot")
     assert ok.returncode == 0, ok.stderr
