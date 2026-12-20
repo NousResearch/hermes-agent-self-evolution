@@ -777,6 +777,58 @@ must verify provenance, completeness, cache comparability and task coverage.
 Do not exclude aborted runs from campaign spend; account separately for
 attempts with no terminal answer. Never publish raw arguments or trajectories.
 
+## Verify skill delivery for one decision
+
+`evolve verify instruction-delivery ledger.json capture.json --sha256 DIGEST`
+checks a prerequisite that `instruction-timing` deliberately leaves to its caller:
+was the approved skill result visible **at this decision**, not just fetched in
+some earlier batch? Use a separate check per dependent decision, including after
+compaction. This does not change the timing command or grant promotion authority.
+
+* Freeze a ledger independently of candidate output. Pin its exact file bytes
+  with SHA-256 from a trusted record. Use a unique episode ID as `case` and
+  one-based batch numbers. In this example the approved UTF-8 result is `abc`.
+  The digest covers the complete tool result, not just a passage or source file.
+
+```json
+{"case":"run/1","provider":"fixture","model":"m","decision":2,
+ "calls":[{"id":"c1","batch":1,"args":{"name":"style"},
+           "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}],
+ "rules":{"title":["c1"]}}
+```
+
+* Record successful handler receipts and the ordered call/result events in
+  the final outbound request independently. Each row uses the original ID.
+  Do not manufacture events from the ledger or from a prior view. Pass `null`
+  for an unavailable stream (including opaque checkpoints); `[]` means a
+  complete capture with no matching evidence. This is a normalized local
+  interface, not a live recorder. Treat captures as private.
+
+```json
+{"case":"run/1","provider":"fixture","model":"m","decision":2,
+ "receipts":[{"id":"c1","batch":1,"text":"abc"}],
+ "events":[{"kind":"call","id":"c1","tool":"skill_view","args":{"name":"style"}},
+           {"kind":"result","id":"c1","text":"abc"}]}
+```
+
+All rules must pass. Each rule lists alternative approved dispatch IDs, not
+conjunctive requirements. For a reference, add `file_path` to `args` and set
+`owner` to a preceding root dispatch ID for the same skill. Its result must
+arrive before the reference is dispatched and precede the child call in the
+captured request. IDs are unique per dispatch within this episode. A missing
+or duplicated pair in a complete stream, mismatched text, or a late receipt
+cannot qualify. Only exact successful string results are supported. Result strings are compared
+byte-for-byte, including blank or whitespace-only strings. A truncated empty
+result cannot block an independently verified alternative. Supply only the
+capture keys shown above. Even rows unrelated to the approved ledger must
+use the documented schema and may not repeat an event kind for the same ID.
+Duplicate evidence for a required ID withholds credit for that ID.
+
+Exit 0 means `evidence_only`, 1 `hold` (including unknown), 2 invalid input or
+ledger pin. The output counts rules, never tokens. This checks consistency of
+trusted observations, not their authenticity, the author's choice of approved
+sources, the model's use of them, or whether the provider retained them.
+
 ## Check instruction timing before deferring a workflow
 
 Run `python -m evolution.verification instruction-timing panel.json` with a

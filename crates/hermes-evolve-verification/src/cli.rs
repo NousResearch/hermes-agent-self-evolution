@@ -1435,6 +1435,30 @@ fn dispatch_instruments_extra(
         run_instrument_kwargs(transport, rest, handler, rejected, fields)
     };
     let outcome = match command {
+        "instruction-delivery" => {
+            let args = parse_args(rest, &["--sha256"], &[])?;
+            let ledger_path = positional(&args, 0, 2)?;
+            let capture_path = positional(&args, 1, 2)?;
+            let expected = required(&args, "--sha256")?;
+            let raw = transport.read_bytes(ledger_path)?;
+            if !crate::json::is_sha256_str(expected) || sha256(&raw) != expected {
+                return Err(VerificationError::Value(
+                    "dispatch ledger digest mismatch".to_owned(),
+                ));
+            }
+            let ledger_text = std::str::from_utf8(&raw)
+                .map_err(|error| VerificationError::Value(format!("invalid utf-8: {error}")))?;
+            let ledger_doc = parse_unique(ledger_text)?;
+            let capture_doc = read_doc(transport, capture_path, false)?;
+            let result = crate::instruction_delivery::verify(&ledger_doc, &capture_doc)?;
+            CliOutcome {
+                exit_code: exit_flag(
+                    result.get("decision").and_then(Value::as_str) == Some("hold"),
+                ),
+                stdout: pretty_line(&result)?,
+                stderr: String::new(),
+            }
+        }
         "kernel-lifecycle" => plain(
             hermes_evolve_instruments::kernel_lifecycle::check,
             |result| result.get("failed").is_some_and(crate::json::truthy),

@@ -27,6 +27,8 @@ pub mod evidence_stop;
 pub mod futility;
 /// Sealed hidden-set harness and replay.
 pub mod harness;
+/// Per-decision skill delivery evidence checks.
+pub mod instruction_delivery;
 /// Strict JSON parsing and Python-compatible JSON formatting.
 pub mod json;
 /// Order-equivalence checks across pytest reports.
