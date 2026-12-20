@@ -40,7 +40,7 @@ use hermes_evolve_routing::order::{
 };
 use hermes_evolve_routing::selectors::{
     Decision, FnSelector, LexicalSelector, MAX_PREDICTION_FILE_BYTES, PredictionsSelector,
-    RandomSelector, parse_selection, selection_prompt, text_selector, tokenize,
+    RandomSelector, Selector, parse_selection, selection_prompt, text_selector, tokenize,
 };
 use hermes_evolve_routing::shortlist::{
     body_fill, ceiling, fill_audit, frontier, pool, summarize, trace_model,
@@ -1449,6 +1449,81 @@ fn regression_gate_enforces_description_contract_and_coverage() {
             .iter()
             .any(|reason| reason.contains("positive"))
     );
+}
+
+#[test]
+fn forwarded_predictions_are_still_replay_not_fresh_votes() {
+    let cat = catalog();
+    let ds = dataset();
+    let held = ds.split("test");
+    let live = LexicalSelector::default();
+    let saved = PredictionsSelector::new(held.examples.iter().map(|item| {
+        (
+            item.query.clone(),
+            live.select(&item.query, &cat).outcome_label(),
+        )
+    }));
+    let candidate = cat.with_descriptions([("maps", "Nearby places.")]).unwrap();
+    let options = GateOptions {
+        check_reverse: true,
+        ..GateOptions::default()
+    };
+
+    let forwarded = FnSelector::new(|query: &str, pool: &SkillCatalog| saved.select(query, pool));
+    let selective = FnSelector::new(|query: &str, pool: &SkillCatalog| {
+        if std::ptr::eq(pool, &raw const cat) {
+            live.select(query, pool)
+        } else {
+            saved.select(query, pool)
+        }
+    });
+    let wrappers: [&dyn Selector; 2] = [&forwarded, &selective];
+    for selector in wrappers {
+        assert_eq!(
+            evaluate(&held, &cat, selector).unwrap(),
+            evaluate(&held, &cat, &live).unwrap()
+        );
+        let gate = regression_gate_with(&ds, &cat, &candidate, selector, &options);
+        assert!(!gate.accepted);
+        assert!(gate.checks.is_empty());
+        assert!(gate.reasons[0].contains("prediction"));
+        let error = compare(&held, &cat, &candidate, selector).unwrap_err();
+        assert!(error.to_string().contains("prediction"));
+    }
+
+    let live_forwarded =
+        FnSelector::new(|query: &str, pool: &SkillCatalog| live.select(query, pool));
+    assert_eq!(
+        compare(&held, &cat, &cat, &live_forwarded).unwrap(),
+        compare(&held, &cat, &cat, &live).unwrap()
+    );
+}
+
+#[test]
+fn single_catalog_predictions_cannot_certify_an_edit() {
+    let cat = catalog();
+    let ds = dataset();
+    let test = ds.split("test");
+    let selector = LexicalSelector::default();
+    let saved = PredictionsSelector::new(test.examples.iter().map(|item| {
+        (
+            item.query.clone(),
+            selector.select(&item.query, &cat).outcome_label(),
+        )
+    }));
+    assert_eq!(
+        evaluate(&test, &cat, &saved).unwrap(),
+        evaluate(&test, &cat, &selector).unwrap()
+    );
+
+    let changed = cat.with_descriptions([("maps", "Nearby places.")]).unwrap();
+    assert!(!regression_gate(&ds, &cat, &changed, &selector).accepted);
+    let result = regression_gate(&ds, &cat, &changed, &saved);
+    assert!(!result.accepted);
+    assert!(result.reasons[0].contains("prediction"));
+    assert!(result.checks.is_empty());
+    let error = compare(&test, &cat, &changed, &saved).unwrap_err();
+    assert!(error.to_string().contains("prediction"));
 }
 
 #[test]

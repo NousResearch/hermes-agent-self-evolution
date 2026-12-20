@@ -562,6 +562,15 @@ fn rates_differ(left: f64, right: f64) -> bool {
     left != right
 }
 
+/// Reason a paired measurement refuses a single recorded prediction set.
+const SINGLE_REPLAY_ERROR: &str =
+    "a single set of predictions cannot represent both catalogs; use evaluate for replay";
+
+/// Builds the rejection for single-catalog replay evidence.
+fn single_replay_error() -> RoutingError {
+    RoutingError::Value(SINGLE_REPLAY_ERROR.to_owned())
+}
+
 /// Compares two catalogs on the same requests with one selector.
 pub fn compare(
     dataset: &RoutingDataset,
@@ -569,8 +578,17 @@ pub fn compare(
     candidate: &SkillCatalog,
     selector: &dyn Selector,
 ) -> Result<PairedComparison> {
+    if selector.is_predictions_selector() {
+        return Err(single_replay_error());
+    }
     let baseline_decisions = run(dataset, baseline, selector)?;
+    if baseline_decisions.iter().any(|decision| decision.replayed) {
+        return Err(single_replay_error());
+    }
     let candidate_decisions = run(dataset, candidate, selector)?;
+    if candidate_decisions.iter().any(|decision| decision.replayed) {
+        return Err(single_replay_error());
+    }
     let mut changed: Vec<String> = baseline
         .entries
         .iter()

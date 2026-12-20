@@ -43,7 +43,7 @@ const STOP_WORDS: &[&str] = &[
 const STEM_SUFFIXES: &[&str] = &["ings", "ing", "ers", "ies", "ed", "es", "er", "s"];
 
 /// One routing decision with optional top ranking scores.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Decision {
     /// Chosen skill name, when one was selected.
     pub selected: Option<String>,
@@ -53,6 +53,11 @@ pub struct Decision {
     pub unknown: Option<String>,
     /// Top scoring `(name, score)` pairs, rounded for display.
     pub scores: Vec<(String, f64)>,
+    /// Whether the decision was replayed from recorded predictions.
+    ///
+    /// Forwarding wrappers can hide the selector type, but not the returned
+    /// evidence. The marker never affects equality or debug output.
+    pub replayed: bool,
 }
 
 impl PartialEq for Decision {
@@ -64,6 +69,19 @@ impl PartialEq for Decision {
 }
 
 impl Eq for Decision {}
+
+// `replayed` is intentionally omitted from Debug output to match the contract.
+#[allow(clippy::missing_fields_in_debug)]
+impl std::fmt::Debug for Decision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Decision")
+            .field("selected", &self.selected)
+            .field("abstained", &self.abstained)
+            .field("unknown", &self.unknown)
+            .field("scores", &self.scores)
+            .finish()
+    }
+}
 
 impl Decision {
     /// Builds a decision that selected a skill.
@@ -90,6 +108,12 @@ impl Decision {
         }
     }
 
+    /// Marks this decision as replayed from recorded evidence.
+    pub fn mark_replayed(mut self) -> Self {
+        self.replayed = true;
+        self
+    }
+
     /// Returns the label used for confusion reporting.
     pub fn outcome_label(&self) -> String {
         if self.unknown.is_some() {
@@ -113,6 +137,12 @@ pub trait Selector {
         _catalog: &SkillCatalog,
     ) -> Option<Result<Vec<Decision>>> {
         None
+    }
+
+    /// Reports whether this selector replays recorded single-catalog
+    /// predictions, which cannot certify a paired comparison.
+    fn is_predictions_selector(&self) -> bool {
+        false
     }
 }
 
@@ -720,19 +750,21 @@ impl PredictionsSelector {
     /// Returns the decision for one example.
     fn for_example(&self, example: &RoutingExample, catalog: &SkillCatalog) -> Decision {
         if let Some(outputs) = self.id_outputs.get(&example.query) {
-            return outputs.get(&example.id).map_or_else(
-                || Decision::rejection("<missing prediction>"),
-                |output| parse_selection(output, catalog),
-            );
+            return Self::recorded(outputs, &example.id, catalog);
         }
         self.predict(&example.query, catalog)
     }
 
     /// Returns the decision for one query.
     fn predict(&self, query: &str, catalog: &SkillCatalog) -> Decision {
-        self.rows.get(query).map_or_else(
-            || Decision::rejection("<missing prediction>"),
-            |output| parse_selection(output, catalog),
+        Self::recorded(&self.rows, query, catalog)
+    }
+
+    /// Returns a recorded decision marked as replayed evidence.
+    fn recorded(rows: &BTreeMap<String, String>, key: &str, catalog: &SkillCatalog) -> Decision {
+        rows.get(key).map_or_else(
+            || Decision::rejection("<missing prediction>").mark_replayed(),
+            |output| parse_selection(output, catalog).mark_replayed(),
         )
     }
 
@@ -753,6 +785,10 @@ impl Selector for PredictionsSelector {
         catalog: &SkillCatalog,
     ) -> Option<Result<Vec<Decision>>> {
         Some(self.replay(examples, catalog))
+    }
+
+    fn is_predictions_selector(&self) -> bool {
+        true
     }
 }
 
