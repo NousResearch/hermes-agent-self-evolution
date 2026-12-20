@@ -1,0 +1,161 @@
+# Skill evaluation reference
+
+[Quick start](../README.md#evolve-a-skill) · [API example](../examples/README.md) · [Provider configuration](models.md)
+
+Run `python -m evolution.skills.evolve_skill --help` for the full option list. Paths below are relative to the checkout root.
+
+`--skill` takes a skill name (searched in the hermes-agent `skills/` and
+`optional-skills/` trees, then `$HERMES_HOME/skills`) or a path to a
+`SKILL.md` / skill directory.
+
+## Choose the evaluation data
+
+- `--eval-source golden --dataset-path PATH` loads saved examples. [Audit the splits](dataset.md) before using them.
+- `--eval-source synthetic` asks a model to write examples. `--dataset-model` defaults to the judge model. The judge defaults to `--eval-model`. Record when the same model writes and grades examples.
+- `--eval-source sessiondb --allow-session-data` can expose session text to providers and write local artifacts. Use only approved data. [Session sources, ranking and provenance](import.md). The separate external importer requires `--model` for scoring.
+
+Use `--eval-model` for the task and `--optimizer-model` for reflection. Use provider-qualified [LiteLLM model strings](https://docs.litellm.ai/docs/providers). For an explicit endpoint, pass the key **variable name** with `--api-key-env`, never a secret on the command line. See [routing, served model checks and cache controls](models.md).
+
+## What a run does
+
+1. Builds a train/val/holdout dataset (`synthetic`, `sessiondb`, or `golden`).
+2. Installs the skill body as the instructions of a DSPy module and runs
+   **GEPA** (default) or **MIPROv2** (`--optimizer mipro`) on it. Fitness is
+   an LLM judge scoring each response against the example's rubric, and its
+   written feedback is what GEPA reflects on (`--metric heuristic` is a free,
+   much weaker keyword-overlap proxy). GEPA's proposals are checked against the
+   size, growth and content-retention limits below as they're made, and
+   repaired or discarded when they break them.
+3. Validates the reassembled `SKILL.md` (frontmatter + evolved body).
+4. Scores baseline and evolved skill on the held-out examples and runs a
+   paired permutation test. The run only counts as **improved** when the gain is
+   positive *and* significant (p < 0.05) — a 5-example holdout needs a clean
+   sweep to get there, so grow the dataset to make smaller gains detectable.
+   For grouped data, each conversation gets one vote (its mean score), not
+   one per turn. After dataset construction, `--apply` skips optimization if
+   even a clean sweep cannot reach significance. Dataset generation or mining
+   may already have used model calls. Omit `--apply` to explore anyway; the
+   same warning appears but the run continues. Five votes are a minimum,
+   not a guarantee that a real gain will be detected.
+   Repeated normalized tasks and overlapping conversation
+   groups are rejected. Before optimization, the CLI warns about pairs of tasks across splits
+   with token-set Jaccard similarity ≥ 0.90. Check these for repeated requests before trusting
+   a gain. Similar wording can mean opposite things, so the warning never moves or drops rows.
+   `near_duplicate_pairs_by_split` in completed run metrics counts pairs, not individual tasks.
+   A zero count does not rule out paraphrases. Keep a fresh holdout for each independent claim;
+   reusing it to select among runs invalidates the nominal significance.
+   An incomplete holdout gives no verdict. For non-streaming Chat Completions,
+   the skill pipeline requires an explicit `finish_reason: "stop"` on the
+   returned message, even if its text parses. A heuristic run cannot `--apply`.
+   Significant keyword gains record `proxy_gain` and exit 3, not `improved`:
+   adding words like “decimal sum” can raise overlap while breaking a numeric-only
+   contract. A judge score is also not ground truth.
+5. Writes `baseline_skill.md`, `evolved_skill.md`, `skill.diff`, `metrics.json`
+   and the optimizer logs to `output/<skill>/<timestamp>/`. `--apply`
+   can overwrite the source `SKILL.md`, and only for an improved run.
+   `elapsed_seconds` measures from dataset construction through the run's
+   verdict or stop, excluding initial setup and any later `--apply` write.
+   `optimization_seconds` measures optimizer setup and compilation only, when
+   completed. Older completed runs stored only this shorter interval in
+   `elapsed_seconds`; don't compare those values as total run times.
+
+`metrics.json` breaks down `lm_budget.calls` by role in `lm_budget.calls_by_stage`.
+`before_run` separates prior charges on a reused factory. The other entries
+cover dataset construction, optimization, lesson probes and holdout scoring.
+An empty entry means the stage used no calls; skipped stages are absent.
+These are shared budget charges (including cache hits), not HTTP attempts,
+tokens or dollars. Refused calls are counted separately in `refused_calls`.
+Use a dedicated factory per concurrent run to keep the breakdown attributable.
+
+| Exit code | Meaning |
+|-----------|---------|
+| 0 | Successful dry run, or improved: passed every constraint and significantly beat the baseline |
+| 1 | Error (skill not found, bad arguments, provider failure) |
+| 2 | Command-line usage error |
+| 3 | No deployable improvement: unchanged, failed constraints, or gain not significant |
+| 4 | Skipped: need ≥2 train and ≥1 holdout row; `--apply` also needs ≥5 independent holdout votes at α=0.05 |
+| 5 | Model call or wall-time budget exhausted |
+
+`python -m evolution.core.dataset_builder audit PATH` exits nonzero for repeated
+skill tasks even within one split. `repeated_tasks` gives one-based positions
+in the loaded splits, not source line numbers. The optimizer ignores case and
+punctuation around words when identifying repeats. If different answers share
+one visible task, include the missing evidence or remove the ambiguity; changing
+case IDs alone cannot distinguish the inputs.
+
+### Observed token usage
+
+`metrics.json` → `lm_budget.observed_usage` reports DSPy usage by role, including
+usage returned before a failure. `entries` counts nonempty usage records, not
+requests. Each token sum has its own coverage count: `cache_read_tokens: 0`
+with `cache_read_tokens_entries: 1` means one explicit zero. A missing field
+means no observation. Cache reads and writes are part of `prompt_tokens`.
+
+These are partial observations, **not a bill**. Replayed responses and fresh
+responses without usage can both have no entry. DSPy may combine several
+candidates into one entry, even when some lack usage. Do not infer request
+counts, complete coverage, or provider charges from these sums.
+
+### Literal answers without a model judge
+
+For tasks with one canonical answer, use `--eval-source golden --metric exact`.
+The default judge rejects golden datasets containing `exact:` or `json:` labels
+in any split before inference. Separate prose rubrics from these contracts;
+do not remove the prefixes to bypass the check. An empty `judge` field does
+not change an exact label. Combining a nonempty `judge` with an `exact:` or
+`json:` answer in the same row is rejected at load time, with file and line.
+Exact runs cannot `--apply`.
+Every split must label `expected_behavior` as `exact:<answer>` (e.g. `exact:43`)
+or `json:<object>` (e.g. `json:{"path":"demo.txt","offset":1}`). JSON compares
+keys and typed values, not formatting or key order. Arrays remain ordered. Reject
+duplicate keys, non-integer numbers and surrounding prose. Invalid labels abort;
+nonblank malformed responses score zero. No tools are executed. This measures
+an explicit argument contract, not runtime equivalence under tool defaults.
+
+For `exact:` labels:
+The scorer strips surrounding whitespace only: `43.0` does not match `43`.
+This is not a numerical equivalence test. No judge requests; generation and
+reflection still use models. GEPA receives mismatch feedback without the literal
+label. This is not a secrecy boundary: use only shareable training examples.
+`--apply` remains disabled for this mode. Check labels independently; passing
+one fixed dataset does not establish generalization.
+
+## Before applying an edit
+
+The default skill limits are 15,000 characters and 20% growth. The checks protect at least 80% of tracked commands, flags, paths and code spans, at least half the body, and marked warning lines. The candidate must have valid frontmatter, a nonempty body and no nested header. These checks cannot establish that the remaining prose still means the same thing.
+
+`--run-tests` runs the target repository tests with the evolved skill in a disposable clone of HEAD. The skill must match a tracked file. Only use trusted repositories: this is not a sandbox. Tests may never exercise the skill's meaning. See [lesson probes](probes.md) for behavioral checks.
+
+## File-tool replication
+
+**Four demonstrations did not improve file argument accuracy on either modern
+route tested.** On the 12 existing `tests.skills.check_file_contract.transfer()`
+requests, the same `BASE` vs `DEMOS` comparison gave:
+
+| Nous API model | JSON matches (base → demos) | Prompt tokens | Output tokens | Reported USD |
+| --- | --- | --- | --- | --- |
+| `anthropic/claude-opus-5.5` | 11 → 11 | 1,356 → 3,744 | 480 → 346 | 0.015024 → 0.021896 |
+| `openai/gpt-6.3-astra` | 11 → 11 | 1,006 → 2,638 | 252 → 258 | 0.018128 → 0.031424 |
+
+At `e130f22`, send each prompt as system and the request as user, no tools,
+medium reasoning, 1,536 output cap, one draw per arm. Alternate the first arm
+in two-row blocks. All 48 responses stopped normally, with zero reported cache
+reads/writes. The only structural miss in every arm was explicit `offset: 1`
+for the first 17 lines. Keep this a miss under the omit-unspecified contract.
+Separately, replaying the arguments on a controlled fixture through Hermes
+`read_file` and `search_files` returned the requested lines or matches in all
+48 cases. Compact sorted string comparison alone scored Opus 0 → 3 and Astra
+3 → 3: it rewards serialization even when behavior does not change.
+
+The earlier 2 → 6 JSON result on Qwen 2.5 3B (`9a861b2`) is historical, not
+an estimate for current agents. The original script uses a different local
+transport and generation settings. This small replication compares prompts
+within each route, not vendors, native tool selection or end-to-end tasks.
+
+## Historical judge calibration
+
+The historical `tests.skills.check_judge_calibration` control used 32 judgments through the DSPy judge with caching off. DSPy adapter fallbacks
+can issue additional requests. On Qwen 2.5 3B Instruct, both the correct sum and
+an off-by-one answer received maximum correctness on all 16 inputs. Exact scoring
+accepted 16/16 correct strings and 0/16 distractors. Synthetic arithmetic only;
+this is not an estimate for other judges or open-ended tasks.

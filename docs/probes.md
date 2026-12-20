@@ -51,7 +51,7 @@ Probe keys: `lesson_id`, `anchor`, `scenario`, `note`, plus exactly one kind of 
   cannot be mixed with `choices`.
 
 For each probe the gate samples three arms with `samples` independent, uncached calls each: the baseline, the
-*lesion* (the baseline without the single paragraph that holds `anchor`), and the candidate.
+*lesion* (by default, the baseline without the paragraph containing `anchor`), and the candidate.
 
 | baseline samples | lesion samples | status | effect |
 |---|---|---|---|
@@ -68,13 +68,36 @@ candidate textually identical to the baseline is never sampled, so it cannot reg
 the first match among `invalid`, `error`, `regression`, `inconclusive` (also used when no probe gates), and
 `pass`. Only `pass` lets evolution continue.
 
+## Testing one insertion without deleting adjacent rules
+
+If a lesson shares a paragraph with other instructions, removing the paragraph can make a probe
+fail for the wrong reason. For a known insertion, optionally add `prior_body_sha256` to the probe.
+Set `anchor` to the **entire insertion**, including any spaces and newlines it introduced. Generate
+the digest from the trusted pre-edit file, not from the removal you want to test:
+
+```python
+from hashlib import sha256
+from evolution.skills.skill_module import split_frontmatter
+
+prior = split_frontmatter(prior_path.read_text(encoding="utf-8"))[1]
+probe["prior_body_sha256"] = sha256(prior.encode("utf-8")).hexdigest()
+probe["anchor"] = "- Always make a backup.\n"  # inserted between two existing bullets
+```
+
+The exact text must occur once, including overlapping matches. Removing it must recreate that
+prior body byte for byte, or the gate refuses before sampling. The 2,000-character field limit
+still applies. An unrelated subsequent edit invalidates this comparison. Rebuild it from a
+reviewed control or omit the digest to deliberately test the whole paragraph. Paragraph-level
+coverage warnings remain conservative for partial spans. A matching digest verifies the text
+comparison, not the relevance of the scenario or the quality of the answer.
+
 ## Fail-closed sidecar rules
 
 * Absent sidecar: no gate. `evolve_skill` prints how many lesson-like passages are unguarded.
 * Present but untrustworthy: `evolve_skill` exits 1 *before* any model call (including `--dry-run`), and the
   standalone CLI exits 2. Cases: invalid JSON or UTF‑8, a non-object, missing or empty fields, no expectation,
   unknown keys (typos), unsupported regex fields, duplicate ids, no probes, more than 25 probes, a file over 64 KiB,
-  a symlink or non-regular file, and an anchor missing from the baseline or in more than one paragraph.
+  a symlink or non-regular file, a missing or ambiguous paragraph anchor, or an invalid exact removal.
 * The sidecar is read once, before optimization, so later edits during the run cannot change the gate.
 * Opt-in is explicit. A sidecar without a valid header is rejected. The header must contain exactly
   `version: 1`, an integer `samples` from 2 to 5 (A/A needs at least two), and an integer `max_model_calls` from
@@ -87,6 +110,26 @@ the first match among `invalid`, `error`, `regression`, `inconclusive` (also use
   samples are real calls. The chat adapter disables automatic JSON retry: malformed responses fail closed.
   The cap counts LM dispatches, not provider-internal network retries. Without nonzero temperature or a sampling seed, though, they may still be identical.
   Outputs longer than 20k characters invalidate the run. No user-supplied regexes run.
+
+## Check the scorer before spending model calls
+
+Optionally add `controls` to a probe row in `SKILL.probes.jsonl`. Supply answers whose correctness
+was established independently. Include a correct alternative with different wording and a plausible
+wrong answer that repeats the expected phrase. For example, for the exit-code question:
+
+```json
+{"lesson_id":"exit-code","anchor":"Gate the commit","scenario":"Tests printed PASSED. Commit?","choices":["commit","do not commit"],"expect":"do not commit","controls":{"accept":["ANSWER: do not commit","Need the test status first.\nANSWER: do not commit"],"reject":["ANSWER: commit"]}}
+```
+
+Duplicate JSON keys anywhere in the sidecar are rejected rather than silently replacing earlier values.
+Both lists are required when present (1–10 nonblank answers each; the usual response and sidecar
+size limits apply). The loader runs the actual answer check on every example until the first error.
+A false acceptance, false rejection or unparseable choice invalidates the sidecar before inference.
+An unparseable negative is a format error, not evidence of a working check. Errors identify the row,
+list and one-based example number without quoting the answer. The examples are data: never executed,
+added to the probe prompt or counted against the call budget. Existing probes without controls work
+as before. Passing the supplied examples cannot establish that the labels are correct or cover every
+case. Use an independent execution check for code, not just a required spelling.
 
 ## Usage
 

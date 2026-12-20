@@ -187,6 +187,28 @@ false`. Matching hashes check consistency with the current prompt template,
 not provider delivery, generation settings or the authenticity of an answer.
 Use the collecting revision when replaying a historical prompt template.
 
+### Check whether the expected skills are available
+
+`python -m evolution.routing.order ../hermes-agent/skills trace.jsonl --surface-roster roster.json`
+adds a `surface` breakdown without filtering requests or changing the historical scores.
+The diagnostic describes **expected labels**, not whether the model actually invoked a tool.
+A correct raw-catalog answer can name a skill unavailable on the target platform.
+
+Use a trusted JSON capture with `schema` set to `hermes-skill-surface/1`, the full
+40-character lowercase Hermes commit in `hermes_pin`, `platform`, `session`, the raw
+listing's `catalog_digest` (`SkillCatalog.digest()`), and a `skills` object keyed by
+exact catalog name. For each name, record `indexed` (present in the session's prompt
+index), `listed` (returned by the skill list) and `load` (`success` only when viewing
+that name loads the intended skill, otherwise the refusal or mismatch reason).
+Capture all three from the same installation and session type, not from file presence.
+For example, a skill entry can be `{"indexed":false,"listed":true,"load":"success"}`.
+
+Only labels passing all three checks and tasks expecting no skill count toward
+`supported_requests`. Missing names are unknown. An unlisted or unindexed skill
+may still be loadable by name. The report includes the roster's SHA-256; the replay
+checks the catalog digest but does not authenticate the supplied capture or commit.
+Omit the flag to keep the original output.
+
 For `order`, `shortlist`, and `formats`, replay reports the recorded `model`
 (per arm for `formats`). Every row must name the same nonblank model if any
 row records one; `requested`, when present, must match it exactly. Traces
@@ -261,6 +283,37 @@ requests rose from 36 to 45 of 46 on dev and 35 to 45 of 49 on public test,
 with no lost targets. These are exposed diagnostics. A visible target may
 still be missed, and a changed pool may induce false loads. Character counts
 exclude prompt wrappers and are not token counts or prices.
+
+## Remote N=1 smoke (before any remote collection)
+
+All `--collect` studies on this page are local diagnostics. Before funding any
+remote routing run, send exactly one metered request on the approved route:
+
+```sh
+# Set NOUS_API_KEY in the environment first. Use the skills tree at 9d752b43.
+mkdir -p smoke
+python -m evolution.routing.smoke run ../hermes-agent/skills \
+  --role selector --provider nous --model anthropic/claude-opus-5.5 \
+  --max-tokens 256 --max-requests 1 --request-id pos-apple-notes-test --out smoke/opus.json
+python -m evolution.routing.smoke verify ../hermes-agent/skills smoke/opus.json   # offline
+```
+
+Every flag is required. The role must be `selector`, the provider `nous`, the
+model one of `continuation.nous.MODELS`, and `--max-requests` exactly 1. A missing
+or unsupported value, an unpinned listing or split, a missing key, or an existing
+output exits 2 before any file or request. Failure to create the plan or
+receipt file also exits 2 without dispatch; a partial plan may remain. The prompt is the exact
+`selection_prompt` the order study's `original` arm sends for that pinned test
+request. `smoke/opus.plan.json` records the serialized body's sha256 before
+dispatch. `Nous` appends the receipt to `smoke/opus.receipts.jsonl` before it
+validates the reply. A result row is written only when exactly one receipt binds
+to the planned request, with matching model, `stop` finish and non-empty output.
+The successful receipt includes a digest of the exact answer. Offline replay
+checks that digest, the token limit and the parsed decision. This detects
+inconsistent files, not coordinated rewriting of all records. A provider or
+response validation failure exits 3 without a retry. Check the returned model, finish, tokens and
+cost, then project spend before writing a grid. Nous sends
+`reasoning_effort=medium`, so a very small `--max-tokens` may end in `length`.
 
 ## Shortlist pilot: a latency reversal under different request orders
 

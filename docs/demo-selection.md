@@ -50,6 +50,11 @@ execution, a predeclared regression margin and actual provider cost accounting.
 
 ## Separate experiment: change DSPy execution, not the examples
 
+The local `check_adapter_cost`, `check_judge_calibration` and `check_schema_transfer`
+commands use DSPy's bundled model metadata instead of fetching a price table.
+They still require explicit local model selection for inference. Importing the
+modules leaves the caller's metadata policy unchanged.
+
 `python -m tests.skills.check_adapter_cost PHASE [FLAG]` runs uncached on the same
 local model via DSPy 3.5.0, 384 token cap, temperature zero. Use `smoke` first.
 All arms use the same four demonstrations. Default baseline is the real SkillModule
@@ -126,3 +131,24 @@ allows a unique handle prefix while keeping all other arguments exact.
 Neither field proves execution: check the intended process output separately.
 Do not guess missing siblings or apply this diagnostic to the historical
 short-ID fixtures. No commands are dispatched and promotion criteria are unchanged.
+
+### Replay a paired process benchmark without inference
+
+```sh
+python -m tests.skills.replay_process_handles HERMES_CHECKOUT targets.json visible.json predictions.jsonl --model "$RECORDED_MODEL"
+```
+
+Run from the repository root with `jsonschema` installed. This reads local files only;
+it neither invokes the local diagnostic model nor contacts a provider. Use one model
+and one fixed registry snapshot per run. `targets.json` is an ordered list of
+`proc_` IDs with 12 lowercase hex characters. `visible.json` lists **all** visible
+IDs, including non-targets. For a deliberate collision test, change only the visible
+list and label the result as a stress test, not an observed failure rate.
+
+`process_cases(root, targets)` cycles through poll, wait and log with the supplied
+IDs. For each zero-based `index` record both `arm` values (0 = SkillModule,
+1 = Predict), `rep: 0`, `sha` (hex SHA-256 of `json.dumps(case).encode()`),
+`model`, `verified: true`, `calls` (each with the returned `model` and `reason: "stop"`),
+`error` (null or `"parse"`) and `output` (the predicted argument string). Parse
+failures remain in the denominator. The replay checks recorded metadata, not
+provider authenticity. It prints aggregate counts only. Keep input files private.

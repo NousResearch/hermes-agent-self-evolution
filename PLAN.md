@@ -1,4 +1,6 @@
-# Hermes Agent Self-Evolution — Evolutionary Self-Improvement for Hermes Agent
+# Hermes Agent Self-Evolution: original design plan
+
+> Historical proposal. The phase labels, model choices, budgets and timelines below are not a current feature list. See the [README](README.md) for implemented workflows.
 
 ## Vision
 
