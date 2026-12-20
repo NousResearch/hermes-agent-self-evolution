@@ -420,6 +420,22 @@ def evolve(
         console.print("  Would validate constraints and score baseline vs evolved on the holdout set")
         return {"status": "dry_run", "skill_path": str(skill_path)}
 
+    # Sequential boundaries avoid instrumenting DSPy's parallel worker calls.
+    stage_starts = {}
+
+    def start_stage(name):
+        stage_starts[name] = factory.budget.snapshot()["calls"]
+
+    def record_stages(budget):
+        previous = {}
+        by_stage = {}
+        names = ["before_run", *stage_starts]
+        for name, current in zip(names, [*stage_starts.values(), budget["calls"]], strict=True):
+            by_stage[name] = {role: n - previous.get(role, 0) for role, n in current.items()
+                              if n != previous.get(role, 0)}
+            previous = current
+        budget["calls_by_stage"] = by_stage
+
     def open_run():
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         run_dir = config.output_dir / skill_slug / timestamp
@@ -440,12 +456,14 @@ def evolve(
             "budget_stage": stage, "candidate_preserved": False,
             "baseline_score": None, "evolved_score": None, "improvement": None, "p_value": None,
         }
+        record_stages(metrics["lm_budget"])
         (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
         console.print(f"\n  Output saved to {run_dir}/")
         return {**metrics, "output_dir": str(run_dir)}
 
     run_start = time.monotonic()
     # ── 2. Build or load evaluation dataset ─────────────────────────────
+    start_stage("dataset")
     try:
         dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config, claude_projects, factory,
                                  score_saved_task=score_saved_task)
@@ -495,6 +513,7 @@ def evolve(
             console.print(f"  {role.title()} model: {factory.roles[role].model}", markup=False)
     console.print(f"  Fitness: {metric}")
 
+    start_stage("optimization")
     task_lm = factory.lm("task")
     # Reasoning models spend output budget on thinking first; the factory's
     # reflection role keeps GEPA's recommended 32k output tokens.
@@ -571,6 +590,7 @@ def evolve(
         metrics["lm_budget"] = factory.budget.snapshot()
         metrics["elapsed_seconds"] = time.monotonic() - run_start
         metrics["status"] = status
+        record_stages(metrics["lm_budget"])
         (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
         console.print(f"\n  Output saved to {run_dir}/")
         return {**metrics, "output_dir": str(run_dir)}
@@ -607,6 +627,7 @@ def evolve(
         evolved_constraints.append(validator.test_candidate(hermes_path, skill_path, baseline_full, evolved_full))
     if probes is not None and all(c.passed for c in evolved_constraints):
         try:
+            start_stage("lesson_probes")
             probe_result, probe_report = lp.gate(
                 probes, skill["body"].strip(), evolved_body, lp.dspy_responder(task_lm))
         except BudgetExhausted:
@@ -622,6 +643,7 @@ def evolve(
         return finish("constraints_failed", constraints_passed=False, constraints=constraint_report)
 
     # ── 8. Evaluate on holdout set ──────────────────────────────────────
+    start_stage("holdout")
     console.print(f"\n[bold]Evaluating on holdout set ({len(holdout)} examples)[/bold]")
     try:
         with dspy.context(lm=task_lm):

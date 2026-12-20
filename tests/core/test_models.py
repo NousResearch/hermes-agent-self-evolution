@@ -333,6 +333,11 @@ def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypat
     assert result.exit_code in (0, 3), result.output
     assert metrics["status"] in ("improved", "not_improved")
     calls = metrics["lm_budget"]["calls"]
+    stages = metrics["lm_budget"]["calls_by_stage"]
+    assert stages["dataset"] == {}
+    assert stages["optimization"]["reflection"] > 0
+    assert stages["holdout"] == {"task": 2 * metrics["holdout_examples"], "judge": 2 * metrics["holdout_examples"]}
+    assert {role: sum(stage.get(role, 0) for stage in stages.values()) for role in calls} == calls
     assert calls["task"] > 0 and calls["judge"] > 0 and calls["reflection"] > 0
     # Every LM call either reached the fixture or was a DSPy cache hit (the
     # budget charges both); none failed, so none went to a default provider.
