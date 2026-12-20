@@ -16,7 +16,7 @@ Upstream reference: `61e1d3b985e88`. This revision ports commit `61e1d3b985e88` 
 |---|---|
 | format | PASS — `cargo fmt --all -- --check` |
 | lint | PASS — `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings across 20 library crates and the root package) |
-| tests | PASS — `cargo test --workspace --locked` (821 passed, 0 failed, 0 ignored across 81 suites), plus `cargo test -p hermes-evolve-code --features cpython-reference --locked` (32 passed) and zero-Python `PATH` smoke check on `evolve` |
+| tests | PASS — `cargo test --workspace --locked` (825 passed, 0 failed, 0 ignored across 81 suites), plus `cargo test -p hermes-evolve-code --features cpython-reference --locked` (32 passed) and zero-Python `PATH` smoke check on `evolve` |
 | advisories | PASS — `cargo audit` (0 vulnerabilities across 158 crate dependencies; 1 unmaintained warning: `unsafe-libyaml 0.2.11`, `RUSTSEC-2024-0449`) |
 | policy | PASS — `cargo deny check` (`advisories ok, bans ok, licenses ok, sources ok`) |
 

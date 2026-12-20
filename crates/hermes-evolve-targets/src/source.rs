@@ -5,6 +5,9 @@
 //! constants such as prompt sections. Source is parsed lexically (brackets,
 //! strings, indentation, and compound-header colons rather than a full CPython
 //! `ast.parse` grammar), never imported or executed.
+//!
+//! See [`extract_text`] for the exact assignment forms, accepted literal
+//! values, and rejected constructs.
 
 use std::io::Read;
 use std::path::Path;
@@ -19,6 +22,51 @@ pub const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_DICT_DEPTH: usize = 64;
 
 /// Extract the literal text assigned to a module-level symbol.
+///
+/// Only statements that begin in column zero are inspected. A statement is a
+/// single `=` assignment whose target is `symbol` (plain, parenthesized,
+/// annotated as `symbol: type = ...`, or one target of a chained
+/// `first = symbol = ...` assignment); several `;`-separated statements on one
+/// line are each examined. Lines that begin with a compound header are skipped
+/// as a whole, and statements inside compound blocks (`def`, `class`,
+/// `if`/`elif`/`else`, `for`, `while`, `with`, `try`/`except`/`finally`,
+/// `async def`/`async for`/`async with`, and `match`/`case`) are skipped
+/// together with their bodies. Imports, decorators, bare expression statements,
+/// augmented assignments (`+=` and friends), annotation-only statements, and
+/// tuple, attribute, or subscript assignment targets never assign to `symbol`
+/// and are ignored. The file is only read as text: it is never imported,
+/// compiled, or executed.
+///
+/// Accepted values:
+///
+/// - String literals: single, double, and triple quotes; `r` and `u` prefixes;
+///   adjacent implicit concatenation (`"a" "b"`); redundant parentheses; and
+///   escape sequences decoded by this module (`\n`, `\xNN`, `\uNNNN`,
+///   `\UNNNNNNNN`, octal, and `\N{NAME}`). Unknown escapes are kept verbatim.
+/// - Dictionary literals containing a literal `"description"` string, either
+///   at the outer level or inside a nested `"function"` mapping (at most
+///   [`MAX_DICT_DEPTH`] nested `"function"` mappings). Entries are scanned left
+///   to right; values under any other key, and `**name` unpacking entries, are
+///   skipped without being evaluated.
+///
+/// Rejected values make this function return a source error when the
+/// assignment targets `symbol`:
+///
+/// - `f`-strings and bytes literals (`f`, `b`, `rb`, `br`, `fr`, and `rf`
+///   prefixes).
+/// - Function calls, method calls, attribute or index access, slices,
+///   arithmetic, `%` formatting, and conditional expressions.
+/// - List, set, and dict comprehensions, generator expressions, and lambdas.
+/// - Named expressions (`:=`), including inside an assigned value.
+/// - List, set, tuple, and empty dictionary literals.
+/// - Dictionaries whose `"description"` value (including one inside a nested
+///   `"function"` mapping) is not a literal string. Because entries are
+///   scanned left to right, an outer `"description"` entry reached first
+///   decides the result: if its value is not a literal string, the assignment
+///   is rejected even when a later `"function"` entry has a literal
+///   description; conversely, a `"function"` entry that yields no literal
+///   description is skipped so a later `"description"` entry can still apply.
+/// - Bare names (including `None`, `True`, and `False`), numbers, and `...`.
 pub fn extract_text(path: impl AsRef<Path>, symbol: &str) -> Result<String> {
     let path = path.as_ref();
     let raw = read_source(path)?;

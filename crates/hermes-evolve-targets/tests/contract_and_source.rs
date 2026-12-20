@@ -479,6 +479,291 @@ if True:
     }
 }
 
+fn write_source(directory: &Path, name: &str, source: &str) -> PathBuf {
+    let path = directory.join(name);
+    fs::write(&path, source).unwrap();
+    path
+}
+
+fn assert_source_error(path: &Path, symbol: &str, needle: &str) {
+    let error = extract_text(path, symbol).unwrap_err();
+    assert!(
+        matches!(error, TargetsError::Source(_)),
+        "{symbol}: {error}"
+    );
+    assert!(error.to_string().contains(needle), "{symbol}: {error}");
+}
+
+fn assert_source_rejected(path: &Path, symbol: &str) {
+    assert_source_error(
+        path,
+        symbol,
+        "neither a string constant nor a schema with a literal description",
+    );
+}
+
+fn assert_module_level_missing(path: &Path, symbol: &str) {
+    assert_source_error(path, symbol, "not found at module level");
+}
+
+#[test]
+fn source_accepts_annotated_prefixed_and_unpacked_literals() {
+    let directory = tempdir().unwrap();
+    let source = r#"ANNOTATED_SCHEMA: dict[str, object] = {
+    "name": "x",
+    "function": {"parameters": {"query": build()}, "description": "annotated"},
+}
+PARENTHESIZED_TARGET = ("wrapped")
+U_PREFIXED = u"accent \u00e9"
+ADJACENT = "adjacent" " " "concatenation"
+EMPTY_LITERAL = ""
+SCHEMA_UNPACKED = {**DEFAULTS, "description": "merged"}
+SCHEMA_NESTED_EXTRA = {"function": {"name": "f", "parameters": {"query": build()}, "description": "nested extra"}}
+"#;
+    let path = write_source(directory.path(), "accepted.py", source);
+    assert_eq!(
+        extract_text(&path, "ANNOTATED_SCHEMA").unwrap(),
+        "annotated"
+    );
+    assert_eq!(
+        extract_text(&path, "PARENTHESIZED_TARGET").unwrap(),
+        "wrapped"
+    );
+    assert_eq!(extract_text(&path, "U_PREFIXED").unwrap(), "accent \u{e9}");
+    assert_eq!(
+        extract_text(&path, "ADJACENT").unwrap(),
+        "adjacent concatenation"
+    );
+    assert_eq!(extract_text(&path, "EMPTY_LITERAL").unwrap(), "");
+    assert_eq!(extract_text(&path, "SCHEMA_UNPACKED").unwrap(), "merged");
+    assert_eq!(
+        extract_text(&path, "SCHEMA_NESTED_EXTRA").unwrap(),
+        "nested extra"
+    );
+}
+
+#[test]
+fn source_rejects_computed_and_dynamic_values() {
+    let directory = tempdir().unwrap();
+    let source = r#"CALL = build_description()
+METHOD_CALL = catalog.lookup("description")
+JOINED = "".join(parts)
+FSTRING = f"{name} description"
+EMPTY_FSTRING = f""
+BYTES = b"literal"
+RAW_BYTES = rb"raw bytes"
+ARITHMETIC = "a" + "b"
+FORMATTED = "%s description" % name
+CONDITIONAL = "a" if enabled else "b"
+MULTIPLIED = "-" * 3
+INDEXED = TABLE["description"]
+SLICED = TABLE[1:]
+ATTRIBUTE = MODULE.VALUE
+LAMBDA = lambda: "value"
+LIST_COMPREHENSION = [part for part in parts]
+SET_COMPREHENSION = {part for part in parts}
+DICT_COMPREHENSION = {key: value for key in keys}
+GENERATOR = (part for part in parts)
+WALRUS_VALUE = (other := "value")
+NUMBER = 42
+NONE = None
+ELLIPSIS = ...
+TUPLE = ("a",)
+TUPLE_PAIR = ("a", "b")
+LIST = ["a", "b"]
+SET = {"a", "b"}
+"#;
+    let path = write_source(directory.path(), "computed.py", source);
+    for rejected in [
+        "CALL",
+        "METHOD_CALL",
+        "JOINED",
+        "FSTRING",
+        "EMPTY_FSTRING",
+        "BYTES",
+        "RAW_BYTES",
+        "ARITHMETIC",
+        "FORMATTED",
+        "CONDITIONAL",
+        "MULTIPLIED",
+        "INDEXED",
+        "SLICED",
+        "ATTRIBUTE",
+        "LAMBDA",
+        "LIST_COMPREHENSION",
+        "SET_COMPREHENSION",
+        "DICT_COMPREHENSION",
+        "GENERATOR",
+        "WALRUS_VALUE",
+        "NUMBER",
+        "NONE",
+        "ELLIPSIS",
+        "TUPLE",
+        "TUPLE_PAIR",
+        "LIST",
+        "SET",
+    ] {
+        assert_source_rejected(&path, rejected);
+    }
+}
+
+#[test]
+fn source_ignores_imports_decorators_and_non_assignment_statements() {
+    let directory = tempdir().unwrap();
+    let source = r#"import json
+from pathlib import Path
+import os as operating_system
+
+@register(name="x")
+def decorated():
+    DECORATED_INNER = "not module level"
+
+def helper(argument="default"):
+    HELPER_INNER = "not module level"
+
+class Holder:
+    CLASS_INNER = "not module level"
+
+if enabled:
+    IF_INNER = "not module level"
+elif other:
+    ELIF_INNER = "not module level"
+else:
+    ELSE_INNER = "not module level"
+
+for item in items:
+    FOR_INNER = "not module level"
+
+while condition:
+    WHILE_INNER = "not module level"
+
+with open("x") as handle:
+    WITH_INNER = "not module level"
+
+try:
+    TRY_INNER = "not module level"
+except ValueError:
+    EXCEPT_INNER = "not module level"
+finally:
+    FINALLY_INNER = "not module level"
+
+match value:
+    case _:
+        MATCH_INNER = "not module level"
+
+async def worker():
+    ASYNC_INNER = "not module level"
+
+print("noise")
+assert value == expected
+COUNTER += "suffix"
+MUTATED *= 2
+FLAGGED |= 1
+ANNOTATED_ONLY: str
+(WALRUS := "value")
+obj.attr = "attribute target"
+items[0] = "subscript target"
+LEFT, RIGHT = "a", "b"
+DETAILS["key"] = "mapping target"
+"#;
+    let path = write_source(directory.path(), "statements.py", source);
+    for ignored in [
+        "json",
+        "Path",
+        "operating_system",
+        "register",
+        "decorated",
+        "DECORATED_INNER",
+        "helper",
+        "HELPER_INNER",
+        "Holder",
+        "CLASS_INNER",
+        "IF_INNER",
+        "ELIF_INNER",
+        "ELSE_INNER",
+        "FOR_INNER",
+        "WHILE_INNER",
+        "WITH_INNER",
+        "TRY_INNER",
+        "EXCEPT_INNER",
+        "FINALLY_INNER",
+        "MATCH_INNER",
+        "worker",
+        "ASYNC_INNER",
+        "print",
+        "assert",
+        "COUNTER",
+        "MUTATED",
+        "FLAGGED",
+        "ANNOTATED_ONLY",
+        "WALRUS",
+        "obj",
+        "items",
+        "LEFT",
+        "RIGHT",
+        "DETAILS",
+    ] {
+        assert_module_level_missing(&path, ignored);
+    }
+}
+
+#[test]
+fn source_schemas_ignore_unconsulted_entries_and_reject_non_literals() {
+    let directory = tempdir().unwrap();
+    let source = r#"SCHEMA_SKIPS_DYNAMIC = {"name": "x", "parameters": {"query": build()}, "description": "literal"}
+SCHEMA_FUNCTION_SKIPS_DYNAMIC = {"function": {"parameters": {"query": build()}, "description": "nested"}}
+SCHEMA_UNPACKED = {**DEFAULTS, "description": "merged"}
+SCHEMA_DESCRIPTION_FIRST = {"description": "outer", "function": {"description": "ignored"}}
+SCHEMA_FUNCTION_FIRST = {"function": {"description": "inner"}, "description": "outer"}
+SCHEMA_DYNAMIC_DESCRIPTION = {"description": build()}
+SCHEMA_INT_DESCRIPTION = {"description": 7}
+SCHEMA_LIST_DESCRIPTION = {"description": ["a"]}
+SCHEMA_NESTED_LIST = {"function": {"description": ["a"]}}
+SCHEMA_NESTED_CALL = {"function": {"description": build()}}
+SCHEMA_EMPTY = {}
+SCHEMA_UNPACK_ONLY = {**DEFAULTS}
+SCHEMA_NON_LITERAL_KEY = {"desc" + "ription": "x"}
+SCHEMA_FSTRING_KEY = {f"description": "x"}
+SCHEMA_DYNAMIC_FUNCTION = {"function": build_schema()}
+SCHEMA_FUNCTION_MISSING = {"function": {"name": "x"}}
+SCHEMA_DESCRIPTION_BEFORE_FUNCTION = {"description": 7, "function": {"description": "ignored"}}
+"#;
+    let path = write_source(directory.path(), "schemas.py", source);
+    assert_eq!(
+        extract_text(&path, "SCHEMA_SKIPS_DYNAMIC").unwrap(),
+        "literal"
+    );
+    assert_eq!(
+        extract_text(&path, "SCHEMA_FUNCTION_SKIPS_DYNAMIC").unwrap(),
+        "nested"
+    );
+    assert_eq!(extract_text(&path, "SCHEMA_UNPACKED").unwrap(), "merged");
+    assert_eq!(
+        extract_text(&path, "SCHEMA_DESCRIPTION_FIRST").unwrap(),
+        "outer"
+    );
+    assert_eq!(
+        extract_text(&path, "SCHEMA_FUNCTION_FIRST").unwrap(),
+        "inner"
+    );
+    for rejected in [
+        "SCHEMA_DYNAMIC_DESCRIPTION",
+        "SCHEMA_INT_DESCRIPTION",
+        "SCHEMA_LIST_DESCRIPTION",
+        "SCHEMA_NESTED_LIST",
+        "SCHEMA_NESTED_CALL",
+        "SCHEMA_EMPTY",
+        "SCHEMA_UNPACK_ONLY",
+        "SCHEMA_NON_LITERAL_KEY",
+        "SCHEMA_FSTRING_KEY",
+        "SCHEMA_DYNAMIC_FUNCTION",
+        "SCHEMA_FUNCTION_MISSING",
+        "SCHEMA_DESCRIPTION_BEFORE_FUNCTION",
+    ] {
+        assert_source_rejected(&path, rejected);
+    }
+}
+
 #[test]
 fn source_extraction_normalizes_crlf_and_reports_io_errors() {
     let directory = tempdir().unwrap();
