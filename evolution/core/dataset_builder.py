@@ -748,11 +748,13 @@ class SyntheticDatasetBuilder:
         - An expected_behavior rubric (what a good response should contain/do, NOT exact text)
         - A difficulty level (easy, medium, hard)
         - A category (what aspect of the skill this tests)
+        - A group string shared by variants of the same source scenario, not by
+          unrelated tasks in the same category. Use an empty string for standalone cases.
         """
         artifact_text: str = dspy.InputField(desc="The full text of the skill/tool/prompt being tested")
         artifact_type: str = dspy.InputField(desc="Type: 'skill', 'tool_description', or 'prompt_section'")
         num_cases: int = dspy.InputField(desc="Number of test cases to generate")
-        test_cases: str = dspy.OutputField(desc="JSON array of test cases, each with: task_input, expected_behavior, difficulty, category")
+        test_cases: str = dspy.OutputField(desc="JSON array of test cases, each with: task_input, expected_behavior, difficulty, category, group")
 
     def __init__(self, config: EvolutionConfig, *, lm=None):
         self.config = config
@@ -797,6 +799,8 @@ class SyntheticDatasetBuilder:
             expected = _as_text(c.get("expected_behavior"))
             if not task_input or not expected:
                 continue
+            if c.get("group") is not None and not isinstance(c["group"], str):
+                raise invalid_cases("Synthetic case group must be a string")
             difficulty = _as_text(c.get("difficulty")).lower()
             examples.append(EvalExample(
                 task_input=task_input,
@@ -804,12 +808,17 @@ class SyntheticDatasetBuilder:
                 difficulty=difficulty if difficulty in ("easy", "medium", "hard") else "medium",
                 category=_as_text(c.get("category")) or "general",
                 source="synthetic",
+                group=_as_text(c.get("group")),
             ))
         if not examples:
             raise invalid_cases("LLM returned no usable test cases (each needs task_input and expected_behavior)")
         # Generators collapse onto near-identical scenarios; keep the first of
         # each near-duplicate cluster so one scenario can't sit in train and
         # holdout at once.
+        # A discarded duplicate can connect two declared families. Link first,
+        # keeping legacy ungrouped output on the original split path.
+        if any(ex.group for ex in examples):
+            examples = link_related(examples)
         examples = dedupe_near_duplicates(examples)
 
         return split_examples(examples, self.config.train_ratio, self.config.val_ratio)
