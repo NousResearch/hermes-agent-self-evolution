@@ -463,7 +463,9 @@ class ModelFactory:
         spec = self.roles[role]
         cached = self._built.get(role)
         if cached is not None and (
-            cached.model != spec.model or self._built_config.get(role) != (spec, self._endpoint_for(spec))
+            cached.model != spec.model or self._built_config.get(role) != (
+                replace(spec, expected_served_model=cached.expected_served_model), self._endpoint_for(spec)
+            )
         ):
             raise ModelConfigError(f"{role} configuration changed after construction; use with_role or a new factory")
         return spec
@@ -494,6 +496,8 @@ class ModelFactory:
         trial_id = self.trial_id if role in TRIAL_ROLES else None
         # Keep the shared budget, but do not reuse an LM with stale cache settings.
         current = self._built.get(role)
+        if current is not None and current.expected_served_model != spec.expected_served_model:
+            self.__post_init__()  # Revalidate the changed pin before rebuilding the role.
         if (current is None or current.trial_id != trial_id or current.cache != self.cache
                 or current.expected_served_model != self.roles[role].expected_served_model):
             kwargs = self.kwargs_for(role)  # validates the role first

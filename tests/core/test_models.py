@@ -506,7 +506,11 @@ def test_served_model_checks_cached_copies_and_async():
         lm(request)
         asyncio.run(lm.acall(request))
         count = len(fx.requests)
-        pinned = with_role(factory, "task", expected_served_model="other").lm("task").copy()
+        other = with_role(factory, "task", expected_served_model="other")
+        pinned = other.lm("task").copy()
+        factory.roles["task"] = other.roles["task"]
+        rebuilt = factory.lm("task")
+        assert rebuilt is not lm and rebuilt.expected_served_model == "other"
         with pytest.raises(RuntimeError, match="task model ID"):
             pinned(request)
         with pytest.raises(RuntimeError, match="task model ID"):
