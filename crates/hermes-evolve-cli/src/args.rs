@@ -4,17 +4,23 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use hermes_evolve_pipeline::{EvalSource, MetricKind, PipelineOptions};
+use hermes_evolve_lm::budget::{DEFAULT_NUM_RETRIES, DEFAULT_TIMEOUT_SECONDS};
+use hermes_evolve_pipeline::{EvalSource, MetricKind, OptimizerKind, PipelineOptions};
 
 /// Top-level command-line parser for the `evolve` binary.
 #[derive(Debug, Clone, PartialEq, Parser)]
 #[command(
     name = "evolve",
     version,
-    about = "Offline command surface for the hermes-evolve toolkit",
-    long_about = "Deterministic command surface for the hermes-evolve workspace. \
-                  File access is bounded and symlink-safe; no subprocesses are spawned, and \
-                  only `continuation run --provider ollama` connects to loopback HTTP (127.0.0.1).",
+    about = "Skill evolution with offline checks and guarded live HTTP execution",
+    long_about = "Command surface for the hermes-evolve workspace. File access is bounded and \
+                  symlink-safe, and no subprocesses are spawned. `skill --dry-run`, offline \
+                  target operations, routing, reporting, and dataset commands are network-free. \
+                  Live skill and target runs use validated OpenAI-compatible HTTP endpoints; \
+                  local endpoints are the default and remote HTTPS requires explicit opt-in. \
+                  Skill accepts upstream aliases --iterations, --eval-source, --dataset-path, \
+                  --hermes-repo, and --allow-session-data; --run-tests and --test-cmd are \
+                  recognized but refused because no subprocesses are spawned.",
     disable_help_subcommand = true,
     propagate_version = true
 )]
@@ -30,7 +36,7 @@ pub struct Cli {
 /// Subcommands exposed by `evolve`.
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum Command {
-    /// Validate skill evolution preflight options without live model calls.
+    /// Validate preflight offline or evolve through guarded live HTTP model calls.
     Skill(Box<SkillArgs>),
     /// Inspect one evolution run directory.
     Report(ReportArgs),
@@ -60,14 +66,22 @@ pub struct SkillArgs {
     #[arg(long, value_name = "SKILL")]
     pub skill: String,
     /// Optional hermes-agent repository path used for skill discovery.
-    #[arg(long = "hermes-path", value_name = "PATH")]
+    #[arg(long = "hermes-path", alias = "hermes-repo", value_name = "PATH")]
     pub hermes_path: Option<PathBuf>,
     /// Golden dataset path or output path for generated datasets.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, alias = "dataset-path", value_name = "PATH")]
     pub dataset: Option<PathBuf>,
     /// Dataset source mode.
-    #[arg(long = "dataset-mode", value_enum, default_value_t = DatasetMode::Synthetic)]
+    #[arg(
+        long = "dataset-mode",
+        alias = "eval-source",
+        value_enum,
+        default_value_t = DatasetMode::Synthetic
+    )]
     pub dataset_mode: DatasetMode,
+    /// Bounded whole-instruction optimizer family.
+    #[arg(long, value_enum, default_value_t = OptimizerChoice::Gepa)]
+    pub optimizer: OptimizerChoice,
     /// Fitness metric used for scoring.
     #[arg(long, value_enum, default_value_t = MetricChoice::Judge)]
     pub metric: MetricChoice,
@@ -77,9 +91,47 @@ pub struct SkillArgs {
     /// Model identifier for the evaluation role.
     #[arg(long = "eval-model", value_name = "MODEL")]
     pub eval_model: Option<String>,
+    /// Optional model identifier for the judge role (defaults to the task model).
+    #[arg(long = "judge-model", value_name = "MODEL")]
+    pub judge_model: Option<String>,
     /// Model identifier for the synthetic dataset role.
     #[arg(long = "dataset-model", value_name = "MODEL")]
     pub dataset_model: Option<String>,
+    /// Shared OpenAI-compatible endpoint required for live HTTP evolution.
+    #[arg(long = "api-base", value_name = "URL")]
+    pub api_base: Option<String>,
+    /// Environment variable name holding the shared endpoint credential.
+    #[arg(long = "api-key-env", value_name = "ENV_NAME")]
+    pub api_key_env: Option<String>,
+    /// Optional separate endpoint for the reflection role.
+    #[arg(long = "reflection-api-base", value_name = "URL")]
+    pub reflection_api_base: Option<String>,
+    /// Environment variable name holding the reflection endpoint credential.
+    #[arg(long = "reflection-api-key-env", value_name = "ENV_NAME")]
+    pub reflection_api_key_env: Option<String>,
+    /// Permit remote endpoints; remote routes still require HTTPS and public addresses.
+    #[arg(long = "allow-remote-endpoint")]
+    pub allow_remote_endpoint: bool,
+    /// Per-request timeout in seconds, greater than zero and at most 300.
+    #[arg(
+        long = "request-timeout",
+        value_name = "SECS",
+        allow_hyphen_values = true
+    )]
+    pub request_timeout: Option<f64>,
+    /// Retry count for transient request failures.
+    #[arg(long = "lm-retries", value_name = "N")]
+    pub lm_retries: Option<u32>,
+    /// Optional shared model call limit, at least one when supplied.
+    #[arg(long = "max-lm-calls", value_name = "N")]
+    pub max_lm_calls: Option<u64>,
+    /// Optional shared positive finite wall-clock limit in seconds.
+    #[arg(
+        long = "max-wall-seconds",
+        value_name = "SECS",
+        allow_hyphen_values = true
+    )]
+    pub max_wall_seconds: Option<f64>,
     /// Disable the shared response cache.
     #[arg(long = "no-response-cache")]
     pub no_response_cache: bool,
@@ -104,7 +156,7 @@ pub struct SkillArgs {
     /// Directory receiving run artifacts.
     #[arg(long = "output-dir", value_name = "PATH")]
     pub output_dir: Option<PathBuf>,
-    /// Validate setup and return without running the optimizer.
+    /// Validate setup and return without running the optimizer or making network calls.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
     /// Overwrite the source skill after a significant improvement.
@@ -117,7 +169,12 @@ pub struct SkillArgs {
     #[arg(long, default_value_t = 0)]
     pub seed: u64,
     /// Maximum optimization iterations.
-    #[arg(long = "max-iterations", value_name = "N", default_value_t = 10)]
+    #[arg(
+        long = "max-iterations",
+        alias = "iterations",
+        value_name = "N",
+        default_value_t = 10
+    )]
     pub max_iterations: usize,
     /// Significance threshold strictly between 0 and 1.
     #[arg(
@@ -127,9 +184,18 @@ pub struct SkillArgs {
     )]
     pub significance_alpha: f64,
     /// Consent to sending session history to model providers.
-    #[arg(long = "consent-sessions")]
+    #[arg(long = "consent-sessions", alias = "allow-session-data")]
     pub consent_sessions: bool,
-    /// Optional test command for the candidate test gate; never executed offline.
+    /// Include local project transcripts during consented session import.
+    #[arg(long = "claude-projects")]
+    pub claude_projects: bool,
+    /// Let the session relevance judge see the full saved task.
+    #[arg(long = "score-saved-task")]
+    pub score_saved_task: bool,
+    /// Recognized for upstream parity, but refused because subprocesses are never spawned.
+    #[arg(long = "run-tests")]
+    pub run_tests: bool,
+    /// Recognized test command, refused because subprocesses are never spawned.
     #[arg(long = "test-cmd", value_name = "CMD")]
     pub test_cmd: Option<String>,
 }
@@ -559,6 +625,35 @@ impl fmt::Display for DatasetMode {
     }
 }
 
+/// Optimizer family accepted by `evolve skill`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum OptimizerChoice {
+    /// Reflective minibatch search.
+    #[default]
+    Gepa,
+    /// Bounded whole-instruction proposal search.
+    Mipro,
+}
+
+impl OptimizerChoice {
+    /// Convert to the pipeline optimizer kind.
+    pub const fn optimizer_kind(self) -> OptimizerKind {
+        match self {
+            Self::Gepa => OptimizerKind::Gepa,
+            Self::Mipro => OptimizerKind::Mipro,
+        }
+    }
+}
+
+impl fmt::Display for OptimizerChoice {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Gepa => "gepa",
+            Self::Mipro => "mipro",
+        })
+    }
+}
+
 /// Fitness metric accepted by `evolve skill`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum MetricChoice {
@@ -599,6 +694,7 @@ impl SkillArgs {
         options.iterations = self.max_iterations;
         options.eval_source = self.dataset_mode.eval_source();
         options.dataset_path.clone_from(&self.dataset);
+        options.optimizer = self.optimizer.optimizer_kind();
         options.metric = self.metric.metric_kind();
         self.optimizer_model
             .as_deref()
@@ -608,7 +704,21 @@ impl SkillArgs {
             .as_deref()
             .unwrap_or_default()
             .clone_into(&mut options.eval_model);
+        options.judge_model.clone_from(&self.judge_model);
         options.dataset_model.clone_from(&self.dataset_model);
+        options.api_base.clone_from(&self.api_base);
+        options.api_key_env.clone_from(&self.api_key_env);
+        options
+            .reflection_api_base
+            .clone_from(&self.reflection_api_base);
+        options
+            .reflection_api_key_env
+            .clone_from(&self.reflection_api_key_env);
+        options.allow_remote_endpoint = self.allow_remote_endpoint;
+        options.request_timeout = self.request_timeout.unwrap_or(DEFAULT_TIMEOUT_SECONDS);
+        options.lm_retries = self.lm_retries.unwrap_or(DEFAULT_NUM_RETRIES);
+        options.max_lm_calls = self.max_lm_calls;
+        options.max_wall_seconds = self.max_wall_seconds;
         options.response_cache = !self.no_response_cache;
         options
             .served_task_model
@@ -627,10 +737,13 @@ impl SkillArgs {
             .clone_from(&self.served_reflection_model);
         options.trial_id.clone_from(&self.trial_id);
         options.hermes_repo.clone_from(&self.hermes_path);
+        options.run_tests = self.run_tests || self.test_cmd.is_some();
         options.dry_run = self.dry_run;
         options.apply = self.apply;
         options.output_dir.clone_from(&self.output_dir);
         options.allow_session_data = self.consent_sessions;
+        options.claude_projects = self.claude_projects;
+        options.score_saved_task = self.score_saved_task;
         options.lesson_probes = !self.no_lesson_probes;
         options
             .config

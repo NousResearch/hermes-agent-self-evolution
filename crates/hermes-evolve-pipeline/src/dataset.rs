@@ -75,10 +75,41 @@ impl DatasetProvider for GoldenDatasetProvider {
         } else {
             request.skill.name.as_str()
         };
-        let dataset = GoldenDatasetLoader::load(path, Some(skill_name), 0, true)
+        validate_golden_paths(path)?;
+        let seed = seed_i64(request.config.seed)?;
+        let dataset = GoldenDatasetLoader::load(path, Some(skill_name), seed, true)
             .map_err(|error| PipelineError::Dataset(error.to_string()))?;
         convert_ingest_dataset(&dataset)
     }
+}
+
+fn validate_golden_paths(path: &Path) -> Result<()> {
+    let mut candidates = vec![path.to_path_buf()];
+    if path.is_dir() {
+        if path.join("train.jsonl").exists() {
+            candidates.extend(Split::ALL.map(|split| path.join(split.file_name())));
+        } else {
+            candidates.push(path.join("golden.jsonl"));
+        }
+    }
+    for candidate in candidates {
+        if crate::fsutil::has_symlink_component(&candidate) {
+            return Err(PipelineError::Value(format!(
+                "refusing symlink: {}",
+                candidate.display()
+            )));
+        }
+        if candidate.exists()
+            && !std::fs::symlink_metadata(&candidate)?.file_type().is_file()
+            && candidate != path
+        {
+            return Err(PipelineError::Value(format!(
+                "golden dataset entry is not a regular file: {}",
+                candidate.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Links and splits caller-supplied examples deterministically.
@@ -149,6 +180,7 @@ impl DatasetProvider for SyntheticDatasetProvider {
             || default_dataset_path(request.skill_slug),
             Path::to_path_buf,
         );
+        validate_dataset_output_paths(&save_path)?;
         let output = self.generator.generate(
             request.skill.raw.as_str(),
             "skill",
@@ -161,11 +193,57 @@ impl DatasetProvider for SyntheticDatasetProvider {
         validate_ingest_dataset_limits(&dataset).map_err(|error| {
             PipelineError::dataset_model("SyntheticDatasetError", error.to_string())
         })?;
-        dataset
-            .save(&save_path)
-            .map_err(|error| PipelineError::Dataset(error.to_string()))?;
-        convert_ingest_dataset(&dataset)
+        let dataset = convert_ingest_dataset(&dataset)?;
+        save_dataset_checked(&save_path, &dataset)?;
+        Ok(dataset)
     }
+}
+
+fn validate_dataset_output_paths(path: &Path) -> Result<()> {
+    let mut candidates = vec![path.to_path_buf()];
+    candidates.extend(Split::ALL.map(|split| path.join(split.file_name())));
+    candidates.push(path.join("provenance.jsonl"));
+    for candidate in candidates {
+        if crate::fsutil::has_symlink_component(&candidate) {
+            return Err(PipelineError::Value(format!(
+                "refusing symlink: {}",
+                candidate.display()
+            )));
+        }
+        if candidate != path
+            && std::fs::symlink_metadata(&candidate)
+                .is_ok_and(|metadata| !metadata.file_type().is_file())
+        {
+            return Err(PipelineError::Value(format!(
+                "dataset output entry is not a regular file: {}",
+                candidate.display()
+            )));
+        }
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.file_type().is_dir()) {
+        return Err(PipelineError::Value(format!(
+            "dataset output is not a directory: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn save_dataset_checked(path: &Path, dataset: &DatasetSplit) -> Result<()> {
+    crate::fsutil::create_dir_all_checked(path)?;
+    for split in Split::ALL {
+        let mut text = String::new();
+        for example in dataset.split(split) {
+            // Python-compatible `json.dumps` formatting: `", "` and `": "`
+            // separators with `ensure_ascii` escaping, matching the ingest
+            // writer used for golden and session datasets.
+            let value = serde_json::to_value(example)?;
+            text.push_str(&hermes_evolve_ingest::pyjson::dumps(&value, true, false));
+            text.push('\n');
+        }
+        crate::fsutil::write_atomic(&path.join(split.file_name()), text.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Imports session history with an injected relevance judge.
@@ -226,6 +304,7 @@ impl DatasetProvider for SessionDatasetProvider {
             || default_dataset_path(request.skill_slug),
             Path::to_path_buf,
         );
+        validate_dataset_output_paths(&output_path)?;
         let skill_name = if request.skill.name.is_empty() {
             request.skill_slug
         } else {

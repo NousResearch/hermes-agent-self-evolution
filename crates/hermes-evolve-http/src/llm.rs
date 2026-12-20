@@ -64,18 +64,13 @@ impl HttpLlmClient {
                 "endpoint URL must not contain a query string or fragment".to_owned(),
             ));
         }
-        if endpoint.allow_remote() && uri.scheme_str() != Some("https") {
-            return Err(LmError::Config(
-                "remote endpoints must use https".to_owned(),
-            ));
-        }
+        let (https_only, require_public_ip) =
+            transport_policy(uri.scheme_str(), endpoint.is_local())?;
         let host = uri
             .authority()
             .map(|authority| authority.host().to_owned())
             .filter(|host| !host.is_empty())
             .ok_or_else(|| LmError::Config("endpoint URL has no host".to_owned()))?;
-        let https_only = uri.scheme_str() == Some("https") || endpoint.allow_remote();
-        let require_public_ip = !endpoint.is_local();
         let api_key = match binding.api_key.as_ref() {
             Some(key) => Zeroizing::new(key.expose().to_owned()),
             None if endpoint.api_key_env().is_none() => {
@@ -344,4 +339,57 @@ fn retry_delay(attempt: u32) -> Duration {
             .saturating_mul(multiplier)
             .min(RETRY_MAX_MILLIS),
     )
+}
+
+/// Resolve the transport policy for one endpoint URL.
+///
+/// Returns `(https_only, require_public_ip)`. Plain HTTP is reserved for local
+/// endpoint hosts (loopback or RFC1918/ULA literals and `localhost` names), so
+/// a local HTTP endpoint stays usable when `--allow-remote-endpoint` is set
+/// for a mixed local-HTTP plus remote-HTTPS configuration. Every non-local
+/// host must use HTTPS regardless of the flag, and remote URLs additionally
+/// pin the agent to HTTPS and require public DNS answers.
+fn transport_policy(
+    scheme: Option<&str>,
+    endpoint_is_local: bool,
+) -> std::result::Result<(bool, bool), LmError> {
+    let scheme_is_https = scheme == Some("https");
+    if !scheme_is_https && !endpoint_is_local {
+        return Err(LmError::Config(
+            "remote endpoints must use https".to_owned(),
+        ));
+    }
+    let https_only = scheme_is_https || !endpoint_is_local;
+    let require_public_ip = !endpoint_is_local;
+    Ok((https_only, require_public_ip))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_policy_keeps_local_plaintext_usable_with_remote_permission() {
+        // Local endpoints keep plain HTTP with or without remote permission,
+        // so mixed local-HTTP plus remote-HTTPS configurations work.
+        assert_eq!(transport_policy(Some("http"), true), Ok((false, false)));
+        assert_eq!(transport_policy(Some("https"), true), Ok((true, false)));
+
+        // Remote endpoints require HTTPS and public DNS answers.
+        assert_eq!(transport_policy(Some("https"), false), Ok((true, true)));
+
+        // Remote plaintext is refused with the same error surfaced by the
+        // endpoint guard, and a missing scheme counts as non-HTTPS.
+        for scheme in [Some("http"), None] {
+            let error = transport_policy(scheme, false).expect_err("remote plaintext");
+            assert!(matches!(error, LmError::Config(_)));
+            assert!(
+                error
+                    .to_string()
+                    .contains("remote endpoints must use https"),
+                "{error}"
+            );
+        }
+    }
 }

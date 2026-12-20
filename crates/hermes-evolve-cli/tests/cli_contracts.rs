@@ -163,7 +163,7 @@ fn version_flag_and_subcommand_report_status() {
     assert_eq!(plain.code, 0);
     assert_eq!(plain.stderr, "");
     assert_eq!(plain.stdout.lines().next(), Some(expected.as_str()));
-    assert!(plain.stdout.contains("crate_count: 19"));
+    assert!(plain.stdout.contains("crate_count: 20"));
     assert!(plain.stdout.contains("status: ok"));
 
     let json = invoke(&["version", "--json"]);
@@ -172,7 +172,7 @@ fn version_flag_and_subcommand_report_status() {
     let value = parse_json(&json.stdout);
     assert_eq!(value["binary"].as_str(), Some("evolve"));
     assert_eq!(value["version"].as_str(), Some(CRATE_VERSION));
-    assert_eq!(value["crate_count"].as_u64(), Some(19));
+    assert_eq!(value["crate_count"].as_u64(), Some(20));
     assert_eq!(value["status"].as_str(), Some("ok"));
     assert_eq!(value["crates"].as_array().map_or(0, Vec::len), 8);
 }
@@ -324,14 +324,43 @@ fn skill_refuses_live_and_test_command_execution() {
     write_fixture(&valid, VALID_SKILL);
     let valid_text = path_text(&valid);
 
-    let live = invoke(&[
+    let missing_models = invoke(&[
         "skill",
         "--skill",
         valid_text.as_str(),
         "--no-lesson-probes",
     ]);
-    assert_eq!(live.code, 1);
-    assert!(live.stderr.contains("--dry-run"));
+    assert_eq!(missing_models.code, 1);
+    assert!(missing_models.stderr.contains("--eval-model"));
+    assert!(missing_models.stderr.contains("--optimizer-model"));
+
+    let missing_endpoint = invoke(&[
+        "skill",
+        "--skill",
+        valid_text.as_str(),
+        "--no-lesson-probes",
+        "--eval-model",
+        "test/task",
+        "--optimizer-model",
+        "test/reflection",
+    ]);
+    assert_eq!(missing_endpoint.code, 1);
+    assert!(missing_endpoint.stderr.contains("--api-base"));
+
+    let unsafe_endpoint = invoke(&[
+        "skill",
+        "--skill",
+        valid_text.as_str(),
+        "--no-lesson-probes",
+        "--eval-model",
+        "test/task",
+        "--optimizer-model",
+        "test/reflection",
+        "--api-base",
+        "http://192.0.2.1/v1",
+    ]);
+    assert_eq!(unsafe_endpoint.code, 1);
+    assert!(unsafe_endpoint.stderr.contains("--allow-remote-endpoint"));
 
     let test_cmd = invoke(&[
         "skill",
@@ -344,6 +373,143 @@ fn skill_refuses_live_and_test_command_execution() {
     ]);
     assert_eq!(test_cmd.code, 1);
     assert!(test_cmd.stderr.contains("--test-cmd"));
+    assert!(test_cmd.stderr.contains("never executes subprocesses"));
+
+    let run_tests = invoke(&[
+        "skill",
+        "--dry-run",
+        "--skill",
+        valid_text.as_str(),
+        "--no-lesson-probes",
+        "--run-tests",
+    ]);
+    assert_eq!(run_tests.code, 1);
+    assert!(run_tests.stderr.contains("--run-tests"));
+    assert!(run_tests.stderr.contains("never executes subprocesses"));
+}
+
+#[test]
+fn skill_parses_all_upstream_aliases_and_live_options() {
+    let args: Vec<String> = [
+        "skill",
+        "--skill",
+        "synthetic-skill",
+        "--dry-run",
+        "--iterations",
+        "3",
+        "--eval-source",
+        "sessiondb",
+        "--dataset-path",
+        "dataset-output",
+        "--hermes-repo",
+        "repository",
+        "--allow-session-data",
+        "--run-tests",
+        "--optimizer",
+        "mipro",
+        "--judge-model",
+        "test/judge",
+        "--api-base",
+        "http://127.0.0.1:8000/v1",
+        "--api-key-env",
+        "LOCAL_TEST_KEY",
+        "--reflection-api-base",
+        "http://127.0.0.1:8001/v1",
+        "--reflection-api-key-env",
+        "LOCAL_REFLECTION_KEY",
+        "--allow-remote-endpoint",
+        "--request-timeout",
+        "12.5",
+        "--lm-retries",
+        "4",
+        "--max-lm-calls",
+        "9",
+        "--max-wall-seconds",
+        "42.5",
+        "--score-saved-task",
+        "--claude-projects",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let Ok(cli) = parse_args(&args) else {
+        panic!("expected all upstream aliases and flags to parse");
+    };
+    let Command::Skill(skill) = cli.command else {
+        panic!("expected the skill subcommand");
+    };
+    let options = skill.pipeline_options();
+    assert_eq!(options.iterations, 3);
+    assert_eq!(
+        options.eval_source,
+        hermes_evolve_pipeline::EvalSource::SessionDb
+    );
+    assert_eq!(options.dataset_path, Some(PathBuf::from("dataset-output")));
+    assert_eq!(options.hermes_repo, Some(PathBuf::from("repository")));
+    assert!(options.allow_session_data);
+    assert!(options.run_tests);
+    assert_eq!(
+        options.optimizer,
+        hermes_evolve_pipeline::OptimizerKind::Mipro
+    );
+    assert_eq!(options.judge_model.as_deref(), Some("test/judge"));
+    assert_eq!(
+        options.api_base.as_deref(),
+        Some("http://127.0.0.1:8000/v1")
+    );
+    assert_eq!(options.api_key_env.as_deref(), Some("LOCAL_TEST_KEY"));
+    assert_eq!(
+        options.reflection_api_base.as_deref(),
+        Some("http://127.0.0.1:8001/v1")
+    );
+    assert_eq!(
+        options.reflection_api_key_env.as_deref(),
+        Some("LOCAL_REFLECTION_KEY")
+    );
+    assert!(options.allow_remote_endpoint);
+    assert_eq!(options.request_timeout, 12.5);
+    assert_eq!(options.lm_retries, 4);
+    assert_eq!(options.max_lm_calls, Some(9));
+    assert_eq!(options.max_wall_seconds, Some(42.5));
+    assert!(options.score_saved_task);
+    assert!(options.claude_projects);
+}
+
+#[test]
+fn skill_validates_live_numeric_and_credential_options() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let valid = root.join("skills").join("synthetic-skill").join("SKILL.md");
+    write_fixture(&valid, VALID_SKILL);
+    let valid_text = path_text(&valid);
+
+    for (flag, value, expected) in [
+        ("--request-timeout", "nan", "--request-timeout"),
+        ("--request-timeout", "0", "--request-timeout"),
+        ("--request-timeout", "301", "--request-timeout"),
+        ("--max-wall-seconds", "inf", "--max-wall-seconds"),
+        ("--max-wall-seconds", "-1", "--max-wall-seconds"),
+        ("--max-lm-calls", "0", "--max-lm-calls"),
+        ("--lm-retries", "9", "--lm-retries"),
+        ("--api-key-env", "not-a-variable", "api_key_env"),
+        (
+            "--reflection-api-key-env",
+            "also-not-a-variable",
+            "api_key_env",
+        ),
+    ] {
+        let out = invoke(&[
+            "skill",
+            "--dry-run",
+            "--skill",
+            valid_text.as_str(),
+            "--no-lesson-probes",
+            flag,
+            value,
+        ]);
+        assert_eq!(out.code, 1, "{flag} {value}: {}", out.stderr);
+        assert!(out.stderr.contains(expected), "{flag}: {}", out.stderr);
+    }
 }
 
 #[test]

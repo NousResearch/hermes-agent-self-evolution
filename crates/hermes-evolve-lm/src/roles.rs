@@ -220,7 +220,10 @@ impl Endpoint {
         self.allow_remote
     }
 
-    /// Report whether the host is loopback, private, or link-local.
+    /// Report whether the host is loopback or private (RFC1918 / IPv6 ULA).
+    ///
+    /// Link-local, cloud-metadata, and other special-purpose ranges are never
+    /// local: they are refused unconditionally by endpoint validation.
     pub fn is_local(&self) -> bool {
         parse_host(&self.api_base).is_some_and(|host| is_local_host(&host))
     }
@@ -355,7 +358,7 @@ pub struct EndpointDescription {
     pub api_base: String,
     /// Environment variable name, never key material.
     pub api_key_env: Option<String>,
-    /// Whether the host is loopback, private, or link-local.
+    /// Whether the host is loopback or private (RFC1918 / IPv6 ULA).
     pub local: bool,
 }
 
@@ -1380,15 +1383,66 @@ const DANGEROUS_ENV_EXACT: [&str; 10] = [
     "KUBECONFIG",
 ];
 
-const DANGEROUS_ENV_PREFIXES: [&str; 11] = [
+const DANGEROUS_ENV_PREFIXES: [&str; 12] = [
     "AWS_", "GCP_", "GOOGLE_", "AZURE_", "GITHUB_", "GH_", "GITLAB_", "SSH_", "KUBE", "DOCKER_",
-    "LD_",
+    "LD_", "CI_",
 ];
+
+/// Credential-value prefixes refused by `--api-key-env` style options.
+///
+/// Values shaped like provider credentials are rejected before any
+/// environment lookup so a pasted secret is neither echoed nor persisted.
+const CREDENTIAL_VALUE_PREFIXES: [&str; 18] = [
+    "AKIA",
+    "ASIA",
+    "AIDA",
+    "AROA",
+    "AIza",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "sk_",
+    "pk_",
+    "rk_",
+    "xoxb_",
+    "xoxp_",
+    "xoxa_",
+    "glpat_",
+];
+
+/// Credential prefixes additionally matched case-insensitively.
+const CASE_INSENSITIVE_CREDENTIAL_PREFIXES: [&str; 5] =
+    ["sk_live_", "sk_test_", "ghp_", "github_pat_", "glpat_"];
+
+/// Report whether `name` is shaped like a credential value rather than a
+/// variable name. Prefixes are matched case-sensitively except for the
+/// well-known case-insensitive families listed above.
+fn looks_like_credential_value(name: &str) -> bool {
+    if CREDENTIAL_VALUE_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
+        return true;
+    }
+    let normalized = name.to_ascii_lowercase();
+    CASE_INSENSITIVE_CREDENTIAL_PREFIXES
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix))
+}
 
 fn validate_api_key_env(name: &str) -> Result<()> {
     if !is_env_var_name(name) {
         return Err(LmError::Config(
             "api_key_env must be an environment variable name".to_owned(),
+        ));
+    }
+    if looks_like_credential_value(name) {
+        return Err(LmError::Config(
+            "api_key_env looks like a credential value; pass an environment variable name instead"
+                .to_owned(),
         ));
     }
     let normalized = name.to_ascii_uppercase();
@@ -1470,12 +1524,12 @@ fn is_forbidden_special_host(host: &str) -> bool {
 }
 
 fn ipv4_is_forbidden(address: Ipv4Addr) -> bool {
-    let first = address.octets()[0];
-    first == 0 || (first & 0xf0) == 224 || (first & 0xf0) == 240
+    let [first, second, _, _] = address.octets();
+    first == 0 || (first & 0xf0) == 224 || (first & 0xf0) == 240 || (first == 169 && second == 254)
 }
 
 fn ipv4_is_local(address: Ipv4Addr) -> bool {
-    address.is_loopback() || address.is_private() || address.is_link_local()
+    address.is_loopback() || address.is_private()
 }
 
 fn ipv6_is_forbidden(address: Ipv6Addr) -> bool {
@@ -1487,6 +1541,9 @@ fn ipv6_is_forbidden(address: Ipv6Addr) -> bool {
         return true;
     }
     if octets[0] == 0xff {
+        return true;
+    }
+    if octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80 {
         return true;
     }
     if octets[0] == 0x20 && octets[1] == 0x02 {
@@ -1513,9 +1570,6 @@ fn ipv6_is_local(address: Ipv6Addr) -> bool {
         return true;
     }
     if (octets[0] & 0xfe) == 0xfc {
-        return true;
-    }
-    if octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80 {
         return true;
     }
     let mapped_v4 =
@@ -1620,10 +1674,9 @@ mod tests {
             "10.0.0.1",
             "172.16.0.1",
             "192.168.1.1",
-            "169.254.1.1",
             "::1",
             "fc00::1",
-            "fe80::1",
+            "fd00::1",
             "::ffff:10.0.0.1",
             "localhost",
             "localhost.",
@@ -1644,6 +1697,33 @@ mod tests {
             "2606:4700:4700::1111",
         ] {
             assert!(!is_local_host(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn link_local_and_metadata_hosts_are_forbidden_regardless_of_flags() {
+        for host in [
+            "169.254.1.1",
+            "169.254.169.254",
+            "fe80::1",
+            "fe80::",
+            "::ffff:169.254.1.1",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(!is_local_host(host), "{host}");
+            assert!(is_forbidden_special_host(host), "{host}");
+            for (scheme, allow_remote) in [
+                ("http", false),
+                ("http", true),
+                ("https", false),
+                ("https", true),
+            ] {
+                let api_base = api_base_url(host, scheme);
+                assert!(
+                    validate_api_base(&api_base, allow_remote).is_err(),
+                    "{api_base} allow_remote={allow_remote}"
+                );
+            }
         }
     }
 
@@ -1724,6 +1804,9 @@ mod tests {
             "DOCKER_HOST",
             "LD_PRELOAD",
             "DYLD_INSERT_LIBRARIES",
+            "CI_JOB_TOKEN",
+            "CI_JOB_JWT",
+            "CI_REGISTRY_PASSWORD",
             "PATH",
             "HOME",
             "SHELL",
@@ -1745,12 +1828,67 @@ mod tests {
             "OPENROUTER_API_KEY",
             "TEST_KEY",
             "LOCAL_LLM_KEY",
+            "CIRCUIT_BREAKER_KEY",
         ] {
             assert!(
                 Endpoint::new("http://localhost:8080/v1", Some(name), false).is_ok(),
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn api_key_env_rejects_credential_shaped_values_without_echoing_them() {
+        for secret in [
+            "sk_live_fake_12345",
+            "sk_test_fake_12345",
+            "SK_LIVE_FAKE_12345",
+            "GhP_fakeTokenValue123456",
+            "ghp_fakeTokenValue123456",
+            "GHP_fakeTokenValue123456",
+            "gho_fakeTokenValue123456",
+            "ghu_fakeTokenValue123456",
+            "ghs_fakeTokenValue123456",
+            "ghr_fakeTokenValue123456",
+            "github_pat_fake_1234567890",
+            "GitHub_Pat_fake_1234567890",
+            "glpat_fake_1234567890abcdef",
+            "GLPAT_fake_1234567890abcdef",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ASIAIOSFODNN7EXAMPLE",
+            "AIDAIOSFODNN7EXAMPLE",
+            "AROAIOSFODNN7EXAMPLE",
+            "AIzaSyA_fake_1234567890",
+            "sk_fake_12345",
+            "pk_fake_12345",
+            "rk_fake_12345",
+            "xoxb_fake_12345678901234",
+            "xoxp_fake_12345678901234",
+            "xoxa_fake_12345678901234",
+        ] {
+            let error = Endpoint::new("http://localhost:8080/v1", Some(secret), false)
+                .expect_err("credential-shaped value must be rejected");
+            let message = error.to_string();
+            assert!(message.contains("credential value"), "{secret}: {message}");
+            assert!(!message.contains(secret), "{secret}: {message}");
+            assert!(matches!(error, LmError::Config(_)), "{secret}");
+        }
+    }
+
+    #[test]
+    fn credential_resolution_rejects_secret_shaped_names_before_lookup() {
+        let endpoint = Endpoint {
+            api_base: "http://localhost:8080/v1".to_owned(),
+            api_key_env: Some("sk_live_fake_12345".to_owned()),
+            allow_remote: false,
+        };
+        let error = endpoint
+            .resolve_key_from(|_| Some("must-not-be-read".to_owned()))
+            .expect_err("credential-shaped variable name must fail before lookup");
+        let message = error.to_string();
+        assert!(message.contains("credential value"), "{message}");
+        assert!(!message.contains("sk_live_fake_12345"), "{message}");
+        assert!(!message.contains("must-not-be-read"), "{message}");
     }
 
     #[test]

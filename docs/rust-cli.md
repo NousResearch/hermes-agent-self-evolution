@@ -1,19 +1,18 @@
 # Rust command line
 
 The `evolve` binary is the command surface of the Rust port. This page maps every
-upstream Python entry point to the `evolve` command that replaces it, or marks it
-"not available", and records how the flags of `evolve skill` differ from the
-Python original. Rows were checked against `crates/hermes-evolve-cli/src/args.rs`,
-the `evolve` argument parser.
+upstream Python entry point to its `evolve` replacement and records the supported
+skill flags and execution safety rules. Rows were checked against
+`crates/hermes-evolve-cli/src/args.rs`, the `evolve` argument parser.
 
 ## Entry points
 
 | Upstream entry point | `evolve` command |
 | --- | --- |
-| `python -m evolution.skills.evolve_skill` | `evolve skill` — preflight only: it refuses to run without `--dry-run`, and `--test-cmd` is refused (the offline CLI never executes subprocesses) |
-| `./evolve.sh <skill> [N]` | not available as documented — the wrapper forwards to `evolve skill` without `--dry-run`, which the command refuses; pass `--dry-run` through the wrapper or call `evolve skill` directly |
+| `python -m evolution.skills.evolve_skill` | `evolve skill` — offline preflight with `--dry-run`, or live OpenAI-compatible HTTP evolution with an explicit endpoint and model IDs; test subprocesses are always refused |
+| `./evolve.sh <skill> [N]` | forwards to `evolve skill`; supply the required live configuration or use `--dry-run` for offline preflight |
 | `python -m evolution.routing {catalog,check,eval,compare,benchmark}` | `evolve routing {catalog,evaluate,order,shortlist,benchmark}` — catalog inspection, lexical evaluation, order planning or replay, shortlist reachability, and the offline benchmark |
-| `python -m evolution.targets.cli` | `evolve targets [args...]` — forwards the full target-suite argument surface to the target CLI and preserves its JSON report and exit status |
+| `python -m evolution.targets.cli` | `evolve targets [args...]` — offline or guarded live HTTP target execution, preserving the JSON report and exit status |
 | `python -m evolution.continuation {freeze,verify,run,report}` | `evolve continuation [args...]` — no arguments verifies and summarizes the embedded manifest; arguments are forwarded to the continuation CLI |
 | `python -m evolution.monitor.library {pick,skills,runs,show}` | `evolve monitor {inventory,duplicates,inspect,snapshot,diff-snapshots,portable}` — bounded library inventory, duplicate findings, one-run inspection, snapshots, diffs, and portable summaries; whole-output run listing and interactive picking remain library calls, and `evolve report --run-dir` remains a one-run summary |
 | `python -m evolution.core.dataset_builder {audit,compare-sampling}` | `evolve dataset {audit,split}` — bounded JSONL audit and deterministic group-aware train/val/holdout writing |
@@ -21,52 +20,97 @@ the `evolve` argument parser.
 
 ## `evolve skill` flags
 
-### Renamed, without an alias
+### Upstream names and aliases
 
-| Upstream flag | `evolve skill` flag |
+Both names in each row parse into the same Rust field; existing callers keep their
+current spelling.
+
+| Upstream flag | Existing flag |
 | --- | --- |
-| `--iterations` | `--max-iterations` |
-| `--eval-source` | `--dataset-mode` |
-| `--dataset-path` | `--dataset` |
-| `--hermes-repo` | `--hermes-path` |
+| `--iterations N` | `--max-iterations N` |
+| `--eval-source synthetic\|golden\|sessiondb` | `--dataset-mode synthetic\|golden\|sessiondb` |
+| `--dataset-path PATH` | `--dataset PATH` |
+| `--hermes-repo PATH` | `--hermes-path PATH` |
 | `--allow-session-data` | `--consent-sessions` |
-| `--run-tests` | `--test-cmd` (accepted, then refused: the offline CLI never executes subprocesses) |
 
-### Missing
+`--run-tests` is a recognized upstream boolean flag, but it fails closed with an
+explicit error because the pure-Rust CLI never spawns subprocesses. `--test-cmd`
+is also recognized and refused for the same reason, including during `--dry-run`.
 
-Thirteen upstream flags have no `evolve skill` counterpart; `SkillArgs` does not
-define them, and each has a `PipelineOptions` field of the same name in
-`crates/hermes-evolve-pipeline/src/options.rs`:
+### Model, endpoint, and budget controls
 
-`--optimizer`, `--judge-model`, `--api-base`, `--api-key-env`,
-`--reflection-api-base`, `--reflection-api-key-env`, `--allow-remote-endpoint`,
-`--request-timeout`, `--lm-retries`, `--max-lm-calls`, `--max-wall-seconds`,
-`--score-saved-task`, and the session-import transcript flag (`claude_projects`
-in `PipelineOptions`, hyphenated on the upstream command line).
+The full upstream control surface is available and mapped into `PipelineOptions`:
 
-### Present and matching
+- `--optimizer gepa|mipro`, `--judge-model MODEL`, `--dataset-model MODEL`, and
+  the existing `--optimizer-model`, `--eval-model`, and role identity pins.
+- `--api-base URL`, `--api-key-env ENV_NAME`, `--reflection-api-base URL`,
+  `--reflection-api-key-env ENV_NAME`, and `--allow-remote-endpoint`.
+- `--request-timeout SECS` (finite, greater than zero, at most 300; default 120),
+  `--lm-retries N` (default 2, bounded by the shared retry limit),
+  `--max-lm-calls N` (at least one), and `--max-wall-seconds SECS` (positive and
+  finite). Call and wall-clock budgets are shared by task, judge, reflection,
+  dataset, and relevance clients.
+- `--score-saved-task` and `--claude-projects` for consented session import;
+  the latter is hyphenated as `--claude-projects` on both command lines.
 
-`--skill`, `--metric`, `--optimizer-model`, `--eval-model`, `--dataset-model`,
-`--no-response-cache`, the five `--served-*-model` flags (`--served-task-model`,
-`--served-judge-model`, `--served-dataset-model`, `--served-relevance-model`,
-`--served-reflection-model`), `--trial-id`, `--output-dir`, `--apply`,
-`--dry-run` and `--no-lesson-probes` keep their upstream names and meanings.
+`--skill`, `--metric`, `--no-response-cache`, the five `--served-*-model` flags,
+`--trial-id`, `--output-dir`, `--apply`, `--dry-run`, and `--no-lesson-probes`
+keep their upstream names and meanings. `--seed`, `--significance-alpha`, and the
+global `--json` flag are port additions. The global flag is accepted before or
+after a subcommand and stripped before forwarding to delegated surfaces.
 
-### Additions
+### Live HTTP and file safety
 
-`--seed` and `--significance-alpha` exist only in the port, as does the global
-`--json` flag that selects machine-readable output. The global flag is accepted
-before or after a subcommand, and is stripped before forwarding to delegated
-surfaces (`targets`, `continuation`, and `verify`).
+`--dry-run` performs preflight without loading a dataset, constructing an HTTP
+client, or making a network request. A live run requires `--eval-model`,
+`--optimizer-model`, and `--api-base`. It injects HTTP-backed task prediction,
+golden/synthetic/session dataset loading, optional model judging, and bounded
+reflective optimization. `gepa` and `mipro` both use the Rust whole-instruction
+search implementation rather than spawning an external optimizer.
+
+Local endpoints are the default. Loopback and private LAN endpoints —
+`localhost` names, loopback, RFC1918, and IPv6 unique-local addresses — count
+as local and accept plain HTTP. Link-local, cloud-metadata, and other
+special-purpose ranges are refused unconditionally, with or without remote
+permission. Public remote endpoints require explicit
+`--allow-remote-endpoint`, HTTPS, and DNS answers that resolve to public
+addresses, so mixed local-HTTP plus remote-HTTPS endpoint pairs work while
+remote `http://` is always refused. Transport disables proxies and redirects,
+filters every DNS answer, enforces the strict IPv6 allowlist, and applies the
+configured timeout and retry bounds. A key flag names an environment variable;
+it never accepts a secret value: credential-shaped values are rejected before
+any lookup without echoing them, and ambient host, cloud, and CI variables —
+including CI job tokens — are blocked. Credential values are not emitted in
+standard output, standard error, JSON, metrics, run artifacts, or debug
+representations.
+
+Skill, dataset, and output paths refuse symbolic-link components, and a leading
+`~` is expanded against the home directory before the check, so
+`--output-dir ~/symlink` fails before any dataset or model request. Golden
+split files receive the same checks, synthetic datasets and run artifacts use
+the pipeline's checked atomic writer, and session output paths are validated
+before any relevance call. Synthetic dataset JSONL rows are written with
+Python-compatible `json.dumps` spacing and ASCII escaping. Session import
+additionally requires explicit consent through `--allow-session-data` or
+`--consent-sessions`.
 
 ## Target suites
 
-`evolve targets [ARGS...]` is a pass-through to the target-suite command
-surface. It accepts the target suite path and the target options unchanged,
-captures the JSON report, and returns the reported status: `0` for a deployable
-improvement, `1` for no improvement, and `2` for invalid input or usage. The
-forwarded parser supplies the option list and reports usage errors for this
-command. Suite, source, and output paths refuse symbolic-link components.
+`evolve targets [ARGS...]` preserves the target JSON report and its status: `0`
+for a deployable improvement, `1` for no improvement, and `2` for invalid input
+or usage. Suite, source, and output paths refuse symbolic-link components; a
+`--from-source` value without `:` is treated as a path for the same refusal.
+Offline/lexical evaluation never constructs an HTTP backend or performs network
+I/O, even when endpoint flags are present. Output documents are written through
+an exclusive temporary file and rename inside the verified parent directory.
+
+`--mode live` uses the same guarded `HttpLlmClient` transport as live skill runs.
+It requires `--task-model`, `--reflection-model`, and `--api-base`, and supports
+`--api-key-env`, `--reflection-api-base`, `--reflection-api-key-env`,
+`--allow-remote-endpoint`, `--request-timeout`, `--lm-retries`, `--max-lm-calls`,
+and `--max-wall-seconds`. Both target model roles share call and wall-clock
+budgets. Existing `--direct`, token-limit, split, significance, and served-model
+identity options continue to apply.
 
 ## Continuation commands
 

@@ -31,6 +31,7 @@ use hermes_evolve_continuation::tasks::{self, Group, Spec};
 use hermes_evolve_continuation::transport::{
     BuiltinTransport, HttpRequest, HttpResponse, HttpTransport, MAX_REQUEST_BYTES,
 };
+use hermes_evolve_continuation::util::write_fresh_atomic;
 use hermes_evolve_continuation::visibility;
 use hermes_evolve_core::digest::sha256_str;
 use hermes_evolve_lm::client::ChatMessage;
@@ -1426,6 +1427,111 @@ fn cli_verify_and_freeze_contracts() {
     let outcome = cli::freeze_at(&frozen);
     assert_eq!(outcome.code, 2);
     assert!(outcome.stderr.contains("refusing"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_freeze_writes_atomically_and_refuses_symlinked_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let frozen = dir.path().join("manifest.json");
+    let outcome = cli::freeze_at(&frozen);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let frozen_value: Value = serde_json::from_slice(&fs::read(&frozen).unwrap()).unwrap();
+    let expected_value = serde_json::to_value(tasks::build_manifest().unwrap()).unwrap();
+    assert_eq!(frozen_value, expected_value);
+    assert!(
+        fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .all(|name| !name.to_string_lossy().starts_with(".manifest.json."))
+    );
+
+    let destination = dir.path().join("destination.json");
+    fs::write(&destination, "unchanged").unwrap();
+    let target_link = dir.path().join("target-link.json");
+    std::os::unix::fs::symlink(&destination, &target_link).unwrap();
+    let outcome = cli::freeze_at(&target_link);
+    assert_eq!(outcome.code, 2);
+    assert!(outcome.stderr.contains("refusing symlink"));
+    assert_eq!(fs::read_to_string(&destination).unwrap(), "unchanged");
+
+    let actual_parent = dir.path().join("actual-parent");
+    fs::create_dir(&actual_parent).unwrap();
+    let linked_parent = dir.path().join("linked-parent");
+    std::os::unix::fs::symlink(&actual_parent, &linked_parent).unwrap();
+    let outcome = cli::freeze_at(&linked_parent.join("manifest.json"));
+    assert_eq!(outcome.code, 2);
+    assert!(outcome.stderr.contains("refusing symlink"));
+    assert!(!actual_parent.join("manifest.json").exists());
+}
+
+#[cfg(unix)]
+fn assert_no_fresh_temp_files(directory: &Path, target_name: &str) {
+    let prefix = format!(".{target_name}.");
+    let leftovers: Vec<String> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.starts_with(&prefix)
+                && Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fresh_atomic_write_creates_without_temp_leftovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("fresh.json");
+    write_fresh_atomic(&target, b"fresh payload").unwrap();
+    assert_eq!(fs::read(&target).unwrap().as_slice(), b"fresh payload");
+    assert_no_fresh_temp_files(dir.path(), "fresh.json");
+}
+
+#[cfg(unix)]
+#[test]
+fn fresh_atomic_write_refuses_existing_target_without_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("existing.json");
+    fs::write(&target, b"original").unwrap();
+    let error = write_fresh_atomic(&target, b"replacement").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&target).unwrap().as_slice(), b"original");
+    assert_no_fresh_temp_files(dir.path(), "existing.json");
+}
+
+#[cfg(unix)]
+#[test]
+fn fresh_atomic_write_refuses_symlink_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("destination.json");
+    fs::write(&destination, b"unchanged").unwrap();
+    let target = dir.path().join("symlink-target.json");
+    std::os::unix::fs::symlink(&destination, &target).unwrap();
+    let error = write_fresh_atomic(&target, b"replacement").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("refusing symlink"));
+    assert_eq!(fs::read(&destination).unwrap().as_slice(), b"unchanged");
+    assert_no_fresh_temp_files(dir.path(), "symlink-target.json");
+}
+
+#[cfg(unix)]
+#[test]
+fn fresh_atomic_write_refuses_symlink_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let actual_parent = dir.path().join("actual-parent");
+    fs::create_dir(&actual_parent).unwrap();
+    let linked_parent = dir.path().join("linked-parent");
+    std::os::unix::fs::symlink(&actual_parent, &linked_parent).unwrap();
+    let target = linked_parent.join("fresh.json");
+    let error = write_fresh_atomic(&target, b"replacement").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("refusing symlink"));
+    assert!(!actual_parent.join("fresh.json").exists());
+    assert_no_fresh_temp_files(&actual_parent, "fresh.json");
 }
 
 #[test]

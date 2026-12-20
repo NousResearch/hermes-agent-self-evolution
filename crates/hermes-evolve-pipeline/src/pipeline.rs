@@ -606,6 +606,11 @@ fn validate_after_baseline(
     Ok(())
 }
 
+/// Build and preflight the role factory used by live injected clients.
+pub fn preflight_model_factory(options: &PipelineOptions) -> Result<ModelFactory> {
+    resolve_factory(options, None)
+}
+
 /// Resolve the model factory and verify credentials for every active role.
 fn resolve_factory(
     options: &PipelineOptions,

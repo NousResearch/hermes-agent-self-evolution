@@ -258,10 +258,10 @@ fn reflective_optimizer_maps_lm_budget_exhaustion() {
 }
 
 #[test]
-fn reflective_optimizer_rejects_mipro() {
+fn reflective_optimizer_runs_mipro_whole_instruction_search() {
     let context = TestContext::new(1, 1);
-    let predictor = ScriptedPredictor::new().with_fallback("wrong");
-    let mock = MockLlm::default();
+    let predictor = improving_predictor(&context);
+    let mock = MockLlm::new(vec![response(CHILD)]);
     let mut proposer = default_proposer();
     let mut optimizer = ReflectiveOptimizer::new(ReflectionLm::new(&mock, "reflection"));
     let mut request = OptimizeRequest {
@@ -269,11 +269,9 @@ fn reflective_optimizer_rejects_mipro() {
         ..context.request(&predictor, &mut proposer)
     };
 
-    let error = optimizer.optimize(&mut request).unwrap_err();
+    let body = optimizer.optimize(&mut request).unwrap();
 
-    assert!(
-        matches!(&error, PipelineError::Optimizer(message) if message == "mipro optimizer is not available in this build")
-    );
-    assert_eq!(predictor.calls().len(), 0);
-    assert_eq!(mock.requests().len(), 0);
+    assert_eq!(body, CHILD);
+    assert_eq!(predictor.calls().len(), 4);
+    assert_eq!(mock.requests().len(), 1);
 }

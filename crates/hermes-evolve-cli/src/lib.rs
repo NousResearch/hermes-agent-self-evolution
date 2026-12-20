@@ -5,6 +5,7 @@
 /// Command-line argument definitions and pipeline option conversion.
 pub mod args;
 mod commands;
+mod live;
 
 use std::io::Write;
 

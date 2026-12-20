@@ -9,7 +9,6 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,7 +26,6 @@ use crate::pyjson::PyJson;
 use crate::pytext;
 use crate::tasks::{Spec, build_checkpoint, load_split};
 use crate::transport::{BuiltinTransport, HttpRequest, HttpTransport, ensure_request_size};
-use crate::util::ensure_no_symlink_components;
 
 /// Loopback base URL allowed by the local client.
 pub const LOCAL_OLLAMA: &str = "http://127.0.0.1:11434";
@@ -1141,9 +1139,12 @@ fn same_python_type(left: &Value, right: &Value) -> bool {
 }
 
 /// Append one completed block of episode rows to a JSONL file.
+///
+/// The file is opened with `O_NOFOLLOW` on Unix and verified to be a regular
+/// file, so a path swapped for a symbolic link between the component check
+/// and the append is refused.
 fn append_episode_block(path: &Path, block: &[Episode]) -> Result<()> {
-    ensure_no_symlink_components(path)?;
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = crate::util::open_append(path)?;
     for episode in block {
         let line = episode.to_stored_row_json();
         file.write_all(line.as_bytes())?;

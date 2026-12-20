@@ -26,7 +26,8 @@ pub use error::{PipelineError, Result};
 pub use judge_client::ClientJudge;
 pub use options::{EvalSource, MetricKind, OptimizerKind, PipelineOptions};
 pub use pipeline::{
-    CandidateTestGate, EvolveResult, PipelineDependencies, RunStatus, evolve, status_exit_code,
+    CandidateTestGate, EvolveResult, PipelineDependencies, RunStatus, evolve,
+    preflight_model_factory, status_exit_code,
 };
 pub use reflective::ReflectiveOptimizer;
 

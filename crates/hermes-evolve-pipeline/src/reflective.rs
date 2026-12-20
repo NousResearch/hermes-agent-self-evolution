@@ -1,11 +1,9 @@
 //! Deterministic bounded reflective search for skill bodies.
 //!
-//! The external `gepa` reflection package is not installed on this build host.
-//! This implementation therefore builds standard GEPA reflective records itself,
-//! using the `"Inputs"`, `"Generated Outputs"`, and `"Feedback"` keys rendered
-//! by `PROMPT_TEMPLATE`. It deliberately diverges from the external package's
-//! Pareto search: candidates are ranked by validation mean, strict minibatch
-//! improvement gates validation, and the earliest candidate wins ties.
+//! Both optimizer choices produce complete replacement instruction bodies. GEPA
+//! uses standard reflective feedback records, and MIPRO selects through the same
+//! bounded whole-instruction proposal path. This Rust search does not reproduce
+//! the external packages' Pareto or surrogate-model scheduling.
 
 #![forbid(unsafe_code)]
 
@@ -19,7 +17,6 @@ use serde_json::{Value, json};
 
 use crate::error::{PipelineError, Result};
 use crate::optimizer::{OptimizeRequest, SkillOptimizer};
-use crate::options::OptimizerKind;
 use crate::util::usize_to_f64;
 
 const MINIBATCH_LIMIT: usize = 4;
@@ -59,12 +56,6 @@ struct Evaluation {
 
 impl SkillOptimizer for ReflectiveOptimizer<'_> {
     fn optimize(&mut self, request: &mut OptimizeRequest<'_>) -> Result<String> {
-        if request.optimizer == OptimizerKind::Mipro {
-            return Err(PipelineError::Optimizer(
-                "mipro optimizer is not available in this build".to_owned(),
-            ));
-        }
-
         let example_count = request
             .train
             .len()

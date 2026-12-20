@@ -73,13 +73,27 @@ fn endpoint_local_guard_and_key_variable_validation() {
         "http://worker.localhost:8000/v1",
         "http://10.0.0.5:8000/v1",
         "http://192.168.1.9:8000/v1",
-        "http://169.254.1.1:8000/v1",
         "http://[::1]:8000/v1",
         "http://[fd00::1]:8000/v1",
         "HTTP://LOCALHOST:11434/v1",
     ] {
         let endpoint = Endpoint::new(url, None, false).unwrap();
         assert!(endpoint.is_local(), "{url}");
+    }
+    // Link-local and metadata ranges are refused unconditionally, even with
+    // explicit remote permission and HTTPS.
+    for url in [
+        "http://169.254.1.1:8000/v1",
+        "http://169.254.169.254/v1",
+        "https://169.254.169.254/v1",
+        "http://[fe80::1]:8000/v1",
+        "https://[fe80::1]:8000/v1",
+    ] {
+        let error = Endpoint::new(url, None, true).unwrap_err();
+        assert!(
+            error.to_string().contains("disallowed special-purpose"),
+            "{url}: {error}"
+        );
     }
     let remote = Endpoint::new("https://api.example.com/v1", Some("REMOTE_KEY"), true).unwrap();
     assert!(!remote.is_local());
@@ -97,6 +111,35 @@ fn endpoint_local_guard_and_key_variable_validation() {
     }
     assert!(Endpoint::new("http://127.0.0.1/v1", Some("LOCAL_LLM_KEY"), false).is_ok());
     assert!(resolve_endpoint_from("https://api.example.com/v1", None, true).is_ok());
+}
+
+#[test]
+fn endpoint_rejects_credential_shaped_key_variables_without_echo() {
+    for secret in [
+        "sk_live_fake_12345",
+        "ghp_fakeTokenValue123456",
+        "GHP_fakeTokenValue123456",
+        "github_pat_fake_1234567890",
+        "glpat_fake_1234567890abcdef",
+        "AKIAIOSFODNN7EXAMPLE",
+        "AIzaSyA_fake_1234567890",
+        "xoxb_fake_12345678901234",
+        "sk_fake_12345",
+    ] {
+        let error = Endpoint::new("http://127.0.0.1:8000/v1", Some(secret), false).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("credential value"), "{secret}: {message}");
+        assert!(!message.contains(secret), "{secret}: {message}");
+    }
+    for name in ["CI_JOB_TOKEN", "CI_JOB_JWT", "CI_REGISTRY_PASSWORD"] {
+        let error = Endpoint::new("http://127.0.0.1:8000/v1", Some(name), false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("ambient host, cloud, CI, or credential"),
+            "{name}: {error}"
+        );
+    }
 }
 
 #[test]

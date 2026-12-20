@@ -76,6 +76,24 @@ pub struct CliArgs {
     pub reflection_model: Option<String>,
     /// Reflection proposal output token cap.
     pub reflection_max_tokens: Option<i64>,
+    /// Shared OpenAI-compatible live endpoint.
+    pub api_base: Option<String>,
+    /// Environment variable name holding the shared endpoint credential.
+    pub api_key_env: Option<String>,
+    /// Optional separate reflection endpoint.
+    pub reflection_api_base: Option<String>,
+    /// Environment variable name holding the reflection endpoint credential.
+    pub reflection_api_key_env: Option<String>,
+    /// Permit remote HTTPS endpoints explicitly.
+    pub allow_remote_endpoint: bool,
+    /// Per-request timeout in seconds.
+    pub request_timeout: f64,
+    /// Retry count for transient request failures.
+    pub lm_retries: u32,
+    /// Optional shared live model call budget.
+    pub max_lm_calls: Option<u64>,
+    /// Optional shared wall-clock budget in seconds.
+    pub max_wall_seconds: Option<f64>,
 }
 
 /// Command-line parser mirroring the reference options.
@@ -90,6 +108,12 @@ const USAGE: &str = "usage: evolution.targets.cli [-h] [--mode {offline,live}]\n
                [--served-reflection-model SERVED_REFLECTION_MODEL]\n\
                [--reflection-model REFLECTION_MODEL]\n\
                [--reflection-max-tokens REFLECTION_MAX_TOKENS]\n\
+               [--api-base API_BASE] [--api-key-env API_KEY_ENV]\n\
+               [--reflection-api-base REFLECTION_API_BASE]\n\
+               [--reflection-api-key-env REFLECTION_API_KEY_ENV]\n\
+               [--allow-remote-endpoint] [--request-timeout REQUEST_TIMEOUT]\n\
+               [--lm-retries LM_RETRIES] [--max-lm-calls MAX_LM_CALLS]\n\
+               [--max-wall-seconds MAX_WALL_SECONDS]\n\
                suite";
 
 impl CliParser {
@@ -121,7 +145,16 @@ impl CliParser {
              --served-task-model SERVED_TASK_MODEL\n  \
              --served-reflection-model SERVED_REFLECTION_MODEL\n  \
              --reflection-model REFLECTION_MODEL\n  \
-             --reflection-max-tokens REFLECTION_MAX_TOKENS"
+             --reflection-max-tokens REFLECTION_MAX_TOKENS\n  \
+             --api-base API_BASE\n  \
+             --api-key-env API_KEY_ENV\n  \
+             --reflection-api-base REFLECTION_API_BASE\n  \
+             --reflection-api-key-env REFLECTION_API_KEY_ENV\n  \
+             --allow-remote-endpoint\n  \
+             --request-timeout REQUEST_TIMEOUT\n  \
+             --lm-retries LM_RETRIES\n  \
+             --max-lm-calls MAX_LM_CALLS\n  \
+             --max-wall-seconds MAX_WALL_SECONDS"
         )
     }
 }
@@ -168,6 +201,18 @@ fn parse_float_option(
     parse_py_float(&raw).ok_or_else(|| format!("argument {name}: invalid float value: '{raw}'"))
 }
 
+fn parse_u64_option(
+    name: &str,
+    inline: Option<String>,
+    argv: &[String],
+    index: &mut usize,
+) -> std::result::Result<u64, String> {
+    let raw = take_option_value(name, inline, argv, index)?;
+    raw.parse::<u64>()
+        .map_err(|_| format!("argument {name}: invalid int value: '{raw}'"))
+}
+
+#[allow(clippy::too_many_lines)]
 fn parse_cli(argv: &[String]) -> std::result::Result<CliArgs, String> {
     let mut suite: Option<PathBuf> = None;
     let mut parsed = CliArgs {
@@ -185,6 +230,15 @@ fn parse_cli(argv: &[String]) -> std::result::Result<CliArgs, String> {
         served_reflection_model: None,
         reflection_model: None,
         reflection_max_tokens: None,
+        api_base: None,
+        api_key_env: None,
+        reflection_api_base: None,
+        reflection_api_key_env: None,
+        allow_remote_endpoint: false,
+        request_timeout: 120.0,
+        lm_retries: 2,
+        max_lm_calls: None,
+        max_wall_seconds: None,
     };
     let mut index = 0_usize;
     let mut positional_only = false;
@@ -258,6 +312,44 @@ fn parse_cli(argv: &[String]) -> std::result::Result<CliArgs, String> {
                 "--reflection-max-tokens" => {
                     parsed.reflection_max_tokens =
                         Some(parse_int_option(name, inline, argv, &mut index)?);
+                }
+                "--api-base" => {
+                    parsed.api_base = Some(take_option_value(name, inline, argv, &mut index)?);
+                }
+                "--api-key-env" => {
+                    parsed.api_key_env = Some(take_option_value(name, inline, argv, &mut index)?);
+                }
+                "--reflection-api-base" => {
+                    parsed.reflection_api_base =
+                        Some(take_option_value(name, inline, argv, &mut index)?);
+                }
+                "--reflection-api-key-env" => {
+                    parsed.reflection_api_key_env =
+                        Some(take_option_value(name, inline, argv, &mut index)?);
+                }
+                "--allow-remote-endpoint" => {
+                    if inline.is_some() {
+                        return Err(
+                            "argument --allow-remote-endpoint: ignored explicit argument"
+                                .to_owned(),
+                        );
+                    }
+                    parsed.allow_remote_endpoint = true;
+                }
+                "--request-timeout" => {
+                    parsed.request_timeout = parse_float_option(name, inline, argv, &mut index)?;
+                }
+                "--lm-retries" => {
+                    parsed.lm_retries = parse_u64_option(name, inline, argv, &mut index)?
+                        .try_into()
+                        .map_err(|_| format!("argument {name}: value is out of range"))?;
+                }
+                "--max-lm-calls" => {
+                    parsed.max_lm_calls = Some(parse_u64_option(name, inline, argv, &mut index)?);
+                }
+                "--max-wall-seconds" => {
+                    parsed.max_wall_seconds =
+                        Some(parse_float_option(name, inline, argv, &mut index)?);
                 }
                 _ => return Err(format!("unrecognized arguments: {argument}")),
             }
@@ -578,11 +670,13 @@ fn execute_search(
     Ok((search, report))
 }
 
-/// Write one output document after refusing symlinked path components.
+/// Write one output document atomically after refusing symlinked components.
+///
+/// The document is written to an exclusive temporary file inside the verified
+/// parent directory and renamed over the target, so a path swapped for a link
+/// between validation and the write cannot be followed.
 fn write_output_file(path: &Path, content: &str) -> Result<()> {
-    fsutil::ensure_no_symlink_components(path)?;
-    std::fs::write(path, content)?;
-    Ok(())
+    fsutil::write_atomic(path, content.as_bytes())
 }
 
 fn run_internal(argv: &[String], backend: Option<&dyn LiveBackend>, writer: &mut dyn Write) -> i32 {

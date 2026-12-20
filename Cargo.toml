@@ -77,6 +77,7 @@ hermes-evolve-core = { path = "crates/hermes-evolve-core" }
 hermes-evolve-dataset = { path = "crates/hermes-evolve-dataset" }
 hermes-evolve-factory = { path = "crates/hermes-evolve-factory" }
 hermes-evolve-gates = { path = "crates/hermes-evolve-gates" }
+hermes-evolve-http = { path = "crates/hermes-evolve-http" }
 hermes-evolve-ingest = { path = "crates/hermes-evolve-ingest" }
 hermes-evolve-lm = { path = "crates/hermes-evolve-lm" }
 hermes-evolve-optimize = { path = "crates/hermes-evolve-optimize" }

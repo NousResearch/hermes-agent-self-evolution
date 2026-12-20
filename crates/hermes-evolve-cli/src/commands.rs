@@ -10,6 +10,8 @@ use hermes_evolve_dataset::io::{load_dataset_dir, load_jsonl, save_dataset};
 use hermes_evolve_dataset::split::{link_related, split_examples};
 use hermes_evolve_dataset::types::{DatasetSplit, Split};
 use hermes_evolve_gates::ConstraintValidator;
+use hermes_evolve_lm::budget::{DEFAULT_NUM_RETRIES, DEFAULT_TIMEOUT_SECONDS, MAX_NUM_RETRIES};
+use hermes_evolve_lm::roles::Endpoint;
 use hermes_evolve_pipeline::fsutil;
 use hermes_evolve_pipeline::mock::{ScriptedPredictor, StaticDatasetProvider, StaticOptimizer};
 use hermes_evolve_pipeline::{PipelineDependencies, evolve};
@@ -50,7 +52,7 @@ use crate::{Cli, CliError, Command, ExitCode};
 /// Hard byte cap applied to validation file reads.
 const MAX_VALIDATE_BYTES: usize = 16 * 1024 * 1024;
 /// Total number of crates in the hermes-evolve workspace.
-const WORKSPACE_CRATE_COUNT: usize = 19;
+const WORKSPACE_CRATE_COUNT: usize = 20;
 
 /// Captured output and status for one executed command.
 pub(crate) struct CommandOutput {
@@ -78,39 +80,32 @@ pub(crate) fn execute(cli: &Cli) -> Result<CommandOutput, CliError> {
     }
 }
 
-/// Run the offline skill preflight without touching models or subprocesses.
+/// Run offline skill preflight or guarded live HTTP evolution.
 fn run_skill(args: &SkillArgs, json: bool) -> Result<CommandOutput, CliError> {
     validate_skill_paths(args)?;
     if args.test_cmd.is_some() {
         return Err(CliError::message(
-            "--test-cmd is refused: the offline CLI never executes subprocesses",
+            "--test-cmd is refused: the pure-Rust CLI never executes subprocesses",
         ));
     }
-    if !args.dry_run {
+    if args.run_tests {
         return Err(CliError::message(
-            "live skill evolution is disabled in the offline CLI; pass --dry-run to validate preflight",
+            "--run-tests is refused: the pure-Rust CLI never executes subprocesses",
         ));
     }
-    if args.max_iterations == 0 {
-        return Err(CliError::message("Iterations must be positive"));
-    }
-    if !args.significance_alpha.is_finite()
-        || args.significance_alpha <= 0.0
-        || args.significance_alpha >= 1.0
-    {
-        return Err(CliError::message(
-            "significance_alpha must be strictly between 0 and 1",
-        ));
-    }
+    validate_skill_options(args)?;
     let options = args.pipeline_options();
-    let predictor = ScriptedPredictor::new();
-    let dataset = StaticDatasetProvider::new(DatasetSplit::default());
-    let mut optimizer = StaticOptimizer::unchanged();
-    let result = evolve(
-        &options,
-        PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
-    )
-    .map_err(CliError::from)?;
+    let result = if args.dry_run {
+        let predictor = ScriptedPredictor::new();
+        let dataset = StaticDatasetProvider::new(DatasetSplit::default());
+        let mut optimizer = StaticOptimizer::unchanged();
+        evolve(
+            &options,
+            PipelineDependencies::new(&predictor, &dataset, &mut optimizer),
+        )?
+    } else {
+        crate::live::run_live_skill(&options)?
+    };
     let code = ExitCode::from_status(result.status_str());
     let stdout = if json {
         let value = result.to_value();
@@ -128,9 +123,86 @@ fn run_skill(args: &SkillArgs, json: bool) -> Result<CommandOutput, CliError> {
     })
 }
 
+fn validate_skill_options(args: &SkillArgs) -> Result<(), CliError> {
+    if args.max_iterations == 0 {
+        return Err(CliError::message("Iterations must be positive"));
+    }
+    if !args.significance_alpha.is_finite()
+        || args.significance_alpha <= 0.0
+        || args.significance_alpha >= 1.0
+    {
+        return Err(CliError::message(
+            "significance_alpha must be strictly between 0 and 1",
+        ));
+    }
+    let timeout = args.request_timeout.unwrap_or(DEFAULT_TIMEOUT_SECONDS);
+    if !timeout.is_finite() || timeout <= 0.0 || timeout > 300.0 {
+        return Err(CliError::message(
+            "--request-timeout must be finite and in (0, 300] seconds",
+        ));
+    }
+    if args.lm_retries.unwrap_or(DEFAULT_NUM_RETRIES) > MAX_NUM_RETRIES {
+        return Err(CliError::message(format!(
+            "--lm-retries must be in [0, {MAX_NUM_RETRIES}]"
+        )));
+    }
+    if args.max_lm_calls == Some(0) {
+        return Err(CliError::message("--max-lm-calls must be at least 1"));
+    }
+    if args
+        .max_wall_seconds
+        .is_some_and(|seconds| !seconds.is_finite() || seconds <= 0.0)
+    {
+        return Err(CliError::message(
+            "--max-wall-seconds must be a positive finite number",
+        ));
+    }
+    for (flag, name) in [
+        ("--api-key-env", args.api_key_env.as_deref()),
+        (
+            "--reflection-api-key-env",
+            args.reflection_api_key_env.as_deref(),
+        ),
+    ] {
+        if let Some(name) = name {
+            Endpoint::new("http://127.0.0.1/v1", Some(name), false)
+                .map_err(|error| CliError::message(format!("invalid {flag}: {error}")))?;
+        }
+    }
+    if !args.dry_run
+        && (args
+            .eval_model
+            .as_deref()
+            .is_none_or(|model| model.trim().is_empty())
+            || args
+                .optimizer_model
+                .as_deref()
+                .is_none_or(|model| model.trim().is_empty()))
+    {
+        return Err(CliError::message(
+            "live HTTP evolution requires --eval-model and --optimizer-model",
+        ));
+    }
+    if !args.dry_run
+        && args
+            .api_base
+            .as_deref()
+            .is_none_or(|base| base.trim().is_empty())
+    {
+        return Err(CliError::message(
+            "live HTTP evolution requires --api-base; use --dry-run for offline preflight",
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse symbolic links in every user-supplied skill path.
+///
+/// A leading `~` component is expanded against the process home directory
+/// before the check, so `--output-dir ~/symlink` is refused before any dataset
+/// or model HTTP request.
 fn validate_skill_paths(args: &SkillArgs) -> Result<(), CliError> {
-    refuse_symlink(Path::new(args.skill.as_str()))?;
+    refuse_symlink(&fsutil::expand_tilde(Path::new(args.skill.as_str())))?;
     for path in [
         args.hermes_path.as_deref(),
         args.dataset.as_deref(),
@@ -139,7 +211,7 @@ fn validate_skill_paths(args: &SkillArgs) -> Result<(), CliError> {
     .into_iter()
     .flatten()
     {
-        refuse_symlink(path)?;
+        refuse_symlink(&fsutil::expand_tilde(path))?;
     }
     Ok(())
 }
@@ -482,19 +554,41 @@ struct ContinuationReport {
     crate_version: &'static str,
 }
 
-/// Forward arguments to the target-suite command surface.
+/// Forward arguments to offline target evaluation or the guarded live HTTP backend.
 fn run_targets(args: &ForwardArgs) -> Result<CommandOutput, CliError> {
-    if !contains_help(&args.args) {
+    let parsed = if contains_help(&args.args) {
+        None
+    } else {
         let parser = targets_cli::build_parser();
         match parser.parse_args(&args.args) {
-            Ok(parsed) => validate_target_paths(&parsed)?,
+            Ok(parsed) => {
+                validate_target_paths(&parsed)?;
+                Some(parsed)
+            }
             Err(message) => {
                 return Err(CliError::Usage(format!("{}\n{message}", parser.usage())));
             }
         }
-    }
+    };
     let mut buffer = Vec::new();
-    let code = targets_cli::run_with_writer(&args.args, &mut buffer);
+    let code = match parsed {
+        Some(parsed) if parsed.mode == targets_cli::Mode::Live => {
+            match crate::live::HttpTargetsBackend::new(&parsed) {
+                Ok(backend) => {
+                    targets_cli::run_with_live_backend(&args.args, &backend, &mut buffer)
+                }
+                Err(error) => {
+                    let value = json!({"decision": "incomplete", "error": error.to_string()});
+                    return Ok(CommandOutput {
+                        code: ExitCode::Usage,
+                        stdout: format!("{}\n", serde_json::to_string(&value)?),
+                        stderr: String::new(),
+                    });
+                }
+            }
+        }
+        _ => targets_cli::run_with_writer(&args.args, &mut buffer),
+    };
     let stdout = String::from_utf8(buffer).map_err(|error| {
         CliError::message(format!("targets output is not valid UTF-8: {error}"))
     })?;
@@ -512,9 +606,12 @@ fn validate_target_paths(args: &targets_cli::CliArgs) -> Result<(), CliError> {
         refuse_symlink(out)?;
     }
     if let Some(source) = &args.from_source {
-        let (path, _) = source
-            .rsplit_once(':')
-            .map_or(("", source.as_str()), |(path, symbol)| (path, symbol));
+        // A value without `:` is malformed: treat the whole string as a path
+        // for the symlink refusal instead of skipping the check.
+        let path = match source.rsplit_once(':') {
+            Some((path, _)) => path,
+            None => source.as_str(),
+        };
         refuse_symlink(Path::new(path))?;
     }
     Ok(())

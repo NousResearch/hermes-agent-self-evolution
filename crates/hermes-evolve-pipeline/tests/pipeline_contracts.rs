@@ -2128,6 +2128,70 @@ fn synthetic_dataset_provider_generates_and_saves() {
 }
 
 #[test]
+fn synthetic_dataset_jsonl_matches_python_dumps_spacing_and_escapes() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill_path = write_skill(root, "addition", BASELINE_BODY);
+    let skill = hermes_evolve_optimize::skill_module::load_skill(&skill_path).unwrap();
+    let save_dir = root.join("synth-format");
+    let cases: Vec<Value> = (0..8)
+        .map(|index| {
+            json!({
+                "task_input": format!("ünïcode ✓ synthetic case {index}"),
+                "expected_behavior": "exact:correct",
+                "category": format!("category-{index}"),
+            })
+        })
+        .collect();
+    let raw = serde_json::to_string(&Value::Array(cases)).unwrap();
+    let provider = SyntheticDatasetProvider::new(StaticSyntheticGenerator::new(raw));
+    let request = DatasetRequest {
+        skill: &skill,
+        skill_slug: "addition",
+        config: &EvolutionConfig::default(),
+        eval_source: EvalSource::Synthetic,
+        dataset_path: Some(save_dir.as_path()),
+        claude_projects: false,
+        score_saved_task: false,
+        allow_session_data: false,
+    };
+    let dataset = provider.load(&request).unwrap();
+    let total = dataset
+        .train
+        .len()
+        .saturating_add(dataset.val.len())
+        .saturating_add(dataset.holdout.len());
+    assert_eq!(total, 8);
+
+    // Every saved row is byte-identical to Python's `json.dumps` output with
+    // `", "` and `": "` separators and `ensure_ascii` escaping: non-ASCII
+    // characters appear only as `\uXXXX` escape sequences.
+    let expected: std::collections::BTreeSet<String> = (0..8)
+        .map(|index| {
+            format!(
+                "{{\"task_input\": \"\\u00fcn\\u00efcode \\u2713 synthetic case {index}\", \"expected_behavior\": \"exact:correct\", \"difficulty\": \"medium\", \"category\": \"category-{index}\", \"source\": \"synthetic\"}}"
+            )
+        })
+        .collect();
+    let mut saved: Vec<String> = Vec::new();
+    for split in ["train.jsonl", "val.jsonl", "holdout.jsonl"] {
+        let text = fs::read_to_string(save_dir.join(split)).unwrap();
+        assert!(text.is_ascii(), "{split} must be pure ASCII: {text}");
+        assert!(
+            text.contains(", "),
+            "{split} must use Python spacing: {text}"
+        );
+        assert!(
+            text.contains("\": \""),
+            "{split} must use Python spacing: {text}"
+        );
+        saved.extend(text.lines().map(str::to_owned));
+    }
+    let saved: std::collections::BTreeSet<String> = saved.into_iter().collect();
+    assert_eq!(saved, expected);
+}
+
+#[test]
 fn holdout_units_and_unit_means_contracts() {
     let duplicate = DatasetSplit {
         train: Vec::new(),

@@ -426,18 +426,39 @@ fn http_client_rejects_oversized_request_before_sending() {
 }
 
 #[test]
-fn http_client_rejects_plaintext_when_remote_is_allowed() {
+fn http_client_allows_local_plaintext_when_remote_is_allowed() {
+    // A local loopback HTTP endpoint stays usable when remote permission is
+    // set, so mixed local-HTTP plus remote-HTTPS configurations work.
+    let server = TestServer::start(vec![Reply::success()]);
+    let mut binding = binding(&server.base_url, None, None);
+    binding.endpoint =
+        Some(Endpoint::new(&server.base_url, None, true).expect("validated endpoint"));
+
+    let client = HttpLlmClient::from_binding(&binding).expect("HTTP client");
+    let response = client.complete(&request()).expect("completion response");
+
+    assert_eq!(response.text, "completed text");
+    assert_eq!(server.finish().len(), 1);
+}
+
+#[test]
+fn http_client_builds_remote_https_and_rejects_remote_plaintext() {
+    // Remote HTTPS with remote permission builds a client pinned to HTTPS and
+    // public DNS answers; no request is needed to prove construction works.
     let mut binding = binding("http://127.0.0.1:9/v1", None, None);
     binding.endpoint =
-        Some(Endpoint::new("http://127.0.0.1:9/v1", None, true).expect("validated endpoint"));
+        Some(Endpoint::new("https://192.0.2.1/v1", None, true).expect("remote https endpoint"));
+    let client = HttpLlmClient::from_binding(&binding).expect("HTTP client");
+    drop(client);
 
-    let error = HttpLlmClient::from_binding(&binding).expect_err("plaintext remote endpoint");
-
-    assert!(matches!(error, LmError::Config(_)));
+    // Remote plaintext is refused during endpoint construction, and the same
+    // URL surfaces the refusal when routed through a binding.
+    let error = Endpoint::new("http://192.0.2.1/v1", None, true).expect_err("remote plaintext");
     assert!(
         error
             .to_string()
-            .contains("remote endpoints must use https")
+            .contains("remote endpoints must use https"),
+        "{error}"
     );
 }
 

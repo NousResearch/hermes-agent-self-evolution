@@ -11,7 +11,11 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 /// Renders a JSON value like `json.dumps(value, ensure_ascii=..., sort_keys=...)`.
-pub(crate) fn dumps(value: &Value, ensure_ascii: bool, sort_keys: bool) -> String {
+///
+/// Uses Python's `", "` and `": "` separators and escapes non-ASCII characters
+/// as `\uXXXX` when `ensure_ascii` is set, so dependent crates write
+/// byte-identical JSONL documents.
+pub fn dumps(value: &Value, ensure_ascii: bool, sort_keys: bool) -> String {
     let mut output = String::new();
     write_value(value, ensure_ascii, sort_keys, &mut output);
     output

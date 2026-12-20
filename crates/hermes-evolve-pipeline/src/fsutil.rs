@@ -60,20 +60,52 @@ fn same_file_identity(left: &Metadata, right: &Metadata) -> bool {
     }
 }
 
+/// Report whether `path` is a symbolic link, including dangling links.
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
 /// Reports whether `path` or any existing ancestor is a symbolic link.
 ///
-/// Every component up to the filesystem root is inspected with
-/// `symlink_metadata`, which does not follow links. Missing components are
-/// ignored. This is a check-then-open boundary that is sound on non-mutating
-/// trees; callers that create or rename files re-check it around every
-/// filesystem mutation.
+/// Relative paths are anchored against the process working directory, and
+/// components are walked incrementally so `..` components re-check the
+/// physical prefix they resolve through. Symbolic links in the working
+/// directory's own ancestors, or introduced by a `..`-traversing symlink, are
+/// therefore refused too. Missing components are ignored, so the check also
+/// covers output paths that do not exist yet. An unreadable working directory
+/// and a `..` walk that loses its anchor both report a symbolic link, so every
+/// caller fails closed instead of walking an unanchored path.
 pub fn has_symlink_component(path: &Path) -> bool {
-    path.ancestors()
-        .filter(|ancestor| !ancestor.as_os_str().is_empty())
-        .any(|ancestor| {
-            std::fs::symlink_metadata(ancestor)
-                .is_ok_and(|metadata| metadata.file_type().is_symlink())
-        })
+    let anchored = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let Ok(current) = std::env::current_dir() else {
+            return true;
+        };
+        current.join(path)
+    };
+    let mut current = PathBuf::new();
+    for component in anchored.components() {
+        match component {
+            Component::ParentDir => {
+                if is_symlink(&current) {
+                    return true;
+                }
+                if !current.pop() && !current.has_root() {
+                    return true;
+                }
+                if is_symlink(&current) {
+                    return true;
+                }
+            }
+            Component::CurDir => {}
+            component => current.push(component.as_os_str()),
+        }
+        if is_symlink(&current) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Build the error reported when a path or ancestor is a symbolic link.
@@ -83,15 +115,8 @@ fn refuse_symlink(path: &Path) -> PipelineError {
 
 /// Refuse `path` when any existing component is a symbolic link.
 pub(crate) fn ensure_no_symlink_components(path: &Path) -> Result<()> {
-    for ancestor in path
-        .ancestors()
-        .filter(|ancestor| !ancestor.as_os_str().is_empty())
-    {
-        if std::fs::symlink_metadata(ancestor)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
-        {
-            return Err(refuse_symlink(ancestor));
-        }
+    if has_symlink_component(path) {
+        return Err(refuse_symlink(path));
     }
     Ok(())
 }
@@ -560,4 +585,35 @@ fn civil_from_days(days: i64) -> Result<(i64, u32, u32)> {
     let day = u32::try_from(day)
         .map_err(|_| PipelineError::Value("timestamp is out of range".to_owned()))?;
     Ok((adjusted_year, month, day))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io;
+    use std::path::PathBuf;
+
+    #[test]
+    fn relative_parent_walk_refuses_symlink_traversal() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        std::fs::create_dir(temp.path().join("real"))?;
+        std::os::unix::fs::symlink("real", temp.path().join("alias"))?;
+
+        let current = std::env::current_dir()?;
+        let mut relative = PathBuf::new();
+        for _ in current.ancestors().skip(1) {
+            relative.push("..");
+        }
+        relative.push(
+            temp.path()
+                .strip_prefix("/")
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+        );
+
+        let clean = relative.join("real").join("fresh");
+        assert!(!super::has_symlink_component(&clean));
+
+        let escaped = relative.join("alias").join("..").join("escaped");
+        assert!(super::has_symlink_component(&escaped));
+        Ok(())
+    }
 }

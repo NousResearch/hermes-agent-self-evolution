@@ -7,12 +7,13 @@
 #![forbid(unsafe_code)]
 
 mod casefold;
-mod pyjson;
 mod util;
 
 pub mod dataset_builder;
 pub mod error;
 pub mod external_importers;
+/// Python-compatible `json.dumps` rendering shared with dependent crates.
+pub mod pyjson;
 pub mod session_import;
 
 pub use error::{IngestError, Result};

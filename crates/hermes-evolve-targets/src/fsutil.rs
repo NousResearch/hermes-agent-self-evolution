@@ -1,22 +1,61 @@
 //! Symbolic-link refusal and regular-file opening for target inputs and outputs.
 
-use std::fs::File;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Result, TargetsError};
 
+/// Counter used to build unique sibling temporary names for atomic writes.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Report whether `path` is a symbolic link, including dangling links.
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
 /// Reports whether `path` or any existing ancestor is a symbolic link.
 ///
-/// Every component up to the filesystem root is inspected with
-/// `symlink_metadata`, which does not follow links. Missing components are
-/// ignored, so the check also covers output paths that do not exist yet.
+/// Relative paths are anchored against the process working directory, and
+/// components are walked incrementally so `..` components re-check the
+/// physical prefix they resolve through. Symbolic links in the working
+/// directory's own ancestors, or introduced by a `..`-traversing symlink, are
+/// therefore refused too. Missing components are ignored, so the check also
+/// covers output paths that do not exist yet. An unreadable working directory
+/// and a `..` walk that loses its anchor both report a symbolic link, so every
+/// caller fails closed instead of walking an unanchored path.
 pub(crate) fn has_symlink_component(path: &Path) -> bool {
-    path.ancestors()
-        .filter(|ancestor| !ancestor.as_os_str().is_empty())
-        .any(|ancestor| {
-            std::fs::symlink_metadata(ancestor)
-                .is_ok_and(|metadata| metadata.file_type().is_symlink())
-        })
+    let anchored = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let Ok(current) = std::env::current_dir() else {
+            return true;
+        };
+        current.join(path)
+    };
+    let mut current = PathBuf::new();
+    for component in anchored.components() {
+        match component {
+            Component::ParentDir => {
+                if is_symlink(&current) {
+                    return true;
+                }
+                if !current.pop() && !current.has_root() {
+                    return true;
+                }
+                if is_symlink(&current) {
+                    return true;
+                }
+            }
+            Component::CurDir => {}
+            component => current.push(component.as_os_str()),
+        }
+        if is_symlink(&current) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Refuse `path` when any existing component is a symbolic link.
@@ -62,10 +101,348 @@ pub(crate) fn open_regular_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )
+))]
+const O_NOFOLLOW: Option<i32> = Some(0x8000);
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )
+))]
+const O_NOFOLLOW: Option<i32> = Some(0x2_0000);
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW: Option<i32> = Some(0x0100);
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW: Option<i32> = None;
+
+/// Return the exact no-follow open flag, or `None` on unsupported Unix targets.
+#[cfg(unix)]
+const fn o_nofollow_flag() -> Option<i32> {
+    O_NOFOLLOW
+}
+
+/// Apply `O_NOFOLLOW`, failing closed when its platform value is unknown.
+#[cfg(unix)]
+fn apply_no_follow(options: &mut OpenOptions) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let flag = o_nofollow_flag().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "O_NOFOLLOW is unsupported on this Unix target",
+        )
+    })?;
+    options.custom_flags(flag);
+    Ok(())
+}
+
+/// Open `path` for appending, creating it when absent.
+///
+/// On supported Unix targets the open uses `O_NOFOLLOW`, so a final component
+/// swapped for a symbolic link between the component check and the open is
+/// refused, and the opened handle must refer to a regular file.
+pub(crate) fn open_append(path: &Path) -> Result<File> {
+    ensure_no_symlink_components(path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    apply_no_follow(&mut options)?;
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular_file(path));
+    }
+    Ok(file)
+}
+
+/// Write `bytes` atomically through an exclusive temporary file and rename.
+///
+/// The parent directory is verified immediately before the temporary file is
+/// created and again before the rename, the temporary file is created
+/// exclusively with `O_NOFOLLOW` on Unix, and the opened handle must refer to
+/// a regular file. A target path swapped for a symbolic link between the
+/// component check and the rename is refused rather than followed.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    ensure_no_symlink_components(path)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let parent_metadata = std::fs::symlink_metadata(parent)?;
+    if !parent_metadata.file_type().is_dir() {
+        return Err(TargetsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{}: refusing non-directory parent", parent.display()),
+        )));
+    }
+    let Some(file_name) = path.file_name() else {
+        return Err(TargetsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{}: target path has no file name", path.display()),
+        )));
+    };
+    let base_name = file_name.to_string_lossy().into_owned();
+    let process = std::process::id();
+    let mut last_error: Option<std::io::Error> = None;
+    for _ in 0..100 {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temporary = parent.join(format!(".{base_name}.{process}.{counter}.tmp"));
+        verify_parent(parent, &parent_metadata)?;
+        match open_exclusive_regular(&temporary, parent, &parent_metadata) {
+            Ok(mut file) => {
+                if let Err(error) =
+                    write_and_rename(&mut file, &temporary, path, parent, &parent_metadata, bytes)
+                {
+                    remove_temporary(&temporary, parent, &parent_metadata);
+                    return Err(error);
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(TargetsError::Io(error)),
+        }
+    }
+    Err(TargetsError::Io(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "temporary file collision",
+        )
+    })))
+}
+
+/// Open a new exclusive regular file without following an existing symlink.
+fn open_exclusive_regular(
+    path: &Path,
+    parent: &Path,
+    parent_metadata: &std::fs::Metadata,
+) -> std::result::Result<File, std::io::Error> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    apply_no_follow(&mut options)?;
+    let file = options.open(path)?;
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            drop(file);
+            remove_temporary(path, parent, parent_metadata);
+            return Err(error);
+        }
+    };
+    if !metadata.is_file() {
+        drop(file);
+        remove_temporary(path, parent, parent_metadata);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{}: refusing non-regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// Write, sync, and rename a verified temporary file over the target.
+fn write_and_rename(
+    file: &mut File,
+    temporary: &Path,
+    path: &Path,
+    parent: &Path,
+    parent_metadata: &std::fs::Metadata,
+    bytes: &[u8],
+) -> Result<()> {
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_all()?;
+    verify_parent(parent, parent_metadata)?;
+    verify_temporary_is_opened_file(temporary, file)?;
+    validate_target_path(path)?;
+    std::fs::rename(temporary, path)?;
+    Ok(())
+}
+
+/// Verify the parent directory still resolves to the same real directory.
+fn verify_parent(parent: &Path, expected: &std::fs::Metadata) -> Result<()> {
+    ensure_no_symlink_components(parent)?;
+    let current = std::fs::symlink_metadata(parent)?;
+    if !current.file_type().is_dir() || !same_metadata(expected, &current) {
+        return Err(TargetsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{}: directory changed during atomic write",
+                parent.display()
+            ),
+        )));
+    }
+    Ok(())
+}
+
+/// Remove a temporary file only while the parent directory is unchanged.
+fn remove_temporary(temporary: &Path, parent: &Path, parent_metadata: &std::fs::Metadata) {
+    if verify_parent(parent, parent_metadata).is_ok() {
+        let _ = std::fs::remove_file(temporary);
+    }
+}
+
+/// Verify the temporary path still refers to the regular file we opened.
+fn verify_temporary_is_opened_file(temporary: &Path, file: &File) -> Result<()> {
+    let current = std::fs::symlink_metadata(temporary)?;
+    if !current.file_type().is_file() {
+        return Err(not_regular_file(temporary));
+    }
+    let opened = file.metadata()?;
+    if !opened.is_file() || !same_metadata(&current, &opened) {
+        return Err(TargetsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{}: temporary file changed during atomic write",
+                temporary.display()
+            ),
+        )));
+    }
+    Ok(())
+}
+
+/// Reject a target path that is a symlink or a non-regular file.
+fn validate_target_path(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(TargetsError::Contract(format!(
+                    "refusing symlink: {}",
+                    path.display()
+                )));
+            }
+            if !metadata.file_type().is_file() {
+                return Err(not_regular_file(path));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(TargetsError::Io(error)),
+    }
+}
+
+/// Report whether two metadata snapshots describe the same file on Unix.
+fn same_metadata(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        left.dev() == right.dev() && left.ino() == right.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (left, right);
+        true
+    }
+}
+
 /// Build the error reported for a path that is not a regular file.
 fn not_regular_file(path: &Path) -> TargetsError {
     TargetsError::Io(std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
         format!("{}: refusing non-regular file", path.display()),
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn o_nofollow_flag_matches_target_architecture() {
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        ))]
+        {
+            assert_eq!(super::o_nofollow_flag(), Some(0x2_0000));
+        }
+
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k"
+            )
+        ))]
+        {
+            assert_eq!(super::o_nofollow_flag(), Some(0x8000));
+        }
+
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            assert_eq!(super::o_nofollow_flag(), Some(0x0100));
+        }
+    }
 }

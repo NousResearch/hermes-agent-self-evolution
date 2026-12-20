@@ -7,7 +7,6 @@
 //! `dspy`/LiteLLM.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -361,10 +360,13 @@ impl FileLogger {
     }
 
     /// Append one line to the log file, if configured.
+    ///
+    /// The file is opened with `O_NOFOLLOW` on Unix and verified to be a
+    /// regular file, so a path swapped for a symbolic link between the
+    /// component check and the append is refused.
     pub fn log(&self, message: &str) -> Result<()> {
         if let Some(path) = &self.path {
-            fsutil::ensure_no_symlink_components(path)?;
-            let mut handle = OpenOptions::new().create(true).append(true).open(path)?;
+            let mut handle = fsutil::open_append(path)?;
             writeln!(handle, "{message}")?;
         }
         Ok(())

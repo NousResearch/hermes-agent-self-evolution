@@ -41,7 +41,8 @@ pub mod visibility;
 
 mod pyjson;
 mod pytext;
-mod util;
+/// Filesystem helpers used by the continuation command surface.
+pub mod util;
 
 pub use error::{ContinuationError, Result};
 

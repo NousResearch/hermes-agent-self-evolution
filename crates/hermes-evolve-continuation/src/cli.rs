@@ -4,7 +4,7 @@
 //! verification failure, and `5` an underfunded grid cap.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -401,12 +401,9 @@ pub fn main(argv: &[String]) -> i32 {
     outcome.code
 }
 
-/// Write a fresh file with exclusive creation and optional content.
+/// Write a fresh file through the atomic no-replace helper.
 fn write_fresh_file(path: &Path, content: &str) -> Result<()> {
-    ensure_no_symlink_components(path)?;
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(content.as_bytes())?;
-    file.flush()?;
+    crate::util::write_fresh_atomic(path, content.as_bytes())?;
     Ok(())
 }
 
@@ -441,7 +438,7 @@ pub fn freeze_at(path: &Path) -> CliOutcome {
     }
     let serialized = PyJson::from_value(&manifest_value).to_string_indented(true, 1);
     let contents = format!("{serialized}\n");
-    if let Err(error) = fs::write(path, contents.as_bytes()) {
+    if let Err(error) = crate::util::write_atomic(path, contents.as_bytes()) {
         return fail(&error.to_string(), 2);
     }
     let mut outcome = CliOutcome::success();
