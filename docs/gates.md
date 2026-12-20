@@ -485,6 +485,24 @@ Exit 2 rejects missing cases or non-boolean outcomes; never encode a failed
 build or missing observation as false. The screen does not verify build
 identity, independent tasks, statistical significance or deployment safety.
 
+For a case with several requirements, both commands also accept a map of
+property IDs to booleans **instead of** one boolean per case. Use the same
+shape and the same nonempty set of properties for each case across builds:
+
+```json
+{"base":{"reply":{"marker":false,"size":true},"file":{"read":false,"write":false}},
+ "left":{"reply":{"marker":false,"size":true},"file":{"read":true,"write":false}},
+ "right":{"reply":{"marker":false,"size":true},"file":{"read":false,"write":true}},
+ "joint":{"reply":{"marker":true,"size":false},"file":{"read":true,"write":true}}}
+```
+
+Here the reply still fails, but for a different reason. `patch-union` holds
+and reports `"lost": [["reply", "size"]]`; `union-grades` grades the proposal
+false. Property reports use `[case, property]` pairs so delimiters in IDs
+are unambiguous. Flat panels still return string IDs. Record each result
+independently: a single pass/fail bit cannot recover a lost requirement.
+A gain on one property is not proof the entire case passes.
+
 ## Does a child keep only its own Python state?
 
 In a **fresh disposable worker** with a trusted target Hermes checkout on

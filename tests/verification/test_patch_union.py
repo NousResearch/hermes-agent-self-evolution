@@ -46,3 +46,28 @@ def test_dominated_or_incomplete_union(tmp_path):
     for bad in ({"b": True}, {"a": 1}, {}, None):
         path.write_text(json.dumps(dict(panel, joint=bad)))
         assert main(["patch-union", str(path)]) == 2
+
+
+def test_lost_property_in_a_still_failing_case(tmp_path, capsys):
+    panel = tmp_path / "panel.json"
+    plan = tmp_path / "plan.json"
+    plan.write_text('{"p":["base","left","right","joint"]}')
+    builds = {arm: {"a/b": {"cap": arm != "joint", "marker": arm == "joint"},
+                    "a": {"b/cap": arm in ("left", "joint"), "rows": arm in ("right", "joint")}}
+              for arm in ("base", "left", "right", "joint")}
+    for safe in (False, True):
+        builds["joint"]["a/b"]["cap"] = safe
+        panel.write_text(json.dumps(builds))
+        assert main(["patch-union", str(panel)]) == int(not safe)
+        report = json.loads(capsys.readouterr().out)
+        assert report["lost"] == ([] if safe else [["a/b", "cap"]])
+        assert main(["union-grades", str(plan), str(panel)]) == 0
+        assert json.loads(capsys.readouterr().out) == {"p": safe}
+
+
+def test_property_panels_reject_missing_mixed_and_invalid_checks(tmp_path):
+    path = tmp_path / "panel.json"
+    builds = dict.fromkeys(("base", "left", "right"), {"x": {"cap": True}, "y": {"rows": False}})
+    for bad in ({}, True, {"different": True}, {"cap": 1}, {"cap": True, "extra": False}, {" ": True}):
+        path.write_text(json.dumps(dict(builds, joint={"x": bad, "y": {"rows": True}})))
+        assert main(["patch-union", str(path)]) == 2
