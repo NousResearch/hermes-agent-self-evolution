@@ -8,7 +8,7 @@
 
 Scope: PAR-01 through PAR-50.
 
-Upstream reference: `6550aab44209`.
+Upstream reference: `fb6d752c915b`. This revision adds commit `fb6d752c915b` (#494), which touches `PLAN.md`, `README.md`, `docs/assets/self-evolution.webp`, `docs/code-search.md`, `docs/skills.md`, an `evolution/__init__.py` docstring, `examples/README.md`, `examples/patch-union/*.json`, and the `pyproject.toml` description and URL fields; documentation, examples, and metadata only, with no Rust or Python runtime behavior change, so no matrix row moves. The new `examples/patch-union` files illustrate the same patch composition semantics already implemented by `instruments::patch_union` (PAR-37).
 
 ### Gate results
 
