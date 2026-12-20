@@ -139,4 +139,9 @@ If a model error, truncated generation, DSPy adapter parse failure or invalid sy
 propagates out of dataset construction, the CLI exits 1
 and saves the baseline and `metrics.json` with `status: evaluation_failed`, `failure_stage: dataset`,
 the error class, the call budget and null scores. Budget exhaustion remains a separate exit (5).
+Budgeted dataset and relevance predictions count an unrecovered adapter failure once,
+not once per attempt. Invalid synthetic batches and unparseable relevance JSON also
+record a role failure. A missing scoring object stops budgeted evolution rather than
+shrinking its evaluation set. The standalone importer's best-effort mode still reports
+and skips unparseable scores. A successful adapter fallback is not a failure.
 Other setup errors, such as invalid golden data, can still precede creation of the run directory.

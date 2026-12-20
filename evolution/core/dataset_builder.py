@@ -20,6 +20,7 @@ from typing import Optional
 import dspy
 
 from evolution.core.config import EvolutionConfig
+from evolution.core.models import BudgetedLM, TrackedChainOfThought
 
 
 @dataclass
@@ -222,7 +223,7 @@ class SyntheticDatasetBuilder:
     def __init__(self, config: EvolutionConfig, *, lm=None):
         self.config = config
         self.lm = lm
-        self.generator = dspy.ChainOfThought(self.GenerateTestCases)
+        self.generator = TrackedChainOfThought(self.GenerateTestCases)
 
     def generate(
         self,
@@ -244,9 +245,15 @@ class SyntheticDatasetBuilder:
                 num_cases=n,
             )
 
+        def invalid_cases(message):
+            error = SyntheticDatasetError(message)
+            if isinstance(lm, BudgetedLM):
+                lm.budget.record_failure(lm.role, error)
+            return error
+
         cases_raw = _extract_json_array(result.test_cases)
         if cases_raw is None:
-            raise SyntheticDatasetError("Could not parse test cases from LLM output")
+            raise invalid_cases("Could not parse test cases from LLM output")
 
         examples = []
         for c in cases_raw:
@@ -265,7 +272,7 @@ class SyntheticDatasetBuilder:
                 source="synthetic",
             ))
         if not examples:
-            raise SyntheticDatasetError("LLM returned no usable test cases (each needs task_input and expected_behavior)")
+            raise invalid_cases("LLM returned no usable test cases (each needs task_input and expected_behavior)")
         # Generators collapse onto near-identical scenarios; keep the first of
         # each near-duplicate cluster so one scenario can't sit in train and
         # holdout at once.
