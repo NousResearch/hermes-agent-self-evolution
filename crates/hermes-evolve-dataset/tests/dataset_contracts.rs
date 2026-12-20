@@ -21,9 +21,9 @@ use hermes_evolve_dataset::audit::{
 };
 use hermes_evolve_dataset::error::DatasetError;
 use hermes_evolve_dataset::io::{
-    JsonlLoadOptions, JsonlWriteOptions, MAX_LINE_BYTES, load_dataset_dir, load_jsonl,
-    load_jsonl_with_options, load_split, load_split_named, save_dataset, write_jsonl,
-    write_jsonl_with_options,
+    JsonlLoadOptions, JsonlWriteOptions, MAX_LINE_BYTES, load_dataset_dir,
+    load_golden_dataset_with_history, load_jsonl, load_jsonl_with_options, load_split,
+    load_split_named, require_complete_splits, save_dataset, write_jsonl, write_jsonl_with_options,
 };
 use hermes_evolve_dataset::split::link_related_default;
 use hermes_evolve_dataset::split::split_examples;
@@ -588,6 +588,91 @@ fn split_names_and_dataset_directory_round_trip() {
     assert_eq!(load_dataset_dir(dir.path()).unwrap(), dataset);
     assert_eq!(load_split(dir.path(), Split::Val).unwrap().len(), 1);
     assert!(load_split_named(dir.path(), "bogus").is_err());
+}
+
+#[test]
+fn history_mode_requires_complete_current_splits() {
+    let dir = tempdir().unwrap();
+    let saved = DatasetSplit {
+        holdout: vec![sample("prior")],
+        ..DatasetSplit::default()
+    };
+
+    let complete = dir.path().join("complete");
+    save_dataset(&complete, &saved).unwrap();
+    assert!(require_complete_splits(&complete).unwrap());
+
+    for missing in ["train", "val", "holdout"] {
+        let partial = dir.path().join(format!("partial-{missing}"));
+        save_dataset(&partial, &saved).unwrap();
+        fs::remove_file(partial.join(format!("{missing}.jsonl"))).unwrap();
+        let error = require_complete_splits(&partial).unwrap_err().to_string();
+        assert!(error.contains(&format!("{missing}.jsonl")), "{error}");
+    }
+
+    let only_holdout = dir.path().join("only-holdout");
+    save_dataset(&only_holdout, &saved).unwrap();
+    fs::remove_file(only_holdout.join("train.jsonl")).unwrap();
+    fs::remove_file(only_holdout.join("val.jsonl")).unwrap();
+    assert_eq!(
+        require_complete_splits(&only_holdout)
+            .unwrap_err()
+            .to_string(),
+        "Incomplete current split directory: missing train.jsonl, val.jsonl"
+    );
+
+    let empty = dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    assert!(!require_complete_splits(&empty).unwrap());
+
+    let golden_only = dir.path().join("golden-only");
+    fs::create_dir(&golden_only).unwrap();
+    write_jsonl(&golden_only.join("golden.jsonl"), &[sample("fresh")]).unwrap();
+    assert!(!require_complete_splits(&golden_only).unwrap());
+}
+
+#[test]
+fn history_loader_refuses_partial_splits_and_accepts_golden_sources() {
+    let dir = tempdir().unwrap();
+    let current = dir.path().join("current");
+    let saved = DatasetSplit {
+        holdout: vec![sample("prior")],
+        ..DatasetSplit::default()
+    };
+    save_dataset(&current, &saved).unwrap();
+    fs::remove_file(current.join("holdout.jsonl")).unwrap();
+    let error = load_golden_dataset_with_history(&current, None, 0, true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("holdout.jsonl"), "{error}");
+
+    let rows: Vec<EvalExample> = (0..12)
+        .map(|index| sample(&format!("fresh topic {index}")))
+        .collect();
+    let golden = current.join("golden.jsonl");
+    write_jsonl(&golden, &rows).unwrap();
+    let loaded = load_golden_dataset_with_history(&golden, None, 0, true).unwrap();
+    assert_eq!(loaded.all_examples().len(), 12);
+
+    let golden_only = dir.path().join("golden-only");
+    fs::create_dir(&golden_only).unwrap();
+    write_jsonl(&golden_only.join("golden.jsonl"), &rows).unwrap();
+    let loaded = load_golden_dataset_with_history(&golden_only, None, 0, true).unwrap();
+    assert_eq!(loaded.all_examples().len(), 12);
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_split_symlink_still_counts_as_a_saved_assignment() {
+    let dir = tempdir().unwrap();
+    let current = dir.path().join("current");
+    fs::create_dir(&current).unwrap();
+    std::os::unix::fs::symlink("missing-target", current.join("holdout.jsonl")).unwrap();
+    let error = require_complete_splits(&current).unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "Incomplete current split directory: missing train.jsonl, val.jsonl"
+    );
 }
 
 #[test]

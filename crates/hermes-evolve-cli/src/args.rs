@@ -562,6 +562,8 @@ pub struct DatasetAuditArgs {
     #[arg(long = "seed", default_value_t = 0)]
     pub seed: i64,
     /// Check the holdout against saved earlier train and validation splits.
+    ///
+    /// Repeating the flag is a usage error: run one audit per earlier history.
     #[arg(long = "previous", value_name = "DIR")]
     pub previous: Option<PathBuf>,
 }

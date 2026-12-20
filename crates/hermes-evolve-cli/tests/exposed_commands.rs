@@ -5,6 +5,7 @@
 
 #![allow(clippy::too_many_lines)]
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use hermes_evolve_cli::{ExitCode, parse_args, run};
@@ -785,6 +786,171 @@ fn dataset_audit_previous_requires_evidence_not_row_positions() {
     ]);
     assert_eq!(no_holdout.code, 1);
     assert!(no_holdout.stderr.contains("History audit needs"));
+}
+
+#[test]
+fn dataset_history_audit_never_substitutes_a_rebuilt_holdout() {
+    use hermes_evolve_dataset::io::save_dataset;
+    use hermes_evolve_dataset::types::{DatasetSplit, EvalExample};
+
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let old = root.join("old");
+    let previous = DatasetSplit {
+        train: vec![EvalExample::new("prior", "rubric")],
+        ..DatasetSplit::default()
+    };
+    assert!(save_dataset(&old, &previous).is_ok());
+    let old_text = path_text(&old);
+
+    for missing in ["train", "val", "holdout"] {
+        let new = root.join(format!("current-{missing}"));
+        let current = DatasetSplit {
+            holdout: vec![EvalExample::new("prior", "rubric")],
+            ..DatasetSplit::default()
+        };
+        assert!(save_dataset(&new, &current).is_ok());
+        let golden = new.join("golden.jsonl");
+        let mut fresh = String::new();
+        for index in 0..12 {
+            let _ = writeln!(
+                fresh,
+                "{{\"task_input\":\"fresh topic {index}\",\"expected_behavior\":\"rubric\"}}"
+            );
+        }
+        write_fixture(&golden, &fresh);
+        let new_text = path_text(&new);
+
+        let exposed = invoke(&[
+            "--json",
+            "dataset",
+            "audit",
+            new_text.as_str(),
+            "--previous",
+            old_text.as_str(),
+        ]);
+        assert_eq!(exposed.code, 1);
+        assert_eq!(exposed.stderr, "");
+        assert_eq!(parse_json(&exposed.stdout)["ok"].as_bool(), Some(false));
+
+        assert!(std::fs::remove_file(new.join(format!("{missing}.jsonl"))).is_ok());
+        let ambiguous = invoke(&[
+            "--json",
+            "dataset",
+            "audit",
+            new_text.as_str(),
+            "--previous",
+            old_text.as_str(),
+        ]);
+        assert_eq!(ambiguous.code, 1);
+        assert_eq!(ambiguous.stdout, "");
+        assert!(
+            ambiguous.stderr.contains(&format!("{missing}.jsonl")),
+            "{}",
+            ambiguous.stderr
+        );
+
+        let golden_text = path_text(&golden);
+        let explicit = invoke(&[
+            "--json",
+            "dataset",
+            "audit",
+            golden_text.as_str(),
+            "--previous",
+            old_text.as_str(),
+        ]);
+        assert_eq!(explicit.code, 0, "{}", explicit.stderr);
+        assert_eq!(explicit.stderr, "");
+
+        let ordinary = invoke(&["--json", "dataset", "audit", new_text.as_str()]);
+        assert_eq!(ordinary.code, 0, "{}", ordinary.stderr);
+        assert_eq!(ordinary.stderr, "");
+
+        let Ok(entries) = std::fs::read_dir(&new) else {
+            panic!("failed to read fixture directory {}", new.display());
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                panic!("failed to read fixture entry in {}", new.display());
+            };
+            let path = entry.path();
+            if path != golden {
+                assert!(std::fs::remove_file(&path).is_ok());
+            }
+        }
+        let golden_only = invoke(&[
+            "--json",
+            "dataset",
+            "audit",
+            new_text.as_str(),
+            "--previous",
+            old_text.as_str(),
+        ]);
+        assert_eq!(golden_only.code, 0, "{}", golden_only.stderr);
+        assert_eq!(golden_only.stderr, "");
+    }
+}
+
+#[test]
+fn dataset_history_audit_does_not_silently_ignore_first_history() {
+    use hermes_evolve_dataset::io::save_dataset;
+    use hermes_evolve_dataset::types::{DatasetSplit, EvalExample};
+
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let old = root.join("old");
+    let other = root.join("other");
+    let new = root.join("new");
+    assert!(
+        save_dataset(
+            &old,
+            &DatasetSplit {
+                train: vec![EvalExample::new("seen", "rubric")],
+                ..DatasetSplit::default()
+            },
+        )
+        .is_ok()
+    );
+    assert!(
+        save_dataset(
+            &other,
+            &DatasetSplit {
+                train: vec![EvalExample::new("unrelated", "rubric")],
+                ..DatasetSplit::default()
+            },
+        )
+        .is_ok()
+    );
+    assert!(
+        save_dataset(
+            &new,
+            &DatasetSplit {
+                holdout: vec![EvalExample::new("seen", "rubric")],
+                ..DatasetSplit::default()
+            },
+        )
+        .is_ok()
+    );
+    let old_text = path_text(&old);
+    let other_text = path_text(&other);
+    let new_text = path_text(&new);
+    let repeated = invoke(&[
+        "--json",
+        "dataset",
+        "audit",
+        new_text.as_str(),
+        "--previous",
+        old_text.as_str(),
+        "--previous",
+        other_text.as_str(),
+    ]);
+    assert_eq!(repeated.code, 2);
+    assert_eq!(repeated.stdout, "");
+    assert!(
+        repeated.stderr.contains("--previous"),
+        "{}",
+        repeated.stderr
+    );
 }
 
 #[cfg(unix)]

@@ -1,6 +1,6 @@
 //! Bounded JSONL reading and writing plus split-aware dataset persistence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -284,6 +284,33 @@ pub fn save_dataset(path: &Path, dataset: &DatasetSplit) -> Result<()> {
     Ok(())
 }
 
+/// Return whether a directory holds a complete saved split set.
+///
+/// Any present `train.jsonl`, `val.jsonl`, or `holdout.jsonl` file means all
+/// three are required. An incomplete set is an error: history audits must never
+/// substitute a freshly generated holdout for a missing saved file. Presence is
+/// read from directory entries, so a dangling split symlink still counts as a
+/// saved assignment. An empty directory returns `false`, allowing the caller to
+/// fall back to `golden.jsonl`.
+pub fn require_complete_splits(path: &Path) -> Result<bool> {
+    let present = present_split_files(path)?;
+    if present.is_empty() {
+        return Ok(false);
+    }
+    let mut missing: Vec<&str> = ["train.jsonl", "val.jsonl", "holdout.jsonl"]
+        .into_iter()
+        .filter(|name| !present.contains(*name))
+        .collect();
+    if missing.is_empty() {
+        return Ok(true);
+    }
+    missing.sort_unstable();
+    Err(DatasetError::Validation(format!(
+        "Incomplete current split directory: missing {}",
+        missing.join(", ")
+    )))
+}
+
 /// Load a golden dataset from a pre-split directory or a single JSONL file.
 ///
 /// Pre-split directories are audited; with `strict` any hard leak raises an
@@ -294,11 +321,45 @@ pub fn load_golden_dataset(
     seed: i64,
     strict: bool,
 ) -> Result<DatasetSplit> {
-    if path.is_dir() && path.join("train.jsonl").exists() {
+    load_golden_dataset_with_mode(path, skill, seed, strict, false)
+}
+
+/// Load a golden dataset while refusing an ambiguous current split directory.
+///
+/// When `path` is a directory with any saved split, all of `train.jsonl`,
+/// `val.jsonl`, and `holdout.jsonl` must be present. Empty train and validation
+/// files are allowed. A directory with no saved split files and a single golden
+/// file both fall back to the ordinary linked and seeded split.
+pub fn load_golden_dataset_with_history(
+    path: &Path,
+    skill: Option<&str>,
+    seed: i64,
+    strict: bool,
+) -> Result<DatasetSplit> {
+    load_golden_dataset_with_mode(path, skill, seed, strict, true)
+}
+
+fn load_golden_dataset_with_mode(
+    path: &Path,
+    skill: Option<&str>,
+    seed: i64,
+    strict: bool,
+    require_complete: bool,
+) -> Result<DatasetSplit> {
+    let use_splits = if path.is_dir() {
+        if require_complete {
+            require_complete_splits(path)?
+        } else {
+            path.join("train.jsonl").exists()
+        }
+    } else {
+        false
+    };
+    if use_splits {
         let mut dataset = DatasetSplit::default();
         for split in Split::ALL {
             let file = path.join(split.file_name());
-            if file.exists() {
+            if require_complete || file.exists() {
                 let examples = load_jsonl_with_skill(&file, skill, true)?;
                 *dataset.split_mut(split) = examples;
             }
@@ -346,6 +407,20 @@ pub fn load_golden_dataset(
         DEFAULT_VAL_RATIO,
         seed,
     ))
+}
+
+fn present_split_files(path: &Path) -> Result<BTreeSet<String>> {
+    let mut present = BTreeSet::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(name) = name.to_str()
+            && matches!(name, "train.jsonl" | "val.jsonl" | "holdout.jsonl")
+        {
+            present.insert(name.to_owned());
+        }
+    }
+    Ok(present)
 }
 
 /// Load a golden dataset with default skill, seed, and strict validation.

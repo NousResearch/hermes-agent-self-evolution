@@ -1236,9 +1236,10 @@ fn run_dataset_audit(args: &DatasetAuditArgs, json: bool) -> Result<CommandOutpu
     let input = args
         .input_path()
         .ok_or_else(|| CliError::Usage("dataset audit needs an INPUT path".to_owned()))?;
-    let dataset = load_dataset_input(input, args.seed)?;
+    let previous_path = args.previous.as_deref();
+    let dataset = load_dataset_input(input, args.seed, previous_path.is_some())?;
     let mut report = audit_dataset(&dataset);
-    if let Some(previous_path) = args.previous.as_deref() {
+    if let Some(previous_path) = previous_path {
         validate_directory(previous_path, "previous dataset directory")?;
         for split in [Split::Train, Split::Val] {
             validate_file(
@@ -1305,18 +1306,32 @@ fn run_dataset_split(args: &DatasetSplitArgs, json: bool) -> Result<CommandOutpu
 }
 
 /// Load a pre-split directory, a golden file, or one JSONL file.
-fn load_dataset_input(path: &Path, seed: i64) -> Result<DatasetSplit, CliError> {
+///
+/// With `require_complete_splits`, any saved split file in a current dataset
+/// directory makes all three required. An incomplete set is refused rather than
+/// rebuilt from `golden.jsonl`; a directory with no saved split still falls back
+/// to the golden source.
+fn load_dataset_input(
+    path: &Path,
+    seed: i64,
+    require_complete_splits: bool,
+) -> Result<DatasetSplit, CliError> {
     if path.is_dir() {
         validate_directory(path, "dataset directory")?;
-        let mut has_split = false;
-        for split in Split::ALL {
-            let file = path.join(split.file_name());
-            if file.exists() {
-                has_split = true;
-                validate_file(&file, "dataset split")?;
+        let use_splits = if require_complete_splits {
+            hermes_evolve_dataset::io::require_complete_splits(path)?
+        } else {
+            Split::ALL
+                .iter()
+                .any(|split| path.join(split.file_name()).exists())
+        };
+        if use_splits {
+            for split in Split::ALL {
+                let file = path.join(split.file_name());
+                if require_complete_splits || file.exists() {
+                    validate_file(&file, "dataset split")?;
+                }
             }
-        }
-        if has_split {
             return Ok(load_dataset_dir(path)?);
         }
         let golden = path.join("golden.jsonl");

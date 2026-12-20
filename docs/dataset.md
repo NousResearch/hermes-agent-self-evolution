@@ -112,7 +112,15 @@ A fixed seed does not freeze assignments when the roster changes. Keep the
 actual split files from each run. `--previous` requires the previous directory's
 `train.jsonl` and `val.jsonl` (either may be empty, not both), and a nonempty
 current holdout. It never recreates the old split from a golden file. Run it
-once per earlier dataset used to develop the candidate. Use one ID namespace.
+once per earlier dataset used to develop the candidate. Repeating `--previous`
+in one command is an error. Use one ID namespace.
+
+For the current dataset, if **any** split file is present, history mode requires
+all three (`train.jsonl`, `val.jsonl`, `holdout.jsonl`). Empty train and
+validation files are fine. It will not substitute a freshly generated holdout
+when saved files are missing. Pass `golden.jsonl` explicitly to request a new
+split, or use a directory containing only the golden source. Use a fixed snapshot
+while auditing; the command does not lock a directory against concurrent edits.
 
 The ordinary audit still runs. A current holdout row matching an earlier train
 or validation row by normalized task, case ID or stable group makes the command
