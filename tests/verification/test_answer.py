@@ -2,7 +2,23 @@ import json
 
 import pytest
 
-from evolution.verification.answer import grade_record
+from evolution.verification.answer import grade_record, grade_tokens
+
+
+@pytest.mark.parametrize("output, reason", [
+    (" RED 1\n", "exact"), (None, "missing"), ("  ", "missing"),
+    ("red  1", "format_only"), ("RED\n1", "format_only"),
+    ("RED 2", "wrong_value"), ("GREEN 1", "wrong_value"),
+    ("RED 1 because private", "wrong_count"), ("`RED 1`", "wrong_value"),
+])
+def test_strict_tokens(output, reason):
+    assert grade_tokens(output, "RED 1") == reason
+
+
+def test_token_gold_is_canonical():
+    for gold in (None, "", " RED", "RED  1", "RED\t1"):
+        with pytest.raises(ValueError):
+            grade_tokens("private", gold)
 
 
 @pytest.mark.parametrize("output, reason", [
