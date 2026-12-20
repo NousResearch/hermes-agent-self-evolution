@@ -22,6 +22,7 @@ from typing import Callable, Optional
 import dspy
 
 from evolution.core.config import EvolutionConfig
+from evolution.core.models import TrackedChainOfThought
 
 
 @dataclass
@@ -77,7 +78,7 @@ class LLMJudge:
 
     def __init__(self, config: EvolutionConfig, lm: Optional[dspy.LM] = None):
         self.config = config
-        self.judge = dspy.ChainOfThought(JudgeSignature)
+        self.judge = TrackedChainOfThought(JudgeSignature)
         # Build the LM once; temperature 0 keeps repeat judgments of the same
         # output stable (DSPy's cache then makes them identical).
         self.lm = lm if lm is not None else dspy.LM(config.judge_model or config.eval_model, temperature=0.0)

@@ -15,6 +15,8 @@ from typing import Iterable, Optional
 import dspy
 import yaml
 
+from evolution.core.models import TrackedChainOfThought
+
 
 def split_frontmatter(raw: str) -> tuple[str, str]:
     """Split a SKILL.md into (frontmatter, body).
@@ -183,7 +185,7 @@ class SkillModule(dspy.Module):
 
     def __init__(self, skill_text: str):
         super().__init__()
-        self.predictor = dspy.ChainOfThought(TaskWithSkill.with_instructions(skill_text))
+        self.predictor = TrackedChainOfThought(TaskWithSkill.with_instructions(skill_text))
 
     @property
     def skill_text(self) -> str:

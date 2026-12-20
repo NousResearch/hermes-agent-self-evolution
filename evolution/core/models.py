@@ -245,6 +245,21 @@ def _caller_rollout(rollout_id):
 _ENDPOINT_SCOPE = "evolution.endpoint"
 
 
+class TrackedChainOfThought(dspy.ChainOfThought):
+    """Track final prediction errors against the same LM that DSPy dispatches."""
+
+    def forward(self, **kwargs):
+        lm = kwargs.get("lm", self.predict.lm) or dspy.settings.lm
+        try:
+            return super().forward(**kwargs)
+        except dspy.AdapterParseError as exc:
+            if not isinstance(lm, BudgetedLM):
+                raise
+            lm.budget.record_failure(lm.role, exc)
+            # Optimizers log caught exceptions, including the raw model response.
+            raise dspy.AdapterParseError(exc.adapter_name, exc.signature, "[omitted]") from None
+
+
 class BudgetedLM(dspy.LM):
     """A ``dspy.LM`` that charges a shared :class:`CallBudget` per call."""
 
