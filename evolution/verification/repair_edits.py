@@ -43,6 +43,8 @@ def _compare(work, snapshot, before, after):
             rejected["special"] += 1
         elif path not in after:
             rejected["deleted"] += 1
+        elif path not in before and path.parent.name == "__pycache__" and path.suffix == ".pyc":
+            rejected["cache_path"] += 1
         elif path not in before:
             rejected["new" if allowed else "outside"] += 1
         elif (after[path] ^ before[path]) & 0o111:
