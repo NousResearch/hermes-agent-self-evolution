@@ -99,6 +99,64 @@ pub fn paired_permutation_pvalue(
     }
 }
 
+/// One-sided paired sign-flip test over exact rational scores.
+///
+/// Differences, unit means, and tie detection stay rational until the p-value is
+/// converted to `f64` for reporting.
+///
+/// # Errors
+///
+/// Returns [`StatsError::Value`] when the sequences differ in length.
+pub fn paired_permutation_pvalue_exact(
+    baseline: &[BigRational],
+    evolved: &[BigRational],
+    opts: PairedPermutationOptions,
+) -> Result<f64> {
+    if baseline.len() != evolved.len() {
+        return Err(StatsError::Value(
+            "baseline and evolved must be the same length".to_owned(),
+        ));
+    }
+    let diffs: Vec<BigRational> = baseline
+        .iter()
+        .zip(evolved)
+        .map(|(base, evolved)| evolved - base)
+        .filter(|diff| !diff.is_zero())
+        .collect();
+    if diffs.is_empty() {
+        return Ok(1.0);
+    }
+    let n = diffs.len();
+    let first = diffs[0].abs();
+    if n <= 8192 && diffs.iter().all(|diff| diff.abs() == first) {
+        let directions: Vec<f64> = diffs
+            .iter()
+            .map(|diff| if diff.is_positive() { 1.0 } else { -1.0 })
+            .collect();
+        return Ok(equal_magnitude_pvalue(&directions, n));
+    }
+    let weights = scaled_rational_weights(&diffs);
+    let observed: BigInt = weights.iter().sum();
+    let abs_diffs: Vec<BigInt> = weights.iter().map(Signed::abs).collect();
+    if n <= opts.exact_max_n {
+        Ok(exact_pvalue(&abs_diffs, &observed, n))
+    } else {
+        Ok(monte_carlo_pvalue(&abs_diffs, &observed, opts))
+    }
+}
+
+/// Scale signed rational differences to integers over their common denominator.
+fn scaled_rational_weights(diffs: &[BigRational]) -> Vec<BigInt> {
+    let mut scale = BigInt::one();
+    for diff in diffs {
+        scale = scale.lcm(diff.denom());
+    }
+    diffs
+        .iter()
+        .map(|diff| diff.numer() * (&scale / diff.denom()))
+        .collect()
+}
+
 /// Convenience wrapper with the default options.
 ///
 /// # Errors

@@ -1,6 +1,7 @@
 //! Optimizer boundary and prompt-budget helpers.
 
 use hermes_evolve_core::config::EvolutionConfig;
+use hermes_evolve_gates::SkillMetric;
 use hermes_evolve_optimize::proposer::SkillEditProposer;
 use hermes_evolve_optimize::skill_module::{SkillDocument, reassemble_skill};
 use hermes_evolve_text::constraints::char_count;
@@ -27,6 +28,8 @@ pub struct OptimizeRequest<'a> {
     pub task_model: &'a str,
     /// Model identifier used for reflective proposals.
     pub reflection_model: &'a str,
+    /// Fitness metric available to optimizers that evaluate candidates.
+    pub metric: &'a SkillMetric,
 }
 
 /// Produces a candidate skill body from the baseline context.

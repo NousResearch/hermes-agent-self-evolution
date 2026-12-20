@@ -388,6 +388,9 @@ version = "0.1.0"
 dependencies = [
  "hermes-evolve-core",
  "hermes-evolve-text",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
  "regex",
  "serde",
  "serde_json",

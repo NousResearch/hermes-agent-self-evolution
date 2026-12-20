@@ -11,8 +11,8 @@ use hermes_evolve_core::config::EvolutionConfig;
 use hermes_evolve_core::digest::{sha256_str, slugify};
 use hermes_evolve_dataset::types::{DatasetSplit, Split};
 use hermes_evolve_gates::{
-    ConstraintResult, ConstraintValidator, GatesError, JudgeRequest, JudgeResult, LLMJudge,
-    RubricJudge, SkillMetric, exact_target, make_skill_metric,
+    ConstraintResult, ConstraintValidator, Fraction, GatesError, JudgeRequest, JudgeResult,
+    LLMJudge, RubricJudge, SkillMetric, exact_target, make_skill_metric,
 };
 use hermes_evolve_lm::LmError;
 use hermes_evolve_lm::budget::CallBudget;
@@ -26,13 +26,15 @@ use hermes_evolve_optimize::skill_module::{
     MAX_SKILL_FILE_BYTES, SkillDocument, SkillPredictor, find_skill, load_skill, reassemble_skill,
     skill_search_dirs,
 };
-use hermes_evolve_stats::permutation::{PairedPermutationOptions, paired_permutation_pvalue};
+use hermes_evolve_stats::permutation::{
+    PairedPermutationOptions, paired_permutation_pvalue, paired_permutation_pvalue_exact,
+};
 use hermes_evolve_text::constraints::char_count;
 use serde_json::{Map, Value};
 
 use crate::artifacts::RunDirectory;
 use crate::dataset::{
-    DatasetProvider, DatasetRequest, HoldoutUnit, audit_dataset, holdout_units,
+    DatasetProvider, DatasetRequest, HoldoutUnit, audit_dataset, exact_unit_means, holdout_units,
     split_overlap_counts, unit_means, validate_dataset_limits,
 };
 use crate::diff::unified_diff;
@@ -639,6 +641,7 @@ fn resolve_factory(
         Some(factory) => factory.clone(),
         None => build_factory(options)?,
     };
+    let factory = configure_identity_pins(factory, options, provided.is_none())?;
     // Resolve keys for every active role now: fail before any work.
     let mut preflight = vec![Role::Task, Role::Judge, Role::Reflection];
     if options.eval_source == EvalSource::Synthetic {
@@ -723,7 +726,16 @@ fn build_factory(options: &PipelineOptions) -> Result<ModelFactory> {
         .map_err(|error| map_lm_config(&error))?;
         spec = spec.with_reflection_endpoint(endpoint);
     }
-    let mut roles = spec.role_specs();
+    ModelFactory::new(spec.role_specs(), factory_options).map_err(|error| map_lm_config(&error))
+}
+
+/// Apply pipeline identity pins and configure the dedicated-run stop policy.
+fn configure_identity_pins(
+    mut factory: ModelFactory,
+    options: &PipelineOptions,
+    pipeline_owned: bool,
+) -> Result<ModelFactory> {
+    let mut pipeline_pin_configured = false;
     for (role, pin) in [
         (Role::Task, options.served_task_model.as_deref()),
         (Role::Judge, options.served_judge_model.as_deref()),
@@ -731,13 +743,20 @@ fn build_factory(options: &PipelineOptions) -> Result<ModelFactory> {
         (Role::Relevance, options.served_relevance_model.as_deref()),
         (Role::Reflection, options.served_reflection_model.as_deref()),
     ] {
-        if let Some(pin) = pin.filter(|value| !value.trim().is_empty())
-            && let Some(role_spec) = roles.get_mut(&role)
-        {
-            role_spec.expected_served_model = Some(pin.to_owned());
+        if let Some(pin) = pin.filter(|value| !value.trim().is_empty()) {
+            pipeline_pin_configured = true;
+            let current = factory.roles().get(&role).cloned().ok_or_else(|| {
+                PipelineError::Value(format!("no model configured for role '{role}'"))
+            })?;
+            factory = factory
+                .with_role(role, current.with_expected_served_model(pin))
+                .map_err(|error| map_lm_config(&error))?;
         }
     }
-    ModelFactory::new(roles, factory_options).map_err(|error| map_lm_config(&error))
+    if pipeline_owned || pipeline_pin_configured {
+        factory.budget().set_stop_on_identity_error(true);
+    }
+    Ok(factory)
 }
 
 /// Return `value` when non-empty, otherwise `fallback`.
@@ -774,7 +793,12 @@ fn execute_run(
     stages.start("dataset", prepared.factory.budget());
     let dataset = match dataset_provider.load(&dataset_request(prepared)) {
         Ok(dataset) => dataset,
-        Err(PipelineError::BudgetExhausted(_)) => {
+        Err(error) => {
+            let failure_type = match error {
+                PipelineError::BudgetExhausted(_) => None,
+                PipelineError::DatasetModel { kind, .. } => Some(kind),
+                error => return Err(error),
+            };
             let run = open_run(prepared, timestamp.as_deref())?;
             return early_stop_result(
                 prepared,
@@ -782,10 +806,9 @@ fn execute_run(
                 &stages,
                 "dataset",
                 elapsed_seconds(run_start)?,
-                None,
+                failure_type,
             );
         }
-        Err(error) => return Err(error),
     };
     let units = match validate_dataset(prepared, &dataset)? {
         DatasetSelection::Ready(units) => units,
@@ -799,11 +822,11 @@ fn execute_run(
     if let Some(result) = resolution_gate(prepared, &units) {
         return Ok(result);
     }
-    let metric = build_metric(prepared, judge.as_ref())?;
+    let mut metric = build_metric(prepared, judge.as_ref())?;
     let run = open_run(prepared, timestamp.as_deref())?;
     stages.start("optimization", prepared.factory.budget());
     let optimize_start = Instant::now();
-    let evolved_body = match optimize_candidate(prepared, optimizer)? {
+    let evolved_body = match optimize_candidate(prepared, optimizer, &metric)? {
         OptimizeOutcome::Completed(body) => {
             validate_candidate_body(prepared, &body)?;
             body.trim().to_owned()
@@ -854,7 +877,7 @@ fn execute_run(
         run_start,
         stages: &stages,
     };
-    if let Some(result) = state.early_after_optimization(&evolved_full)? {
+    if let Some(result) = state.early_after_optimization(&evolved_full, &metric)? {
         return Ok(result);
     }
     if evolved_body == prepared.baseline_body.trim() {
@@ -862,6 +885,9 @@ fn execute_run(
             RunStatus::NoChange,
             value_map([("constraints_passed", Value::Null)]),
         );
+    }
+    if prepared.options.metric == MetricKind::Judge {
+        metric = metric.with_holdout(true);
     }
     let context = FinishContext {
         prepared,
@@ -979,6 +1005,11 @@ struct FinishContext<'a> {
     evolved_full: &'a str,
 }
 
+/// Report whether task failures or the sticky judge flag refuse promotion.
+fn has_recorded_evaluation_failures(prepared: &PreparedRun, metric: &SkillMetric) -> bool {
+    !prepared.factory.budget().snapshot().failures.is_empty() || metric.judge_failed()
+}
+
 /// Run constraints, paired holdout scoring, and the optional source apply.
 fn verify_and_finish(
     context: &FinishContext<'_>,
@@ -988,6 +1019,9 @@ fn verify_and_finish(
     probe_responder: Option<&mut dyn Responder>,
 ) -> Result<EvolveResult> {
     let prepared = context.prepared;
+    if has_recorded_evaluation_failures(prepared, context.metric) {
+        return state.optimization_failed(context.evolved_full);
+    }
     let constraints = match collect_constraints(
         prepared,
         context.evolved_body,
@@ -1003,6 +1037,9 @@ fn verify_and_finish(
         }
         ConstraintOutcome::Ready(results) => results,
     };
+    if has_recorded_evaluation_failures(prepared, context.metric) {
+        return state.optimization_failed(context.evolved_full);
+    }
     if !constraints.iter().all(|result| result.passed) {
         let extras = value_map([
             ("constraints_passed", Value::Bool(false)),
@@ -1026,6 +1063,9 @@ fn verify_and_finish(
         }
         Err(ScoreFailure::Failed(type_name)) => return state.holdout_failed(&type_name),
     };
+    if has_recorded_evaluation_failures(prepared, context.metric) {
+        return state.optimization_failed(context.evolved_full);
+    }
     let eval_stats = compute_stats(prepared, context.units, &scored)?;
     if source_changed(prepared, &eval_stats)? {
         state.finish(RunStatus::SourceChanged, Map::new())?;
@@ -1157,6 +1197,7 @@ enum OptimizeOutcome {
 fn optimize_candidate(
     prepared: &PreparedRun,
     optimizer: &mut dyn SkillOptimizer,
+    metric: &SkillMetric,
 ) -> Result<OptimizeOutcome> {
     let budget = body_char_budget(&prepared.skill, &prepared.config)?;
     let mut proposer = SkillEditProposer::new(
@@ -1175,6 +1216,7 @@ fn optimize_candidate(
         config: &prepared.config,
         task_model: &task_model,
         reflection_model: &reflection_model,
+        metric,
     };
     match optimizer.optimize(&mut request) {
         Ok(body) => Ok(OptimizeOutcome::Completed(body)),
@@ -1286,18 +1328,15 @@ impl RunState<'_> {
     }
 
     /// Return an early result when the factory recorded exhaustion or failures.
-    fn early_after_optimization(&self, evolved_full: &str) -> Result<Option<EvolveResult>> {
+    fn early_after_optimization(
+        &self,
+        evolved_full: &str,
+        metric: &SkillMetric,
+    ) -> Result<Option<EvolveResult>> {
         if self.prepared.factory.budget().exhausted() {
             return self.budget_stop("optimization", evolved_full).map(Some);
         }
-        if !self
-            .prepared
-            .factory
-            .budget()
-            .snapshot()
-            .failures
-            .is_empty()
-        {
+        if has_recorded_evaluation_failures(self.prepared, metric) {
             return self.optimization_failed(evolved_full).map(Some);
         }
         Ok(None)
@@ -1597,6 +1636,7 @@ struct HoldoutStats {
     improvement: f64,
     p_value: f64,
     significant: bool,
+    judge_unit_ratios: Option<(Vec<String>, Vec<String>)>,
 }
 
 /// Compute unit means, paired p-value, and significance verdict.
@@ -1610,16 +1650,33 @@ fn compute_stats(
             "dataset exceeds maximum of {MAX_DATASET_EXAMPLES} examples"
         )));
     }
+    match (&scored.baseline_exact_scores, &scored.evolved_exact_scores) {
+        (Some(baseline), Some(evolved)) => {
+            compute_exact_stats(prepared, units, scored, baseline, evolved)
+        }
+        (None, None) => compute_float_stats(prepared, units, scored),
+        _ => Err(PipelineError::Value(
+            "holdout score representations must match".to_owned(),
+        )),
+    }
+}
+
+/// Compute ordinary holdout statistics for heuristic and literal metrics.
+fn compute_float_stats(
+    prepared: &PreparedRun,
+    units: &[HoldoutUnit],
+    scored: &ScoredHoldout,
+) -> Result<HoldoutStats> {
     let baseline_units = unit_means(units, &scored.baseline_scores)?;
     let evolved_units = unit_means(units, &scored.evolved_scores)?;
     let avg_baseline = mean_finite(&baseline_units)?;
     let avg_evolved = mean_finite(&evolved_units)?;
     let improvement = ensure_finite(avg_evolved - avg_baseline, "improvement")?;
-    let options = PairedPermutationOptions {
-        seed: seed_i64(prepared.config.seed)?,
-        ..PairedPermutationOptions::default()
-    };
-    let p_value = paired_permutation_pvalue(&baseline_units, &evolved_units, options)?;
+    let p_value = paired_permutation_pvalue(
+        &baseline_units,
+        &evolved_units,
+        permutation_options(prepared)?,
+    )?;
     let p_value = ensure_finite(p_value, "p_value")?;
     let significant = improvement > 0.0 && p_value < prepared.config.significance_alpha;
     Ok(HoldoutStats {
@@ -1633,6 +1690,81 @@ fn compute_stats(
         improvement,
         p_value,
         significant,
+        judge_unit_ratios: None,
+    })
+}
+
+/// Compute judge holdout statistics without converting exact scores to floats.
+fn compute_exact_stats(
+    prepared: &PreparedRun,
+    units: &[HoldoutUnit],
+    scored: &ScoredHoldout,
+    baseline: &[Fraction],
+    evolved: &[Fraction],
+) -> Result<HoldoutStats> {
+    let baseline_exact = exact_unit_means(units, baseline)?;
+    let evolved_exact = exact_unit_means(units, evolved)?;
+    let avg_baseline_exact = Fraction::mean(&baseline_exact)
+        .ok_or_else(|| PipelineError::Value("cannot average an empty score list".to_owned()))?;
+    let avg_evolved_exact = Fraction::mean(&evolved_exact)
+        .ok_or_else(|| PipelineError::Value("cannot average an empty score list".to_owned()))?;
+    let improvement_exact = avg_evolved_exact.subtract(&avg_baseline_exact);
+    let baseline_ratios: Vec<_> = baseline_exact
+        .iter()
+        .map(Fraction::ratio)
+        .cloned()
+        .collect();
+    let evolved_ratios: Vec<_> = evolved_exact.iter().map(Fraction::ratio).cloned().collect();
+    let p_value = paired_permutation_pvalue_exact(
+        &baseline_ratios,
+        &evolved_ratios,
+        permutation_options(prepared)?,
+    )?;
+    let p_value = ensure_finite(p_value, "p_value")?;
+    let significant =
+        improvement_exact > Fraction::zero() && p_value < prepared.config.significance_alpha;
+    let baseline_units = exact_float_slice(&baseline_exact, "baseline_unit_scores")?;
+    let evolved_units = exact_float_slice(&evolved_exact, "evolved_unit_scores")?;
+    let judge_unit_ratios = Some((
+        baseline_exact.iter().map(ToString::to_string).collect(),
+        evolved_exact.iter().map(ToString::to_string).collect(),
+    ));
+    Ok(HoldoutStats {
+        baseline_scores: scored.baseline_scores.clone(),
+        evolved_scores: scored.evolved_scores.clone(),
+        first_arm: scored.first_arm.clone(),
+        baseline_units,
+        evolved_units,
+        avg_baseline: exact_float(&avg_baseline_exact, "baseline_score")?,
+        avg_evolved: exact_float(&avg_evolved_exact, "evolved_score")?,
+        improvement: exact_float(&improvement_exact, "improvement")?,
+        p_value,
+        significant,
+        judge_unit_ratios,
+    })
+}
+
+/// Convert an exact score only after all comparisons and paired testing.
+fn exact_float(value: &Fraction, label: &str) -> Result<f64> {
+    let rendered = value
+        .to_f64()
+        .ok_or_else(|| PipelineError::Value(format!("{label} must be finite")))?;
+    ensure_finite(rendered, label)
+}
+
+/// Convert exact unit scores to their reporting representation.
+fn exact_float_slice(values: &[Fraction], label: &str) -> Result<Vec<f64>> {
+    values
+        .iter()
+        .map(|value| exact_float(value, label))
+        .collect()
+}
+
+/// Resolve the paired-test options for one run.
+fn permutation_options(prepared: &PreparedRun) -> Result<PairedPermutationOptions> {
+    Ok(PairedPermutationOptions {
+        seed: seed_i64(prepared.config.seed)?,
+        ..PairedPermutationOptions::default()
     })
 }
 
@@ -1709,6 +1841,21 @@ fn success_extras(
         "evolved_scores".to_owned(),
         float_array(&stats.evolved_scores, "evolved_scores")?,
     );
+    if let Some((baseline, evolved)) = &stats.judge_unit_ratios {
+        extras.insert(
+            "judge_unit_ratios".to_owned(),
+            Value::Object(value_map([
+                (
+                    "baseline",
+                    Value::Array(baseline.iter().cloned().map(Value::String).collect()),
+                ),
+                (
+                    "evolved",
+                    Value::Array(evolved.iter().cloned().map(Value::String).collect()),
+                ),
+            ])),
+        );
+    }
     Ok(extras)
 }
 

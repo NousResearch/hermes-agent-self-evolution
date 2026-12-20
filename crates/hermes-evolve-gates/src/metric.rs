@@ -125,6 +125,16 @@ impl SkillMetric {
         self
     }
 
+    /// Report whether exact judge-only holdout scoring is enabled.
+    pub fn is_holdout(&self) -> bool {
+        self.holdout
+    }
+
+    /// Report whether the attached judge recorded any rejected evaluation.
+    pub fn judge_failed(&self) -> bool {
+        self.judge.as_ref().is_some_and(LLMJudge::failed)
+    }
+
     /// Score a judge prediction exactly, without mixing in a heuristic fallback.
     pub fn holdout_score(&self, gold: &GoldExample, prediction: &Prediction) -> Result<Fraction> {
         if !self.holdout || self.exact || self.judge.is_none() {

@@ -10,7 +10,7 @@ use hermes_evolve_dataset::audit::{
 };
 use hermes_evolve_dataset::split::{link_related_default, split_examples};
 use hermes_evolve_dataset::types::{DatasetSplit, EvalExample, KIND_NEAR_DUPLICATE, Split};
-use hermes_evolve_ingest::IngestError;
+use hermes_evolve_gates::Fraction;
 use hermes_evolve_ingest::dataset_builder::{
     EvalDataset as IngestDataset, EvalExample as IngestExample, GoldenDatasetLoader,
     SyntheticDatasetBuilder,
@@ -149,21 +149,18 @@ impl DatasetProvider for SyntheticDatasetProvider {
             || default_dataset_path(request.skill_slug),
             Path::to_path_buf,
         );
-        let generator = &self.generator;
+        let output = self.generator.generate(
+            request.skill.raw.as_str(),
+            "skill",
+            request.config.eval_dataset_size,
+        )?;
         let builder = SyntheticDatasetBuilder::new(request.config.clone());
         let dataset = builder
-            .generate(
-                request.skill.raw.as_str(),
-                "skill",
-                None,
-                |artifact_text, artifact_type, num_cases| {
-                    generator
-                        .generate(artifact_text, artifact_type, num_cases)
-                        .map_err(|error| IngestError::Validation(error.to_string()))
-                },
-            )
-            .map_err(|error| PipelineError::Dataset(error.to_string()))?;
-        validate_ingest_dataset_limits(&dataset)?;
+            .generate_from_output(&output)
+            .map_err(PipelineError::from)?;
+        validate_ingest_dataset_limits(&dataset).map_err(|error| {
+            PipelineError::dataset_model("SyntheticDatasetError", error.to_string())
+        })?;
         dataset
             .save(&save_path)
             .map_err(|error| PipelineError::Dataset(error.to_string()))?;
@@ -252,7 +249,7 @@ impl DatasetProvider for SessionDatasetProvider {
         };
         let adapter = JudgeAdapter(self.judge.as_ref());
         let dataset = build_dataset_from_external(&self.importers, &options, &adapter)
-            .map_err(|error| PipelineError::Dataset(error.to_string()))?;
+            .map_err(PipelineError::from)?;
         convert_ingest_dataset(&dataset)
     }
 }
@@ -435,6 +432,39 @@ pub fn unit_means(units: &[HoldoutUnit], scores: &[f64]) -> Result<Vec<f64>> {
     for unit in &order {
         if let Some(values) = buckets.get(unit) {
             means.push(mean_finite(values)?);
+        }
+    }
+    Ok(means)
+}
+
+/// Average exact paired scores within each inference unit without rounding ties.
+pub fn exact_unit_means(units: &[HoldoutUnit], scores: &[Fraction]) -> Result<Vec<Fraction>> {
+    if units.len() != scores.len() {
+        return Err(PipelineError::Value(
+            "holdout units and scores must have the same length".to_owned(),
+        ));
+    }
+    if units.len() > MAX_DATASET_EXAMPLES {
+        return Err(PipelineError::Value(format!(
+            "dataset exceeds maximum of {MAX_DATASET_EXAMPLES} examples"
+        )));
+    }
+    let mut order: Vec<HoldoutUnit> = Vec::new();
+    let mut buckets: BTreeMap<HoldoutUnit, Vec<Fraction>> = BTreeMap::new();
+    for (unit, score) in units.iter().zip(scores) {
+        let values = buckets.entry(unit.clone()).or_default();
+        if values.is_empty() {
+            order.push(unit.clone());
+        }
+        values.push(score.clone());
+    }
+    let mut means = Vec::with_capacity(order.len());
+    for unit in &order {
+        if let Some(values) = buckets.get(unit) {
+            let mean = Fraction::mean(values).ok_or_else(|| {
+                PipelineError::Value("cannot average an empty score list".to_owned())
+            })?;
+            means.push(mean);
         }
     }
     Ok(means)

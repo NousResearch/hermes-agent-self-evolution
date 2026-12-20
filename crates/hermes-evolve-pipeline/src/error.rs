@@ -19,6 +19,14 @@ pub enum PipelineError {
     /// The evaluation dataset could not be loaded or validated.
     #[error("{0}")]
     Dataset(String),
+    /// A model-backed evaluation failed while constructing the dataset.
+    #[error("{message}")]
+    DatasetModel {
+        /// Stable exception-style category used by metrics and the call ledger.
+        kind: &'static str,
+        /// Diagnostic text retained for the caller, not persisted in metrics.
+        message: String,
+    },
     /// The optimizer failed to return a candidate body.
     #[error("{0}")]
     Optimizer(String),
@@ -54,6 +62,14 @@ impl PipelineError {
         Self::Value(message.into())
     }
 
+    /// Create a structured dataset evaluation failure.
+    pub fn dataset_model(kind: &'static str, message: impl Into<String>) -> Self {
+        Self::DatasetModel {
+            kind,
+            message: message.into(),
+        }
+    }
+
     /// Return the process exit status associated with this error.
     pub const fn exit_code(&self) -> u8 {
         match self {
@@ -62,6 +78,7 @@ impl PipelineError {
             | Self::SkillNotFound(_)
             | Self::InvalidLessonProbes(_)
             | Self::Dataset(_)
+            | Self::DatasetModel { .. }
             | Self::Optimizer(_)
             | Self::Judge(_)
             | Self::Stats(_)
@@ -81,7 +98,15 @@ impl From<hermes_evolve_dataset::DatasetError> for PipelineError {
 
 impl From<hermes_evolve_ingest::IngestError> for PipelineError {
     fn from(error: hermes_evolve_ingest::IngestError) -> Self {
-        Self::Dataset(error.to_string())
+        match error {
+            hermes_evolve_ingest::IngestError::SyntheticDataset(message) => {
+                Self::dataset_model("SyntheticDatasetError", message)
+            }
+            hermes_evolve_ingest::IngestError::RelevanceScore(message) => {
+                Self::dataset_model("RelevanceScoreError", message)
+            }
+            other => Self::Dataset(other.to_string()),
+        }
     }
 }
 
@@ -103,7 +128,8 @@ impl From<hermes_evolve_lm::LmError> for PipelineError {
             hermes_evolve_lm::LmError::BudgetExhausted { .. } => {
                 Self::BudgetExhausted(error.to_string())
             }
-            _ => Self::Value(error.to_string()),
+            hermes_evolve_lm::LmError::Config(_) => Self::Value(error.to_string()),
+            _ => Self::dataset_model(error.kind(), error.to_string()),
         }
     }
 }

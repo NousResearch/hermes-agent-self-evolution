@@ -3,6 +3,9 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+use num_bigint::BigInt;
+use num_rational::BigRational;
+
 const MAX_DIGITS: usize = 4_096;
 
 /// Canonical `sign * coefficient * 10^exponent` value.
@@ -118,6 +121,27 @@ impl Decimal {
             } else {
                 f64::INFINITY
             })
+    }
+
+    /// Convert the finite decimal exactly into a rational value.
+    pub(crate) fn to_rational(&self) -> Option<BigRational> {
+        let mut numerator = BigInt::parse_bytes(self.digits.as_bytes(), 10)?;
+        if self.is_negative() {
+            numerator = -numerator;
+        }
+        let scale = usize::try_from(self.exponent.unsigned_abs()).ok()?;
+        if scale > MAX_DIGITS {
+            return None;
+        }
+        let power = u32::try_from(scale).ok()?;
+        let factor = BigInt::from(10_u8).pow(power);
+        let denominator = if self.exponent >= 0 {
+            numerator *= factor;
+            BigInt::from(1_u8)
+        } else {
+            factor
+        };
+        Some(BigRational::new(numerator, denominator))
     }
 
     pub(crate) fn mul_small(&self, multiplier: u32) -> Option<Self> {

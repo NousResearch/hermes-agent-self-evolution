@@ -3,6 +3,9 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{ToPrimitive, Zero};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -69,20 +72,109 @@ pub(crate) fn at_most(value: f64, limit: f64) -> f64 {
     if value < limit { value } else { limit }
 }
 
-/// Exact non-negative holdout score backed by a decimal rational value.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Fraction(Decimal);
+/// Exact holdout value backed by arbitrary-precision rational arithmetic.
+#[derive(Debug, Clone)]
+pub struct Fraction {
+    value: BigRational,
+    decimal: Option<Decimal>,
+}
 
 impl Fraction {
     /// Exact zero.
     pub fn zero() -> Self {
-        Self(Decimal::zero())
+        Self {
+            value: BigRational::from_integer(BigInt::zero()),
+            decimal: Some(Decimal::zero()),
+        }
+    }
+
+    /// Compute an exact arithmetic mean, or return `None` for an empty slice.
+    pub fn mean(values: &[Self]) -> Option<Self> {
+        if values.is_empty() {
+            return None;
+        }
+        let mut total = Self::zero();
+        for value in values {
+            total = Self::from_ratio(total.value + &value.value);
+        }
+        total.divide(values.len())
+    }
+
+    /// Return the exact difference `self - other`.
+    pub fn subtract(&self, other: &Self) -> Self {
+        Self::from_ratio(&self.value - &other.value)
+    }
+
+    /// Return the underlying rational value.
+    pub fn ratio(&self) -> &BigRational {
+        &self.value
+    }
+
+    /// Convert to `f64` only for reporting.
+    pub fn to_f64(&self) -> Option<f64> {
+        self.value.to_f64()
+    }
+
+    /// Report whether the value lies in the closed unit interval.
+    pub fn is_in_unit_interval(&self) -> bool {
+        let zero = BigRational::from_integer(BigInt::zero());
+        let one = BigRational::from_integer(BigInt::from(1_u8));
+        zero <= self.value && self.value <= one
+    }
+
+    fn divide(&self, divisor: usize) -> Option<Self> {
+        if divisor == 0 {
+            return None;
+        }
+        let divisor = BigRational::from_integer(BigInt::from(divisor));
+        Some(Self::from_ratio(&self.value / divisor))
+    }
+
+    fn from_decimal(decimal: Decimal) -> Result<Self> {
+        let value = decimal.to_rational().ok_or_else(|| {
+            GatesError::Value("Holdout score exceeds supported precision".to_owned())
+        })?;
+        Ok(Self {
+            value,
+            decimal: Some(decimal),
+        })
+    }
+
+    fn from_ratio(value: BigRational) -> Self {
+        Self {
+            value,
+            decimal: None,
+        }
+    }
+}
+
+impl PartialEq for Fraction {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl Eq for Fraction {}
+
+impl PartialOrd for Fraction {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Fraction {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.value.cmp(&other.value)
     }
 }
 
 impl std::fmt::Display for Fraction {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(formatter)
+        if let Some(decimal) = &self.decimal {
+            decimal.fmt(formatter)
+        } else {
+            self.value.fmt(formatter)
+        }
     }
 }
 
@@ -113,7 +205,7 @@ impl FitnessScore {
             .and_then(|total| total.divide_by_ten())
             .and_then(|total| total.add(&penalty.negated()))
             .ok_or_else(overflow)?;
-        Ok(Fraction(weighted.clamp_negative_to_zero()))
+        Fraction::from_decimal(weighted.clamp_negative_to_zero())
     }
 }
 
