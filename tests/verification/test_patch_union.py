@@ -71,3 +71,39 @@ def test_property_panels_reject_missing_mixed_and_invalid_checks(tmp_path):
     for bad in ({}, True, {"different": True}, {"cap": 1}, {"cap": True, "extra": False}, {" ": True}):
         path.write_text(json.dumps(dict(builds, joint={"x": bad, "y": {"rows": True}})))
         assert main(["patch-union", str(path)]) == 2
+
+
+def test_complete_cases_distinguish_partial_gains_from_solved_tasks(tmp_path, capsys):
+    panel, plan = tmp_path / "panel.json", tmp_path / "plan.json"
+    plan.write_text('{"p":["base","left","right","joint"]}')
+    data = {arm: {"reply": {"fence": arm == "joint", "cap": False}}
+            for arm in ("base", "left", "right", "joint")}
+    panel.write_text(json.dumps(data))
+    assert main(["patch-union", str(panel)]) == 0
+    assert "completed_over" not in json.loads(capsys.readouterr().out)
+    for complete in (False, True):
+        data["joint"]["reply"]["cap"] = complete
+        panel.write_text(json.dumps(data))
+        assert main(["patch-union", str(panel), "--require-complete-gain"]) == int(not complete)
+        result = json.loads(capsys.readouterr().out)
+        assert result["completed_over"] == dict.fromkeys(("base", "left", "right"), ["reply"] if complete else [])
+        assert main(["union-grades", str(plan), str(panel), "--require-complete-gain"]) == 0
+        assert json.loads(capsys.readouterr().out) == {"p": complete}
+
+
+def test_complete_gain_needs_each_parent_but_not_a_joint_only_case(tmp_path, capsys):
+    cases = {"a": {"ok": True}, "b": {"ok": False}, "c": {"old": True, "new": False}}
+    builds = {"base": cases, "left": cases, "right": dict(cases, a={"ok": False}, b={"ok": True}),
+              "joint": dict(cases, b={"ok": True})}
+    panel = tmp_path / "panel.json"
+    plan = tmp_path / "plan.json"
+    plan.write_text('{"p":["base","left","right","joint"]}')
+    for preserve in (True, False):
+        builds["joint"]["c"] = {"old": preserve, "new": False}
+        panel.write_text(json.dumps(builds))
+        assert main(["patch-union", str(panel), "--require-complete-gain"]) == int(not preserve)
+        result = json.loads(capsys.readouterr().out)
+        assert result["completed_over"] == {"base": ["b"], "left": ["b"], "right": ["a"]}
+        assert result["joint_only"] == []
+        assert main(["union-grades", str(plan), str(panel), "--require-complete-gain"]) == 0
+        assert json.loads(capsys.readouterr().out) == {"p": preserve}
