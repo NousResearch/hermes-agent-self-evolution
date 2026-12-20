@@ -551,7 +551,7 @@ def evolve(
     optimization_seconds = time.monotonic() - optimization_start
     console.print(f"\n  Optimization completed in {optimization_seconds:.1f}s")
     if optimizer == "gepa" and proposer.rejected:
-        console.print(f"  [dim]{proposer.rejected} proposal(s) discarded for breaking size/retention limits[/dim]")
+        console.print(f"  [dim]{proposer.rejected} proposal(s) discarded for failing skill checks[/dim]")
 
     # ── 6. Extract evolved skill text ───────────────────────────────────
     evolved_body = optimized_module.skill_text.strip()
