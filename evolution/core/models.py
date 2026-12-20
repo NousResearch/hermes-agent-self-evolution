@@ -209,13 +209,25 @@ class CallBudget:
 
 
 class IncompleteGeneration(RuntimeError):
-    """The provider hit the output limit, even if the partial text parses."""
+    """The provider did not finish a text answer, even if its partial text parses."""
 
 
 def _check_generation(result):
     # DSPy predictors return a normalized response; legacy string calls return lists.
-    if getattr(result, "finish_reason", None) == "length":
+    if isinstance(result, list):
+        return result
+    reason = getattr(result, "finish_reason", None)
+    if reason == "length":
         raise IncompleteGeneration("Model response stopped at the length limit")
+    if reason != "stop":
+        raise IncompleteGeneration("Expected a completed text response")
+    # DSPy can normalize absent or unknown Chat Completions reasons to stop.
+    # Stream usage chunks and other provider formats need not carry a message.
+    raw = getattr(result, "provider_data", None)
+    choices = raw.get("choices") if isinstance(raw, dict) else None
+    choice = choices[0] if isinstance(choices, (list, tuple)) and choices else None
+    if isinstance(choice, dict) and "message" in choice and choice.get("finish_reason") != "stop":
+        raise IncompleteGeneration("Chat completion did not report a normal stop")
     return result
 
 

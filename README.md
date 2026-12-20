@@ -105,7 +105,9 @@ python -m evolution.skills.evolve_skill --skill arxiv \
    Repeated normalized tasks and overlapping conversation
    groups are rejected. Keep a fresh holdout for each independent claim;
    reusing it to select among runs invalidates the nominal significance.
-   An incomplete holdout gives no verdict. A heuristic run cannot `--apply`.
+   An incomplete holdout gives no verdict. For non-streaming Chat Completions,
+   the skill pipeline requires an explicit `finish_reason: "stop"` on the
+   returned message, even if its text parses. A heuristic run cannot `--apply`.
    Significant keyword gains record `proxy_gain` and exit 3, not `improved`:
    adding words like “decimal sum” can raise overlap while breaking a numeric-only
    contract. Reproduce with `python -m tests.skills.check_proxy` (32 local Ollama

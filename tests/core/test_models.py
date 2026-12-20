@@ -352,7 +352,8 @@ def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypat
     assert metrics["evolved_score"] > metrics["baseline_score"]
 
 
-def test_cli_withholds_holdout_when_judge_hits_output_limit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("finish", ["length", "content_filter", "tool_calls", None, "unknown", "absent"])
+def test_cli_withholds_holdout_when_judge_did_not_stop(tmp_path, monkeypatch, finish):
     from tests.core import openai_fixture
 
     original = openai_fixture.completion
@@ -360,7 +361,11 @@ def test_cli_withholds_holdout_when_judge_hits_output_limit(tmp_path, monkeypatc
     def clipped(text, model):
         payload = original(text, model)
         if "correctness" in text:
-            payload["choices"][0]["finish_reason"] = "length"
+            choice = payload["choices"][0]
+            if finish == "absent":
+                del choice["finish_reason"]
+            else:
+                choice["finish_reason"] = finish
         return payload
 
     monkeypatch.setattr(openai_fixture, "completion", clipped)
