@@ -436,7 +436,7 @@ def evolve(
             "skill_name": skill["name"], "skill_path": str(skill_path), "timestamp": timestamp,
             "optimizer": optimizer, "fitness": metric, "iterations": iterations,
             "models": factory.describe(), "lm_budget": factory.budget.snapshot(),
-            "elapsed_seconds": time.time() - start_time, "status": "budget_exhausted",
+            "elapsed_seconds": time.monotonic() - run_start, "status": "budget_exhausted",
             "budget_stage": stage, "candidate_preserved": False,
             "baseline_score": None, "evolved_score": None, "improvement": None, "p_value": None,
         }
@@ -444,7 +444,7 @@ def evolve(
         console.print(f"\n  Output saved to {run_dir}/")
         return {**metrics, "output_dir": str(run_dir)}
 
-    start_time = time.time()
+    run_start = time.monotonic()
     # ── 2. Build or load evaluation dataset ─────────────────────────────
     try:
         dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config, claude_projects, factory,
@@ -512,7 +512,7 @@ def evolve(
 
     # ── 5. Optimize ─────────────────────────────────────────────────────
     console.print(f"\n[bold cyan]Running {optimizer.upper()} optimization...[/bold cyan]\n")
-    start_time = time.time()
+    optimization_start = time.monotonic()
     proposer = SkillEditProposer(
         baseline_body=skill["body"],
         max_chars=_body_char_budget(skill, config),
@@ -529,8 +529,8 @@ def evolve(
             optimized_module = opt.compile(baseline_module, **compile_kwargs)
     except BudgetExhausted as exc:
         return early_stop("optimization", exc)
-    elapsed = time.time() - start_time
-    console.print(f"\n  Optimization completed in {elapsed:.1f}s")
+    optimization_seconds = time.monotonic() - optimization_start
+    console.print(f"\n  Optimization completed in {optimization_seconds:.1f}s")
     if optimizer == "gepa" and proposer.rejected:
         console.print(f"  [dim]{proposer.rejected} proposal(s) discarded for breaking size/retention limits[/dim]")
 
@@ -559,7 +559,7 @@ def evolve(
         "train_examples": len(dataset.train),
         "val_examples": len(dataset.val),
         "holdout_examples": len(dataset.holdout),
-        "elapsed_seconds": elapsed,
+        "optimization_seconds": optimization_seconds,
         "baseline_sha256": _sha256(skill["body"].strip()),
         "evolved_sha256": _sha256(evolved_body),
         "baseline_size": len(baseline_full),
@@ -569,6 +569,7 @@ def evolve(
     def finish(status: str, **extra) -> dict:
         metrics.update(extra)
         metrics["lm_budget"] = factory.budget.snapshot()
+        metrics["elapsed_seconds"] = time.monotonic() - run_start
         metrics["status"] = status
         (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
         console.print(f"\n  Output saved to {run_dir}/")
@@ -671,7 +672,7 @@ def evolve(
         f"{len(evolved_full):,} chars",
         f"{len(evolved_full) - len(baseline_full):+,} chars",
     )
-    table.add_row("Time", "", f"{elapsed:.1f}s", "")
+    table.add_row("Time to verdict", "", f"{time.monotonic() - run_start:.1f}s", "")
     console.print()
     console.print(table)
 

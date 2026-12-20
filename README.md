@@ -114,6 +114,11 @@ python -m evolution.skills.evolve_skill --skill arxiv \
 5. Writes `baseline_skill.md`, `evolved_skill.md`, `skill.diff`, `metrics.json`
    and the optimizer logs to `output/<skill>/<timestamp>/`. `--apply`
    overwrites the source `SKILL.md`, and only for an improved run.
+   `elapsed_seconds` measures from dataset construction through the run's
+   verdict or stop, excluding initial setup and any later `--apply` write.
+   `optimization_seconds` measures optimizer setup and compilation only, when
+   completed. Older completed runs stored only this shorter interval in
+   `elapsed_seconds`; don't compare those values as total run times.
 
 | Exit code | Meaning |
 |-----------|---------|
