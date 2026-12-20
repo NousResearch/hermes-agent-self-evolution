@@ -1,9 +1,10 @@
 //! Optimizer boundary and prompt-budget helpers.
 
 use hermes_evolve_core::config::EvolutionConfig;
+use hermes_evolve_dataset::types::EvalExample;
 use hermes_evolve_gates::SkillMetric;
 use hermes_evolve_optimize::proposer::SkillEditProposer;
-use hermes_evolve_optimize::skill_module::{SkillDocument, reassemble_skill};
+use hermes_evolve_optimize::skill_module::{SkillDocument, SkillPredictor, reassemble_skill};
 use hermes_evolve_text::constraints::char_count;
 
 use crate::Result;
@@ -28,8 +29,16 @@ pub struct OptimizeRequest<'a> {
     pub task_model: &'a str,
     /// Model identifier used for reflective proposals.
     pub reflection_model: &'a str,
-    /// Fitness metric available to optimizers that evaluate candidates.
+    /// Training examples available for reflective minibatches.
+    pub train: &'a [EvalExample],
+    /// Validation examples used to rank candidates.
+    pub val: &'a [EvalExample],
+    /// Task execution boundary shared with holdout scoring.
+    pub predictor: &'a dyn SkillPredictor,
+    /// Fitness metric shared with holdout scoring.
     pub metric: &'a SkillMetric,
+    /// Deterministic run seed.
+    pub seed: u64,
 }
 
 /// Produces a candidate skill body from the baseline context.

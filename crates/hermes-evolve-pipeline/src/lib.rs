@@ -17,6 +17,7 @@ pub mod mock;
 pub mod optimizer;
 pub mod options;
 pub mod pipeline;
+pub mod reflective;
 
 mod scoring;
 mod util;
@@ -27,6 +28,7 @@ pub use options::{EvalSource, MetricKind, OptimizerKind, PipelineOptions};
 pub use pipeline::{
     CandidateTestGate, EvolveResult, PipelineDependencies, RunStatus, evolve, status_exit_code,
 };
+pub use reflective::ReflectiveOptimizer;
 
 /// Exit status for a completed improvement or a dry run.
 pub const EXIT_OK: u8 = 0;

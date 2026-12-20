@@ -826,7 +826,8 @@ fn execute_run(
     let run = open_run(prepared, timestamp.as_deref())?;
     stages.start("optimization", prepared.factory.budget());
     let optimize_start = Instant::now();
-    let evolved_body = match optimize_candidate(prepared, optimizer, &metric)? {
+    let evolved_body = match optimize_candidate(prepared, optimizer, &dataset, predictor, &metric)?
+    {
         OptimizeOutcome::Completed(body) => {
             validate_candidate_body(prepared, &body)?;
             body.trim().to_owned()
@@ -1197,6 +1198,8 @@ enum OptimizeOutcome {
 fn optimize_candidate(
     prepared: &PreparedRun,
     optimizer: &mut dyn SkillOptimizer,
+    dataset: &DatasetSplit,
+    predictor: &dyn SkillPredictor,
     metric: &SkillMetric,
 ) -> Result<OptimizeOutcome> {
     let budget = body_char_budget(&prepared.skill, &prepared.config)?;
@@ -1216,7 +1219,11 @@ fn optimize_candidate(
         config: &prepared.config,
         task_model: &task_model,
         reflection_model: &reflection_model,
+        train: &dataset.train,
+        val: &dataset.val,
+        predictor,
         metric,
+        seed: prepared.config.seed,
     };
     match optimizer.optimize(&mut request) {
         Ok(body) => Ok(OptimizeOutcome::Completed(body)),
