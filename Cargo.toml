@@ -83,6 +83,7 @@ hermes-evolve-optimize = { path = "crates/hermes-evolve-optimize" }
 hermes-evolve-pipeline = { path = "crates/hermes-evolve-pipeline" }
 hermes-evolve-python-src = { path = "crates/hermes-evolve-python-src" }
 hermes-evolve-report = { path = "crates/hermes-evolve-report" }
+hermes-evolve-routing = { path = "crates/hermes-evolve-routing" }
 hermes-evolve-stats = { path = "crates/hermes-evolve-stats" }
 hermes-evolve-targets = { path = "crates/hermes-evolve-targets" }
 hermes-evolve-text = { path = "crates/hermes-evolve-text" }

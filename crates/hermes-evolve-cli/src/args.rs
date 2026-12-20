@@ -1,7 +1,7 @@
 //! Clap command-line surface and conversions into pipeline options.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use hermes_evolve_pipeline::{EvalSource, MetricKind, PipelineOptions};
@@ -12,8 +12,9 @@ use hermes_evolve_pipeline::{EvalSource, MetricKind, PipelineOptions};
     name = "evolve",
     version,
     about = "Offline command surface for the hermes-evolve toolkit",
-    long_about = "Deterministic offline command surface for the hermes-evolve workspace. \
-                  File access is bounded and symlink-safe; no subprocesses or network calls are performed.",
+    long_about = "Deterministic command surface for the hermes-evolve workspace. \
+                  File access is bounded and symlink-safe; no subprocesses are spawned, and \
+                  only `continuation run --provider ollama` connects to loopback HTTP (127.0.0.1).",
     disable_help_subcommand = true,
     propagate_version = true
 )]
@@ -37,8 +38,16 @@ pub enum Command {
     Validate(ValidateArgs),
     /// Run an offline verification subcommand with safe file transport.
     Verify(VerifyArgs),
-    /// Verify and summarize the embedded continuation manifest.
-    Continuation,
+    /// Forward arguments to the target-suite command surface.
+    Targets(ForwardArgs),
+    /// Verify the embedded continuation manifest or run `freeze`, `verify`, `run`, or `report`.
+    Continuation(ForwardArgs),
+    /// Inspect catalogs, evaluate selectors, and replay routing evidence.
+    Routing(RoutingArgs),
+    /// Inspect a skill library, run directories, snapshots, or portable reports.
+    Monitor(MonitorArgs),
+    /// Audit or create bounded dataset splits.
+    Dataset(DatasetArgs),
     /// Print binary version and workspace crate status.
     Version,
 }
@@ -158,6 +167,362 @@ pub struct VerifyArgs {
         required = false
     )]
     pub args: Vec<String>,
+}
+
+/// Arguments forwarded verbatim to a delegated command surface.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct ForwardArgs {
+    /// Arguments forwarded to the delegated command.
+    #[arg(
+        value_name = "ARG",
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        required = false
+    )]
+    pub args: Vec<String>,
+}
+
+/// Arguments for `evolve routing`.
+#[derive(Debug, Clone, PartialEq, Args)]
+pub struct RoutingArgs {
+    /// Routing operation to execute.
+    #[command(subcommand)]
+    pub command: RoutingCommand,
+}
+
+/// Routing operations backed by the routing library.
+#[derive(Debug, Clone, PartialEq, Subcommand)]
+pub enum RoutingCommand {
+    /// Summarize a skill directory as a routing catalog.
+    Catalog(RoutingCatalogArgs),
+    /// Evaluate the default lexical selector on a labelled dataset.
+    Evaluate(RoutingDatasetArgs),
+    /// Replay a trace, or summarize the counterbalanced collection plan.
+    Order(RoutingOrderArgs),
+    /// Audit shortlist reachability and body-fill behavior.
+    Shortlist(RoutingShortlistArgs),
+    /// Run the offline benchmark with ablations and negative controls.
+    Benchmark(RoutingBenchmarkArgs),
+}
+
+/// Catalog inputs shared by routing operations.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct RoutingCatalogArgs {
+    /// Directory containing `SKILL.md` documents.
+    #[arg(
+        long = "skills",
+        value_name = "DIR",
+        aliases = ["skills-dir", "dir", "root"]
+    )]
+    pub skills: PathBuf,
+}
+
+/// Catalog and labelled-dataset inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct RoutingDatasetArgs {
+    /// Directory containing `SKILL.md` documents.
+    #[arg(
+        long = "skills",
+        value_name = "DIR",
+        aliases = ["skills-dir", "dir", "root"]
+    )]
+    pub skills: PathBuf,
+    /// JSONL file of labelled routing requests.
+    #[arg(
+        long = "dataset",
+        value_name = "PATH",
+        aliases = ["dataset-path", "data", "file"]
+    )]
+    pub dataset: PathBuf,
+}
+
+/// Order-stress inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct RoutingOrderArgs {
+    /// Directory containing `SKILL.md` documents.
+    #[arg(
+        long = "skills",
+        value_name = "DIR",
+        aliases = ["skills-dir", "dir", "root"]
+    )]
+    pub skills: PathBuf,
+    /// JSONL file of labelled routing requests.
+    #[arg(
+        long = "dataset",
+        value_name = "PATH",
+        aliases = ["dataset-path", "data", "file"]
+    )]
+    pub dataset: PathBuf,
+    /// Optional JSONL trace to replay against the frozen collection plan.
+    #[arg(long = "trace", value_name = "PATH", aliases = ["rows", "input"])]
+    pub trace: Option<PathBuf>,
+    /// Require prompt digests in every replayed trace row.
+    #[arg(long = "require-prompt")]
+    pub require_prompt: bool,
+}
+
+/// Shortlist inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct RoutingShortlistArgs {
+    /// Directory containing `SKILL.md` documents.
+    #[arg(
+        long = "skills",
+        value_name = "DIR",
+        aliases = ["skills-dir", "dir", "root"]
+    )]
+    pub skills: PathBuf,
+    /// JSONL file of labelled routing requests.
+    #[arg(
+        long = "dataset",
+        value_name = "PATH",
+        aliases = ["dataset-path", "data", "file"]
+    )]
+    pub dataset: PathBuf,
+    /// Shortlist width.
+    #[arg(long = "k", value_name = "N", default_value_t = 3)]
+    pub k: usize,
+}
+
+/// Benchmark inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct RoutingBenchmarkArgs {
+    /// Directory containing `SKILL.md` documents.
+    #[arg(
+        long = "skills",
+        value_name = "DIR",
+        aliases = ["skills-dir", "dir", "root"]
+    )]
+    pub skills: PathBuf,
+    /// JSONL file of labelled routing requests.
+    #[arg(
+        long = "dataset",
+        value_name = "PATH",
+        aliases = ["dataset-path", "data", "file"]
+    )]
+    pub dataset: PathBuf,
+    /// Optional catalog skill to broaden in the benchmark section.
+    #[arg(long = "broaden", value_name = "SKILL", aliases = ["skill"])]
+    pub broaden: Option<String>,
+}
+
+/// Arguments for `evolve monitor`.
+#[derive(Debug, Clone, PartialEq, Args)]
+pub struct MonitorArgs {
+    /// Monitoring operation to execute.
+    #[command(subcommand)]
+    pub command: MonitorCommand,
+}
+
+/// Read-only monitoring operations and portable report export.
+#[derive(Debug, Clone, PartialEq, Subcommand)]
+pub enum MonitorCommand {
+    /// Inventory skills below one or more roots.
+    Inventory(MonitorInventoryArgs),
+    /// Report exact, same-name, and near duplicates in a skill library.
+    Duplicates(MonitorDuplicatesArgs),
+    /// Inspect one evolution run directory.
+    Inspect(MonitorInspectArgs),
+    /// Write a snapshot of one skill library.
+    Snapshot(MonitorSnapshotArgs),
+    /// Compare two library snapshots.
+    DiffSnapshots(MonitorDiffArgs),
+    /// Render a portable library summary.
+    Portable(MonitorPortableArgs),
+}
+
+/// Skill roots shared by inventory, snapshot, and portable commands.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct MonitorInventoryArgs {
+    /// Skill root to walk; repeat for multiple roots.
+    #[arg(
+        long = "root",
+        value_name = "DIR",
+        required = true,
+        aliases = ["skills", "path"]
+    )]
+    pub roots: Vec<PathBuf>,
+    /// Optional dataset root used to compute readiness metadata.
+    #[arg(long = "datasets", value_name = "DIR", alias = "dataset-root")]
+    pub datasets: Option<PathBuf>,
+    /// Skip dot-prefixed directories.
+    #[arg(long = "visible-only")]
+    pub visible_only: bool,
+}
+
+/// Duplicate-report inputs.
+#[derive(Debug, Clone, PartialEq, Args)]
+pub struct MonitorDuplicatesArgs {
+    /// Skill root to walk; repeat for multiple roots.
+    #[arg(
+        long = "root",
+        value_name = "DIR",
+        required = true,
+        aliases = ["skills", "path"]
+    )]
+    pub roots: Vec<PathBuf>,
+    /// Optional dataset root used to compute readiness metadata.
+    #[arg(long = "datasets", value_name = "DIR", alias = "dataset-root")]
+    pub datasets: Option<PathBuf>,
+    /// Skip dot-prefixed directories.
+    #[arg(long = "visible-only")]
+    pub visible_only: bool,
+    /// Optional near-duplicate Jaccard threshold in the inclusive range 0 to 1.
+    #[arg(long = "threshold", value_name = "RATIO")]
+    pub threshold: Option<f64>,
+}
+
+/// Run-inspection inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct MonitorInspectArgs {
+    /// Run directory containing `metrics.json` and saved artifacts.
+    #[arg(long = "run-dir", value_name = "PATH", aliases = ["run", "path"])]
+    pub run_dir: PathBuf,
+    /// Compare the live skill with recorded baseline and evolved bodies.
+    #[arg(long = "live")]
+    pub live: bool,
+}
+
+/// Snapshot inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct MonitorSnapshotArgs {
+    /// Skill root to walk; repeat for multiple roots.
+    #[arg(
+        long = "root",
+        value_name = "DIR",
+        required = true,
+        aliases = ["skills", "path"]
+    )]
+    pub roots: Vec<PathBuf>,
+    /// Optional dataset root used to compute readiness metadata.
+    #[arg(long = "datasets", value_name = "DIR", alias = "dataset-root")]
+    pub datasets: Option<PathBuf>,
+    /// Snapshot file to write atomically outside every skill root.
+    #[arg(long = "out", value_name = "PATH", alias = "output")]
+    pub out: PathBuf,
+    /// Skip dot-prefixed directories.
+    #[arg(long = "visible-only")]
+    pub visible_only: bool,
+}
+
+/// Snapshot-diff inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct MonitorDiffArgs {
+    /// Current snapshot file.
+    #[arg(long = "current", value_name = "PATH", alias = "after")]
+    pub current: PathBuf,
+    /// Previous snapshot file.
+    #[arg(long = "previous", value_name = "PATH", alias = "before")]
+    pub previous: PathBuf,
+}
+
+/// Portable summary inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct MonitorPortableArgs {
+    /// Skill root to walk; repeat for multiple roots.
+    #[arg(
+        long = "root",
+        value_name = "DIR",
+        required = true,
+        aliases = ["skills", "path"]
+    )]
+    pub roots: Vec<PathBuf>,
+    /// Optional dataset root used to compute readiness metadata.
+    #[arg(long = "datasets", value_name = "DIR", alias = "dataset-root")]
+    pub datasets: Option<PathBuf>,
+    /// Report file to write atomically.
+    #[arg(long = "out", value_name = "PATH", alias = "output")]
+    pub out: PathBuf,
+    /// Report format: `html`, `markdown`, or `json`.
+    #[arg(long = "format", value_name = "FORMAT", default_value = "markdown")]
+    pub format: String,
+    /// Report title.
+    #[arg(
+        long = "title",
+        value_name = "TEXT",
+        default_value = "Skill library summary"
+    )]
+    pub title: String,
+    /// Skip dot-prefixed directories.
+    #[arg(long = "visible-only")]
+    pub visible_only: bool,
+}
+
+/// Arguments for `evolve dataset`.
+#[derive(Debug, Clone, PartialEq, Args)]
+pub struct DatasetArgs {
+    /// Dataset operation to execute.
+    #[command(subcommand)]
+    pub command: DatasetCommand,
+}
+
+/// Dataset operations backed by bounded JSONL helpers.
+#[derive(Debug, Clone, PartialEq, Subcommand)]
+pub enum DatasetCommand {
+    /// Audit split balance, leakage, repeated tasks, and diversity.
+    Audit(DatasetAuditArgs),
+    /// Link related cases and write deterministic train, val, and holdout files.
+    Split(DatasetSplitArgs),
+}
+
+/// Dataset audit inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct DatasetAuditArgs {
+    /// Dataset directory or single JSONL file.
+    #[arg(value_name = "INPUT", required = false)]
+    pub input: Option<PathBuf>,
+    /// Dataset directory or single JSONL file.
+    #[arg(
+        long = "input",
+        value_name = "PATH",
+        aliases = ["file", "path", "dataset", "data"],
+        conflicts_with = "input"
+    )]
+    pub input_option: Option<PathBuf>,
+    /// Split seed used when the input is a single JSONL file.
+    #[arg(long = "seed", default_value_t = 0)]
+    pub seed: i64,
+}
+
+/// Dataset split inputs.
+#[derive(Debug, Clone, PartialEq, Args)]
+pub struct DatasetSplitArgs {
+    /// Source JSONL file.
+    #[arg(value_name = "INPUT", required = false)]
+    pub input: Option<PathBuf>,
+    /// Source JSONL file.
+    #[arg(
+        long = "input",
+        value_name = "PATH",
+        aliases = ["file", "path", "dataset", "data"],
+        conflicts_with = "input"
+    )]
+    pub input_option: Option<PathBuf>,
+    /// Output directory for `train.jsonl`, `val.jsonl`, and `holdout.jsonl`.
+    #[arg(long = "out", value_name = "DIR", alias = "output")]
+    pub out: PathBuf,
+    /// Split seed.
+    #[arg(long = "seed", default_value_t = 0)]
+    pub seed: i64,
+    /// Training fraction.
+    #[arg(long = "train-ratio", value_name = "RATIO", default_value_t = 0.5)]
+    pub train_ratio: f64,
+    /// Validation fraction.
+    #[arg(long = "val-ratio", value_name = "RATIO", default_value_t = 0.25)]
+    pub val_ratio: f64,
+}
+
+impl DatasetAuditArgs {
+    /// Return the positional or flag-supplied input path.
+    pub fn input_path(&self) -> Option<&Path> {
+        self.input_option.as_deref().or(self.input.as_deref())
+    }
+}
+
+impl DatasetSplitArgs {
+    /// Return the positional or flag-supplied input path.
+    pub fn input_path(&self) -> Option<&Path> {
+        self.input_option.as_deref().or(self.input.as_deref())
+    }
 }
 
 /// Dataset source mode accepted by `evolve skill`.

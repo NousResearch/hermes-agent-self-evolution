@@ -11,9 +11,35 @@ pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 /// Maximum size in bytes of a JSONL results or receipts document.
 pub(crate) const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
+/// Reports whether `path` or any existing ancestor is a symbolic link.
+///
+/// Every component up to the filesystem root is inspected with
+/// `symlink_metadata`, which does not follow links. Missing components are
+/// ignored, so the check also covers output paths that do not exist yet.
+pub(crate) fn has_symlink_component(path: &Path) -> bool {
+    path.ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .any(|ancestor| {
+            std::fs::symlink_metadata(ancestor)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        })
+}
+
+/// Refuse `path` when any existing component is a symbolic link.
+pub(crate) fn ensure_no_symlink_components(path: &Path) -> Result<()> {
+    if has_symlink_component(path) {
+        return Err(ContinuationError::value(format!(
+            "refusing symlink: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Opens a regular, non-symlink file and wraps it in a reader capped at
 /// `max_bytes + 1`.
 fn open_bounded(path: &Path, max_bytes: usize) -> Result<BufReader<Take<File>>> {
+    ensure_no_symlink_components(path)?;
     let path_metadata = std::fs::symlink_metadata(path)?;
     let file_type = path_metadata.file_type();
     if file_type.is_symlink() {

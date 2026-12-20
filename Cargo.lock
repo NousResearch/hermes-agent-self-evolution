@@ -331,6 +331,7 @@ dependencies = [
  "hermes-evolve-gates",
  "hermes-evolve-pipeline",
  "hermes-evolve-report",
+ "hermes-evolve-routing",
  "hermes-evolve-targets",
  "hermes-evolve-verification",
  "serde",

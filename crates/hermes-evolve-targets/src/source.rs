@@ -6,11 +6,11 @@
 //! strings, indentation, and compound-header colons rather than a full CPython
 //! `ast.parse` grammar), never imported or executed.
 
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
 use crate::error::{Result, TargetsError};
+use crate::fsutil;
 
 /// Maximum accepted source file size in bytes.
 pub const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
@@ -50,7 +50,7 @@ fn source_too_large(path: &Path) -> TargetsError {
 }
 
 fn read_source(path: &Path) -> Result<String> {
-    let file = File::open(path)?;
+    let file = fsutil::open_regular_file(path)?;
     let metadata = file.metadata()?;
     if metadata.len() > MAX_SOURCE_BYTES {
         return Err(source_too_large(path));

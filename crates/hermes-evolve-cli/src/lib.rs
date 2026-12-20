@@ -10,8 +10,10 @@ use std::io::Write;
 
 use clap::Parser as _;
 use hermes_evolve_continuation::ContinuationError;
+use hermes_evolve_dataset::DatasetError;
 use hermes_evolve_pipeline::PipelineError;
 use hermes_evolve_report::ReportError;
+use hermes_evolve_routing::RoutingError;
 use hermes_evolve_targets::TargetsError;
 use thiserror::Error;
 
@@ -104,6 +106,12 @@ pub enum CliError {
     /// A continuation manifest error.
     #[error("error: {0}")]
     Continuation(#[from] ContinuationError),
+    /// A routing catalog, dataset, or operation error.
+    #[error("error: {0}")]
+    Routing(#[from] RoutingError),
+    /// A dataset loading, splitting, or audit error.
+    #[error("error: {0}")]
+    Dataset(#[from] DatasetError),
     /// A JSON encoding or decoding error.
     #[error("error: {0}")]
     Json(#[from] serde_json::Error),
@@ -128,6 +136,8 @@ impl CliError {
             | Self::Report(_)
             | Self::Targets(_)
             | Self::Continuation(_)
+            | Self::Routing(_)
+            | Self::Dataset(_)
             | Self::Json(_)
             | Self::Io(_) => ExitCode::Error,
         }
@@ -143,9 +153,22 @@ impl CliError {
 pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
     let mut full_args = Vec::with_capacity(args.len() + 1);
     full_args.push("evolve".to_owned());
-    full_args.extend(args.iter().cloned());
+    let mut json = false;
+    let mut positional_only = false;
+    for argument in args {
+        if !positional_only && argument.as_str() == "--" {
+            positional_only = true;
+        } else if !positional_only && argument.as_str() == "--json" {
+            json = true;
+            continue;
+        }
+        full_args.push(argument.clone());
+    }
     match Cli::try_parse_from(full_args) {
-        Ok(cli) => Ok(cli),
+        Ok(mut cli) => {
+            cli.json |= json;
+            Ok(cli)
+        }
         Err(error) => {
             let kind = error.kind();
             let text = error.to_string();

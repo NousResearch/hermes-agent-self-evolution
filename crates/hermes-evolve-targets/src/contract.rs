@@ -2,7 +2,6 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -11,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{Result, TargetsError};
+use crate::fsutil;
 use crate::util::{
     parse_py_float, parse_py_int, py_value_repr, py_value_str, python_repr, trim_py,
 };
@@ -408,7 +408,7 @@ fn suite_too_large(path: &Path) -> TargetsError {
 }
 
 fn read_suite_text(path: &Path) -> Result<String> {
-    let file = File::open(path)?;
+    let file = fsutil::open_regular_file(path)?;
     let metadata = file.metadata()?;
     if metadata.len() > MAX_SUITE_BYTES {
         return Err(suite_too_large(path));

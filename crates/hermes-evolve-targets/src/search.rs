@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::contract::{DecisionExample, Suite, Target};
 use crate::error::{Result, TargetsError};
+use crate::fsutil;
 use crate::policy::{LlmMessage, LlmRequest, Lm, Policy, tokens};
 use crate::util::{is_py_whitespace, py_format_fixed, py_mean, python_repr, trim_py};
 
@@ -362,6 +363,7 @@ impl FileLogger {
     /// Append one line to the log file, if configured.
     pub fn log(&self, message: &str) -> Result<()> {
         if let Some(path) = &self.path {
+            fsutil::ensure_no_symlink_components(path)?;
             let mut handle = OpenOptions::new().create(true).append(true).open(path)?;
             writeln!(handle, "{message}")?;
         }
@@ -950,6 +952,7 @@ pub fn run_gepa(
     options: &SearchOptions,
 ) -> Result<SearchResult> {
     if let Some(run_dir) = &options.run_dir {
+        fsutil::ensure_no_symlink_components(run_dir)?;
         std::fs::create_dir_all(run_dir)?;
     }
     if options.max_metric_calls < val.len() {

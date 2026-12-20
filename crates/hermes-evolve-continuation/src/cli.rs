@@ -21,7 +21,9 @@ use crate::runner::{self, CallBudget, Model, NUM_PREDICT, OllamaLocal, VerifyPla
 use crate::stats;
 use crate::tasks::{self, Spec};
 use crate::transport::HttpTransport;
-use crate::util::{MAX_MANIFEST_BYTES, MAX_RECORD_BYTES, read_text_bounded};
+use crate::util::{
+    MAX_MANIFEST_BYTES, MAX_RECORD_BYTES, ensure_no_symlink_components, read_text_bounded,
+};
 use crate::visibility;
 
 const MODEL_CHOICES: [&str; 4] = [LOCAL_MODELS[0], LOCAL_MODELS[1], MODELS[0], MODELS[1]];
@@ -401,6 +403,7 @@ pub fn main(argv: &[String]) -> i32 {
 
 /// Write a fresh file with exclusive creation and optional content.
 fn write_fresh_file(path: &Path, content: &str) -> Result<()> {
+    ensure_no_symlink_components(path)?;
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(content.as_bytes())?;
     file.flush()?;
@@ -409,6 +412,9 @@ fn write_fresh_file(path: &Path, content: &str) -> Result<()> {
 
 /// Freeze the manifest at an explicit path.
 pub fn freeze_at(path: &Path) -> CliOutcome {
+    if let Err(error) = ensure_no_symlink_components(path) {
+        return fail(&error.to_string(), 2);
+    }
     let manifest = match tasks::build_manifest() {
         Ok(manifest) => manifest,
         Err(error) => return fail(&error.to_string(), 2),
@@ -579,18 +585,40 @@ fn check_run_visibility(
     true
 }
 
+/// Refuse a run path when any existing component is a symbolic link.
+fn reject_symlink_path(path: &Path, outcome: &mut CliOutcome) -> bool {
+    match ensure_no_symlink_components(path) {
+        Ok(()) => true,
+        Err(error) => {
+            outcome.code = 2;
+            outcome.line_err(&error.to_string());
+            false
+        }
+    }
+}
+
 /// Prepare output, report, and plan paths with fresh-path checks.
 fn prepare_run_paths(out: &Path, outcome: &mut CliOutcome) -> Option<(PathBuf, PathBuf)> {
+    if !reject_symlink_path(out, outcome) {
+        return None;
+    }
     if let Some(parent) = out.parent()
         && !parent.as_os_str().is_empty()
-        && let Err(error) = fs::create_dir_all(parent)
     {
-        outcome.code = 2;
-        outcome.line_err(&error.to_string());
-        return None;
+        if !reject_symlink_path(parent, outcome) {
+            return None;
+        }
+        if let Err(error) = fs::create_dir_all(parent) {
+            outcome.code = 2;
+            outcome.line_err(&error.to_string());
+            return None;
+        }
     }
     let report_path = with_suffix(out, ".report.json");
     let plan_path = with_suffix(out, ".plan.json");
+    if !reject_symlink_path(&report_path, outcome) || !reject_symlink_path(&plan_path, outcome) {
+        return None;
+    }
     if out == report_path.as_path()
         || out == plan_path.as_path()
         || report_path.exists()
@@ -930,8 +958,20 @@ fn write_run_report(
     true
 }
 
+/// Refuse symlinked output and sibling document paths before a run starts.
+fn check_run_output_paths(out: &Path) -> Result<()> {
+    ensure_no_symlink_components(out)?;
+    for suffix in [".report.json", ".plan.json", ".receipts.jsonl"] {
+        ensure_no_symlink_components(&with_suffix(out, suffix))?;
+    }
+    Ok(())
+}
+
 /// Execute a `run` invocation.
 fn command_run(args: &RunArgs, context: &CliContext) -> CliOutcome {
+    if let Err(error) = check_run_output_paths(&args.out) {
+        return fail(&error.to_string(), 2);
+    }
     let policy_list = match resolve_run_policies(args) {
         Ok(policy_list) => policy_list,
         Err(outcome) => return outcome,
@@ -969,7 +1009,9 @@ fn command_run(args: &RunArgs, context: &CliContext) -> CliOutcome {
         .num_predict
         .unwrap_or(if remote { 1536 } else { i64::from(NUM_PREDICT) });
     let receipts_path = with_suffix(&args.out, ".receipts.jsonl");
-    if !check_receipt_path(&args.out, &receipts_path, &mut outcome) {
+    if !reject_symlink_path(&receipts_path, &mut outcome)
+        || !check_receipt_path(&args.out, &receipts_path, &mut outcome)
+    {
         return outcome;
     }
     let limit_u32 = match runner::validate_num_predict(&Value::from(limit)) {
@@ -1034,7 +1076,10 @@ fn command_run(args: &RunArgs, context: &CliContext) -> CliOutcome {
 
 /// Verify plan, rows, and receipts for a `report` invocation.
 fn verify_report_inputs(args: &ReportArgs, outcome: &mut CliOutcome) -> Result<(Vec<Value>, bool)> {
+    ensure_no_symlink_components(&args.results)?;
     let plan_path = with_suffix(&args.results, ".plan.json");
+    ensure_no_symlink_components(&plan_path)?;
+    ensure_no_symlink_components(&with_suffix(&args.results, ".receipts.jsonl"))?;
     let raw = read_text_bounded(&plan_path, MAX_MANIFEST_BYTES)?;
     let mut plan = runner::load_record(&raw)?;
     let object = plan

@@ -1,0 +1,780 @@
+//! End-to-end contracts for commands that expose workspace libraries.
+//!
+//! Fixtures are synthetic and local: no credentials, remote endpoints, or real
+//! transcripts are used.
+
+#![allow(clippy::too_many_lines)]
+
+use std::path::{Path, PathBuf};
+
+use hermes_evolve_cli::{ExitCode, parse_args, run};
+use serde_json::Value;
+
+const TARGET_SUITE: &str = r#"{
+  "target": {
+    "kind": "tool_description",
+    "name": "synthetic_tool",
+    "label": "target",
+    "text": "Synthetic baseline tool description for validation.",
+    "max_chars": 600,
+    "max_growth": 1.0,
+    "protected": []
+  },
+  "labels": {
+    "target": "Synthetic baseline tool description for validation.",
+    "other": "Synthetic alternative description."
+  },
+  "alternatives": {
+    "other": "Synthetic alternative description."
+  },
+  "examples": [
+    {"id": "synthetic-1", "request": "First synthetic request", "gold": "target"},
+    {"id": "synthetic-2", "request": "Second synthetic request", "gold": "other"},
+    {"id": "synthetic-3", "request": "Third synthetic request", "gold": "target"},
+    {"id": "synthetic-4", "request": "Fourth synthetic request", "gold": "other"}
+  ],
+  "split": {"seed": 1, "train": 0.5, "val": 0.25}
+}
+"#;
+
+const ROUTING_DATASET: &str = concat!(
+    r#"{"id":"train-a","query":"organize synthetic alpha inventory","expected":"alpha-skill","split":"train","kind":"positive","decoy":null,"source":"fixture","notes":""}"#,
+    "\n",
+    r#"{"id":"train-b","query":"plan beta calendar entries","expected":"beta-skill","split":"train","kind":"positive","decoy":null,"source":"fixture","notes":""}"#,
+    "\n",
+    r#"{"id":"train-n","query":"weather forecast for tomorrow","expected":null,"split":"train","kind":"no_skill","decoy":null,"source":"fixture","notes":""}"#,
+    "\n",
+    r#"{"id":"dev-a","query":"alpha routing worksheet","expected":"alpha-skill","split":"dev","kind":"positive","decoy":null,"source":"fixture","notes":""}"#,
+    "\n",
+    r#"{"id":"dev-b","query":"beta reminder draft","expected":"beta-skill","split":"dev","kind":"positive","decoy":null,"source":"fixture","notes":""}"#,
+    "\n",
+    r#"{"id":"dev-n","query":"translate a short poem","expected":null,"split":"dev","kind":"no_skill","decoy":null,"source":"fixture","notes":""}"#,
+    "\n",
+    r#"{"id":"test-a","query":"alpha summary memo","expected":"alpha-skill","split":"test","kind":"positive","decoy":null,"source":"fixture","notes":""}"#,
+    "\n",
+    r#"{"id":"test-b","query":"beta budget table","expected":"beta-skill","split":"test","kind":"positive","decoy":null,"source":"fixture","notes":""}"#,
+    "\n",
+    r#"{"id":"test-n","query":"describe a photograph","expected":null,"split":"test","kind":"no_skill","decoy":null,"source":"fixture","notes":""}"#,
+    "\n"
+);
+
+const SPLIT_INPUT: &str = concat!(
+    r#"{"task_input":"draft a launch checklist","expected_behavior":"Provide a short launch checklist","group":"one","case_id":"split-1"}"#,
+    "\n",
+    r#"{"task_input":"summarize meeting notes","expected_behavior":"List the main meeting decisions","group":"two","case_id":"split-2"}"#,
+    "\n",
+    r#"{"task_input":"translate a welcome message","expected_behavior":"Return a translated welcome message","group":"three","case_id":"split-3"}"#,
+    "\n",
+    r#"{"task_input":"calculate a weekly budget","expected_behavior":"Show a weekly budget total","group":"four","case_id":"split-4"}"#,
+    "\n",
+    r#"{"task_input":"compare two travel routes","expected_behavior":"Compare the two routes briefly","group":"five","case_id":"split-5"}"#,
+    "\n",
+    r#"{"task_input":"outline a training agenda","expected_behavior":"Outline a one-hour training agenda","group":"six","case_id":"split-6"}"#,
+    "\n",
+    r#"{"task_input":"review a short story","expected_behavior":"Give two review notes for the story","group":"seven","case_id":"split-7"}"#,
+    "\n",
+    r#"{"task_input":"describe a garden plan","expected_behavior":"Describe a small garden plan","group":"eight","case_id":"split-8"}"#,
+    "\n"
+);
+
+struct Outcome {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn invoke(args: &[&str]) -> Outcome {
+    let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = match parse_args(&owned) {
+        Ok(cli) => run(&cli, &mut stdout, &mut stderr),
+        Err(error) => {
+            let exit = error.exit_code();
+            let mut text = error.to_string().into_bytes();
+            if !text.ends_with(b"\n") {
+                text.push(b'\n');
+            }
+            if exit == ExitCode::Success {
+                stdout = text;
+            } else {
+                stderr = text;
+            }
+            exit.code()
+        }
+    };
+    Outcome {
+        code,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    }
+}
+
+fn temp_dir() -> tempfile::TempDir {
+    match tempfile::tempdir() {
+        Ok(directory) => directory,
+        Err(error) => panic!("failed to create temporary directory: {error}"),
+    }
+}
+
+fn fixture_root(temp: &tempfile::TempDir) -> PathBuf {
+    match temp.path().canonicalize() {
+        Ok(path) => path,
+        Err(_) => temp.path().to_path_buf(),
+    }
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn write_fixture(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        assert!(
+            std::fs::create_dir_all(parent).is_ok(),
+            "failed to create fixture parent directory"
+        );
+    }
+    assert!(
+        std::fs::write(path, text).is_ok(),
+        "failed to write fixture file"
+    );
+}
+
+fn write_skill(root: &Path, directory: &str, name: &str, description: &str, body: &str) {
+    let text = format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n");
+    write_fixture(&root.join(directory).join("SKILL.md"), &text);
+}
+
+fn write_routing_skills(root: &Path) {
+    write_skill(
+        root,
+        "alpha-skill",
+        "alpha-skill",
+        "Synthetic alpha reference.",
+        "Use alpha steps for synthetic alpha work.",
+    );
+    write_skill(
+        root,
+        "beta-skill",
+        "beta-skill",
+        "Alternative beta notes.",
+        "Use beta steps for synthetic beta work.",
+    );
+}
+
+fn write_library(root: &Path) {
+    write_routing_skills(root);
+    write_skill(
+        root,
+        "gamma-skill",
+        "gamma-skill",
+        "Synthetic gamma reference.",
+        "Use alpha steps for synthetic alpha work.",
+    );
+}
+
+fn parse_json(text: &str) -> Value {
+    match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(error) => panic!("invalid JSON output: {error}\n{text}"),
+    }
+}
+
+#[cfg(unix)]
+fn make_symlink(target: &Path, link: &Path) {
+    assert!(
+        std::os::unix::fs::symlink(target, link).is_ok(),
+        "failed to create fixture symlink"
+    );
+}
+
+#[test]
+fn help_lists_the_new_command_surface() {
+    let help = invoke(&["--help"]);
+    assert_eq!(help.code, 0);
+    assert_eq!(help.stderr, "");
+    for command in ["targets", "continuation", "routing", "monitor", "dataset"] {
+        assert!(
+            help.stdout.contains(command),
+            "help output missing {command}: {}",
+            help.stdout
+        );
+    }
+}
+
+#[test]
+fn targets_forwarding_captures_output_and_maps_usage_errors() {
+    let missing = invoke(&["targets"]);
+    assert_eq!(missing.code, 2);
+    assert_eq!(missing.stdout, "");
+    assert!(missing.stderr.contains("suite"));
+
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let missing_suite = root.join("missing-suite.json");
+    let missing_text = path_text(&missing_suite);
+    let refused = invoke(&["targets", missing_text.as_str()]);
+    assert_eq!(refused.code, 2);
+    assert_eq!(refused.stderr, "");
+    assert!(refused.stdout.contains("\"decision\""));
+
+    let suite = root.join("suite.json");
+    write_fixture(&suite, TARGET_SUITE);
+    let suite_text = path_text(&suite);
+    let completed = invoke(&[
+        "targets",
+        "--mode",
+        "offline",
+        "--max-metric-calls",
+        "250",
+        suite_text.as_str(),
+    ]);
+    assert!(
+        completed.code == 0 || completed.code == 1,
+        "unexpected target exit code {}: {}",
+        completed.code,
+        completed.stderr
+    );
+    assert!(completed.stdout.contains("\"decision\""));
+    let _ = parse_json(&completed.stdout);
+}
+
+#[test]
+fn continuation_keeps_manifest_summary_and_delegates_commands() {
+    let plain = invoke(&["continuation"]);
+    assert_eq!(plain.code, 0);
+    assert_eq!(plain.stderr, "");
+    assert!(plain.stdout.contains("status: ok"));
+    assert!(plain.stdout.contains("instances: 72"));
+
+    let json = invoke(&["continuation", "--json"]);
+    assert_eq!(json.code, 0);
+    assert_eq!(json.stderr, "");
+    let value = parse_json(&json.stdout);
+    assert_eq!(value["status"].as_str(), Some("ok"));
+    assert_eq!(value["instances"].as_u64(), Some(72));
+
+    let delegated = invoke(&["continuation", "verify"]);
+    assert_eq!(delegated.code, 0);
+    assert!(delegated.stdout.contains("ok: 72 instances"));
+
+    let unknown = invoke(&["continuation", "synthetic-unknown"]);
+    assert_eq!(unknown.code, 2);
+    assert!(unknown.stderr.contains("usage"));
+}
+
+#[test]
+fn routing_exposes_catalog_evaluate_order_shortlist_and_benchmark() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let skills = root.join("skills");
+    let dataset = root.join("routing.jsonl");
+    write_routing_skills(&skills);
+    write_fixture(&dataset, ROUTING_DATASET);
+    let skills_text = path_text(&skills);
+    let dataset_text = path_text(&dataset);
+
+    let catalog = invoke(&[
+        "--json",
+        "routing",
+        "catalog",
+        "--skills",
+        skills_text.as_str(),
+    ]);
+    assert_eq!(catalog.code, 0);
+    assert_eq!(catalog.stderr, "");
+    let catalog_value = parse_json(&catalog.stdout);
+    assert_eq!(catalog_value["skills"].as_u64(), Some(2));
+
+    let evaluate = invoke(&[
+        "--json",
+        "routing",
+        "evaluate",
+        "--skills",
+        skills_text.as_str(),
+        "--dataset",
+        dataset_text.as_str(),
+    ]);
+    assert_eq!(evaluate.code, 0);
+    assert_eq!(evaluate.stderr, "");
+    let evaluate_value = parse_json(&evaluate.stdout);
+    assert_eq!(evaluate_value["n"].as_u64(), Some(9));
+
+    let order = invoke(&[
+        "--json",
+        "routing",
+        "order",
+        "--skills",
+        skills_text.as_str(),
+        "--dataset",
+        dataset_text.as_str(),
+    ]);
+    assert_eq!(order.code, 0);
+    assert_eq!(order.stderr, "");
+    let order_value = parse_json(&order.stdout);
+    assert_eq!(order_value["requests"].as_u64(), Some(9));
+    assert_eq!(order_value["rows"].as_u64(), Some(36));
+
+    let shortlist = invoke(&[
+        "--json",
+        "routing",
+        "shortlist",
+        "--skills",
+        skills_text.as_str(),
+        "--dataset",
+        dataset_text.as_str(),
+        "--k",
+        "1",
+    ]);
+    assert_eq!(shortlist.code, 0);
+    assert_eq!(shortlist.stderr, "");
+    let shortlist_value = parse_json(&shortlist.stdout);
+    assert_eq!(shortlist_value["k"].as_u64(), Some(1));
+    assert_eq!(shortlist_value["n"].as_u64(), Some(9));
+
+    let benchmark = invoke(&[
+        "--json",
+        "routing",
+        "benchmark",
+        "--skills",
+        skills_text.as_str(),
+        "--dataset",
+        dataset_text.as_str(),
+    ]);
+    assert_eq!(benchmark.code, 0);
+    assert_eq!(benchmark.stderr, "");
+    let benchmark_value = parse_json(&benchmark.stdout);
+    assert_eq!(benchmark_value["catalog"]["skills"].as_u64(), Some(2));
+    assert!(benchmark_value["ablations"].is_object());
+
+    let missing = invoke(&[
+        "routing",
+        "evaluate",
+        "--skills",
+        skills_text.as_str(),
+        "--dataset",
+        path_text(&root.join("missing.jsonl")).as_str(),
+    ]);
+    assert_eq!(missing.code, 1);
+    assert!(missing.stderr.contains("not found"));
+}
+
+#[test]
+fn monitor_exposes_inventory_duplicates_inspect_snapshots_and_portable() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let library = root.join("library");
+    write_library(&library);
+    let library_text = path_text(&library);
+
+    let inventory = invoke(&[
+        "--json",
+        "monitor",
+        "inventory",
+        "--root",
+        library_text.as_str(),
+    ]);
+    assert_eq!(inventory.code, 0);
+    assert_eq!(inventory.stderr, "");
+    let inventory_value = parse_json(&inventory.stdout);
+    assert_eq!(inventory_value["skills"].as_array().map_or(0, Vec::len), 3);
+
+    let duplicates = invoke(&[
+        "--json",
+        "monitor",
+        "duplicates",
+        "--root",
+        library_text.as_str(),
+    ]);
+    assert_eq!(duplicates.code, 0);
+    assert_eq!(duplicates.stderr, "");
+    let duplicate_value = parse_json(&duplicates.stdout);
+    assert_eq!(
+        duplicate_value["exact_body"].as_array().map_or(0, Vec::len),
+        1
+    );
+
+    let run_dir = root
+        .join("output")
+        .join("alpha-skill")
+        .join("20260101_000000");
+    write_fixture(
+        &run_dir.join("metrics.json"),
+        "{\"status\":\"no_change\",\"skill_name\":\"alpha-skill\"}\n",
+    );
+    write_fixture(
+        &run_dir.join("baseline_skill.md"),
+        "Use alpha steps for synthetic alpha work.\n",
+    );
+    write_fixture(
+        &run_dir.join("evolved_skill.md"),
+        "Use alpha steps for synthetic alpha work.\n",
+    );
+    write_fixture(&run_dir.join("skill.diff"), "synthetic diff\n");
+    let run_text = path_text(&run_dir);
+    let inspect = invoke(&[
+        "--json",
+        "monitor",
+        "inspect",
+        "--run-dir",
+        run_text.as_str(),
+    ]);
+    assert_eq!(inspect.code, 0);
+    assert_eq!(inspect.stderr, "");
+    let inspect_value = parse_json(&inspect.stdout);
+    assert_eq!(inspect_value["status"].as_str(), Some("no_change"));
+
+    let first_snapshot = root.join("snapshot-one.json");
+    let first_text = path_text(&first_snapshot);
+    let first = invoke(&[
+        "monitor",
+        "snapshot",
+        "--root",
+        library_text.as_str(),
+        "--out",
+        first_text.as_str(),
+    ]);
+    assert_eq!(first.code, 0);
+    assert_eq!(first.stderr, "");
+    assert!(first_snapshot.is_file());
+
+    write_skill(
+        &library,
+        "alpha-skill",
+        "alpha-skill",
+        "Synthetic alpha reference.",
+        "Use revised alpha steps for synthetic alpha work.",
+    );
+    let second_snapshot = root.join("snapshot-two.json");
+    let second_text = path_text(&second_snapshot);
+    let second = invoke(&[
+        "monitor",
+        "snapshot",
+        "--root",
+        library_text.as_str(),
+        "--out",
+        second_text.as_str(),
+    ]);
+    assert_eq!(second.code, 0);
+    assert_eq!(second.stderr, "");
+
+    let diff = invoke(&[
+        "--json",
+        "monitor",
+        "diff-snapshots",
+        "--current",
+        second_text.as_str(),
+        "--previous",
+        first_text.as_str(),
+    ]);
+    assert_eq!(diff.code, 0);
+    assert_eq!(diff.stderr, "");
+    let diff_value = parse_json(&diff.stdout);
+    assert_eq!(diff_value["changed"].as_array().map_or(0, Vec::len), 1);
+
+    let portable_path = root.join("summary.md");
+    let portable_text = path_text(&portable_path);
+    let portable = invoke(&[
+        "monitor",
+        "portable",
+        "--root",
+        library_text.as_str(),
+        "--out",
+        portable_text.as_str(),
+        "--format",
+        "markdown",
+        "--title",
+        "Synthetic library summary",
+    ]);
+    assert_eq!(portable.code, 0);
+    assert_eq!(portable.stderr, "");
+    assert!(portable_path.is_file());
+    let portable_body = std::fs::read_to_string(&portable_path).unwrap_or_default();
+    assert!(portable_body.contains("Synthetic library summary"));
+
+    let missing = invoke(&[
+        "monitor",
+        "inventory",
+        "--root",
+        path_text(&root.join("missing-root")).as_str(),
+    ]);
+    assert_eq!(missing.code, 1);
+    assert!(missing.stderr.contains("not found"));
+
+    #[cfg(unix)]
+    {
+        let linked_root = root.join("linked-library");
+        make_symlink(&library, &linked_root);
+        let linked = invoke(&[
+            "monitor",
+            "inventory",
+            "--root",
+            path_text(&linked_root).as_str(),
+        ]);
+        assert_eq!(linked.code, 1);
+        assert!(linked.stderr.contains("refusing symlink"));
+    }
+}
+
+#[test]
+fn dataset_audits_and_splits_bounded_jsonl_inputs() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let dataset_dir = root.join("dataset");
+    write_fixture(
+        &dataset_dir.join("train.jsonl"),
+        concat!(
+            r#"{"task_input":"plan synthetic alpha work","expected_behavior":"Return a synthetic alpha plan","difficulty":"easy","category":"alpha","source":"fixture","group":"alpha-train","case_id":"case-alpha-train"}"#,
+            "\n",
+            r#"{"task_input":"review synthetic beta notes","expected_behavior":"Return synthetic beta review notes","difficulty":"medium","category":"beta","source":"fixture","group":"beta-train","case_id":"case-beta-train"}"#,
+            "\n"
+        ),
+    );
+    write_fixture(
+        &dataset_dir.join("val.jsonl"),
+        concat!(
+            r#"{"task_input":"summarize a weather forecast","expected_behavior":"Summarize the forecast briefly","difficulty":"easy","category":"weather","source":"fixture","group":"weather-val","case_id":"case-weather-val"}"#,
+            "\n"
+        ),
+    );
+    write_fixture(
+        &dataset_dir.join("holdout.jsonl"),
+        concat!(
+            r#"{"task_input":"translate a short poem","expected_behavior":"Provide a translated poem","difficulty":"hard","category":"language","source":"fixture","group":"poem-holdout","case_id":"case-poem-holdout"}"#,
+            "\n"
+        ),
+    );
+    let dataset_text = path_text(&dataset_dir);
+    let audit = invoke(&["--json", "dataset", "audit", dataset_text.as_str()]);
+    assert_eq!(audit.code, 0);
+    assert_eq!(audit.stderr, "");
+    let audit_value = parse_json(&audit.stdout);
+    assert_eq!(audit_value["ok"].as_bool(), Some(true));
+    assert_eq!(audit_value["splits"]["train"].as_u64(), Some(2));
+    assert_eq!(audit_value["splits"]["val"].as_u64(), Some(1));
+    assert_eq!(audit_value["splits"]["holdout"].as_u64(), Some(1));
+
+    let input = root.join("split-input.jsonl");
+    write_fixture(&input, SPLIT_INPUT);
+    let input_text = path_text(&input);
+    let output = root.join("split-output");
+    let output_text = path_text(&output);
+    let split = invoke(&[
+        "--json",
+        "dataset",
+        "split",
+        input_text.as_str(),
+        "--out",
+        output_text.as_str(),
+        "--seed",
+        "7",
+    ]);
+    assert_eq!(split.code, 0);
+    assert_eq!(split.stderr, "");
+    let split_value = parse_json(&split.stdout);
+    let total = split_value["splits"]["train"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(split_value["splits"]["val"].as_u64().unwrap_or(0))
+        .saturating_add(split_value["splits"]["holdout"].as_u64().unwrap_or(0));
+    assert_eq!(total, 8);
+    for name in ["train.jsonl", "val.jsonl", "holdout.jsonl"] {
+        assert!(output.join(name).is_file(), "missing split file {name}");
+    }
+
+    let invalid = root.join("invalid.jsonl");
+    write_fixture(&invalid, "not-json\n");
+    let invalid_text = path_text(&invalid);
+    let rejected = invoke(&["dataset", "audit", invalid_text.as_str()]);
+    assert_eq!(rejected.code, 1);
+    assert!(rejected.stderr.contains("invalid JSON"));
+
+    let bad_ratios = invoke(&[
+        "dataset",
+        "split",
+        input_text.as_str(),
+        "--out",
+        path_text(&root.join("bad-split")).as_str(),
+        "--train-ratio",
+        "0.9",
+        "--val-ratio",
+        "0.3",
+    ]);
+    assert_eq!(bad_ratios.code, 2);
+    assert!(bad_ratios.stderr.contains("--train-ratio"));
+
+    #[cfg(unix)]
+    {
+        let linked = root.join("linked-input.jsonl");
+        make_symlink(&input, &linked);
+        let refused = invoke(&["dataset", "audit", path_text(&linked).as_str()]);
+        assert_eq!(refused.code, 1);
+        assert!(refused.stderr.contains("refusing symlink"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn targets_refuses_symlinked_input_and_output_components() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let source_dir = root.join("suites");
+    let suite = source_dir.join("suite.json");
+    write_fixture(&suite, TARGET_SUITE);
+    let suite_text = path_text(&suite);
+    let real_out = root.join("real-output");
+    assert!(
+        std::fs::create_dir_all(&real_out).is_ok(),
+        "failed to create fixture output directory"
+    );
+
+    let linked_suite = root.join("linked-suite.json");
+    make_symlink(&suite, &linked_suite);
+    let refused = invoke(&["targets", path_text(&linked_suite).as_str()]);
+    assert_eq!(refused.code, 1);
+    assert!(
+        refused.stderr.contains("refusing symlink"),
+        "{}",
+        refused.stderr
+    );
+
+    let linked_source_dir = root.join("linked-suites");
+    make_symlink(&source_dir, &linked_source_dir);
+    let through_parent = linked_source_dir.join("suite.json");
+    let refused = invoke(&["targets", path_text(&through_parent).as_str()]);
+    assert_eq!(refused.code, 1);
+    assert!(
+        refused.stderr.contains("refusing symlink"),
+        "{}",
+        refused.stderr
+    );
+
+    let linked_out = root.join("linked-output");
+    make_symlink(&real_out, &linked_out);
+    let refused = invoke(&[
+        "targets",
+        "--mode",
+        "offline",
+        "--max-metric-calls",
+        "250",
+        suite_text.as_str(),
+        "--out",
+        path_text(&linked_out).as_str(),
+    ]);
+    assert_eq!(refused.code, 1);
+    assert!(
+        refused.stderr.contains("refusing symlink"),
+        "{}",
+        refused.stderr
+    );
+
+    let linked_out_parent = root.join("linked-output-parent");
+    make_symlink(&real_out, &linked_out_parent);
+    let out_through_parent = linked_out_parent.join("fresh-run");
+    let refused = invoke(&[
+        "targets",
+        "--mode",
+        "offline",
+        "--max-metric-calls",
+        "250",
+        suite_text.as_str(),
+        "--out",
+        path_text(&out_through_parent).as_str(),
+    ]);
+    assert_eq!(refused.code, 1);
+    assert!(
+        refused.stderr.contains("refusing symlink"),
+        "{}",
+        refused.stderr
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn continuation_refuses_symlinked_report_and_run_components() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let input_dir = root.join("continuation-input");
+    let results = input_dir.join("results.jsonl");
+    write_fixture(&results, "");
+
+    let linked_results = root.join("linked-results.jsonl");
+    make_symlink(&results, &linked_results);
+    let refused = invoke(&[
+        "continuation",
+        "report",
+        path_text(&linked_results).as_str(),
+    ]);
+    assert_eq!(refused.code, 2);
+    assert!(
+        refused.stderr.contains("refusing symlink"),
+        "{}",
+        refused.stderr
+    );
+
+    let linked_input_dir = root.join("linked-continuation-input");
+    make_symlink(&input_dir, &linked_input_dir);
+    let through_parent = linked_input_dir.join("results.jsonl");
+    let refused = invoke(&[
+        "continuation",
+        "report",
+        path_text(&through_parent).as_str(),
+    ]);
+    assert_eq!(refused.code, 2);
+    assert!(
+        refused.stderr.contains("refusing symlink"),
+        "{}",
+        refused.stderr
+    );
+
+    let model = hermes_evolve_continuation::runner::ALLOWED_MODELS[1];
+    let real_run = root.join("real-run-output");
+    assert!(
+        std::fs::create_dir_all(&real_run).is_ok(),
+        "failed to create fixture run directory"
+    );
+
+    let linked_out = root.join("linked-run.jsonl");
+    make_symlink(&real_run, &linked_out);
+    let refused = invoke(&[
+        "continuation",
+        "run",
+        "--provider",
+        "ollama",
+        "--model",
+        model,
+        "--max-calls",
+        "1",
+        "--out",
+        path_text(&linked_out).as_str(),
+    ]);
+    assert_eq!(refused.code, 2);
+    assert!(
+        refused.stderr.contains("refusing symlink"),
+        "{}",
+        refused.stderr
+    );
+
+    let linked_run_parent = root.join("linked-run-parent");
+    make_symlink(&real_run, &linked_run_parent);
+    let out_through_parent = linked_run_parent.join("fresh.jsonl");
+    let refused = invoke(&[
+        "continuation",
+        "run",
+        "--provider",
+        "ollama",
+        "--model",
+        model,
+        "--max-calls",
+        "1",
+        "--out",
+        path_text(&out_through_parent).as_str(),
+    ]);
+    assert_eq!(refused.code, 2);
+    assert!(
+        refused.stderr.contains("refusing symlink"),
+        "{}",
+        refused.stderr
+    );
+}

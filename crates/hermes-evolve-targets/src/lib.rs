@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+mod fsutil;
 mod util;
 
 pub mod cli;

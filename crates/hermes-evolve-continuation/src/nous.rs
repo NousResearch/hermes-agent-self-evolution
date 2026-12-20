@@ -54,7 +54,7 @@ use crate::runner::{Model, ModelOutput, load_record};
 use crate::transport::{
     HTTPS_TRANSPORT_REQUIRED_MESSAGE, HttpRequest, HttpTransport, ensure_request_size,
 };
-use crate::util::{MAX_RECORD_BYTES, read_text_bounded};
+use crate::util::{MAX_RECORD_BYTES, ensure_no_symlink_components, read_text_bounded};
 
 pub use hermes_evolve_lm::nous::{
     MAX_NUM_PREDICT, MODELS, MeterSummary, NOUS_API_KEY_ENV, NOUS_HOST, NOUS_PATH,
@@ -220,6 +220,7 @@ impl Nous {
             let line = stream_receipt_json(&state, self.route.num_predict(), request_hash)
                 .to_string_unsorted();
             {
+                ensure_no_symlink_components(&self.receipts)?;
                 let mut file = OpenOptions::new()
                     .create(true)
                     .append(true)

@@ -1,24 +1,50 @@
 //! Subcommand implementations backed by workspace crates.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use hermes_evolve_continuation::cli as continuation_cli;
 use hermes_evolve_continuation::tasks;
 use hermes_evolve_core::config::EvolutionConfig;
-use hermes_evolve_dataset::types::DatasetSplit;
+use hermes_evolve_dataset::audit::{NEAR_DUPLICATE_THRESHOLD, audit_dataset};
+use hermes_evolve_dataset::io::{load_dataset_dir, load_jsonl, save_dataset};
+use hermes_evolve_dataset::split::{link_related, split_examples};
+use hermes_evolve_dataset::types::{DatasetSplit, Split};
 use hermes_evolve_gates::ConstraintValidator;
 use hermes_evolve_pipeline::fsutil;
 use hermes_evolve_pipeline::mock::{ScriptedPredictor, StaticDatasetProvider, StaticOptimizer};
 use hermes_evolve_pipeline::{PipelineDependencies, evolve};
-use hermes_evolve_report::library::inspect_run;
+use hermes_evolve_report::library::{
+    DuplicateReport, Inventory, InventoryOptions, RunInfo, SnapshotDiff, compare_snapshot,
+    duplicate_report, duplicate_report_with, inspect_run, inventory_with, read_snapshot,
+    snapshot_view, write_snapshot,
+};
+use hermes_evolve_report::{
+    ReportField, ReportFormat, ReportTable, ReportValue, SummaryBlock, SummaryReport,
+    SummarySection, write_portable_report,
+};
+use hermes_evolve_routing::benchmark;
+use hermes_evolve_routing::catalog::SkillCatalog;
+use hermes_evolve_routing::dataset::RoutingDataset;
+use hermes_evolve_routing::evaluate::evaluate as evaluate_routing;
+use hermes_evolve_routing::order;
+use hermes_evolve_routing::selectors::LexicalSelector;
+use hermes_evolve_routing::shortlist;
+use hermes_evolve_targets::cli as targets_cli;
 use hermes_evolve_targets::contract::parse_suite;
 use hermes_evolve_verification::cli as verification_cli;
 use hermes_evolve_verification::cli::CliTransport;
 use hermes_evolve_verification::error::VerificationError;
 use hermes_evolve_verification::util::{MAX_DOCUMENT_BYTES, read_bounded, write_bytes};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::args::{ReportArgs, SkillArgs, ValidateArgs, VerifyArgs};
+use crate::args::{
+    DatasetArgs, DatasetAuditArgs, DatasetCommand, DatasetSplitArgs, ForwardArgs, MonitorArgs,
+    MonitorCommand, MonitorDiffArgs, MonitorDuplicatesArgs, MonitorInspectArgs,
+    MonitorInventoryArgs, MonitorPortableArgs, MonitorSnapshotArgs, ReportArgs, RoutingArgs,
+    RoutingBenchmarkArgs, RoutingCatalogArgs, RoutingCommand, RoutingDatasetArgs, RoutingOrderArgs,
+    RoutingShortlistArgs, SkillArgs, ValidateArgs, VerifyArgs,
+};
 use crate::{Cli, CliError, Command, ExitCode};
 
 /// Hard byte cap applied to validation file reads.
@@ -43,7 +69,11 @@ pub(crate) fn execute(cli: &Cli) -> Result<CommandOutput, CliError> {
         Command::Report(args) => run_report(args, cli.json),
         Command::Validate(args) => run_validate(args, cli.json),
         Command::Verify(args) => Ok(run_verify(args)),
-        Command::Continuation => run_continuation(cli.json),
+        Command::Targets(args) => run_targets(args),
+        Command::Continuation(args) => run_continuation(args, cli.json),
+        Command::Routing(args) => run_routing(args, cli.json),
+        Command::Monitor(args) => run_monitor(args, cli.json),
+        Command::Dataset(args) => run_dataset(args, cli.json),
         Command::Version => run_version(cli.json),
     }
 }
@@ -387,8 +417,16 @@ fn refuse_verification_symlink(path: &Path) -> hermes_evolve_verification::Resul
     Ok(())
 }
 
-/// Verify and summarize the embedded continuation manifest.
-fn run_continuation(json: bool) -> Result<CommandOutput, CliError> {
+/// Verify and summarize the embedded continuation manifest or delegate one command.
+fn run_continuation(args: &ForwardArgs, json: bool) -> Result<CommandOutput, CliError> {
+    if !args.args.is_empty() {
+        let outcome = continuation_cli::run(&args.args);
+        return Ok(CommandOutput {
+            code: ExitCode::from_i32(outcome.code),
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        });
+    }
     let manifest = tasks::verify_manifest()?;
     let mut dev = 0_usize;
     let mut test = 0_usize;
@@ -442,6 +480,839 @@ struct ContinuationReport {
     families: Vec<&'static str>,
     seeds_per_family: i64,
     crate_version: &'static str,
+}
+
+/// Forward arguments to the target-suite command surface.
+fn run_targets(args: &ForwardArgs) -> Result<CommandOutput, CliError> {
+    if !contains_help(&args.args) {
+        let parser = targets_cli::build_parser();
+        match parser.parse_args(&args.args) {
+            Ok(parsed) => validate_target_paths(&parsed)?,
+            Err(message) => {
+                return Err(CliError::Usage(format!("{}\n{message}", parser.usage())));
+            }
+        }
+    }
+    let mut buffer = Vec::new();
+    let code = targets_cli::run_with_writer(&args.args, &mut buffer);
+    let stdout = String::from_utf8(buffer).map_err(|error| {
+        CliError::message(format!("targets output is not valid UTF-8: {error}"))
+    })?;
+    Ok(CommandOutput {
+        code: ExitCode::from_i32(code),
+        stdout,
+        stderr: String::new(),
+    })
+}
+
+/// Refuse symlinked target inputs and outputs before delegation.
+fn validate_target_paths(args: &targets_cli::CliArgs) -> Result<(), CliError> {
+    refuse_symlink(&args.suite)?;
+    if let Some(out) = &args.out {
+        refuse_symlink(out)?;
+    }
+    if let Some(source) = &args.from_source {
+        let (path, _) = source
+            .rsplit_once(':')
+            .map_or(("", source.as_str()), |(path, symbol)| (path, symbol));
+        refuse_symlink(Path::new(path))?;
+    }
+    Ok(())
+}
+
+/// Report whether help was requested before any `--` separator.
+fn contains_help(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|argument| argument.as_str() != "--")
+        .any(|argument| argument.as_str() == "-h" || argument.as_str() == "--help")
+}
+
+/// Render a serializable value as pretty JSON with one trailing newline.
+fn json_output<T>(value: &T) -> Result<String, CliError>
+where
+    T: Serialize + ?Sized,
+{
+    Ok(format!("{}\n", serde_json::to_string_pretty(value)?))
+}
+
+/// Build a successful command output.
+fn success_output(stdout: String) -> CommandOutput {
+    CommandOutput {
+        code: ExitCode::Success,
+        stdout,
+        stderr: String::new(),
+    }
+}
+
+/// Execute a routing operation against the routing library.
+fn run_routing(args: &RoutingArgs, json: bool) -> Result<CommandOutput, CliError> {
+    match &args.command {
+        RoutingCommand::Catalog(catalog_args) => run_routing_catalog(catalog_args, json),
+        RoutingCommand::Evaluate(evaluate_args) => run_routing_evaluate(evaluate_args, json),
+        RoutingCommand::Order(order_args) => run_routing_order(order_args, json),
+        RoutingCommand::Shortlist(shortlist_args) => run_routing_shortlist(shortlist_args, json),
+        RoutingCommand::Benchmark(benchmark_args) => run_routing_benchmark(benchmark_args, json),
+    }
+}
+
+/// Summarize a routing catalog without emitting skill bodies.
+fn run_routing_catalog(args: &RoutingCatalogArgs, json: bool) -> Result<CommandOutput, CliError> {
+    let catalog = load_catalog(&args.skills)?;
+    let names: Vec<&str> = catalog
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    let value = json!({
+        "skills": catalog.entries.len(),
+        "digest": catalog.digest(),
+        "catalog_tokens": catalog.token_cost(),
+        "names": &names,
+    });
+    let stdout = if json {
+        json_output(&value)?
+    } else {
+        format!(
+            "skills: {}\ndigest: {}\ncatalog_tokens: {}\nnames: {}\n",
+            catalog.entries.len(),
+            catalog.digest(),
+            catalog.token_cost(),
+            names.join(", ")
+        )
+    };
+    Ok(success_output(stdout))
+}
+
+/// Evaluate the default lexical selector and render routing metrics.
+fn run_routing_evaluate(args: &RoutingDatasetArgs, json: bool) -> Result<CommandOutput, CliError> {
+    let dataset = load_routing_dataset(&args.dataset)?;
+    let catalog = load_catalog(&args.skills)?;
+    let selector = LexicalSelector::default();
+    let metrics = evaluate_routing(&dataset, &catalog, &selector)?;
+    let stdout = if json {
+        json_output(&metrics)?
+    } else {
+        format!(
+            "n: {}\naccuracy: {}\naccuracy_ci95: [{}, {}]\npositive_accuracy: {}\nabstention_recall: {}\nfalse_load_rate: {}\nunknown_rate: {}\ncatalog_tokens: {}\n",
+            metrics.n,
+            metrics.accuracy,
+            metrics.accuracy_ci95.0,
+            metrics.accuracy_ci95.1,
+            metrics.positive_accuracy,
+            metrics.abstention_recall,
+            metrics.false_load_rate,
+            metrics.unknown_rate,
+            metrics.catalog_tokens
+        )
+    };
+    Ok(success_output(stdout))
+}
+
+/// Replay an order trace or summarize the deterministic collection plan.
+fn run_routing_order(args: &RoutingOrderArgs, json: bool) -> Result<CommandOutput, CliError> {
+    let dataset = load_routing_dataset(&args.dataset)?;
+    let catalog = load_catalog(&args.skills)?;
+    if let Some(trace) = &args.trace {
+        validate_file(trace, "order trace")?;
+        let rows = order::read_rows_from_path(trace)?;
+        let report = order::replay_with_prompt(&dataset, &catalog, &rows, args.require_prompt)?;
+        let stdout = if json {
+            json_output(&report)?
+        } else {
+            format!(
+                "model: {}\nprompt_verified: {}\nrequests: {}\nunknown_outputs: {}\nstable_order_flips: {}\nrepeat_disagreements: {}\nreverse_wins_stable: {}\nreverse_losses_stable: {}\n",
+                report.model.as_deref().unwrap_or("unrecorded"),
+                report.prompt_verified,
+                report.requests,
+                report.unknown_outputs,
+                report.stable_order_flips,
+                report.repeat_disagreements,
+                report.reverse_wins_stable,
+                report.reverse_losses_stable
+            )
+        };
+        return Ok(success_output(stdout));
+    }
+    let planned = order::plan(&dataset, &catalog)?;
+    let value = json!({
+        "requests": dataset.examples.len(),
+        "rows": planned.len(),
+        "repeats": 2,
+        "arms": ["original", "reverse"],
+    });
+    let stdout = if json {
+        json_output(&value)?
+    } else {
+        format!(
+            "requests: {}\nrows: {}\nrepeats: 2\narms: original, reverse\n",
+            dataset.examples.len(),
+            planned.len()
+        )
+    };
+    Ok(success_output(stdout))
+}
+
+/// Audit shortlist reachability and body-fill behavior.
+fn run_routing_shortlist(
+    args: &RoutingShortlistArgs,
+    json: bool,
+) -> Result<CommandOutput, CliError> {
+    if args.k == 0 {
+        return Err(CliError::Usage("--k must be greater than zero".to_owned()));
+    }
+    let dataset = load_routing_dataset(&args.dataset)?;
+    let catalog = load_catalog(&args.skills)?;
+    let audit = shortlist::fill_audit(&dataset, &catalog, args.k)?;
+    let stdout = if json {
+        json_output(&audit)?
+    } else {
+        format!(
+            "k: {}\nn: {}\nlabelled: {}\nchanged: {}\nrescued: {}\nlost: {}\nbaseline_visible: {}\nfilled_visible: {}\ncatalog: {}\ndataset: {}\n",
+            audit.k,
+            audit.n,
+            audit.labelled,
+            audit.changed,
+            audit.rescued,
+            audit.lost,
+            audit.baseline_visible,
+            audit.filled_visible,
+            audit.catalog,
+            audit.dataset
+        )
+    };
+    Ok(success_output(stdout))
+}
+
+/// Run the offline benchmark and map an integrity refusal to exit code one.
+fn run_routing_benchmark(
+    args: &RoutingBenchmarkArgs,
+    json: bool,
+) -> Result<CommandOutput, CliError> {
+    let dataset = load_routing_dataset(&args.dataset)?;
+    let catalog = load_catalog(&args.skills)?;
+    let value = benchmark::run_benchmark(&catalog, &dataset, args.broaden.as_deref())?;
+    let failed = value.get("error").is_some();
+    let stdout = if json {
+        json_output(&value)?
+    } else {
+        render_benchmark_plain(&value)
+    };
+    Ok(CommandOutput {
+        code: if failed {
+            ExitCode::Error
+        } else {
+            ExitCode::Success
+        },
+        stdout,
+        stderr: if failed {
+            "error: benchmark integrity check failed\n".to_owned()
+        } else {
+            String::new()
+        },
+    })
+}
+
+/// Render a compact benchmark summary from the library report.
+fn render_benchmark_plain(value: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(error) = value.get("error").and_then(Value::as_str) {
+        lines.push(format!("error: {error}"));
+    }
+    lines.push(format!(
+        "catalog_skills: {}",
+        value
+            .pointer("/catalog/skills")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    ));
+    lines.push(format!(
+        "catalog_digest: {}",
+        value
+            .pointer("/catalog/digest")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    ));
+    lines.push(format!(
+        "test_digest: {}",
+        value
+            .get("test_digest")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    ));
+    lines.push(format!(
+        "ablations: {}",
+        value
+            .get("ablations")
+            .and_then(Value::as_object)
+            .map_or(0, serde_json::Map::len)
+    ));
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Load and validate a routing catalog directory.
+fn load_catalog(path: &Path) -> Result<SkillCatalog, CliError> {
+    validate_directory(path, "skill directory")?;
+    Ok(SkillCatalog::from_skills_dir(path)?)
+}
+
+/// Load a bounded routing dataset from a regular JSONL file.
+fn load_routing_dataset(path: &Path) -> Result<RoutingDataset, CliError> {
+    validate_file(path, "routing dataset")?;
+    Ok(RoutingDataset::load(path)?)
+}
+
+/// Execute a monitoring operation against the report library.
+fn run_monitor(args: &MonitorArgs, json: bool) -> Result<CommandOutput, CliError> {
+    match &args.command {
+        MonitorCommand::Inventory(inventory_args) => run_monitor_inventory(inventory_args, json),
+        MonitorCommand::Duplicates(duplicate_args) => run_monitor_duplicates(duplicate_args, json),
+        MonitorCommand::Inspect(inspect_args) => run_monitor_inspect(inspect_args, json),
+        MonitorCommand::Snapshot(snapshot_args) => run_monitor_snapshot(snapshot_args, json),
+        MonitorCommand::DiffSnapshots(diff_args) => run_monitor_diff(diff_args, json),
+        MonitorCommand::Portable(portable_args) => run_monitor_portable(portable_args, json),
+    }
+}
+
+/// Inventory skills below one or more roots.
+fn run_monitor_inventory(
+    args: &MonitorInventoryArgs,
+    json: bool,
+) -> Result<CommandOutput, CliError> {
+    let inventory = build_inventory(&args.roots, args.datasets.as_deref(), args.visible_only)?;
+    let stdout = if json {
+        json_output(&inventory)?
+    } else {
+        render_inventory_plain(&inventory)
+    };
+    Ok(success_output(stdout))
+}
+
+/// Report duplicate skills across one or more roots.
+fn run_monitor_duplicates(
+    args: &MonitorDuplicatesArgs,
+    json: bool,
+) -> Result<CommandOutput, CliError> {
+    let inventory = build_inventory(&args.roots, args.datasets.as_deref(), args.visible_only)?;
+    let report = match args.threshold {
+        Some(threshold) => {
+            if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+                return Err(CliError::Usage(
+                    "--threshold must be a finite number from 0 to 1".to_owned(),
+                ));
+            }
+            duplicate_report_with(&inventory.skills, threshold, 25)?
+        }
+        None => duplicate_report(&inventory.skills)?,
+    };
+    let stdout = if json {
+        json_output(&report)?
+    } else {
+        render_duplicates_plain(&report)
+    };
+    Ok(success_output(stdout))
+}
+
+/// Inspect one run directory.
+fn run_monitor_inspect(args: &MonitorInspectArgs, json: bool) -> Result<CommandOutput, CliError> {
+    validate_directory(&args.run_dir, "run directory")?;
+    let info = inspect_run(&args.run_dir, args.live);
+    let stdout = if json {
+        json_output(&info)?
+    } else {
+        render_run_info_plain(&info)
+    };
+    Ok(success_output(stdout))
+}
+
+/// Write a snapshot of one skill inventory.
+fn run_monitor_snapshot(args: &MonitorSnapshotArgs, json: bool) -> Result<CommandOutput, CliError> {
+    let inventory = build_inventory(&args.roots, args.datasets.as_deref(), args.visible_only)?;
+    let snapshot = snapshot_view(&inventory);
+    if args.out.as_os_str().is_empty() {
+        return Err(CliError::Usage("snapshot output path is empty".to_owned()));
+    }
+    refuse_symlink(&args.out)?;
+    write_snapshot(&args.out, &snapshot, &args.roots)?;
+    let value = json!({
+        "out": args.out.to_string_lossy(),
+        "schema": &snapshot.schema,
+        "roots": &snapshot.roots,
+        "skills": snapshot.skills.len(),
+        "skipped": inventory.skipped.len(),
+    });
+    let stdout = if json {
+        json_output(&value)?
+    } else {
+        format!(
+            "out: {}\nschema: {}\nskills: {}\nskipped: {}\n",
+            args.out.display(),
+            snapshot.schema,
+            snapshot.skills.len(),
+            inventory.skipped.len()
+        )
+    };
+    Ok(success_output(stdout))
+}
+
+/// Compare current and previous snapshots.
+fn run_monitor_diff(args: &MonitorDiffArgs, json: bool) -> Result<CommandOutput, CliError> {
+    validate_file(&args.current, "current snapshot")?;
+    validate_file(&args.previous, "previous snapshot")?;
+    let current = read_snapshot(&args.current)?;
+    let previous = read_snapshot(&args.previous)?;
+    let diff = compare_snapshot(&current, &previous)?;
+    let stdout = if json {
+        json_output(&diff)?
+    } else {
+        render_snapshot_diff_plain(&diff)
+    };
+    Ok(success_output(stdout))
+}
+
+/// Render a portable summary of the current library.
+fn run_monitor_portable(args: &MonitorPortableArgs, json: bool) -> Result<CommandOutput, CliError> {
+    let format = ReportFormat::parse(&args.format)
+        .map_err(|error| CliError::Usage(format!("invalid --format: {error}")))?;
+    let inventory = build_inventory(&args.roots, args.datasets.as_deref(), args.visible_only)?;
+    let duplicates = duplicate_report(&inventory.skills)?;
+    let report = build_portable_report(&inventory, &duplicates, &args.title);
+    if args.out.as_os_str().is_empty() {
+        return Err(CliError::Usage("report output path is empty".to_owned()));
+    }
+    refuse_symlink(&args.out)?;
+    write_portable_report(&args.out, &report, format)?;
+    let value = json!({
+        "out": args.out.to_string_lossy(),
+        "format": format.as_str(),
+        "title": args.title,
+        "skills": inventory.skills.len(),
+        "skipped": inventory.skipped.len(),
+        "exact_body_groups": duplicates.exact_body.len(),
+        "same_name_groups": duplicates.same_name.len(),
+        "near_body_pairs": duplicates.near_body.len(),
+    });
+    let stdout = if json {
+        json_output(&value)?
+    } else {
+        format!(
+            "out: {}\nformat: {}\ntitle: {}\nskills: {}\nexact_body_groups: {}\nsame_name_groups: {}\nnear_body_pairs: {}\n",
+            args.out.display(),
+            format.as_str(),
+            args.title,
+            inventory.skills.len(),
+            duplicates.exact_body.len(),
+            duplicates.same_name.len(),
+            duplicates.near_body.len()
+        )
+    };
+    Ok(success_output(stdout))
+}
+
+/// Build a bounded inventory after refusing invalid roots and symlinks.
+fn build_inventory(
+    roots: &[PathBuf],
+    datasets: Option<&Path>,
+    visible_only: bool,
+) -> Result<Inventory, CliError> {
+    if roots.is_empty() {
+        return Err(CliError::Usage(
+            "at least one --root is required".to_owned(),
+        ));
+    }
+    for root in roots {
+        validate_directory(root, "skill root")?;
+    }
+    if let Some(datasets) = datasets {
+        validate_directory(datasets, "dataset root")?;
+    }
+    let options = InventoryOptions {
+        visible_only,
+        ..InventoryOptions::default()
+    };
+    Ok(inventory_with(roots, datasets, &options))
+}
+
+/// Render an inventory summary without skill bodies.
+fn render_inventory_plain(inventory: &Inventory) -> String {
+    let mut lines = vec![
+        format!("roots: {}", inventory.roots.join(", ")),
+        format!("skills: {}", inventory.skills.len()),
+        format!("skipped: {}", inventory.skipped.len()),
+    ];
+    for skill in &inventory.skills {
+        lines.push(format!(
+            "skill: {} path={} issues={}",
+            skill.name,
+            skill.rel_path,
+            skill.issues.len()
+        ));
+    }
+    for skipped in &inventory.skipped {
+        lines.push(format!(
+            "skipped_path: {} ({})",
+            skipped.path, skipped.reason
+        ));
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Render duplicate counts and findings.
+fn render_duplicates_plain(report: &DuplicateReport) -> String {
+    let mut lines = vec![
+        format!("exact_body_groups: {}", report.exact_body.len()),
+        format!("same_name_groups: {}", report.same_name.len()),
+        format!("near_body_pairs: {}", report.near_body.len()),
+        format!("candidate_pairs: {}", report.candidate_pairs),
+    ];
+    for group in &report.exact_body {
+        lines.push(format!("exact_body: {}", group.join(", ")));
+    }
+    for group in &report.same_name {
+        lines.push(format!(
+            "same_name: {} -> {}",
+            group.name,
+            group.paths.join(", ")
+        ));
+    }
+    for pair in &report.near_body {
+        lines.push(format!(
+            "near_body: {} ~ {} ({:.3})",
+            pair.a, pair.b, pair.jaccard
+        ));
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Render one inspected run without changing the existing `report` output.
+fn render_run_info_plain(info: &RunInfo) -> String {
+    let mut lines = vec![
+        format!("run_dir: {}", info.run_dir),
+        format!("status: {}", info.status_text().unwrap_or("unknown")),
+        format!("skill_slug: {}", info.skill_slug),
+        format!("timestamp: {}", info.timestamp),
+        format!(
+            "artifacts: baseline_skill.md={} evolved_skill.md={} skill.diff={}",
+            yes_no(info.artifacts.baseline_skill_md),
+            yes_no(info.artifacts.evolved_skill_md),
+            yes_no(info.artifacts.skill_diff)
+        ),
+    ];
+    if let Some(candidate) = info.artifacts.evolved_candidate_md {
+        lines.push(format!("evolved_candidate.md: {}", yes_no(candidate)));
+    }
+    if info.findings.is_empty() {
+        lines.push("findings: none".to_owned());
+    } else {
+        for finding in &info.findings {
+            lines.push(format!("finding: {finding}"));
+        }
+    }
+    if let Some(live) = &info.live {
+        lines.push(format!("live: {live}"));
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Render a snapshot diff summary.
+fn render_snapshot_diff_plain(diff: &SnapshotDiff) -> String {
+    let mut lines = vec![
+        format!("added: {}", diff.added.len()),
+        format!("removed: {}", diff.removed.len()),
+        format!("changed: {}", diff.changed.len()),
+        format!("moved: {}", diff.moved.len()),
+        format!(
+            "dataset_readiness_lost: {}",
+            diff.dataset_readiness_lost.len()
+        ),
+    ];
+    for item in &diff.added {
+        lines.push(format!("added_path: {item}"));
+    }
+    for item in &diff.removed {
+        lines.push(format!("removed_path: {item}"));
+    }
+    for item in &diff.changed {
+        lines.push(format!("changed_path: {item}"));
+    }
+    for item in &diff.moved {
+        lines.push(format!("moved_path: {} -> {}", item.from, item.to));
+    }
+    for item in &diff.dataset_readiness_lost {
+        lines.push(format!("readiness_lost: {item}"));
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Build a portable summary from one inventory and duplicate report.
+fn build_portable_report(
+    inventory: &Inventory,
+    duplicates: &DuplicateReport,
+    title: &str,
+) -> SummaryReport {
+    let mut report = SummaryReport::empty();
+    title.clone_into(&mut report.title);
+    report.subtitle = Some("Read-only skill library summary".to_owned());
+    report.metadata = vec![
+        ReportField {
+            label: "Roots".to_owned(),
+            value: inventory.roots.join(", "),
+        },
+        ReportField {
+            label: "Skills".to_owned(),
+            value: inventory.skills.len().to_string(),
+        },
+        ReportField {
+            label: "Skipped paths".to_owned(),
+            value: inventory.skipped.len().to_string(),
+        },
+    ];
+    let rows: Vec<Vec<ReportValue>> = inventory
+        .skills
+        .iter()
+        .map(|skill| {
+            vec![
+                ReportValue::Text(skill.name.clone()),
+                ReportValue::Text(skill.description.clone()),
+                ReportValue::Integer(i64::try_from(skill.size).unwrap_or(i64::MAX)),
+                ReportValue::Text(skill.issues.join(", ")),
+            ]
+        })
+        .collect();
+    report.sections.push(SummarySection {
+        heading: "Skills".to_owned(),
+        blocks: vec![SummaryBlock::Table(ReportTable {
+            columns: vec![
+                "Name".to_owned(),
+                "Description".to_owned(),
+                "Size".to_owned(),
+                "Issues".to_owned(),
+            ],
+            rows,
+        })],
+    });
+    report.sections.push(SummarySection {
+        heading: "Duplicates".to_owned(),
+        blocks: vec![SummaryBlock::Bullets {
+            items: vec![
+                format!("Exact body groups: {}", duplicates.exact_body.len()),
+                format!("Same-name groups: {}", duplicates.same_name.len()),
+                format!("Near body pairs: {}", duplicates.near_body.len()),
+            ],
+        }],
+    });
+    report.footer = vec!["Generated from a bounded read-only inventory.".to_owned()];
+    report
+}
+
+/// Execute a dataset operation.
+fn run_dataset(args: &DatasetArgs, json: bool) -> Result<CommandOutput, CliError> {
+    match &args.command {
+        DatasetCommand::Audit(audit_args) => run_dataset_audit(audit_args, json),
+        DatasetCommand::Split(split_args) => run_dataset_split(split_args, json),
+    }
+}
+
+/// Audit a dataset loaded through bounded JSONL helpers.
+fn run_dataset_audit(args: &DatasetAuditArgs, json: bool) -> Result<CommandOutput, CliError> {
+    let input = args
+        .input_path()
+        .ok_or_else(|| CliError::Usage("dataset audit needs an INPUT path".to_owned()))?;
+    let dataset = load_dataset_input(input, args.seed)?;
+    let report = audit_dataset(&dataset);
+    let stdout = if json {
+        json_output(&report)?
+    } else {
+        render_audit_plain(&report)
+    };
+    Ok(CommandOutput {
+        code: if report.ok {
+            ExitCode::Success
+        } else {
+            ExitCode::Error
+        },
+        stdout,
+        stderr: if report.ok {
+            String::new()
+        } else {
+            "error: dataset audit found blocking issues\n".to_owned()
+        },
+    })
+}
+
+/// Split a bounded JSONL dataset and write deterministic split files.
+fn run_dataset_split(args: &DatasetSplitArgs, json: bool) -> Result<CommandOutput, CliError> {
+    let input = args
+        .input_path()
+        .ok_or_else(|| CliError::Usage("dataset split needs an INPUT path".to_owned()))?;
+    validate_ratios(args.train_ratio, args.val_ratio)?;
+    validate_file(input, "dataset file")?;
+    let examples = load_jsonl(input)?;
+    let linked = link_related(&examples, Some(NEAR_DUPLICATE_THRESHOLD))?;
+    let dataset = split_examples(&linked, args.train_ratio, args.val_ratio, args.seed);
+    hermes_evolve_dataset::audit::validate_dataset(&dataset)?;
+    prepare_dataset_output(&args.out)?;
+    save_dataset(&args.out, &dataset)?;
+    let counts = dataset.counts();
+    let value = json!({
+        "out": args.out.to_string_lossy(),
+        "seed": args.seed,
+        "splits": counts,
+        "linked_groups": dataset.linked_groups(),
+        "linked_examples": linked.len(),
+    });
+    let stdout = if json {
+        json_output(&value)?
+    } else {
+        format!(
+            "out: {}\nseed: {}\ntrain: {}\nval: {}\nholdout: {}\nlinked_groups: {}\n",
+            args.out.display(),
+            args.seed,
+            counts.train,
+            counts.val,
+            counts.holdout,
+            dataset.linked_groups()
+        )
+    };
+    Ok(success_output(stdout))
+}
+
+/// Load a pre-split directory, a golden file, or one JSONL file.
+fn load_dataset_input(path: &Path, seed: i64) -> Result<DatasetSplit, CliError> {
+    if path.is_dir() {
+        validate_directory(path, "dataset directory")?;
+        let mut has_split = false;
+        for split in Split::ALL {
+            let file = path.join(split.file_name());
+            if file.exists() {
+                has_split = true;
+                validate_file(&file, "dataset split")?;
+            }
+        }
+        if has_split {
+            return Ok(load_dataset_dir(path)?);
+        }
+        let golden = path.join("golden.jsonl");
+        validate_file(&golden, "dataset file")?;
+        return load_single_dataset(&golden, seed);
+    }
+    validate_file(path, "dataset file")?;
+    load_single_dataset(path, seed)
+}
+
+/// Load one JSONL file, link related cases, and apply the default split.
+fn load_single_dataset(path: &Path, seed: i64) -> Result<DatasetSplit, CliError> {
+    let examples = load_jsonl(path)?;
+    let linked = link_related(&examples, Some(NEAR_DUPLICATE_THRESHOLD))?;
+    Ok(hermes_evolve_dataset::split::split_examples_default(
+        &linked, seed,
+    ))
+}
+
+/// Validate the three-way split fractions accepted by `dataset split`.
+fn validate_ratios(train_ratio: f64, val_ratio: f64) -> Result<(), CliError> {
+    let valid = train_ratio.is_finite()
+        && val_ratio.is_finite()
+        && train_ratio > 0.0
+        && train_ratio < 1.0
+        && val_ratio > 0.0
+        && val_ratio < 1.0 - train_ratio;
+    if valid {
+        Ok(())
+    } else {
+        Err(CliError::Usage(
+            "--train-ratio and --val-ratio must describe a nonempty three-way split".to_owned(),
+        ))
+    }
+}
+
+/// Prepare a fresh split directory without following symbolic links.
+fn prepare_dataset_output(out: &Path) -> Result<(), CliError> {
+    if out.as_os_str().is_empty() {
+        return Err(CliError::Usage("dataset output path is empty".to_owned()));
+    }
+    refuse_symlink(out)?;
+    match std::fs::symlink_metadata(out) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => {
+            let display = out.display();
+            return Err(CliError::message(format!(
+                "dataset output is not a directory: {display}"
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(out)?;
+        }
+        Err(error) => return Err(CliError::from(error)),
+    }
+    for split in Split::ALL {
+        let file = out.join(split.file_name());
+        refuse_symlink(&file)?;
+        if file.exists() {
+            let metadata = std::fs::symlink_metadata(&file)?;
+            if !metadata.file_type().is_file() {
+                let display = file.display();
+                return Err(CliError::message(format!(
+                    "dataset split is not a regular file: {display}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Render a dataset audit summary.
+fn render_audit_plain(report: &hermes_evolve_dataset::types::AuditReport) -> String {
+    let mut lines = vec![
+        format!("ok: {}", report.ok),
+        format!("train: {}", report.splits.train),
+        format!("val: {}", report.splits.val),
+        format!("holdout: {}", report.splits.holdout),
+        format!("linked_groups: {}", report.linked_groups),
+        format!("repeated_tasks: {}", report.repeated_tasks.len()),
+        format!("leakage_findings: {}", report.leakage.len()),
+        format!("categories: {}", report.diversity.categories),
+        format!(
+            "mean_pairwise_distance: {}",
+            report.diversity.mean_pairwise_distance
+        ),
+    ];
+    for finding in &report.leakage {
+        lines.push(format!(
+            "leakage: {} {} [{}]",
+            finding.kind,
+            finding.key,
+            finding.splits.join(", ")
+        ));
+    }
+    for repeat in &report.repeated_tasks {
+        lines.push(format!(
+            "repeated_task: {}:{} / {}:{}",
+            repeat.first_split, repeat.first, repeat.split, repeat.repeat
+        ));
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Require an existing regular file without symbolic link components.
+fn validate_file(path: &Path, label: &str) -> Result<(), CliError> {
+    if path.as_os_str().is_empty() {
+        return Err(CliError::message(format!("{label} path is empty")));
+    }
+    refuse_symlink(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(()),
+        Ok(_) => {
+            let display = path.display();
+            Err(CliError::message(format!(
+                "{label} is not a regular file: {display}"
+            )))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let display = path.display();
+            Err(CliError::message(format!("{label} not found: {display}")))
+        }
+        Err(error) => Err(CliError::from(error)),
+    }
 }
 
 /// Compile-time version of one workspace dependency.

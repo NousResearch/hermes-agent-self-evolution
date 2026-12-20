@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::contract::{Splits, Suite, load_suite, make_splits, validate_suite};
 use crate::error::{Result, TargetsError};
+use crate::fsutil;
 use crate::gate::{GateReport, INVALID, gate};
 use crate::policy::{CheckedLm, DSPyPolicy, DirectPolicy, LexicalPolicy, Lm, Policy};
 use crate::search::{
@@ -542,19 +543,20 @@ fn execute_search(
     setup: &mut LiveSetup,
     out_dir: Option<&Path>,
 ) -> Result<(SearchResult, GateReport)> {
-    if let Some(out) = out_dir
-        && let Err(error) = std::fs::create_dir(out)
-    {
-        return Err(TargetsError::Io(
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("[Errno 17] File exists: '{}'", out.display()),
-                )
-            } else {
-                error
-            },
-        ));
+    if let Some(out) = out_dir {
+        fsutil::ensure_no_symlink_components(out)?;
+        if let Err(error) = std::fs::create_dir(out) {
+            return Err(TargetsError::Io(
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("[Errno 17] File exists: '{}'", out.display()),
+                    )
+                } else {
+                    error
+                },
+            ));
+        }
     }
     let max_calls = usize::try_from(args.max_metric_calls)
         .map_err(|_| TargetsError::Contract("invalid alpha or budget".to_owned()))?;
@@ -574,6 +576,13 @@ fn execute_search(
     )?;
     let report = gate(suite, splits, &*setup.policy, &search.best_text, args.alpha)?;
     Ok((search, report))
+}
+
+/// Write one output document after refusing symlinked path components.
+fn write_output_file(path: &Path, content: &str) -> Result<()> {
+    fsutil::ensure_no_symlink_components(path)?;
+    std::fs::write(path, content)?;
+    Ok(())
 }
 
 fn run_internal(argv: &[String], backend: Option<&dyn LiveBackend>, writer: &mut dyn Write) -> i32 {
@@ -668,13 +677,13 @@ fn run_internal(argv: &[String], backend: Option<&dyn LiveBackend>, writer: &mut
         Err(error) => return incomplete(writer, &error.to_string()),
     };
     if let Some(out) = &out_dir {
-        if let Err(error) = std::fs::write(out.join("report.json"), format!("{pretty}\n")) {
+        if let Err(error) = write_output_file(&out.join("report.json"), &format!("{pretty}\n")) {
             return incomplete(writer, &error.to_string());
         }
         if report.decision == "improved"
-            && let Err(error) = std::fs::write(
-                out.join("candidate.txt"),
-                format!("{}\n", report.evolved_text),
+            && let Err(error) = write_output_file(
+                &out.join("candidate.txt"),
+                &format!("{}\n", report.evolved_text),
             )
         {
             return incomplete(writer, &error.to_string());

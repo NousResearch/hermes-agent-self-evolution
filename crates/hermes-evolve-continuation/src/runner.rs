@@ -27,6 +27,7 @@ use crate::pyjson::PyJson;
 use crate::pytext;
 use crate::tasks::{Spec, build_checkpoint, load_split};
 use crate::transport::{BuiltinTransport, HttpRequest, HttpTransport, ensure_request_size};
+use crate::util::ensure_no_symlink_components;
 
 /// Loopback base URL allowed by the local client.
 pub const LOCAL_OLLAMA: &str = "http://127.0.0.1:11434";
@@ -1141,6 +1142,7 @@ fn same_python_type(left: &Value, right: &Value) -> bool {
 
 /// Append one completed block of episode rows to a JSONL file.
 fn append_episode_block(path: &Path, block: &[Episode]) -> Result<()> {
+    ensure_no_symlink_components(path)?;
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     for episode in block {
         let line = episode.to_stored_row_json();
