@@ -709,6 +709,13 @@ if __name__ == "__main__":
 import dspy  # noqa: E402
 
 
+from evolution.core.models import BudgetedLM, TrackedChainOfThought  # noqa: E402
+
+
+class SyntheticDatasetError(ValueError):
+    """The generator answered, but its output cannot form an evaluation dataset."""
+
+
 class SyntheticDatasetBuilder:
     """Generate evaluation datasets using a strong LLM.
 
@@ -734,7 +741,7 @@ class SyntheticDatasetBuilder:
     def __init__(self, config: EvolutionConfig, *, lm=None):
         self.config = config
         self.lm = lm
-        self.generator = dspy.ChainOfThought(self.GenerateTestCases)
+        self.generator = TrackedChainOfThought(self.GenerateTestCases)
 
     def generate(
         self,
@@ -756,9 +763,15 @@ class SyntheticDatasetBuilder:
                 num_cases=n,
             )
 
+        def invalid_cases(message):
+            error = SyntheticDatasetError(message)
+            if isinstance(lm, BudgetedLM):
+                lm.budget.record_failure(lm.role, error)
+            return error
+
         cases_raw = _extract_json_array(result.test_cases)
         if cases_raw is None:
-            raise ValueError(f"Could not parse test cases from LLM output: {str(result.test_cases)[:200]}")
+            raise invalid_cases("Could not parse test cases from LLM output")
 
         examples = []
         for c in cases_raw:
@@ -777,7 +790,7 @@ class SyntheticDatasetBuilder:
                 source="synthetic",
             ))
         if not examples:
-            raise ValueError("LLM returned no usable test cases (each needs task_input and expected_behavior)")
+            raise invalid_cases("LLM returned no usable test cases (each needs task_input and expected_behavior)")
         # Generators collapse onto near-identical scenarios; keep the first of
         # each near-duplicate cluster so one scenario can't sit in train and
         # holdout at once.

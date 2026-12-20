@@ -32,6 +32,20 @@ def completion(text: str, model: str = "fixture") -> dict:
     }
 
 
+def response(text: str, model: str = "fixture") -> dict:
+    """The same reply in the Responses dialect (``model_type`` auto on ``openai/*``)."""
+    return {
+        "id": "resp-fixture",
+        "object": "response",
+        "created_at": int(time.time()),
+        "status": "completed",
+        "model": model,
+        "output": [{"type": "message", "id": "msg-fixture", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}]}],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+
+
 def fields_answer(**fields) -> str:
     """Format output fields the way DSPy's default (XML-tag) adapter parses them."""
     return "\n\n".join(f"<{k}>\n{v}\n</{k}>" for k, v in fields.items())
@@ -84,6 +98,9 @@ class OpenAIFixture:
                     self.send_response(arg)
                 elif kind == "garbage":
                     payload = b"<html>not json"
+                    self.send_response(200)
+                elif self.path.rstrip("/").endswith("/responses"):
+                    payload = json.dumps(response(arg, body.get("model", "fixture"))).encode()
                     self.send_response(200)
                 else:
                     payload = json.dumps(completion(arg, body.get("model", "fixture"))).encode()

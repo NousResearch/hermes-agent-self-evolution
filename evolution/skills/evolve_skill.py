@@ -35,19 +35,23 @@ from rich.table import Table
 from evolution.core.config import EvolutionConfig, _discover_hermes_agent_path
 from evolution.core.constraints import ConstraintResult, ConstraintValidator
 from evolution.core.dataset_builder import (
-    EvalDataset, GoldenCaseError, GoldenDatasetLoader, SyntheticDatasetBuilder, task_vote_key,
+    EvalDataset, GoldenCaseError, GoldenDatasetLoader, SyntheticDatasetBuilder, SyntheticDatasetError, task_vote_key,
 )
-from evolution.core.external_importers import build_dataset_from_external
+from evolution.core.external_importers import RelevanceScoreError, build_dataset_from_external
 from evolution.core.fitness import LLMJudge, exact_target, make_skill_metric
 from evolution.core.models import (
     DEFAULT_NUM_RETRIES,
     DEFAULT_TIMEOUT_SECONDS,
     BudgetExhausted,
     Endpoint,
+    IncompleteGeneration,
+    ModelIdentityError,
     ModelConfigError,
     ModelFactory,
     accepts_lm,
     evolution_factory,
+    validate_trial_id,
+    with_role,
 )
 from evolution.core.stats import paired_permutation_pvalue
 from evolution.skills import lesson_probes as lp
@@ -169,6 +173,8 @@ def _lm_hook(consumer, factory: Optional[ModelFactory], role: str) -> dict:
     if accepts_lm(consumer):
         return {"lm": factory.lm(role)}
     spec = factory.roles.get(role)
+    if spec is not None and spec.expected_served_model is not None:
+        raise EvolutionError(f"Cannot verify {role} model identity without an injected LM")
     if spec is not None and (spec.endpoint or factory.endpoint) is not None:
         raise EvolutionError(
             f"{getattr(consumer, '__name__', consumer)} cannot use the configured endpoint yet "
@@ -300,6 +306,13 @@ def evolve(
     model_factory: Optional[ModelFactory] = None,
     score_saved_task: bool = False,
     dataset_model: Optional[str] = None,
+    trial_id: Optional[str] = None,
+    no_response_cache: bool = False,
+    served_task_model: Optional[str] = None,
+    served_judge_model: Optional[str] = None,
+    served_dataset_model: Optional[str] = None,
+    served_relevance_model: Optional[str] = None,
+    served_reflection_model: Optional[str] = None,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
@@ -376,6 +389,8 @@ def evolve(
     # All LMs come from one per-role factory: explicit endpoints, finite
     # timeouts, bounded retries and a shared call/wall-clock budget.
     try:
+        if no_response_cache and model_factory is not None:
+            raise ModelConfigError("For an injected factory set cache=False at construction instead")
         factory = model_factory or evolution_factory(
             optimizer_model=optimizer_model or "offline/reflection",
             eval_model=eval_model or "offline/task",
@@ -388,9 +403,29 @@ def evolve(
             ),
             timeout=request_timeout,
             num_retries=lm_retries,
+            cache=not no_response_cache,
             max_calls=max_lm_calls,
             max_seconds=max_wall_seconds,
+            trial_id=trial_id,
         )
+        if served_judge_model is not None and metric != "judge":
+            raise ModelConfigError("--served-judge-model requires --metric judge")
+        if served_dataset_model is not None and eval_source != "synthetic":
+            raise ModelConfigError("--served-dataset-model requires --eval-source synthetic")
+        if served_relevance_model is not None and eval_source != "sessiondb":
+            raise ModelConfigError("--served-relevance-model requires --eval-source sessiondb")
+        for role, pin in (("task", served_task_model), ("judge", served_judge_model),
+                          ("dataset", served_dataset_model), ("relevance", served_relevance_model),
+                          ("reflection", served_reflection_model)):
+            if pin is not None:
+                if model_factory is not None:
+                    raise ModelConfigError("For an injected factory set expected_served_model on its RoleSpec")
+                factory = with_role(factory, role, expected_served_model=pin)
+                factory.budget.stop_on_identity_error = True
+        effective_trial = validate_trial_id(getattr(factory, "trial_id", None))
+        if trial_id is not None and effective_trial != trial_id:
+            # Never rewrite a caller's factory (its LMs may already be built); tag it there.
+            raise ModelConfigError("trial_id conflicts with model_factory.trial_id; set it on the factory")
         if reflection_api_key_env and not reflection_api_base:
             raise ModelConfigError("--reflection-api-key-env needs --reflection-api-base")
         if api_key_env and not api_base:
@@ -447,13 +482,21 @@ def evolve(
 
     def early_stop(stage, exc):
         # Nothing trustworthy came back; keep the baseline and the budget ledger.
-        console.print(f"[yellow]⚠ {exc} during {stage} — saved baseline only[/yellow]")
+        if isinstance(exc, BudgetExhausted) or factory.budget.exhausted:
+            outcome = {"status": "budget_exhausted", "budget_stage": stage}
+            reason = factory.budget.exhausted_reason or str(exc)
+            console.print(f"[yellow]⚠ LM budget exhausted during {stage} ({reason}) — saved baseline only[/yellow]")
+        else:
+            # Provider errors may include request data. Persist only the error class.
+            kind = type(exc).__name__
+            outcome = {"status": "evaluation_failed", "failure_stage": stage, "failure_type": kind}
+            console.print(f"[red]Model evaluation failed during {stage} ({kind}) — saved baseline only[/red]")
         metrics = {
             "skill_name": skill["name"], "skill_path": str(skill_path), "timestamp": timestamp,
             "optimizer": optimizer, "fitness": metric, "iterations": iterations,
             "models": factory.describe(), "lm_budget": factory.budget.snapshot(),
-            "elapsed_seconds": time.monotonic() - run_start, "status": "budget_exhausted",
-            "budget_stage": stage, "candidate_preserved": False,
+            "trial_id": effective_trial, "seed": config.seed,
+            "elapsed_seconds": time.monotonic() - run_start, "candidate_preserved": False, **outcome,
             "baseline_score": None, "evolved_score": None, "improvement": None, "p_value": None,
         }
         record_stages(metrics["lm_budget"])
@@ -467,7 +510,11 @@ def evolve(
     try:
         dataset = _build_dataset(eval_source, dataset_path, skill, skill_slug, config, claude_projects, factory,
                                  score_saved_task=score_saved_task)
-    except BudgetExhausted as exc:
+    except (BudgetExhausted, IncompleteGeneration, SyntheticDatasetError, RelevanceScoreError,
+            dspy.LMError, dspy.AdapterParseError) as exc:
+        timestamp, run_dir = open_run()
+        return early_stop("dataset", exc)
+    except ModelIdentityError as exc:
         timestamp, run_dir = open_run()
         return early_stop("dataset", exc)
     if eval_source == "golden" and metric == "judge" and any(
@@ -546,7 +593,7 @@ def evolve(
     try:
         with dspy.context(lm=task_lm):
             optimized_module = opt.compile(baseline_module, **compile_kwargs)
-    except BudgetExhausted as exc:
+    except (BudgetExhausted, IncompleteGeneration, ModelIdentityError, dspy.LMError, dspy.AdapterParseError) as exc:
         return early_stop("optimization", exc)
     optimization_seconds = time.monotonic() - optimization_start
     console.print(f"\n  Optimization completed in {optimization_seconds:.1f}s")
@@ -575,6 +622,8 @@ def evolve(
         "optimizer_model": factory.roles["reflection"].model,
         "eval_model": factory.roles["task"].model,
         "models": factory.describe(),
+        "trial_id": effective_trial,
+        "seed": config.seed,
         "train_examples": len(dataset.train),
         "val_examples": len(dataset.val),
         "holdout_examples": len(dataset.holdout),
@@ -653,7 +702,8 @@ def evolve(
     except BudgetExhausted:
         return budget_stop("holdout")
     except Exception as exc:
-        finish("evaluation_failed", failure_type=type(exc).__name__)
+        finish("evaluation_failed", failure_stage="holdout", failure_type=type(exc).__name__,
+               baseline_score=None, evolved_score=None, improvement=None, p_value=None)
         raise EvolutionError(f"Incomplete holdout ({type(exc).__name__}); no verdict") from exc
     base_units = _means(units, baseline_scores)
     new_units = _means(units, evolved_scores)
@@ -772,6 +822,16 @@ def evolve(
               help="Limit LM calls across roles, including cache hits; retries do not count separately")
 @click.option("--max-wall-seconds", default=None, type=float,
               help="Refuse new LM calls after this many seconds; active calls and retries continue")
+@click.option("--no-response-cache", is_flag=True,
+              help="Bypass DSPy response caching for all model roles in this run. May increase API costs.")
+@click.option("--served-task-model", help="Require this exact provider-reported ID on task responses")
+@click.option("--served-judge-model", help="Require this exact provider-reported ID on judge responses")
+@click.option("--served-dataset-model", help="Require this provider ID for synthetic dataset generation")
+@click.option("--served-relevance-model", help="Require this provider ID for session relevance scoring")
+@click.option("--served-reflection-model", help="Require this provider ID for optimizer proposals")
+@click.option("--trial-id", default=None,
+              help="Separate task and judge response caches by trial. New tags may increase costs. "
+                   "Reuse a tag to allow cache hits. Tags are saved in metrics; do not use secrets.")
 @click.option("--hermes-repo", default=None, help="Path to hermes-agent repo (default: auto-discover)")
 @click.option("--output-dir", default=None, help="Where run artifacts are written (default: ./output)")
 @click.option("--run-tests", is_flag=True, help="Run the hermes-agent pytest suite as a constraint gate")
@@ -784,9 +844,10 @@ def evolve(
 def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimizer_model, eval_model,
          judge_model, dataset_model, api_base, api_key_env, reflection_api_base, reflection_api_key_env,
          allow_remote_endpoint,
-         request_timeout, lm_retries, max_lm_calls, max_wall_seconds,
+         request_timeout, lm_retries, no_response_cache, max_lm_calls, max_wall_seconds,
          hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes, claude_projects,
-         score_saved_task):
+         score_saved_task, trial_id, served_task_model, served_judge_model, served_dataset_model,
+         served_relevance_model, served_reflection_model):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     try:
         result = evolve(
@@ -816,8 +877,15 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             allow_remote_endpoint=allow_remote_endpoint,
             request_timeout=request_timeout,
             lm_retries=lm_retries,
+            no_response_cache=no_response_cache,
+            served_task_model=served_task_model,
+            served_judge_model=served_judge_model,
+            served_dataset_model=served_dataset_model,
+            served_relevance_model=served_relevance_model,
+            served_reflection_model=served_reflection_model,
             max_lm_calls=max_lm_calls,
             max_wall_seconds=max_wall_seconds,
+            trial_id=trial_id,
         )
     except GoldenCaseError as e:
         console.print(f"✗ {e}", style="red", markup=False)

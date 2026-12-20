@@ -31,6 +31,7 @@ Design rules (salvaged from #15/#19/#41/#163/#165/#167/#197, see docs/models.md)
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import ipaddress
 import math
@@ -159,6 +160,8 @@ class CallBudget:
         self.failures: dict[str, dict[str, int]] = {}
         self.exhausted_reason: Optional[str] = None
         self.refused = 0
+        self.stop_on_identity_error = False
+        self._identity_failed = False
 
     def __deepcopy__(self, memo):
         return self
@@ -179,6 +182,9 @@ class CallBudget:
 
     def charge(self, role: str) -> None:
         with self._lock:
+            # Optimizers may catch an identity error and continue the same invalid run.
+            if self._identity_failed:
+                raise ModelIdentityError("Model identity check already failed for this run")
             if self.exhausted_reason is None:
                 if self.max_seconds is not None and self.elapsed >= self.max_seconds:
                     self.exhausted_reason = f"wall clock {self.max_seconds:g}s"
@@ -212,6 +218,8 @@ class CallBudget:
 
     def record_failure(self, role: str, exc: BaseException) -> None:
         with self._lock:
+            if self.stop_on_identity_error and isinstance(exc, ModelIdentityError):
+                self._identity_failed = True
             per_role = self.failures.setdefault(role, {})
             name = type(exc).__name__
             per_role[name] = per_role.get(name, 0) + 1
@@ -230,6 +238,10 @@ class CallBudget:
                 "exhausted": self.exhausted_reason is not None,
                 "exhausted_reason": self.exhausted_reason,
             }
+
+
+class ModelIdentityError(RuntimeError):
+    """A pinned role did not return the required provider model ID."""
 
 
 class IncompleteGeneration(RuntimeError):
@@ -255,13 +267,112 @@ def _check_generation(result):
     return result
 
 
+_TRIAL_SCOPE = "evolution.trial"
+# Only the roles whose outputs are re-sampled per trial; reflection, dataset and
+# relevance stay shared so a new trial does not regenerate the eval set or proposals.
+TRIAL_ROLES = ("task", "judge")
+MAX_TRIAL_ID_LENGTH = 128
+
+
+def validate_trial_id(trial_id: Optional[str]) -> Optional[str]:
+    """``None`` (the default) or a short printable tag; refused before any I/O."""
+    if trial_id is None:
+        return None
+    if not isinstance(trial_id, str) or not trial_id.strip() or trial_id != trial_id.strip() \
+            or len(trial_id) > MAX_TRIAL_ID_LENGTH or not trial_id.isprintable():
+        raise ModelConfigError(
+            f"trial id must be 1-{MAX_TRIAL_ID_LENGTH} printable characters without surrounding whitespace")
+    return trial_id
+
+
+def _caller_rollout(rollout_id):
+    """The caller's own rollout ID inside a key this module composed (for DSPy's warning)."""
+    if isinstance(rollout_id, tuple) and len(rollout_id) == 3 and rollout_id[0] == _TRIAL_SCOPE:
+        return rollout_id[2]
+    return rollout_id
+
+
+_ENDPOINT_SCOPE = "evolution.endpoint"
+
+
+class TrackedChainOfThought(dspy.ChainOfThought):
+    """Track final prediction errors against the same LM that DSPy dispatches."""
+
+    def forward(self, **kwargs):
+        lm = kwargs.get("lm", self.predict.lm) or dspy.settings.lm
+        try:
+            return super().forward(**kwargs)
+        except dspy.AdapterParseError as exc:
+            if not isinstance(lm, BudgetedLM):
+                raise
+            lm.budget.record_failure(lm.role, exc)
+            # Optimizers log caught exceptions, including the raw model response.
+            raise dspy.AdapterParseError(exc.adapter_name, exc.signature, "[omitted]") from None
+
+
 class BudgetedLM(dspy.LM):
     """A ``dspy.LM`` that charges a shared :class:`CallBudget` per call."""
 
-    def __init__(self, model: str, *, role: str, budget: CallBudget, **kwargs):
+    def __init__(self, model: str, *, role: str, budget: CallBudget, trial_id: Optional[str] = None,
+                 expected_served_model: Optional[str] = None, **kwargs):
         super().__init__(model, **kwargs)
         self.role = role
+        self.expected_served_model = expected_served_model
         self.budget = budget
+        # Cache-key-only trial tag (never sent). Kept off ``self.kwargs`` so a caller's
+        # per-call or ``copy(rollout_id=...)`` ID is composed with it, not replaced by it.
+        self.trial_id = validate_trial_id(trial_id)
+
+    def copy(self, **kwargs):
+        if "trial_id" in kwargs:
+            validate_trial_id(kwargs["trial_id"])
+        return super().copy(**kwargs)
+
+    def _trial_rollout(self, rollout_id):
+        if self.trial_id is None:
+            return rollout_id
+        if rollout_id is None:
+            rollout_id = self.kwargs.get("rollout_id")
+        return (_TRIAL_SCOPE, self.trial_id, rollout_id)
+
+    def _scoped(self, rollout_id, options):
+        # DSPy drops api_base/base_url from response-cache keys, so two endpoints serving
+        # the same model id share replies. rollout_id is cache-key-only (never sent): scope
+        # it by a digest of the endpoint this call will use (constructor, copy() or per call).
+        rollout_id = self._trial_rollout(rollout_id)
+        merged = {**self.kwargs, **options}
+        endpoint = (merged.get("api_base") or None, merged.get("base_url") or None)
+        if endpoint == (None, None):
+            if not isinstance(self.engine, str):
+                return rollout_id
+            # Use DSPy's offline resolver for the actual provider, including bare
+            # model names. An unrelated provider's environment must not affect hits.
+            from dspy.clients.backend_selection import select_backend
+
+            clients = select_backend(self, options).clients
+            ambient = clients.get("api_base") or clients.get("base_url")
+            if not ambient:
+                return rollout_id
+            endpoint = ("ambient", ambient)
+        if rollout_id is None:
+            rollout_id = self.kwargs.get("rollout_id")
+        digest = hashlib.sha256(repr(endpoint).encode()).hexdigest()
+        return (_ENDPOINT_SCOPE, digest, rollout_id)
+
+    def _warn_zero_temp_rollout(self, temperature, rollout_id):
+        # Warn only when the caller's own rollout_id would make DSPy warn.
+        if isinstance(rollout_id, tuple) and len(rollout_id) == 3 and rollout_id[0] == _ENDPOINT_SCOPE:
+            rollout_id = rollout_id[2]
+        super()._warn_zero_temp_rollout(temperature, _caller_rollout(rollout_id))
+
+    def _checked(self, result):
+        _check_generation(result)
+        if self.expected_served_model is not None:
+            # DSPy may fill result.model from the request when the server omits it.
+            raw = getattr(result, "provider_data", None)
+            if not isinstance(raw, dict) or raw.get("model") != self.expected_served_model:
+                raise ModelIdentityError(f"Missing or unexpected {self.role} model ID")
+        return result
 
     @contextmanager
     def _meter(self):
@@ -279,13 +390,13 @@ class BudgetedLM(dspy.LM):
                     for entry in entries:
                         self.budget.record_usage(self.role, entry)
 
-    def __call__(self, *args, **kwargs):
+    def __call__(self, *args, rollout_id=None, **kwargs):
         with self._meter():
-            return _check_generation(super().__call__(*args, **kwargs))
+            return self._checked(super().__call__(*args, rollout_id=self._scoped(rollout_id, kwargs), **kwargs))
 
-    async def acall(self, *args, **kwargs):
+    async def acall(self, *args, rollout_id=None, **kwargs):
         with self._meter():
-            return _check_generation(await super().acall(*args, **kwargs))
+            return self._checked(await super().acall(*args, rollout_id=self._scoped(rollout_id, kwargs), **kwargs))
 
     def __repr__(self) -> str:
         return f"BudgetedLM(role={self.role!r}, model={self.model!r})"
@@ -300,6 +411,7 @@ class RoleSpec:
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
     endpoint: Optional[Endpoint] = None  # overrides the factory default
+    expected_served_model: Optional[str] = None
 
 
 @dataclass
@@ -313,10 +425,12 @@ class ModelFactory:
     budget: CallBudget = field(default_factory=CallBudget)
     cache: bool = True
     environ: Optional[dict] = field(default=None, repr=False)
+    trial_id: Optional[str] = None  # opt-in cache-key tag for TRIAL_ROLES
     _built: dict[str, BudgetedLM] = field(default_factory=dict, init=False, repr=False)
     _built_config: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
+        self.trial_id = validate_trial_id(self.trial_id)
         unknown = set(self.roles) - set(ROLES)
         if unknown:
             raise ModelConfigError(f"unknown model role(s): {', '.join(sorted(unknown))}")
@@ -329,6 +443,9 @@ class ModelFactory:
         for role, spec in self.roles.items():
             if not spec.model or not isinstance(spec.model, str):
                 raise ModelConfigError(f"{role} model must be a non-empty string")
+            pin = spec.expected_served_model
+            if pin is not None and (not isinstance(pin, str) or not pin.strip() or pin != pin.strip()):
+                raise ModelConfigError(f"{role} served model ID must be nonempty without surrounding whitespace")
             if spec.max_tokens is not None and spec.max_tokens < 1:
                 raise ModelConfigError(f"{role} max_tokens must be positive")
             if self._endpoint_for(spec) is not None and "/" not in spec.model:
@@ -374,11 +491,16 @@ class ModelFactory:
 
     def lm(self, role: str) -> BudgetedLM:
         spec = self._checked_role(role)
-        if role not in self._built:
+        trial_id = self.trial_id if role in TRIAL_ROLES else None
+        # Keep the shared budget, but do not reuse an LM with stale cache settings.
+        current = self._built.get(role)
+        if (current is None or current.trial_id != trial_id or current.cache != self.cache
+                or current.expected_served_model != self.roles[role].expected_served_model):
             kwargs = self.kwargs_for(role)  # validates the role first
-            lm = BudgetedLM(spec.model, role=role, budget=self.budget, **kwargs)
+            self._built[role] = BudgetedLM(self.roles[role].model, role=role, budget=self.budget,
+                                           expected_served_model=self.roles[role].expected_served_model,
+                                           trial_id=trial_id, **kwargs)
             self._built_config[role] = (spec, self._endpoint_for(spec))
-            self._built[role] = lm
         return self._built[role]
 
     def _route(self, role: str) -> dict:
@@ -428,7 +550,11 @@ class ModelFactory:
                 "endpoint": endpoint.describe() if endpoint else None,
                 "route": self._route(role),
             }
-        return {"roles": out, "timeout_seconds": self.timeout, "num_retries": self.num_retries}
+            if spec.expected_served_model is not None:
+                out[role]["expected_served_model"] = spec.expected_served_model
+        return {"roles": out, "timeout_seconds": self.timeout, "num_retries": self.num_retries,
+                "response_cache_enabled": self.cache,
+                "trial_id": self.trial_id, "trial_roles": list(TRIAL_ROLES) if self.trial_id is not None else []}
 
 
 def evolution_factory(
@@ -441,10 +567,12 @@ def evolution_factory(
     reflection_endpoint: Optional[Endpoint] = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     num_retries: int = DEFAULT_NUM_RETRIES,
+    cache: bool = True,
     max_calls: Optional[int] = None,
     max_seconds: Optional[float] = None,
     reflection_max_tokens: int = 32_000,
     environ: Optional[dict] = None,
+    trial_id: Optional[str] = None,
 ) -> ModelFactory:
     """The standard role layout used by ``evolve_skill``.
 
@@ -461,8 +589,9 @@ def evolution_factory(
         "dataset": RoleSpec(dataset_model or judge),
         "relevance": RoleSpec(eval_model, temperature=0.0),
     }
-    return ModelFactory(roles=roles, endpoint=endpoint, timeout=timeout, num_retries=num_retries,
-                        budget=CallBudget(max_calls=max_calls, max_seconds=max_seconds), environ=environ)
+    return ModelFactory(roles=roles, endpoint=endpoint, timeout=timeout, num_retries=num_retries, cache=cache,
+                        budget=CallBudget(max_calls=max_calls, max_seconds=max_seconds), environ=environ,
+                        trial_id=trial_id)
 
 
 def accepts_lm(target: Callable, name: str = "lm") -> bool:
@@ -485,4 +614,4 @@ def with_role(factory: ModelFactory, role: str, **overrides) -> ModelFactory:
     roles[role] = replace(roles[role], **overrides)
     return ModelFactory(roles=roles, endpoint=factory.endpoint, timeout=factory.timeout,
                         num_retries=factory.num_retries, budget=factory.budget, cache=factory.cache,
-                        environ=factory.environ)
+                        environ=factory.environ, trial_id=factory.trial_id)
