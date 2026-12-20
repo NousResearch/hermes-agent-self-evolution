@@ -304,6 +304,28 @@ def test_select_diverse_beats_random_baseline_and_is_deterministic():
     assert random.getstate() == state  # never touches the global RNG
 
 
+def test_compare_sampling_reuses_pairs_only_within_one_comparison(monkeypatch):
+    from evolution.core import dataset_builder as builder
+
+    pool = [_ex(i) for i in range(12)]
+    original = builder._similarity
+    calls = 0
+
+    def count(a, b):
+        nonlocal calls
+        calls += 1
+        return original(a, b)
+
+    monkeypatch.setattr(builder, "_similarity", count)
+    first = compare_sampling(pool, k=12, trials=10)
+    assert 0 < calls <= len(pool) * (len(pool) + 1) // 2
+    pool[1].task_input = pool[0].task_input
+    second = compare_sampling(pool, k=12, trials=10)
+    for arm in ("diverse", "random"):
+        assert first[arm]["near_duplicate_pairs"] == 0
+        assert second[arm]["near_duplicate_pairs"] == 1
+
+
 def test_select_diverse_edges():
     pool = _collapsed_pool()
     assert select_diverse(pool, 0) == [] and select_diverse([], 3) == []
