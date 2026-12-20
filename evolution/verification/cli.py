@@ -134,7 +134,11 @@ def main(argv=None) -> int:
     bounds_parser.add_argument("observed")
     bounds_parser.add_argument("--sha256", required=True)
     bounds_parser.add_argument("--next", action="store_true", help="suggest a grade to narrow undecided bounds")
-    sub.add_parser("patch-union", help="screen a joint repair against both parents and base").add_argument("panel")
+    pair = sub.add_parser("patch-union", help="screen a joint repair against both parents and base")
+    pair.add_argument("panel")
+    for comparison in (pair, union):
+        comparison.add_argument("--require-complete-gain", action="store_true",
+                            help="also require additional fully passing cases over each comparator")
     collisions = sub.add_parser("outcome-collisions", help="compare lost outcome distinctions on paired cases")
     collisions.add_argument("panel")
     lifecycle = sub.add_parser("kernel-lifecycle", help="check child state, isolation and disposal")
@@ -198,7 +202,7 @@ def main(argv=None) -> int:
             return int(result["hold"])
         if a.cmd == "union-grades":
             from .patch_union import grades
-            print(json.dumps(grades(_read(a.plan), _read(a.builds)), sort_keys=True))
+            print(json.dumps(grades(_read(a.plan), _read(a.builds), require_complete_gain=a.require_complete_gain), sort_keys=True))
             return 0
         if a.cmd == "selection-bounds":
             from hashlib import sha256
@@ -259,7 +263,7 @@ def main(argv=None) -> int:
             panel = _read(a.panel)
             if a.cmd == "patch-union":
                 from .patch_union import screen
-                result = screen(**panel)
+                result = screen(**panel, require_complete_gain=a.require_complete_gain)
                 print(json.dumps(result, sort_keys=True))
                 return int(result["hold"])
             if a.cmd == "decision-support":
