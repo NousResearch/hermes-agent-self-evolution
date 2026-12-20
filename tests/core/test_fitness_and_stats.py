@@ -9,7 +9,7 @@ from evolution.core.fitness import _parse_score, make_skill_metric
 from evolution.core.stats import paired_permutation_pvalue
 
 @pytest.mark.parametrize("adapter", [dspy.ChatAdapter, dspy.JSONAdapter])
-def test_judge_rejects_boolean_dimensions_before_numeric_coercion(adapter):
+def test_judge_rejects_invalid_dimensions_before_numeric_coercion(adapter):
     import json
 
     from evolution.core.config import EvolutionConfig
@@ -21,14 +21,18 @@ def test_judge_rejects_boolean_dimensions_before_numeric_coercion(adapter):
     def predict(**kwargs):
         reply = (json.dumps(fields) if adapter is dspy.JSONAdapter else
                  "\n\n".join(f"[[ ## {k} ## ]]\n{v}" for k, v in fields.items()))
-        return dspy.Prediction(**adapter().parse(JudgeSignature, reply))
+        parser = dspy.settings.adapter or dspy.ChatAdapter()
+        if adapter is dspy.JSONAdapter:
+            parser = parser._make_json_adapter_fallback()
+            reply = reply.replace('"RAW"', '1.00000000000000001')
+        return dspy.Prediction(**parser.parse(JudgeSignature, reply))
 
     judge.judge = predict
     assert judge.score("task", "rubric", "answer").composite == pytest.approx(0.45)
     fields["conciseness"] = '"0.75"'
     assert judge.score("task", "rubric", "answer").composite == pytest.approx(0.45)
     for field in ("correctness", "procedure_following", "conciseness"):
-        for bad in (True, False, "true", "false"):
+        for bad in (True, False, "true", "false", "1.00000000000000001", "-1e-400", "NaN", "Infinity", "RAW"):
             prior = fields[field]
             fields[field] = bad
             with pytest.raises(ValueError):

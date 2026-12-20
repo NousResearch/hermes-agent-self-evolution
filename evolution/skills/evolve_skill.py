@@ -37,7 +37,7 @@ from evolution.core.dataset_builder import (
     EvalDataset, GoldenCaseError, GoldenDatasetLoader, SyntheticDatasetBuilder, task_vote_key,
 )
 from evolution.core.external_importers import build_dataset_from_external
-from evolution.core.fitness import LLMJudge, exact_target, make_skill_metric
+from evolution.core.fitness import InvalidJudgeScore, LLMJudge, exact_target, make_skill_metric
 from evolution.core.models import (
     DEFAULT_NUM_RETRIES,
     DEFAULT_TIMEOUT_SECONDS,
@@ -411,13 +411,16 @@ def evolve(
 
     def early_stop(stage, exc):
         # Nothing trustworthy came back; keep the baseline and the budget ledger.
+        if isinstance(exc, InvalidJudgeScore):
+            outcome = {"status": "evaluation_failed", "failure_stage": stage, "failure_type": type(exc).__name__}
+        else:
+            outcome = {"status": "budget_exhausted", "budget_stage": stage}
         console.print(f"[yellow]⚠ {exc} during {stage} — saved baseline only[/yellow]")
         metrics = {
             "skill_name": skill["name"], "skill_path": str(skill_path), "timestamp": timestamp,
             "optimizer": optimizer, "fitness": metric, "iterations": iterations,
             "models": factory.describe(), "lm_budget": factory.budget.snapshot(),
-            "elapsed_seconds": time.time() - start_time, "status": "budget_exhausted",
-            "budget_stage": stage, "candidate_preserved": False,
+            "elapsed_seconds": time.time() - start_time, "candidate_preserved": False, **outcome,
             "baseline_score": None, "evolved_score": None, "improvement": None, "p_value": None,
         }
         (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
@@ -493,7 +496,7 @@ def evolve(
     try:
         with dspy.context(lm=task_lm):
             optimized_module = opt.compile(baseline_module, **compile_kwargs)
-    except BudgetExhausted as exc:
+    except (BudgetExhausted, InvalidJudgeScore) as exc:
         return early_stop("optimization", exc)
     elapsed = time.time() - start_time
     console.print(f"\n  Optimization completed in {elapsed:.1f}s")

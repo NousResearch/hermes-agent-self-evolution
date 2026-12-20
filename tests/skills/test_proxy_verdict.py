@@ -110,7 +110,8 @@ def test_conflicting_golden_contract_reports_line_before_inference(tmp_path):
     assert "cases.jsonl:1:separateexact:orjson:answersfromjudgecriteria" in "".join(run.output.split())
 
 
-def test_swallowed_judge_failure_blocks_promotion(tmp_path, monkeypatch):
+@pytest.mark.parametrize("swallow", [False, True])
+def test_judge_failure_blocks_promotion(tmp_path, monkeypatch, swallow):
     skill = tmp_path / "SKILL.md"
     body = "# Addition\nReturn only the decimal sum of the two supplied integers."
     skill.write_text("---\nname: addition\ndescription: Add integers.\n---\n" + body + "\n")
@@ -120,6 +121,8 @@ def test_swallowed_judge_failure_blocks_promotion(tmp_path, monkeypatch):
 
     def optimizer(name, metric, *args, **kwargs):
         def compile(student, trainset, **kwargs):
+            if not swallow:
+                metric(trainset[0], SimpleNamespace(output="answer"))
             # DSPy can convert a failed metric into a loss and continue search.
             with pytest.raises(ValueError):
                 metric(trainset[0], SimpleNamespace(output="answer"))
