@@ -101,9 +101,10 @@ class _JudgeJSON(dspy.JSONAdapter):
         try:
             fields = json.loads(text, parse_float=str, object_pairs_hook=unique)
         except (ValueError, RecursionError):
-            raise InvalidJudgeScore("Invalid judge JSON") from None
+            # Keep parse failures in DSPy's adapter accounting, without raw text.
+            raise dspy.AdapterParseError("JSONAdapter", signature, "[omitted]") from None
         if not isinstance(fields, dict):
-            raise InvalidJudgeScore("Expected a judge JSON object")
+            raise dspy.AdapterParseError("JSONAdapter", signature, "[omitted]")
         return super().parse(signature, json.dumps(fields))
 
 
