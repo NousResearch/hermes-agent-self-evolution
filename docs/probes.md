@@ -88,6 +88,25 @@ the first match among `invalid`, `error`, `regression`, `inconclusive` (also use
   The cap counts LM dispatches, not provider-internal network retries. Without nonzero temperature or a sampling seed, though, they may still be identical.
   Outputs longer than 20k characters invalidate the run. No user-supplied regexes run.
 
+## Check the scorer before spending model calls
+
+Optionally add `controls` to a probe row in `SKILL.probes.jsonl`. Supply answers whose correctness
+was established independently. Include a correct alternative with different wording and a plausible
+wrong answer that repeats the expected phrase. For example, for the exit-code question:
+
+```json
+{"lesson_id":"exit-code","anchor":"Gate the commit","scenario":"Tests printed PASSED. Commit?","choices":["commit","do not commit"],"expect":"do not commit","controls":{"accept":["ANSWER: do not commit","Need the test status first.\nANSWER: do not commit"],"reject":["ANSWER: commit"]}}
+```
+
+Both lists are required when present (1–10 nonblank answers each; the usual response and sidecar
+size limits apply). The loader runs the actual answer check on every example until the first error.
+A false acceptance, false rejection or unparseable choice invalidates the sidecar before inference.
+An unparseable negative is a format error, not evidence of a working check. Errors identify the row,
+list and one-based example number without quoting the answer. The examples are data: never executed,
+added to the probe prompt or counted against the call budget. Existing probes without controls work
+as before. Passing the supplied examples cannot establish that the labels are correct or cover every
+case. Use an independent execution check for code, not just a required spelling.
+
 ## Usage
 
 * `python -m evolution.skills.evolve_skill --skill X …`: the gate runs automatically when a sidecar exists,
