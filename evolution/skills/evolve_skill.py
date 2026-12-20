@@ -47,6 +47,7 @@ from evolution.core.models import (
     ModelFactory,
     accepts_lm,
     evolution_factory,
+    validate_trial_id,
 )
 from evolution.core.stats import paired_permutation_pvalue
 from evolution.skills import lesson_probes as lp
@@ -298,6 +299,7 @@ def evolve(
     max_wall_seconds: Optional[float] = None,
     model_factory: Optional[ModelFactory] = None,
     score_saved_task: bool = False,
+    trial_id: Optional[str] = None,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
@@ -383,7 +385,12 @@ def evolve(
             num_retries=lm_retries,
             max_calls=max_lm_calls,
             max_seconds=max_wall_seconds,
+            trial_id=trial_id,
         )
+        effective_trial = validate_trial_id(getattr(factory, "trial_id", None))
+        if trial_id is not None and effective_trial != trial_id:
+            # Never rewrite a caller's factory (its LMs may already be built); tag it there.
+            raise ModelConfigError("trial_id conflicts with model_factory.trial_id; set it on the factory")
         if reflection_api_key_env and not reflection_api_base:
             raise ModelConfigError("--reflection-api-key-env needs --reflection-api-base")
         if api_key_env and not api_base:
@@ -416,6 +423,7 @@ def evolve(
             "skill_name": skill["name"], "skill_path": str(skill_path), "timestamp": timestamp,
             "optimizer": optimizer, "fitness": metric, "iterations": iterations,
             "models": factory.describe(), "lm_budget": factory.budget.snapshot(),
+            "trial_id": effective_trial, "seed": config.seed,
             "elapsed_seconds": time.time() - start_time, "status": "budget_exhausted",
             "budget_stage": stage, "candidate_preserved": False,
             "baseline_score": None, "evolved_score": None, "improvement": None, "p_value": None,
@@ -522,6 +530,8 @@ def evolve(
         "optimizer_model": factory.roles["reflection"].model,
         "eval_model": factory.roles["task"].model,
         "models": factory.describe(),
+        "trial_id": effective_trial,
+        "seed": config.seed,
         "train_examples": len(dataset.train),
         "val_examples": len(dataset.val),
         "holdout_examples": len(dataset.holdout),
@@ -699,6 +709,9 @@ def evolve(
               help="Retries per LM request for transient errors (auth errors are not retried)")
 @click.option("--max-lm-calls", default=None, type=int, help="Stop cleanly after this many LM calls across all roles")
 @click.option("--max-wall-seconds", default=None, type=float, help="Stop cleanly once this much time has elapsed")
+@click.option("--trial-id", default=None,
+              help="Separate task and judge response caches by trial. New tags may increase costs. "
+                   "Reuse a tag to allow cache hits. Tags are saved in metrics; do not use secrets.")
 @click.option("--hermes-repo", default=None, help="Path to hermes-agent repo (default: auto-discover)")
 @click.option("--output-dir", default=None, help="Where run artifacts are written (default: ./output)")
 @click.option("--run-tests", is_flag=True, help="Run the hermes-agent pytest suite as a constraint gate")
@@ -712,7 +725,7 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
          judge_model, api_base, api_key_env, reflection_api_base, reflection_api_key_env, allow_remote_endpoint,
          request_timeout, lm_retries, max_lm_calls, max_wall_seconds,
          hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes, claude_projects,
-         score_saved_task):
+         score_saved_task, trial_id):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     try:
         result = evolve(
@@ -743,6 +756,7 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             lm_retries=lm_retries,
             max_lm_calls=max_lm_calls,
             max_wall_seconds=max_wall_seconds,
+            trial_id=trial_id,
         )
     except GoldenCaseError as e:
         console.print(f"✗ {e}", style="red", markup=False)
