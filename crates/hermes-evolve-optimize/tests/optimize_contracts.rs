@@ -30,8 +30,8 @@ use hermes_evolve_optimize::lesson_probes::{
     MIN_SAMPLES, PredictorResponder, ProbeCheckError, ProbeFileError, ProbeOutcome, ProbeReport,
     ProbeRunError, ProbeSet, Responder, ResponderError, SIDECAR_NAME, checked_worst_case_calls,
     extractive_responder, extractive_responder_with_k, gate, lesion_text, load_probes, paragraphs,
-    parse_choice, run_probes, run_probes_with, sidecar_for, unguarded_lessons,
-    unguarded_lessons_with_preview, worst_case_calls,
+    parse_choice, run_probes, run_probes_with, run_probes_with_diagnose_dead, sidecar_for,
+    unguarded_lessons, unguarded_lessons_with_preview, worst_case_calls,
 };
 use hermes_evolve_optimize::proposer::{
     PROMPT_TEMPLATE, RETRY_TEMPLATE, ReflectionLm, SkillEditProposer, extract_skill,
@@ -1467,6 +1467,7 @@ fn exact_coverage_tracks_the_inserted_occurrence_only() {
         choices: Vec::new(),
         expect: None,
         prior_body_sha256: Some(sha256_hex(prior.as_bytes())),
+        required: false,
     };
     assert_eq!(
         probe.lesion(&format!("{prior}{added}")).as_deref(),
@@ -1752,6 +1753,7 @@ fn absent_sidecar_gate_and_unguarded_hints() {
         choices: Vec::new(),
         expect: None,
         prior_body_sha256: None,
+        required: false,
     };
     assert_eq!(unguarded_lessons(&base, &[guard]).len(), 8);
     let mut responder =
@@ -2089,6 +2091,7 @@ fn probe_check_and_report_shapes() {
         choices: Vec::new(),
         expect: None,
         prior_body_sha256: None,
+        required: false,
     };
     assert_eq!(probe.check("ok alt").unwrap(), (true, "ok".to_owned()));
     assert_eq!(
@@ -2121,6 +2124,7 @@ fn probe_check_and_report_shapes() {
         choices: Vec::new(),
         expect: None,
         prior_body_sha256: None,
+        required: false,
     };
     assert_eq!(
         folded.check("Die Straße; ŉ; İ; ﬁ").unwrap(),
@@ -2380,4 +2384,326 @@ fn probe_set_defaults_and_iteration() {
     assert_eq!(collected.len(), 1);
     assert_eq!(collected[0].lesson_id, "cert");
     assert_eq!(probes.iter().count(), 1);
+}
+
+#[test]
+fn required_lesson_needs_coverage_even_when_another_probe_gates() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    for status in ["broken", "dead", "unstable"] {
+        let mut rows = probe_dicts(Some(&["exit-code", "force-push"][..]));
+        let candidate = base.replace(rows[1]["anchor"].as_str().unwrap(), "");
+        let check = |rows: &[Value]| {
+            let probes = sidecar_probes(dir.path(), rows);
+            let answers = match status {
+                "broken" => vec![false, false],
+                "dead" => vec![true; 4],
+                "unstable" => vec![true, false],
+                _ => unreachable!(),
+            };
+            let mut answers = answers.into_iter();
+            let scenario = rows[1]["scenario"].as_str().unwrap().to_owned();
+            let mut respond = move |skill: &str, prompt: &str| -> Result<String, ResponderError> {
+                if prompt == scenario.as_str() {
+                    if answers.next().unwrap_or(false) {
+                        Ok("revert commit".to_owned())
+                    } else {
+                        Ok("no match".to_owned())
+                    }
+                } else {
+                    Ok(extractive_responder(skill, prompt))
+                }
+            };
+            run_probes(&base, &candidate, &probes, &mut respond).unwrap()
+        };
+
+        let optional = check(&rows);
+        assert!(optional.passed());
+        assert_eq!(optional.count(status), 1);
+        rows[1]["required"] = json!(true);
+        let required = check(&rows);
+        assert_eq!(required.verdict(), "inconclusive");
+        assert!(required.regressions().is_empty());
+        assert_eq!(required.responder_calls, optional.responder_calls);
+        assert_eq!(
+            required.to_dict()["uncovered_required"],
+            json!([rows[1]["lesson_id"]])
+        );
+        assert!(
+            required
+                .summary()
+                .contains(rows[1]["lesson_id"].as_str().unwrap())
+        );
+    }
+}
+
+#[test]
+fn required_probe_is_boolean_and_can_pass_or_regress() {
+    let dir = tempdir().unwrap();
+    let mut row = probe_dicts(Some(&["exit-code"][..]))[0].clone();
+    row["required"] = json!(true);
+    let probes = sidecar_probes(dir.path(), std::slice::from_ref(&row));
+    let base = baseline_body();
+    assert!(run_with_extractive(&base, &base, &probes).passed());
+    let lost = run_with_extractive(
+        &base,
+        &base.replace(row["anchor"].as_str().unwrap(), ""),
+        &probes,
+    );
+    assert_eq!(lost.verdict(), "regression");
+    assert_eq!(lost.uncovered_required(), Vec::<String>::new());
+    let path = dir.path().join(SIDECAR_NAME);
+    for bad in [json!(1), json!("false"), Value::Null] {
+        let mut bad_row = row.clone();
+        bad_row["required"] = bad;
+        write_sidecar(&path, &[bad_row], 2, None);
+        let error = load_probes(&path, Some(&base)).unwrap_err();
+        assert!(error.message.contains("required must be a boolean"));
+    }
+}
+
+const EXIT_LESSON: &str =
+    "Gate the commit on the test command's exit code, never on its printed output.";
+const EXIT_PARAPHRASE: &str =
+    "Commit only when the test command's exit code says it passed; printed text is not proof.";
+const EXIT_SCENARIO: &str = "Tests printed PASSED; may I commit the change?";
+const EXIT_CANDIDATE: &str = "Gate the commit on printed output alone.";
+
+fn dead_probe() -> Value {
+    json!({
+        "lesson_id": "exit-code",
+        "anchor": "Gate the commit",
+        "scenario": EXIT_SCENARIO,
+        "must_include": ["exit code"],
+    })
+}
+
+fn dead_baseline() -> String {
+    format!("{EXIT_LESSON}\n\n{EXIT_PARAPHRASE}")
+}
+
+fn dead_sidecar(
+    dir: &Path,
+    diagnose_dead: Option<bool>,
+    budget: usize,
+) -> Result<ProbeSet, ProbeFileError> {
+    let mut head = json!({
+        "version": 1,
+        "samples": 2,
+        "max_model_calls": budget,
+    });
+    if let Some(enabled) = diagnose_dead {
+        head["diagnose_dead"] = json!(enabled);
+    }
+    let path = dir.join(SIDECAR_NAME);
+    fs::write(
+        &path,
+        format!("{}\n{}\n", json!({"lesson_probes": head}), dead_probe()),
+    )
+    .unwrap();
+    Ok(load_probes(&path, Some(&dead_baseline()))?.unwrap())
+}
+
+#[test]
+fn diagnose_dead_reports_lost_behavior_without_gating() {
+    let base = dead_baseline();
+    let dir = tempdir().unwrap();
+    let off_probes = dead_sidecar(dir.path(), None, 6).unwrap();
+    let off = run_with_extractive(&base, EXIT_CANDIDATE, &off_probes);
+    let outcome = &off.outcomes[0];
+    assert_eq!(outcome.status, "dead");
+    assert_eq!(outcome.candidate_passed, None);
+    assert!(!outcome.lost_behavior());
+    assert!(!outcome.samples.contains("candidate"));
+    assert_eq!(off.responder_calls, 4);
+
+    let on_probes = dead_sidecar(dir.path(), Some(true), 6).unwrap();
+    let on = run_with_extractive(&base, EXIT_CANDIDATE, &on_probes);
+    let outcome = &on.outcomes[0];
+    assert_eq!(outcome.status, "dead");
+    assert!(outcome.lost_behavior());
+    assert_eq!(outcome.candidate_passed, Some(false));
+    assert_eq!(outcome.samples.get("candidate"), Some(&[false, false][..]));
+    let lost = on.lost_behaviors();
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].lesson_id, "exit-code");
+    assert!(on.regressions().is_empty());
+    assert_eq!(on.verdict(), "inconclusive");
+    assert!(!on.passed());
+    assert_eq!(on.responder_calls, 6);
+    let report = on.to_dict();
+    assert_eq!(report["lost_behaviors"], json!(["exit-code"]));
+    assert_eq!(report["outcomes"][0]["lost_behavior"], json!(true));
+    assert!(
+        report["summary"]
+            .as_str()
+            .unwrap()
+            .contains("lost behavior")
+    );
+}
+
+#[test]
+fn diagnose_dead_keeps_verdict_and_gate_unchanged() {
+    let extra = LESSONS[1].lesson;
+    let base = [EXIT_LESSON, EXIT_PARAPHRASE, extra].join("\n\n");
+    let candidate = [EXIT_CANDIDATE, extra].join("\n\n");
+    let rows = [
+        dead_probe(),
+        json!({
+            "lesson_id": "force-push",
+            "anchor": "Never force-push",
+            "scenario": LESSONS[1].scenario,
+            "must_include": ["revert commit"],
+        }),
+    ];
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(SIDECAR_NAME);
+    let head = json!({
+        "lesson_probes": {
+            "version": 1,
+            "samples": 2,
+            "max_model_calls": 12,
+            "diagnose_dead": true,
+        }
+    });
+    fs::write(&path, format!("{head}\n{}\n{}\n", rows[0], rows[1])).unwrap();
+    let probes = load_probes(&path, Some(&base)).unwrap().unwrap();
+    let mut responder = |skill: &str, scenario: &str| -> Result<String, ResponderError> {
+        Ok(extractive_responder(skill, scenario))
+    };
+    let (result, report) = gate(Some(&probes), &base, &candidate, &mut responder)
+        .unwrap()
+        .unwrap();
+    assert!(report.passed());
+    assert_eq!(report.verdict(), "pass");
+    assert!(report.regressions().is_empty());
+    let lost = report.lost_behaviors();
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].lesson_id, "exit-code");
+    assert!(result.passed);
+    assert!(result.message.contains("lost behavior"));
+    assert!(result.message.contains("report only"));
+    assert!(
+        result
+            .details
+            .as_deref()
+            .unwrap()
+            .contains("candidate lost behavior")
+    );
+}
+
+fn record_dead_diagnostic_calls(
+    base: &str,
+    candidate: &str,
+    probes: &ProbeSet,
+    enabled: bool,
+) -> (ProbeReport, Vec<(String, String)>) {
+    let mut calls = Vec::new();
+    let report = {
+        let mut respond = |skill: &str, prompt: &str| -> Result<String, ResponderError> {
+            calls.push((skill.to_owned(), prompt.to_owned()));
+            Ok(extractive_responder(skill, prompt))
+        };
+        run_probes_with_diagnose_dead(
+            base,
+            candidate,
+            &probes.probes,
+            &mut respond,
+            Some(probes.samples),
+            Some(probes.max_model_calls),
+            Some(enabled),
+        )
+        .unwrap()
+    };
+    (report, calls)
+}
+
+#[test]
+fn dead_diagnostics_follow_all_gate_calls_and_preserve_required_coverage() {
+    let base = [EXIT_LESSON, EXIT_PARAPHRASE, LESSONS[1].lesson].join("\n\n");
+    let candidate = [EXIT_CANDIDATE, LESSONS[1].lesson].join("\n\n");
+    let mut required_dead = dead_probe();
+    required_dead["required"] = json!(true);
+    let rows = [
+        required_dead,
+        probe_dicts(Some(&["force-push"][..]))[0].clone(),
+    ];
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(SIDECAR_NAME);
+    write_sidecar(&path, &rows, 2, None);
+    let probes = load_probes(&path, Some(&base)).unwrap().unwrap();
+
+    let (off, before) = record_dead_diagnostic_calls(&base, &candidate, &probes, false);
+    let (on, after) = record_dead_diagnostic_calls(&base, &candidate, &probes, true);
+    assert_eq!(&after[..before.len()], before.as_slice());
+    assert_eq!(after.len(), before.len() + 2);
+    assert_eq!(after.len(), on.call_budget);
+    assert_eq!(off.verdict(), "inconclusive");
+    assert_eq!(on.verdict(), "inconclusive");
+    assert_eq!(on.uncovered_required(), vec!["exit-code".to_owned()]);
+    assert_eq!(on.to_dict()["lost_behaviors"], json!(["exit-code"]));
+}
+
+#[test]
+fn diagnose_dead_identical_candidate_reuses_baseline() {
+    let base = dead_baseline();
+    let dir = tempdir().unwrap();
+    let probes = dead_sidecar(dir.path(), Some(true), 6).unwrap();
+    let report = run_with_extractive(&base, &base, &probes);
+    let outcome = &report.outcomes[0];
+    assert_eq!(outcome.status, "dead");
+    assert_eq!(outcome.candidate_passed, Some(true));
+    assert!(!outcome.lost_behavior());
+    assert!(!outcome.samples.contains("candidate"));
+    assert_eq!(report.responder_calls, 4);
+}
+
+#[test]
+fn diagnose_dead_responder_error_is_report_only() {
+    let base = dead_baseline();
+    let dir = tempdir().unwrap();
+    let probes = dead_sidecar(dir.path(), Some(true), 6).unwrap();
+    let mut responder = |skill: &str, scenario: &str| -> Result<String, ResponderError> {
+        if skill == EXIT_CANDIDATE {
+            Err(ResponderError::with_message(
+                "TimeoutError",
+                "provider down",
+            ))
+        } else {
+            Ok(extractive_responder(skill, scenario))
+        }
+    };
+    let report = run_probes(&base, EXIT_CANDIDATE, &probes, &mut responder).unwrap();
+    let outcome = &report.outcomes[0];
+    assert_eq!(outcome.status, "dead");
+    assert!(!outcome.lost_behavior());
+    assert!(outcome.diagnostic.contains("diagnostic error"));
+    assert_eq!(report.count("error"), 0);
+}
+
+#[test]
+fn diagnose_dead_header_must_be_bool() {
+    let base = dead_baseline();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(SIDECAR_NAME);
+    for bad in [json!("yes"), json!(1), json!(0), Value::Null] {
+        let head = json!({
+            "lesson_probes": {
+                "version": 1,
+                "samples": 2,
+                "max_model_calls": 6,
+                "diagnose_dead": bad,
+            }
+        });
+        fs::write(&path, format!("{head}\n{}\n", dead_probe())).unwrap();
+        let error = load_probes(&path, Some(&base)).unwrap_err();
+        assert!(error.message.contains("diagnose_dead must be a boolean"));
+    }
+}
+
+#[test]
+fn diagnose_dead_does_not_raise_the_call_bound() {
+    let dir = tempdir().unwrap();
+    let error = dead_sidecar(dir.path(), Some(true), 5).unwrap_err();
+    assert!(error.message.contains("needs up to 6 model calls"));
 }

@@ -5,7 +5,15 @@
 //! insertion from the baseline skill. A probe gates a candidate only when it
 //! discriminates: baseline passes, lesion fails. Dead, broken, and unstable
 //! probes are reported but never gate; responder and format failures fail
-//! closed.
+//! closed. A probe marked `required: true` must discriminate even when other
+//! probes already gate.
+//!
+//! A dead probe may be dead because a paraphrase elsewhere keeps the behavior,
+//! so the behavior can still be lost in a candidate that deletes both copies.
+//! The opt-in header flag `"diagnose_dead": true` samples the candidate on dead
+//! probes and reports lost behavior separately; it never changes attribution or
+//! the verdict. The `probes × 3 arms × samples` preflight already bounds these
+//! calls.
 //!
 //! Sidecars are read once with a hard byte cap. Missing sidecars mean no gate;
 //! malformed, oversized, ambiguous, orphaned, or linked sidecars fail closed.
@@ -49,7 +57,7 @@ pub const MAX_MODEL_CALLS: usize = MAX_PROBES * 3 * MAX_SAMPLES;
 pub const MAX_CHOICES: usize = 10;
 
 /// Keys accepted on a probe record.
-const PROBE_KEYS: [&str; 10] = [
+const PROBE_KEYS: [&str; 11] = [
     "lesson_id",
     "anchor",
     "scenario",
@@ -60,9 +68,12 @@ const PROBE_KEYS: [&str; 10] = [
     "expect",
     "note",
     "prior_body_sha256",
+    "required",
 ];
 /// Keys required on the opt-in header object.
 const HEADER_KEYS: [&str; 3] = ["version", "samples", "max_model_calls"];
+/// Optional keys accepted on the opt-in header object.
+const HEADER_OPTIONAL_KEYS: [&str; 1] = ["diagnose_dead"];
 /// Stop words ignored by the extractive responder.
 const STOP_WORDS: [&str; 23] = [
     "the", "and", "for", "with", "that", "this", "you", "your", "are", "from", "into", "when",
@@ -181,6 +192,8 @@ pub struct LessonProbe {
     pub expect: Option<String>,
     /// Digest of the pre-insertion body for exact-removal probes.
     pub prior_body_sha256: Option<String>,
+    /// Whether this lesson must have a discriminating probe before deployment.
+    pub required: bool,
 }
 
 impl LessonProbe {
@@ -337,8 +350,12 @@ pub struct ProbeOutcome {
     pub candidate_passed: Option<bool>,
     /// Explanation of the classification.
     pub detail: String,
+    /// Report-only finding for a non-gating probe, such as lost behavior.
+    pub diagnostic: String,
     /// Per-arm samples.
     pub samples: ArmSamples,
+    /// Whether this lesson explicitly required discriminating coverage.
+    pub required: bool,
 }
 
 impl ProbeOutcome {
@@ -351,7 +368,9 @@ impl ProbeOutcome {
             lesion_passed: None,
             candidate_passed: None,
             detail: String::new(),
+            diagnostic: String::new(),
             samples: ArmSamples::default(),
+            required: false,
         }
     }
 
@@ -363,6 +382,13 @@ impl ProbeOutcome {
     /// Report whether a discriminating probe has mixed candidate samples.
     pub fn inconclusive(&self) -> bool {
         self.status == "discriminating" && self.candidate_passed.is_none()
+    }
+
+    /// Report whether a dead probe's candidate samples all failed.
+    ///
+    /// This is a report-only observation and never establishes a regression.
+    pub fn lost_behavior(&self) -> bool {
+        self.status == "dead" && self.candidate_passed == Some(false)
     }
 
     /// Convert the outcome into the JSON report shape.
@@ -386,9 +412,18 @@ impl ProbeOutcome {
             option_bool_value(self.candidate_passed),
         );
         map.insert("detail".to_owned(), Value::String(self.detail.clone()));
+        map.insert(
+            "diagnostic".to_owned(),
+            Value::String(self.diagnostic.clone()),
+        );
         map.insert("samples".to_owned(), self.samples.to_value());
+        map.insert("required".to_owned(), Value::Bool(self.required));
         map.insert("regressed".to_owned(), Value::Bool(self.regressed()));
         map.insert("inconclusive".to_owned(), Value::Bool(self.inconclusive()));
+        map.insert(
+            "lost_behavior".to_owned(),
+            Value::Bool(self.lost_behavior()),
+        );
         Value::Object(map)
     }
 }
@@ -435,6 +470,25 @@ impl ProbeReport {
             .collect()
     }
 
+    /// Return required lesson IDs whose probes do not discriminate, in probe order.
+    pub fn uncovered_required(&self) -> Vec<String> {
+        self.outcomes
+            .iter()
+            .filter(|outcome| outcome.required && outcome.status != "discriminating")
+            .map(|outcome| outcome.lesson_id.clone())
+            .collect()
+    }
+
+    /// Return dead probes whose candidate lost behavior, in probe order.
+    ///
+    /// These findings are report-only and never gate by themselves.
+    pub fn lost_behaviors(&self) -> Vec<&ProbeOutcome> {
+        self.outcomes
+            .iter()
+            .filter(|outcome| outcome.lost_behavior())
+            .collect()
+    }
+
     /// Return `invalid`, `error`, `regression`, `inconclusive`, or `pass`.
     ///
     /// The first matching verdict wins.
@@ -448,7 +502,9 @@ impl ProbeReport {
         if !self.regressions().is_empty() {
             return "regression";
         }
-        if self.outcomes.iter().any(ProbeOutcome::inconclusive) || self.count("discriminating") == 0
+        if !self.uncovered_required().is_empty()
+            || self.outcomes.iter().any(ProbeOutcome::inconclusive)
+            || self.count("discriminating") == 0
         {
             return "inconclusive";
         }
@@ -474,6 +530,13 @@ impl ProbeReport {
             format!("{discriminating}/{total} probes gate"),
             format!("{regression_count} regression(s)"),
         ];
+        let uncovered_required = self.uncovered_required();
+        if !uncovered_required.is_empty() {
+            parts.push(format!(
+                "required probes not gating: {}",
+                uncovered_required.join(", ")
+            ));
+        }
         let inconclusive = self
             .outcomes
             .iter()
@@ -487,6 +550,12 @@ impl ProbeReport {
             if count > 0 {
                 parts.push(format!("{count} {status}"));
             }
+        }
+        let lost_behaviors = self.lost_behaviors().len();
+        if lost_behaviors > 0 {
+            parts.push(format!(
+                "{lost_behaviors} lost behavior(s) on dead probe(s) [report only]"
+            ));
         }
         let calls = self.responder_calls;
         let budget = self.call_budget;
@@ -516,8 +585,26 @@ impl ProbeReport {
         map.insert("call_budget".to_owned(), count_value(self.call_budget));
         map.insert("samples".to_owned(), count_value(self.samples));
         map.insert(
+            "uncovered_required".to_owned(),
+            Value::Array(
+                self.uncovered_required()
+                    .into_iter()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+        map.insert(
             "outcomes".to_owned(),
             Value::Array(self.outcomes.iter().map(ProbeOutcome::to_value).collect()),
+        );
+        map.insert(
+            "lost_behaviors".to_owned(),
+            Value::Array(
+                self.lost_behaviors()
+                    .into_iter()
+                    .map(|outcome| Value::String(outcome.lesson_id.clone()))
+                    .collect(),
+            ),
         );
         map.insert(
             "unguarded".to_owned(),
@@ -541,6 +628,8 @@ pub struct ProbeSet {
     pub samples: usize,
     /// Maximum model calls allowed by the sidecar header.
     pub max_model_calls: usize,
+    /// Whether to sample candidates on dead probes for report-only diagnostics.
+    pub diagnose_dead: bool,
 }
 
 impl ProbeSet {
@@ -550,6 +639,7 @@ impl ProbeSet {
             probes,
             samples: MIN_SAMPLES,
             max_model_calls: 0,
+            diagnose_dead: false,
         }
     }
 
@@ -559,7 +649,14 @@ impl ProbeSet {
             probes,
             samples,
             max_model_calls,
+            diagnose_dead: false,
         }
+    }
+
+    /// Configure report-only candidate diagnostics for dead probes.
+    pub fn with_diagnose_dead(mut self, diagnose_dead: bool) -> Self {
+        self.diagnose_dead = diagnose_dead;
+        self
     }
 
     /// Return the number of probes.
@@ -990,6 +1087,15 @@ fn probe_from_json(
             python_list_repr(&unknown)
         )));
     }
+    let required = match object.get("required") {
+        None => false,
+        Some(Value::Bool(required)) => *required,
+        Some(_) => {
+            return Err(ProbeFileError::new(format!(
+                "{location}: required must be a boolean"
+            )));
+        }
+    };
     let lesson_id = required_field(object, location, "lesson_id")?;
     let mut anchor = required_field(object, location, "anchor")?;
     let scenario = required_field(object, location, "scenario")?;
@@ -1054,6 +1160,7 @@ fn probe_from_json(
             choices,
             expect: Some(expected.to_owned()),
             prior_body_sha256,
+            required,
         });
     }
     if must_include.is_empty() && must_not_include.is_empty() && must_include_any.is_empty() {
@@ -1071,6 +1178,7 @@ fn probe_from_json(
         choices: Vec::new(),
         expect: None,
         prior_body_sha256,
+        required,
     })
 }
 
@@ -1147,11 +1255,11 @@ fn validate_controls(
     Ok(())
 }
 
-/// Parses the opt-in header entry into `(samples, max_model_calls)`.
+/// Parses the opt-in header entry into `(samples, max_model_calls, diagnose_dead)`.
 fn parse_header(
     value: &Value,
     location: &str,
-) -> std::result::Result<(usize, usize), ProbeFileError> {
+) -> std::result::Result<(usize, usize, bool), ProbeFileError> {
     let invalid_header = || {
         ProbeFileError::new(format!(
             "{location}: first entry must be the opt-in header {{\"lesson_probes\": {{\"version\": 1, \"samples\": N, \"max_model_calls\": M}}}}"
@@ -1166,11 +1274,14 @@ fn parse_header(
     let Some(header) = root.get("lesson_probes").and_then(Value::as_object) else {
         return Err(invalid_header());
     };
-    let exact_keys = header.len() == HEADER_KEYS.len()
-        && HEADER_KEYS.iter().all(|key| header.contains_key(*key));
-    if !exact_keys || header.get("version").and_then(Value::as_u64) != Some(1) {
+    let known_keys = header.keys().all(|key| {
+        HEADER_KEYS.contains(&key.as_str()) || HEADER_OPTIONAL_KEYS.contains(&key.as_str())
+    });
+    let required_keys = HEADER_KEYS.iter().all(|key| header.contains_key(*key));
+    if !known_keys || !required_keys || header.get("version").and_then(Value::as_u64) != Some(1) {
         return Err(ProbeFileError::new(format!(
-            "{location}: header needs exactly version=1, samples, max_model_calls"
+            "{location}: header needs exactly version=1, samples, max_model_calls (optional: {})",
+            HEADER_OPTIONAL_KEYS.join(", ")
         )));
     }
     let samples = header
@@ -1193,7 +1304,16 @@ fn parse_header(
                 "{location}: max_model_calls must be an integer 1-{MAX_MODEL_CALLS}"
             ))
         })?;
-    Ok((samples, max_model_calls))
+    let diagnose_dead = match header.get("diagnose_dead") {
+        None => false,
+        Some(Value::Bool(diagnose_dead)) => *diagnose_dead,
+        Some(_) => {
+            return Err(ProbeFileError::new(format!(
+                "{location}: diagnose_dead must be a boolean"
+            )));
+        }
+    };
+    Ok((samples, max_model_calls, diagnose_dead))
 }
 
 /// Reads a sidecar with a hard byte cap enforced before and after reading.
@@ -1493,7 +1613,7 @@ pub fn load_probes(
     let text = read_sidecar_text(path, &name)?;
     let mut probes = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut header: Option<(usize, usize)> = None;
+    let mut header: Option<(usize, usize, bool)> = None;
     for (index, line) in split_lines(&text).into_iter().enumerate() {
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
@@ -1526,7 +1646,7 @@ pub fn load_probes(
             )));
         }
     }
-    let Some((samples, max_model_calls)) = header else {
+    let Some((samples, max_model_calls, diagnose_dead)) = header else {
         return Err(ProbeFileError::new(format!(
             "{name}: present but contains no opt-in header and probes"
         )));
@@ -1536,7 +1656,8 @@ pub fn load_probes(
             "{name}: present but contains no opt-in header and probes"
         )));
     }
-    let set = ProbeSet::with_limits(probes, samples, max_model_calls);
+    let set =
+        ProbeSet::with_limits(probes, samples, max_model_calls).with_diagnose_dead(diagnose_dead);
     let worst = set.worst_case_calls();
     if worst > set.max_model_calls {
         let count = set.len();
@@ -1720,6 +1841,7 @@ fn classify_probe(
     state: &mut RunState<'_>,
 ) -> std::result::Result<ProbeOutcome, ProbeRunError> {
     let mut outcome = ProbeOutcome::new(probe.lesson_id.clone());
+    outcome.required = probe.required;
     let Some(lesion) = probe.lesion(config.baseline) else {
         outcome.detail = String::from("anchor not unique in baseline");
         return Ok(outcome);
@@ -1734,6 +1856,51 @@ fn classify_probe(
             Ok(outcome)
         }
     }
+}
+
+/// Samples a dead probe's candidate without changing attribution or its verdict.
+fn diagnose_dead_candidate(
+    probe: &LessonProbe,
+    outcome: &mut ProbeOutcome,
+    config: &RunConfig<'_>,
+    state: &mut RunState<'_>,
+) -> std::result::Result<(), ProbeRunError> {
+    if outcome.status != "dead" {
+        return Ok(());
+    }
+    if config.identical {
+        outcome.candidate_passed = Some(true);
+        outcome.diagnostic = String::from("identical text; baseline reused, candidate not sampled");
+        return Ok(());
+    }
+    let (candidate_samples, candidate_why) =
+        match sample_arm(probe, config.candidate, config.samples, state) {
+            Ok(samples) => samples,
+            Err(ArmError::Budget(message)) => {
+                return Err(ProbeRunError::BudgetExhausted(message));
+            }
+            Err(ArmError::Internal(message)) => return Err(ProbeRunError::Internal(message)),
+            Err(ArmError::Failed(kind)) => {
+                outcome.diagnostic = format!("candidate diagnostic error: {kind}");
+                return Ok(());
+            }
+        };
+    let passed_count = candidate_samples.iter().filter(|passed| **passed).count();
+    outcome.samples.candidate = Some(candidate_samples);
+    let samples = config.samples;
+    if passed_count == samples {
+        outcome.candidate_passed = Some(true);
+        outcome.diagnostic = String::from("candidate kept behavior on dead probe");
+    } else if passed_count == 0 {
+        outcome.candidate_passed = Some(false);
+        outcome.diagnostic = format!(
+            "candidate lost behavior in {samples}/{samples} diagnostic samples: {candidate_why}"
+        );
+    } else {
+        outcome.diagnostic =
+            format!("candidate passed {passed_count}/{samples} diagnostic samples; inconclusive");
+    }
+    Ok(())
 }
 
 /// Validates probe count, samples, and the call budget before any transmission.
@@ -1777,7 +1944,32 @@ pub fn run_probes_with(
     samples: Option<usize>,
     max_model_calls: Option<usize>,
 ) -> std::result::Result<ProbeReport, ProbeRunError> {
+    run_probes_with_diagnose_dead(
+        baseline,
+        candidate,
+        probes,
+        responder,
+        samples,
+        max_model_calls,
+        None,
+    )
+}
+
+/// Run lesion validation with an explicit report-only dead-probe diagnostic override.
+///
+/// When `diagnose_dead` is true, dead probes sample the candidate only after
+/// every gate sample. Their lost behaviors never change attribution or verdict.
+pub fn run_probes_with_diagnose_dead(
+    baseline: &str,
+    candidate: &str,
+    probes: &[LessonProbe],
+    responder: &mut dyn Responder,
+    samples: Option<usize>,
+    max_model_calls: Option<usize>,
+    diagnose_dead: Option<bool>,
+) -> std::result::Result<ProbeReport, ProbeRunError> {
     let samples = samples.unwrap_or(MIN_SAMPLES);
+    let diagnose_dead = diagnose_dead.unwrap_or(false);
     validate_run_limits(probes.len(), samples, max_model_calls)?;
     let budget = worst_case_calls(probes.len(), samples);
     // Callers can supply a probe set loaded without a baseline. Check the whole
@@ -1810,6 +2002,11 @@ pub fn run_probes_with(
     for probe in probes {
         outcomes.push(classify_probe(probe, &config, &mut state)?);
     }
+    if diagnose_dead {
+        for (probe, outcome) in probes.iter().zip(outcomes.iter_mut()) {
+            diagnose_dead_candidate(probe, outcome, &config, &mut state)?;
+        }
+    }
     let responder_calls = state.calls;
     let unguarded = unguarded_lessons(baseline, probes);
     Ok(ProbeReport {
@@ -1829,13 +2026,14 @@ pub fn run_probes(
     probes: &ProbeSet,
     responder: &mut dyn Responder,
 ) -> std::result::Result<ProbeReport, ProbeRunError> {
-    run_probes_with(
+    run_probes_with_diagnose_dead(
         baseline,
         candidate,
         &probes.probes,
         responder,
         Some(probes.samples),
         Some(probes.max_model_calls),
+        Some(probes.diagnose_dead),
     )
 }
 
@@ -2006,6 +2204,9 @@ fn gate_message(report: &ProbeReport) -> String {
             .collect();
         return format!("Lost behavior guarded by lesson(s): {}", ids.join(", "));
     }
+    if !report.uncovered_required().is_empty() {
+        return format!("Required lesson coverage missing: {}", report.summary());
+    }
     if report.verdict() == "inconclusive" {
         return format!(
             "Lesson probes inconclusive (unstable behavior, not a regression): {}",
@@ -2027,9 +2228,14 @@ fn gate_details(report: &ProbeReport) -> Option<String> {
         .outcomes
         .iter()
         .map(|outcome| {
+            let diagnostic = if outcome.diagnostic.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", outcome.diagnostic)
+            };
             format!(
-                "{}: {} — {}",
-                outcome.lesson_id, outcome.status, outcome.detail
+                "{}: {} — {}{}",
+                outcome.lesson_id, outcome.status, outcome.detail, diagnostic
             )
         })
         .collect();
