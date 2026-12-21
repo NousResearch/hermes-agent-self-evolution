@@ -392,6 +392,8 @@ def test_evolve_blocks_lesson_deleting_candidate(tmp_path, monkeypatch):
     {"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": lp.MAX_MODEL_CALLS + 1}},
     {"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": "6"}},
     {"lesson_probes": {"version": 2, "samples": 2, "max_model_calls": 6}},
+    {"lesson_probes": {"version": True, "samples": 2, "max_model_calls": 6}},
+    {"lesson_probes": {"version": 1.0, "samples": 2, "max_model_calls": 6}},
     {"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": 6, "cache": True}},
 ])
 def test_sidecar_requires_explicit_opt_in_header(tmp_path, head):
@@ -533,6 +535,26 @@ def _dead_sidecar(tmp_path, diagnose_dead=None, budget=6):
     path.write_text("\n".join([json.dumps({"lesson_probes": head}), json.dumps(_DEAD_PROBE)]) + "\n",
                     encoding="utf-8")
     return load_probes(path, _EXIT_LESSON + "\n\n" + _EXIT_PARAPHRASE)
+
+
+def test_probe_outcome_preserves_positional_samples_and_required():
+    samples = {"baseline": [True, True]}
+    out = lp.ProbeOutcome("exit", "dead", True, True, None, "detail", samples, True)
+    assert out.samples is samples and out.required and out.diagnostic == ""
+
+
+def test_gate_reports_error_before_concurrent_regression(tmp_path):
+    rows = probe_dicts()[:2]
+
+    def respond(text, prompt):
+        if prompt == rows[1]["scenario"]:
+            raise ValueError("unavailable")
+        return extractive_responder(text, prompt)
+
+    base = baseline_body()
+    result, report = lp.gate(_probes(tmp_path, rows), base, base.replace(rows[0]["anchor"], ""), respond)
+    assert not result.passed and report.verdict == "error" and report.regressions
+    assert "verdict error" in result.message and "1 regression" in result.message
 
 
 def test_diagnose_dead_reports_lost_behavior_without_gating(tmp_path):
