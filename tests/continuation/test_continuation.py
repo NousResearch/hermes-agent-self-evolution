@@ -20,6 +20,25 @@ def reference_agent(spec):
     return ScriptedAgent("reference", lambda msgs: f"ACTION: {next(it)}")
 
 
+def test_recovered_rejection_is_not_a_clean_win_even_in_legacy_replay():
+    from evolution.continuation.runner import verify_episodes
+
+    spec = tasks.load_split("dev", 1)[0]
+    plan = dict(split="dev", per_family=1, family=spec["family"], policies=["full"], model="reference")
+    steps = iter(["bogus", *spec["reference"]])
+    actor = ScriptedAgent("reference", lambda msgs: f"ACTION: {next(steps)}")
+    row = asdict(run_episode(spec, "full", actor, CallBudget(4)))
+    assert row["success"] and not row["parse_errors"] and row["rejected_actions"] == 1
+    with pytest.raises(ValueError, match="rejected_actions"):
+        verify_episodes([{**row, "rejected_actions": 0}], **plan)
+    del row["rejected_actions"]
+    assert paired_report([row])["families"][spec["family"]]["full"]["clean_success"] is None
+    verified = verify_episodes([row], **plan)
+    result = paired_report(verified)["families"][spec["family"]]["full"]
+    assert result["success"] == result["invalid_actions"] == 1 and result["clean_success"] == 0
+    assert "rejected_actions" not in row
+
+
 def test_verify_rejects_width_leak_without_manifest_drift(monkeypatch, capsys, tmp_path):
     from evolution.continuation.__main__ import main
 
