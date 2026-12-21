@@ -102,6 +102,7 @@ def main(argv=None) -> int:
                 raise ValueError("choose a fresh receipt path")
             if remote:
                 model = nous.Nous(a.model, limit, receipts)
+                model.action_position = 0
                 receipts.touch(exist_ok=False)
             else:
                 model = OllamaLocal(a.model, num_predict=limit)
@@ -115,6 +116,7 @@ def main(argv=None) -> int:
         with plan_path.open("x") as f:
             saved = dict(plan, provider=a.provider)
             if remote:
+                saved["action_protocol"] = nous.PROTOCOL
                 saved["receipt_binding"] = "sha256-v1"
             json.dump(saved, f)
         a.out.touch(exist_ok=False)
@@ -124,8 +126,11 @@ def main(argv=None) -> int:
         report = paired_report(rows)
         if remote:
             report["nous"] = nous.verify_meter(rows, receipts)
+            if report["nous"]["format_pass_calls"] is None:
+                raise ValueError("missing action evidence")
             if not report["nous"]["bound"]:
                 raise ValueError("missing ordered receipt binding")
+            print("Strict ACTION calls:", report["nous"]["format_pass_calls"], "/", report["nous"]["requests"])
             print("Nous reported cost:", report["nous"]["cost"])
         report.update({"model": a.model, "split": a.split, "calls_used": budget.used, "call_cap": a.max_calls,
                        "instances": len(specs), "policies": pols})
@@ -146,6 +151,9 @@ def main(argv=None) -> int:
                 raise ValueError("plan provider and model disagree")
             if not remote and receipts.exists():
                 raise ValueError("unexpected Nous receipts for non-Nous replay")
+            if "action_protocol" in plan and (not remote or plan["action_protocol"] != nous.PROTOCOL):
+                raise ValueError("unknown action protocol")
+            protocol = plan.pop("action_protocol", None)
             tagged = "receipt_binding" in plan
             if tagged and (not remote or plan.pop("receipt_binding") != "sha256-v1"):
                 raise ValueError("unknown continuation receipt binding")
@@ -153,10 +161,14 @@ def main(argv=None) -> int:
             eps = verify_episodes(eps, **plan)
             if remote:
                 meter = nous.verify_meter(eps, receipts)
+                if (protocol is None) != (meter["format_pass_calls"] is None):
+                    raise ValueError("action protocol disagrees with receipts")
                 if tagged != meter["bound"]:
                     raise ValueError("receipt binding differs from plan")
                 if not tagged:
                     print("legacy unbound receipts: request order not verified", file=sys.stderr)
+                print("Strict ACTION calls:", "unknown" if protocol is None else
+                      f"{meter['format_pass_calls']} / {meter['requests']}")
                 print("Nous reported cost:", meter["cost"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"cannot verify results: {exc}", file=sys.stderr)

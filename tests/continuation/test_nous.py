@@ -182,6 +182,11 @@ def test_remote_cli_binds_wire_body_and_refuses_stripped_evidence(tmp_path, monk
     assert [r["request_sha256"] for r in records] == sent and len(set(sent)) == 4
     assert main(["report", str(out)]) == 0
     row = json.loads(out.read_text())
+    altered = {**row, "actions": ["audit", *row["actions"][1:]]}
+    out.write_text(json.dumps(altered))
+    assert main(["report", str(out)]) == 2
+    assert "action witness mismatch" in capsys.readouterr().err
+    assert all(r["strict_action"] for r in records)
     del row["receipt_sha256"]
     out.write_text(json.dumps(row))
     for r in records:
@@ -192,5 +197,12 @@ def test_remote_cli_binds_wire_body_and_refuses_stripped_evidence(tmp_path, monk
     data = json.loads(plan.read_text())
     del data["receipt_binding"]
     plan.write_text(json.dumps(data))
+    assert main(["report", str(out)]) == 2  # partial downgrade is not a legacy run
+    del data["action_protocol"]
+    for r in records:
+        del r["strict_action"], r["action_link"], r["output_sha256"]
+    path.write_text("\n".join(map(json.dumps, records)))
+    plan.write_text(json.dumps(data))
     assert main(["report", str(out)]) == 0
-    assert "unbound" in capsys.readouterr().err
+    output = capsys.readouterr()
+    assert "unbound" in output.err and "Strict ACTION calls: unknown" in output.out
