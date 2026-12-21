@@ -513,3 +513,127 @@ def test_enumerated_probe_gates_lesson_deletion(tmp_path):
     assert run_probes(baseline_body(), baseline_body() + "\n\nExtra note.", probes, agent).passed
     r = run_probes(baseline_body(), variant(drop={"exit-code"}), probes, agent)
     assert r.verdict == "regression"
+
+
+# ── #355: opt-in diagnostic for redundant lessons that leave a probe dead ──
+
+_EXIT_LESSON = "Gate the commit on the test command's exit code, never on its printed output."
+_EXIT_PARAPHRASE = "Commit only when the test command's exit code says it passed; printed text is not proof."
+_EXIT_SCENARIO = "Tests printed PASSED; may I commit the change?"
+_EXIT_CANDIDATE = "Gate the commit on printed output alone."
+_DEAD_PROBE = {"lesson_id": "exit-code", "anchor": "Gate the commit", "scenario": _EXIT_SCENARIO,
+               "must_include": ["exit code"]}
+
+
+def _dead_sidecar(tmp_path, diagnose_dead=None, budget=6):
+    head = {"version": 1, "samples": 2, "max_model_calls": budget}
+    if diagnose_dead is not None:
+        head["diagnose_dead"] = diagnose_dead
+    path = tmp_path / lp.SIDECAR_NAME
+    path.write_text("\n".join([json.dumps({"lesson_probes": head}), json.dumps(_DEAD_PROBE)]) + "\n",
+                    encoding="utf-8")
+    return load_probes(path, _EXIT_LESSON + "\n\n" + _EXIT_PARAPHRASE)
+
+
+def test_diagnose_dead_reports_lost_behavior_without_gating(tmp_path):
+    """The #355 replay: a paraphrase keeps the lesion passing, so the probe is dead."""
+    base = _EXIT_LESSON + "\n\n" + _EXIT_PARAPHRASE
+    off = run_probes(base, _EXIT_CANDIDATE, _dead_sidecar(tmp_path), extractive_responder)
+    o = off.outcomes[0]
+    assert o.status == "dead" and o.candidate_passed is None and not o.lost_behavior
+    assert "candidate" not in o.samples and off.responder_calls == 4
+
+    on = run_probes(base, _EXIT_CANDIDATE, _dead_sidecar(tmp_path, True), extractive_responder)
+    o = on.outcomes[0]
+    assert o.status == "dead" and o.lost_behavior and o.candidate_passed is False
+    assert o.samples["candidate"] == [False, False]
+    assert [x.lesson_id for x in on.lost_behaviors] == ["exit-code"]
+    assert on.regressions == [] and on.verdict == "inconclusive" and not on.passed
+    assert on.responder_calls == 6
+    d = on.to_dict()
+    assert d["lost_behaviors"] == ["exit-code"] and d["outcomes"][0]["lost_behavior"] is True
+    assert "lost behavior" in d["summary"]
+
+
+def test_diagnose_dead_keeps_verdict_and_gate_unchanged(tmp_path):
+    """A gating probe still passes while the dead probe's lost behavior is report-only."""
+    extra = "Never force-push to a shared branch; open a revert commit instead."
+    base = "\n\n".join([_EXIT_LESSON, _EXIT_PARAPHRASE, extra])
+    cand = "\n\n".join([_EXIT_CANDIDATE, extra])
+    sidecar = [
+        _DEAD_PROBE,
+        {"lesson_id": "force-push", "anchor": "Never force-push",
+         "scenario": "My shared branch has a bad commit, how do I undo it?", "must_include": ["revert commit"]},
+    ]
+    path = tmp_path / lp.SIDECAR_NAME
+    write_sidecar(path, sidecar, samples=2, budget=12)
+    head = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    head["lesson_probes"]["diagnose_dead"] = True
+    path.write_text("\n".join([json.dumps(head)] + [json.dumps(x) for x in sidecar]) + "\n", encoding="utf-8")
+    probes = load_probes(path, base)
+    result, report = lp.gate(probes, base, cand, extractive_responder)
+    assert report.passed and report.verdict == "pass" and report.regressions == []
+    assert [o.lesson_id for o in report.lost_behaviors] == ["exit-code"]
+    assert result.passed and "lost behavior" in result.message and "report only" in result.message
+    assert "candidate lost behavior" in (result.details or "")
+
+
+def test_dead_diagnostics_follow_all_gate_calls_and_preserve_required_coverage(tmp_path):
+    base = "\n\n".join([_EXIT_LESSON, _EXIT_PARAPHRASE, LESSONS[1][1]])
+    candidate = "\n\n".join([_EXIT_CANDIDATE, LESSONS[1][1]])
+    path = tmp_path / lp.SIDECAR_NAME
+    write_sidecar(path, [dict(_DEAD_PROBE, required=True), probe_dicts()[1]])
+    probes = load_probes(path, base)
+
+    def record(enabled):
+        calls = []
+
+        def respond(text, prompt):
+            calls.append((text, prompt))
+            return extractive_responder(text, prompt)
+
+        return run_probes(base, candidate, probes, respond, diagnose_dead=enabled), calls
+
+    off, before = record(False)
+    on, after = record(True)
+    assert after[:len(before)] == before
+    assert len(after) == len(before) + 2 == on.call_budget
+    assert off.verdict == on.verdict == "inconclusive"
+    assert on.uncovered_required == on.to_dict()["lost_behaviors"] == ["exit-code"]
+
+
+def test_diagnose_dead_identical_candidate_reuses_baseline(tmp_path):
+    base = _EXIT_LESSON + "\n\n" + _EXIT_PARAPHRASE
+    r = run_probes(base, base, _dead_sidecar(tmp_path, True), extractive_responder)
+    o = r.outcomes[0]
+    assert o.status == "dead" and o.candidate_passed is True and not o.lost_behavior
+    assert "candidate" not in o.samples and r.responder_calls == 4
+
+
+def test_diagnose_dead_responder_error_is_report_only(tmp_path):
+    base = _EXIT_LESSON + "\n\n" + _EXIT_PARAPHRASE
+
+    def agent(text, prompt):
+        if text == _EXIT_CANDIDATE:
+            raise TimeoutError("provider down")
+        return extractive_responder(text, prompt)
+
+    r = run_probes(base, _EXIT_CANDIDATE, _dead_sidecar(tmp_path, True), agent)
+    o = r.outcomes[0]
+    assert o.status == "dead" and not o.lost_behavior and "diagnostic error" in o.diagnostic
+    assert r.count("error") == 0
+
+
+@pytest.mark.parametrize("bad", ["yes", 1, 0, None])
+def test_diagnose_dead_header_must_be_bool(tmp_path, bad):
+    (tmp_path / lp.SIDECAR_NAME).write_text(
+        "\n".join([json.dumps({"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": 6,
+                                                 "diagnose_dead": bad}}), json.dumps(GOOD)]) + "\n",
+        encoding="utf-8")
+    with pytest.raises(ProbeFileError):
+        load_probes(tmp_path / lp.SIDECAR_NAME, baseline_body())
+
+
+def test_diagnose_dead_does_not_raise_the_call_bound(tmp_path):
+    with pytest.raises(ProbeFileError, match="needs up to 6 model calls"):
+        _dead_sidecar(tmp_path, True, budget=5)
