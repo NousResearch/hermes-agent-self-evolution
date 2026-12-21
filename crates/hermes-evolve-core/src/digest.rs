@@ -37,7 +37,8 @@ pub fn canonical_json_value(value: &Value) -> Result<String> {
     Ok(output)
 }
 
-/// Replace disallowed character runs with hyphens and trim surrounding hyphens.
+/// Replace disallowed character runs with hyphens, trim surrounding hyphens
+/// and dots, and collapse any remaining `..` sequences for path safety.
 pub fn slugify(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut disallowed = false;
@@ -50,11 +51,12 @@ pub fn slugify(input: &str) -> String {
             disallowed = true;
         }
     }
-    let slug = output.trim_matches('-');
+    let trimmed = output.trim_matches(|ch| ch == '-' || ch == '.');
+    let slug = trimmed.replace("..", "-");
     if slug.is_empty() {
         "skill".to_owned()
     } else {
-        slug.to_owned()
+        slug
     }
 }
 

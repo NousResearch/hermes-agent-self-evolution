@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use hermes_evolve_text::constraints::{
     ArtifactType, ConstraintLimits, ConstraintValidator, char_count, check_content_retention,
     check_growth, check_non_empty, check_size, check_skill_constraints, check_skill_structure,
-    code_span_retention, extract_code_spans,
+    code_span_retention, extract_code_spans, has_nested_frontmatter,
 };
 use hermes_evolve_text::frontmatter::{
     collapse_whitespace, find_skill_in, frontmatter_field_text, load_skill, parse_frontmatter,
@@ -216,6 +216,58 @@ fn invalid_merge_target_is_rejected() {
     assert_eq!(parse_frontmatter("<<: 5\n"), json!({}));
 }
 
+#[test]
+fn block_scalar_quote_cannot_bypass_yaml_alias_rejection() {
+    let literal_bomb = concat!(
+        "name: test\n",
+        "description: |\n",
+        "  'unclosed single quote in block scalar\n",
+        "a: &a [1, 1, 1, 1, 1, 1, 1, 1, 1]\n",
+        "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]\n"
+    );
+    let error = parse_frontmatter_strict(literal_bomb).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid YAML: YAML anchors and aliases are not allowed"
+    );
+    assert_eq!(parse_frontmatter(literal_bomb), json!({}));
+
+    let folded_bomb = concat!(
+        "name: test\n",
+        "description: >\n",
+        "  \"unclosed double quote in block scalar\n",
+        "a: &a [1, 1, 1, 1, 1, 1, 1, 1, 1]\n",
+        "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]\n"
+    );
+    assert!(parse_frontmatter_strict(folded_bomb).is_err());
+    assert_eq!(parse_frontmatter(folded_bomb), json!({}));
+
+    let valid = concat!(
+        "name: test\n",
+        "description: |-\n",
+        "  Literal &text and *text stay inside the block body.\n",
+        "a: alpha\n"
+    );
+    let parsed = parse_frontmatter_strict(valid).unwrap();
+    assert_eq!(parsed["name"], json!("test"));
+    assert_eq!(
+        parsed["description"],
+        json!("Literal &text and *text stay inside the block body.")
+    );
+    assert_eq!(parsed["a"], json!("alpha"));
+
+    let folded_valid = concat!(
+        "name: test\n",
+        "description: >-\n",
+        "  folded &text\n",
+        "  and *text\n"
+    );
+    assert_eq!(
+        parse_frontmatter_strict(folded_valid).unwrap()["description"],
+        json!("folded &text and *text")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn source_tree_discovery_does_not_follow_directory_symlinks() {
@@ -235,6 +287,73 @@ fn source_tree_discovery_does_not_follow_directory_symlinks() {
         None,
         "source-tree discovery must not follow directory symlinks outside the checkout"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn skill_discovery_rejects_symlinks_under_non_canonical_root() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let bundle = root.path().join("bundle");
+    let skills = bundle.join("skills");
+    let external = root.path().join("external");
+    fs::create_dir_all(&skills).unwrap();
+    fs::create_dir_all(&external).unwrap();
+    fs::write(
+        external.join("SKILL.md"),
+        "---\nname: escaped-skill\ndescription: Escape\n---\nbody\n",
+    )
+    .unwrap();
+    let real_skill = write_skill(
+        &skills.join("real"),
+        "---\nname: real-skill\ndescription: Real\n---\nbody\n",
+    );
+    symlink(&external, skills.join("linked-dir")).unwrap();
+    let linked_file_dir = skills.join("linked-file");
+    fs::create_dir_all(&linked_file_dir).unwrap();
+    symlink(external.join("SKILL.md"), linked_file_dir.join("SKILL.md")).unwrap();
+
+    let non_canonical_root = bundle.join(".").join("skills");
+    let search_dirs = [non_canonical_root];
+    let discovered = find_skill_in("real-skill", &search_dirs).unwrap();
+    assert_eq!(
+        discovered.canonicalize().unwrap(),
+        real_skill.canonicalize().unwrap()
+    );
+    assert_eq!(find_skill_in("escaped-skill", &search_dirs), None);
+    assert_eq!(find_skill_in("linked-dir", &search_dirs), None);
+    assert_eq!(find_skill_in("linked-file", &search_dirs), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_ancestor_directories_are_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let real_dir = root.path().join("real");
+    let real_skill = write_skill(
+        &real_dir,
+        "---\nname: linked-skill\ndescription: Linked\n---\n\nBody\n",
+    );
+    let linked_dir = root.path().join("linked");
+    symlink(&real_dir, &linked_dir).unwrap();
+    let linked_skill = linked_dir.join("SKILL.md");
+
+    assert!(load_skill(&linked_dir).is_err());
+    assert!(load_skill(&linked_skill).is_err());
+    assert_eq!(find_skill_in(linked_skill.to_str().unwrap(), &[]), None);
+
+    let linked_root = root.path().join("linked-root");
+    symlink(&real_dir, &linked_root).unwrap();
+    assert_eq!(
+        find_skill_in("real", &[linked_root]),
+        None,
+        "a symlinked search root must not contribute skill candidates"
+    );
+
+    assert!(load_skill(&real_skill).is_ok());
 }
 
 #[test]
@@ -339,6 +458,32 @@ fn find_skill_in_accepts_explicit_paths() {
         Some(path.clone())
     );
     assert_eq!(find_skill_in(directory.to_str().unwrap(), &[]), Some(path));
+}
+
+#[test]
+fn find_skill_in_rejects_traversal_outside_search_dirs() {
+    let root = tempfile::tempdir().unwrap();
+    let skills = root.path().join("skills");
+    let outside = root.path().join("outside");
+    let inside_md = write_skill(
+        &skills.join("inside"),
+        "---\nname: inside\ndescription: Inside\n---\n\nBody\n",
+    );
+    let outside_md = write_skill(
+        &outside,
+        "---\nname: outside\ndescription: Outside\n---\n\nBody\n",
+    );
+    let search_dirs = [skills];
+    assert_eq!(
+        find_skill_in(inside_md.to_str().unwrap(), &search_dirs),
+        Some(inside_md)
+    );
+    assert_eq!(find_skill_in("../../outside/SKILL.md", &search_dirs), None);
+    assert_eq!(
+        find_skill_in(outside_md.to_str().unwrap(), &search_dirs),
+        None
+    );
+    assert_eq!(find_skill_in(outside.to_str().unwrap(), &search_dirs), None);
 }
 
 #[test]
@@ -486,6 +631,28 @@ fn extract_code_spans_drops_short_lines() {
     );
     assert!(extract_code_spans("`a` and `ab`").is_empty());
     assert_eq!(extract_code_spans("`abc`"), vec!["abc".to_owned()]);
+}
+
+#[test]
+fn inline_triple_backtick_does_not_desync_fenced_blocks() {
+    let text = concat!(
+        "Prose mentions ``` inline but is not a fence.\n",
+        "Keep `inline span` here.\n\n",
+        "```bash\n",
+        "cargo fmt --all\n",
+        "```\n\n",
+        "````text\n",
+        "quad four content\n",
+        "````\n"
+    );
+    assert_eq!(
+        extract_code_spans(text),
+        vec![
+            "cargo fmt --all".to_owned(),
+            "inline span".to_owned(),
+            "quad four content".to_owned(),
+        ]
+    );
 }
 
 #[test]
@@ -679,6 +846,95 @@ fn skill_structure_rejects_nested_frontmatter() {
 }
 
 #[test]
+fn nested_frontmatter_detected_after_heading_but_ignored_in_fenced_code() {
+    let after_heading = "# Heading\n---\nname: injected\ndescription: injected\n---\n";
+    assert!(has_nested_frontmatter(after_heading));
+
+    let inside_fence = concat!(
+        "# Heading\n\n",
+        "```markdown\n",
+        "---\n",
+        "name: injected\n",
+        "description: injected\n",
+        "---\n",
+        "```\n"
+    );
+    assert!(!has_nested_frontmatter(inside_fence));
+
+    let after_fence = concat!(
+        "```text\n",
+        "---\n",
+        "name: inside\n",
+        "---\n",
+        "```\n\n",
+        "---\n",
+        "name: outside\n",
+        "---\n"
+    );
+    assert!(has_nested_frontmatter(after_fence));
+    assert!(!has_nested_frontmatter(
+        "# Heading\n\n---\nmetadata: inner\n---\n"
+    ));
+    assert!(!has_nested_frontmatter("Intro\n\n---\n\nMore"));
+}
+
+#[test]
+fn yaml11_false_scalars_rejected_in_flow_quoted_key_and_multiline() {
+    let rejected = [
+        ("name: no\ndescription: Demo", "Skill missing: name field"),
+        (
+            "name: demo\ndescription: off",
+            "Skill missing: description field",
+        ),
+        ("{name: no, description: Demo}", "Skill missing: name field"),
+        (
+            "{name: demo, description: off}",
+            "Skill missing: description field",
+        ),
+        (
+            "{ \"name\": off, description: Demo }",
+            "Skill missing: name field",
+        ),
+        (
+            "\"name\": no\ndescription: Demo",
+            "Skill missing: name field",
+        ),
+        (
+            "name: demo\n'description': off",
+            "Skill missing: description field",
+        ),
+        (
+            "name:\n  no\ndescription: Demo",
+            "Skill missing: name field",
+        ),
+        (
+            "name: demo\ndescription:\n  off",
+            "Skill missing: description field",
+        ),
+        (
+            "name: demo\ndescription: off # comment",
+            "Skill missing: description field",
+        ),
+    ];
+    for (frontmatter, expected) in rejected {
+        let document = skill_document(frontmatter, "Body");
+        let result = check_skill_structure(&document);
+        assert!(!result.passed, "{frontmatter}");
+        assert_eq!(result.message, expected, "{frontmatter}");
+    }
+
+    let flow_only_name = skill_document("{ \"name\": off }", "Body");
+    let result = check_skill_structure(&flow_only_name);
+    assert!(!result.passed);
+    assert!(result.message.contains("name field"));
+
+    let quoted_values = skill_document("name: \"no\"\ndescription: 'off'", "Body");
+    assert!(check_skill_structure(&quoted_values).passed);
+    let flow_quoted_values = skill_document("{name: \"no\", description: 'off'}", "Body");
+    assert!(check_skill_structure(&flow_quoted_values).passed);
+}
+
+#[test]
 fn skill_structure_uses_field_truthiness() {
     let zero_name = skill_document("name: 0\ndescription: Demo", "Body");
     assert_eq!(
@@ -757,4 +1013,278 @@ fn skill_constraints_convenience_helper() {
     let results = check_skill_constraints(&baseline, &baseline, &limits());
     assert_eq!(results.len(), 5);
     assert!(results.iter().all(|result| result.passed));
+}
+
+#[test]
+fn compact_sequence_block_scalar_and_explicit_indent_cannot_bypass_alias_rejection() {
+    let auto_indent = concat!(
+        "name: test\n",
+        "sequence:\n",
+        "  - description: |\n",
+        "    a: &a [x, x]\n",
+        "    b: &b [*a, *a]\n",
+        "    root: *b\n"
+    );
+    let error = parse_frontmatter_strict(auto_indent).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid YAML: YAML anchors and aliases are not allowed"
+    );
+    assert_eq!(parse_frontmatter(auto_indent), json!({}));
+
+    let explicit_indent = concat!(
+        "name: test\n",
+        "sequence:\n",
+        "  - description: |1\n",
+        "     ok\n",
+        "    a: &a [x, x]\n",
+        "    root: *a\n"
+    );
+    let error = parse_frontmatter_strict(explicit_indent).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid YAML: YAML anchors and aliases are not allowed"
+    );
+    assert_eq!(parse_frontmatter(explicit_indent), json!({}));
+
+    let chomping_and_digit = concat!(
+        "name: test\n",
+        "sequence:\n",
+        "  - description: |2-\n",
+        "      ok\n",
+        "    a: &a [x, x]\n",
+        "    root: *a\n"
+    );
+    let error = parse_frontmatter_strict(chomping_and_digit).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid YAML: YAML anchors and aliases are not allowed"
+    );
+}
+
+#[test]
+fn plain_scalar_embedded_quotes_cannot_bypass_alias_rejection() {
+    let single_quote = concat!(
+        "name: test\n",
+        "description: words 'unclosed\n",
+        "a: &a [x, x]\n",
+        "b: &b [*a, *a]\n",
+        "root: *b\n"
+    );
+    let error = parse_frontmatter_strict(single_quote).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid YAML: YAML anchors and aliases are not allowed"
+    );
+    assert_eq!(parse_frontmatter(single_quote), json!({}));
+
+    let double_quote = concat!(
+        "name: test\n",
+        "description: words \"unclosed\n",
+        "a: &a [x, x]\n",
+        "root: *a\n"
+    );
+    let error = parse_frontmatter_strict(double_quote).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid YAML: YAML anchors and aliases are not allowed"
+    );
+    assert_eq!(parse_frontmatter(double_quote), json!({}));
+
+    let quoted = "name: foo\ndescription: \"uses &ref and *star and <<: safely\"";
+    assert_eq!(
+        parse_frontmatter_strict(quoted).unwrap()["description"],
+        json!("uses &ref and *star and <<: safely")
+    );
+
+    let block = "name: foo\ndescription: |\n  uses &ref and *star safely";
+    let parsed = parse_frontmatter_strict(block).unwrap();
+    assert_eq!(parsed["name"], json!("foo"));
+    assert_eq!(
+        parsed["description"].as_str().unwrap().trim(),
+        "uses &ref and *star safely"
+    );
+
+    let multiline_plain = concat!(
+        "name: test\n",
+        "description: words\n",
+        "  'unclosed\n",
+        "a: &a [x, x]\n",
+        "root: *a\n"
+    );
+    let error = parse_frontmatter_strict(multiline_plain).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid YAML: YAML anchors and aliases are not allowed"
+    );
+
+    for punctuation_quote in [
+        "name: test\ndescription: words, 'unclosed\na: &a [x, x]\nroot: *a\n",
+        "name: test\ndescription: words-'unclosed\na: &a [x, x]\nroot: *a\n",
+    ] {
+        let error = parse_frontmatter_strict(punctuation_quote).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid YAML: YAML anchors and aliases are not allowed"
+        );
+    }
+
+    let blank_lines = concat!(
+        "name: test\n",
+        "description: |\n",
+        "  first line\n",
+        "\n",
+        "  second line\n",
+        "\n",
+        "a: &a [x, x]\n",
+        "root: *a\n"
+    );
+    let error = parse_frontmatter_strict(blank_lines).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid YAML: YAML anchors and aliases are not allowed"
+    );
+}
+
+#[test]
+fn hash_after_colon_without_whitespace_cannot_hide_aliases() {
+    let flow = "{a: foo:#bar, b: &b [x, x], c: *b}";
+    let error = parse_frontmatter_strict(flow).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid YAML: YAML anchors and aliases are not allowed"
+    );
+    assert_eq!(parse_frontmatter(flow), json!({}));
+
+    let flow_comment = "{a: foo, # comment with &a and *a\nb: bar}";
+    let parsed = parse_frontmatter_strict(flow_comment).unwrap();
+    assert_eq!(parsed["a"], json!("foo"));
+    assert_eq!(parsed["b"], json!("bar"));
+
+    let leading = "# leading comment with &a\nname: demo\ndescription: Demo\n";
+    assert_eq!(
+        parse_frontmatter_strict(leading).unwrap()["name"],
+        json!("demo")
+    );
+
+    let trailing = "name: test # comment with &a and *a\ndescription: Demo\n";
+    assert_eq!(
+        parse_frontmatter_strict(trailing).unwrap()["name"],
+        json!("test")
+    );
+}
+
+#[test]
+fn escaped_quoted_key_with_yaml11_false_rejected_and_block_scalar_accepted() {
+    let escaped = skill_document("\"na\\u006de\": no\ndescription: Demo", "Body");
+    let result = check_skill_structure(&escaped);
+    assert!(!result.passed);
+    assert_eq!(result.message, "Skill missing: name field");
+
+    let block = skill_document("name: demo\ndescription: |\n  name: no", "Body");
+    let result = check_skill_structure(&block);
+    assert!(result.passed);
+}
+
+#[test]
+fn escaped_keys_with_explicitly_quoted_falsey_values_are_accepted() {
+    let accepted_block = skill_document("\"na\\u006de\": \"no\"\ndescription: Demo", "Body");
+    assert!(check_skill_structure(&accepted_block).passed);
+
+    let accepted_flow = skill_document(
+        "{\"na\\u006de\": \"no\", \"description\": \"Demo\"}",
+        "Body",
+    );
+    assert!(check_skill_structure(&accepted_flow).passed);
+
+    let rejected_block = skill_document("\"na\\u006de\": no\ndescription: Demo", "Body");
+    let result = check_skill_structure(&rejected_block);
+    assert!(!result.passed);
+    assert_eq!(result.message, "Skill missing: name field");
+
+    let rejected_flow = skill_document("{\"na\\u006de\": no, \"description\": \"Demo\"}", "Body");
+    let result = check_skill_structure(&rejected_flow);
+    assert!(!result.passed);
+    assert_eq!(result.message, "Skill missing: name field");
+}
+
+#[test]
+fn overlapping_nested_frontmatter_delimiter_windows_are_detected() {
+    assert!(has_nested_frontmatter(
+        "---\nunrelated\n\n---\nname: injected\n---\n"
+    ));
+}
+
+#[test]
+fn load_skill_and_find_skill_reject_symlinked_dirs_wrong_filenames_and_oversized_files() {
+    let root = tempfile::tempdir().unwrap();
+
+    let wrong_name = root.path().join("README.md");
+    fs::write(
+        &wrong_name,
+        "---\nname: wrong\ndescription: Wrong\n---\n\nBody\n",
+    )
+    .unwrap();
+    assert!(load_skill(&wrong_name).is_err());
+
+    let oversized = root.path().join("oversized").join("SKILL.md");
+    fs::create_dir_all(oversized.parent().unwrap()).unwrap();
+    fs::write(&oversized, "x".repeat(2 * 1024 * 1024 + 1)).unwrap();
+    assert!(load_skill(&oversized).is_err());
+    assert_eq!(find_skill_in(oversized.to_str().unwrap(), &[]), None);
+    assert_eq!(
+        find_skill_in("oversized", &[root.path().to_path_buf()]),
+        None
+    );
+
+    #[cfg(unix)]
+    {
+        let real_dir = root.path().join("real");
+        let real_skill = write_skill(
+            &real_dir,
+            "---\nname: linked\ndescription: Linked\n---\n\nBody\n",
+        );
+        let linked_dir = root.path().join("linked");
+        std::os::unix::fs::symlink(&real_dir, &linked_dir).unwrap();
+        assert_eq!(find_skill_in(linked_dir.to_str().unwrap(), &[]), None);
+        assert!(load_skill(&linked_dir).is_err());
+
+        let linked_file_dir = root.path().join("linked-file");
+        fs::create_dir_all(&linked_file_dir).unwrap();
+        std::os::unix::fs::symlink(&real_skill, linked_file_dir.join("SKILL.md")).unwrap();
+        assert_eq!(find_skill_in(linked_file_dir.to_str().unwrap(), &[]), None);
+        assert!(load_skill(&linked_file_dir).is_err());
+    }
+}
+
+#[test]
+fn fenced_ranges_edge_cases() {
+    let indented = "    ```\n    indented code text\n    ```\n";
+    assert!(extract_code_spans(indented).is_empty());
+
+    let indented_close = concat!(
+        "```\n",
+        "first code line\n",
+        "    ```\n",
+        "second code line\n",
+        "```\n"
+    );
+    let spans = extract_code_spans(indented_close);
+    assert!(spans.iter().any(|span| span.as_str() == "first code line"));
+    assert!(spans.iter().any(|span| span.as_str() == "second code line"));
+
+    let backtick_info = concat!("``` `xml\n", "---\n", "name: injected\n", "---\n", "```\n");
+    assert!(extract_code_spans(backtick_info).is_empty());
+    assert!(has_nested_frontmatter(backtick_info));
+
+    let longer_close = concat!(
+        "```bash\n",
+        "cargo fmt --all\n",
+        "````\n",
+        "after the fence `inline span`\n"
+    );
+    assert_eq!(
+        extract_code_spans(longer_close),
+        vec!["cargo fmt --all".to_owned(), "inline span".to_owned()]
+    );
 }

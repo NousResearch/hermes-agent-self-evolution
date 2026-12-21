@@ -26,6 +26,9 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -42,31 +45,67 @@ const MAX_DIRECTORY_DEPTH: usize = 64;
 /// Name of the document that defines a skill directory.
 const SKILL_FILE: &str = "SKILL.md";
 
+/// Byte offsets of one logical line: content bounds plus the next line start.
+#[derive(Clone, Copy)]
+struct LineSpan {
+    /// First byte of the line content.
+    start: usize,
+    /// One past the last byte of the line content, before the break.
+    end: usize,
+    /// First byte of the following line.
+    next: usize,
+}
+
+/// Zero-allocation iterator over the lines of a string.
+struct LineSpans<'a> {
+    input: &'a str,
+    cursor: usize,
+}
+
+impl Iterator for LineSpans<'_> {
+    type Item = LineSpan;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cursor >= self.input.len() {
+            return None;
+        }
+        let start = self.cursor;
+        for (offset, character) in self.input[start..].char_indices() {
+            if is_line_break(character) {
+                let end = start + offset;
+                let mut next = end + character.len_utf8();
+                if character == '\r' && self.input[next..].starts_with('\n') {
+                    // A CRLF pair is a single break.
+                    next += 1;
+                }
+                self.cursor = next;
+                return Some(LineSpan { start, end, next });
+            }
+        }
+        let end = self.input.len();
+        self.cursor = end;
+        Some(LineSpan {
+            start,
+            end,
+            next: end,
+        })
+    }
+}
+
+/// Returns an iterator over logical line spans in `input`.
+fn line_spans(input: &str) -> LineSpans<'_> {
+    LineSpans { input, cursor: 0 }
+}
+
 /// Splits text on the line boundaries that Python's `str.splitlines`
 /// recognises: LF, CRLF, CR, VT, FF, FS, GS, RS, NEL, LINE SEPARATOR, and
 /// PARAGRAPH SEPARATOR.
 ///
 /// A trailing break does not produce an empty final line.
 pub fn split_lines(input: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let mut skip = 0;
-    for (index, character) in input.char_indices() {
-        if index >= skip && is_line_break(character) {
-            lines.push(&input[start..index]);
-            let mut next = index + character.len_utf8();
-            if character == '\r' && input[index + 1..].starts_with('\n') {
-                // A CRLF pair is a single break; skip the LF on the next pass.
-                next += 1;
-                skip = next;
-            }
-            start = next;
-        }
-    }
-    if start < input.len() {
-        lines.push(&input[start..]);
-    }
-    lines
+    line_spans(input)
+        .map(|span| &input[span.start..span.end])
+        .collect()
 }
 
 /// Reports whether a character ends a line for `str.splitlines` purposes.
@@ -85,125 +124,539 @@ fn is_line_break(character: char) -> bool {
     )
 }
 
+/// Normalizes every logical line break in `text` to `\n`.
+fn normalize_lines(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    for (index, span) in line_spans(text).enumerate() {
+        if index > 0 {
+            normalized.push('\n');
+        }
+        normalized.push_str(&text[span.start..span.end]);
+    }
+    normalized
+}
+
 /// Splits a skill document into `(frontmatter, body)`.
 ///
 /// Only a line that trims to exactly `---` can open the block, and only such a
 /// line closes it. Leading blank lines before the opening fence are skipped,
 /// so `---` rules inside the body never split the document. An unclosed block
 /// is reported as empty frontmatter with the trimmed document as the body.
+///
+/// Fence detection scans line spans without allocating a line index first, so
+/// oversized or unterminated documents cannot force allocations before a fence
+/// is found.
 pub fn split_frontmatter(raw: &str) -> (String, String) {
-    let lines = split_lines(raw);
-    let mut start = 0;
-    while start < lines.len() && lines[start].trim().is_empty() {
-        start += 1;
-    }
-    if start >= lines.len() || lines[start].trim() != "---" {
-        return (String::new(), raw.trim().to_owned());
-    }
-    for (index, line) in lines.iter().enumerate().skip(start + 1) {
+    let mut lines = line_spans(raw);
+    let opener = loop {
+        let Some(span) = lines.next() else {
+            return (String::new(), raw.trim().to_owned());
+        };
+        let line = &raw[span.start..span.end];
+        if line.trim().is_empty() {
+            continue;
+        }
         if line.trim() == "---" {
-            let frontmatter = lines[start + 1..index].join("\n").trim().to_owned();
-            let body = lines[index + 1..].join("\n").trim().to_owned();
-            return (frontmatter, body);
+            break span;
+        }
+        return (String::new(), raw.trim().to_owned());
+    };
+    let frontmatter_start = opener.next;
+    let mut closing = None;
+    for span in &mut lines {
+        if raw[span.start..span.end].trim() == "---" {
+            closing = Some(span);
+            break;
         }
     }
-    (String::new(), raw.trim().to_owned())
+    let Some(closing) = closing else {
+        return (String::new(), raw.trim().to_owned());
+    };
+    let frontmatter = normalize_lines(&raw[frontmatter_start..closing.start])
+        .trim()
+        .to_owned();
+    let body = normalize_lines(&raw[closing.next..]).trim().to_owned();
+    (frontmatter, body)
 }
 
 /// Maximum raw frontmatter byte length accepted before YAML parsing.
 const MAX_FRONTMATTER_BYTES: usize = 256 * 1024;
 
+/// Active block-scalar tracking for the pre-parse alias scanner.
+struct BlockScalar {
+    /// Indentation of the line that opened the block scalar.
+    header_indent: usize,
+    /// Content indentation once discovered, or the explicit indicator value.
+    content_indent: Option<usize>,
+}
+
+/// Parsed details of a valid YAML block-scalar header.
+struct BlockScalarHeader {
+    /// Explicit indentation digit (`1`..=`9`), when supplied.
+    explicit_indent: Option<usize>,
+}
+
+/// Parses the remainder of a line after a `|` or `>` block-scalar marker.
+///
+/// A valid header consists of an optional chomping indicator (`+` or `-`) and
+/// an optional explicit indentation digit (`1`..=`9`) in either order,
+/// followed only by spaces/tabs and an optional `# comment`.
+fn block_scalar_header(rest: &[u8]) -> Option<BlockScalarHeader> {
+    let mut chomping = false;
+    let mut explicit_indent = None;
+    let mut index = 0;
+    while let Some(&byte) = rest.get(index) {
+        match byte {
+            b'+' | b'-' if !chomping => {
+                chomping = true;
+                index += 1;
+            }
+            b'1'..=b'9' if explicit_indent.is_none() => {
+                explicit_indent = Some(usize::from(byte - b'0'));
+                index += 1;
+            }
+            _ => break,
+        }
+    }
+    while matches!(rest.get(index), Some(b' ' | b'\t')) {
+        index += 1;
+    }
+    match rest.get(index) {
+        None | Some(b'#') => Some(BlockScalarHeader { explicit_indent }),
+        Some(_) => None,
+    }
+}
+
+/// Computes the effective indentation of a YAML node header line.
+///
+/// Compact sequence mappings such as `  - description: |` indent the mapping
+/// key at column 4, not at the column of the `-` indicator (2). Each leading
+/// `-` indicator followed by spaces, a tab, or end of line advances the
+/// effective indentation to the column where the following node begins.
+fn effective_header_indent(line: &str) -> usize {
+    let bytes = line.as_bytes();
+    let mut index = bytes.iter().take_while(|&&byte| byte == b' ').count();
+    while bytes.get(index) == Some(&b'-') {
+        let next = index + 1;
+        match bytes.get(next) {
+            None => {
+                index = next;
+                break;
+            }
+            Some(b' ' | b'\t') => {
+                let mut after = next;
+                while matches!(bytes.get(after), Some(b' ' | b'\t')) {
+                    after += 1;
+                }
+                index = after;
+            }
+            Some(_) => break,
+        }
+    }
+    index
+}
+
+/// Reports whether a `:` followed by `next` is a YAML mapping delimiter.
+fn is_mapping_colon(next: Option<&u8>) -> bool {
+    matches!(
+        next,
+        None | Some(b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}')
+    )
+}
+
+/// Reports whether `bytes[index]` is a whitespace-delimited block sequence
+/// indicator (`-`).
+fn is_block_sequence_indicator(bytes: &[u8], index: usize) -> bool {
+    let preceded_by_ws = index == 0 || matches!(bytes.get(index - 1), Some(b' ' | b'\t'));
+    let followed_by_ws = matches!(bytes.get(index + 1), None | Some(b' ' | b'\t'));
+    preceded_by_ws && followed_by_ws
+}
+
+/// Rejects an anchor or alias beginning at `bytes[index]`.
+fn reject_anchor_or_alias(bytes: &[u8], index: usize) -> Result<()> {
+    if let Some(&next) = bytes.get(index + 1)
+        && !matches!(next, b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}')
+    {
+        return Err(TextError::InvalidYaml(
+            "YAML anchors and aliases are not allowed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects a YAML merge key (`<<:`) beginning at `bytes[index]`.
+fn reject_merge_key(bytes: &[u8], index: usize) -> Result<()> {
+    let mut j = index + 2;
+    while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b':') {
+        return Err(TextError::InvalidYaml(
+            "YAML merge keys are not allowed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Scalar context of the pre-parse alias scanner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarMode {
+    /// Outside any scalar.
+    None,
+    /// Inside a plain scalar.
+    Plain,
+    /// Inside a single-quoted scalar.
+    Single,
+    /// Inside a double-quoted scalar.
+    Double,
+}
+
+/// Lexical boundary immediately before the current byte of the alias scanner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Boundary {
+    /// Start of line or immediately after whitespace (allows `#` comments and delimiters).
+    Whitespace,
+    /// Immediately after a structural delimiter such as `:`, `-`, `,`, `[`, `{`, `]`, `}` (not whitespace, so `#` is plain text).
+    Delimiter,
+    /// Immediately after ordinary scalar content.
+    Content,
+}
+
+impl Boundary {
+    /// Reports whether the boundary is whitespace or a line start.
+    fn is_ws(self) -> bool {
+        self == Self::Whitespace
+    }
+
+    /// Reports whether the boundary permits anchors, aliases, or merge keys.
+    fn is_delim(self) -> bool {
+        self != Self::Content
+    }
+}
+
+/// Mutable state of the pre-parse alias scanner.
+struct AliasScanner {
+    /// Active scalar context.
+    scalar: ScalarMode,
+    /// Whether the next byte in a double-quoted scalar is escaped.
+    escaped: bool,
+    /// Lexical boundary immediately before the current byte.
+    boundary: Boundary,
+    /// Whether a quoted scalar may start at the current byte.
+    can_start_quote: bool,
+    /// Current flow collection nesting depth.
+    flow_depth: usize,
+    /// Mapping indentation of a plain scalar that may continue on the next
+    /// line.
+    plain_continuation: Option<usize>,
+    /// Active block scalar, when one has been opened.
+    block_scalar: Option<BlockScalar>,
+}
+
+impl Default for AliasScanner {
+    fn default() -> Self {
+        Self {
+            scalar: ScalarMode::None,
+            escaped: false,
+            boundary: Boundary::Whitespace,
+            can_start_quote: true,
+            flow_depth: 0,
+            plain_continuation: None,
+            block_scalar: None,
+        }
+    }
+}
+
+impl AliasScanner {
+    /// Scans every line of `input`, rejecting anchors, aliases, and merge keys.
+    fn scan(&mut self, input: &str) -> Result<()> {
+        for span in line_spans(input) {
+            let line = &input[span.start..span.end];
+            if self.skip_block_scalar_line(line) {
+                continue;
+            }
+            self.scan_line(line)?;
+        }
+        Ok(())
+    }
+
+    /// Reports whether `line` belongs to the active block scalar body.
+    ///
+    /// The first non-blank line after a block-scalar header determines the
+    /// content indentation. When it is not indented past the header's effective
+    /// indentation, the block scalar ends immediately and the line is scanned
+    /// normally.
+    fn skip_block_scalar_line(&mut self, line: &str) -> bool {
+        let bytes = line.as_bytes();
+        let blank = bytes.iter().all(|&byte| matches!(byte, b' ' | b'\t'));
+        let line_indent = bytes.iter().take_while(|&&byte| byte == b' ').count();
+        let keep = match self.block_scalar.as_mut() {
+            None => return false,
+            Some(_) if blank => true,
+            Some(active) => match active.content_indent {
+                None => {
+                    if line_indent > active.header_indent {
+                        active.content_indent = Some(line_indent);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Some(min_indent) => line_indent >= min_indent,
+            },
+        };
+        if !keep {
+            self.block_scalar = None;
+        }
+        self.boundary = Boundary::Whitespace;
+        keep
+    }
+
+    /// Scans one logical line outside an active block scalar.
+    fn scan_line(&mut self, line: &str) -> Result<()> {
+        let bytes = line.as_bytes();
+        if bytes.iter().all(|&byte| matches!(byte, b' ' | b'\t')) {
+            if self.scalar == ScalarMode::Double {
+                self.escaped = false;
+            } else if self.scalar == ScalarMode::None {
+                self.boundary = Boundary::Whitespace;
+            }
+            return Ok(());
+        }
+        let line_indent = bytes.iter().take_while(|&&byte| byte == b' ').count();
+        let continuation_base = self.plain_continuation.filter(|&base| line_indent > base);
+        if continuation_base.is_none() && self.scalar == ScalarMode::Plain {
+            self.scalar = ScalarMode::None;
+        }
+        self.can_start_quote = continuation_base.is_none();
+        let mut value_base_indent = continuation_base.unwrap_or(line_indent);
+        self.plain_continuation = None;
+        let header_indent = effective_header_indent(line);
+        let mut index = 0;
+        while index < bytes.len() {
+            if self.advance_quote(bytes, &mut index) {
+                continue;
+            }
+            if self.handle_unquoted(bytes, index, header_indent, &mut value_base_indent)? {
+                break;
+            }
+            index += 1;
+        }
+        if self.scalar == ScalarMode::Double {
+            self.escaped = false;
+        } else if self.scalar != ScalarMode::Single {
+            self.boundary = Boundary::Whitespace;
+        }
+        if self.scalar == ScalarMode::Plain {
+            self.plain_continuation = Some(value_base_indent);
+        }
+        Ok(())
+    }
+
+    /// Advances `index` while inside a quoted scalar.
+    ///
+    /// Returns `true` when the byte at `index` was handled inside a quote and
+    /// the caller should continue scanning at the updated `index`.
+    fn advance_quote(&mut self, bytes: &[u8], index: &mut usize) -> bool {
+        let byte = bytes[*index];
+        match self.scalar {
+            ScalarMode::Single => {
+                if byte == b'\'' {
+                    if bytes.get(*index + 1) == Some(&b'\'') {
+                        *index += 2;
+                        return true;
+                    }
+                    self.scalar = ScalarMode::None;
+                    self.boundary = Boundary::Content;
+                    self.can_start_quote = false;
+                }
+                *index += 1;
+                true
+            }
+            ScalarMode::Double => {
+                if self.escaped {
+                    self.escaped = false;
+                } else if byte == b'\\' {
+                    self.escaped = true;
+                } else if byte == b'"' {
+                    self.scalar = ScalarMode::None;
+                    self.boundary = Boundary::Content;
+                    self.can_start_quote = false;
+                }
+                *index += 1;
+                true
+            }
+            ScalarMode::None | ScalarMode::Plain => false,
+        }
+    }
+
+    /// Updates flow nesting and scalar state for a flow indicator byte.
+    fn apply_flow_indicator(&mut self, byte: u8) {
+        let structural = match byte {
+            b'[' | b'{' => {
+                let structural = self.can_start_quote || self.flow_depth > 0;
+                if structural {
+                    self.flow_depth = self.flow_depth.saturating_add(1);
+                }
+                structural
+            }
+            b']' | b'}' => {
+                let structural = self.flow_depth > 0;
+                if structural {
+                    self.flow_depth = self.flow_depth.saturating_sub(1);
+                }
+                structural
+            }
+            _ => self.flow_depth > 0,
+        };
+        if structural {
+            self.scalar = ScalarMode::None;
+        } else {
+            self.scalar = ScalarMode::Plain;
+        }
+        self.can_start_quote = structural;
+        self.boundary = Boundary::Delimiter;
+    }
+
+    /// Updates mapping colon state at `bytes[index]`.
+    fn handle_colon(
+        &mut self,
+        bytes: &[u8],
+        index: usize,
+        header_indent: usize,
+        value_base_indent: &mut usize,
+    ) {
+        self.boundary = Boundary::Delimiter;
+        let next = bytes.get(index + 1);
+        let mapping =
+            is_mapping_colon(next) || (self.flow_depth > 0 && matches!(next, Some(b'"' | b'\'')));
+        if mapping {
+            *value_base_indent = header_indent;
+        }
+        self.scalar = if mapping {
+            ScalarMode::None
+        } else {
+            ScalarMode::Plain
+        };
+        self.can_start_quote = mapping;
+    }
+
+    /// Updates block sequence indicator state at `bytes[index]`.
+    fn handle_dash(&mut self, bytes: &[u8], index: usize) {
+        if self.scalar == ScalarMode::Plain || !is_block_sequence_indicator(bytes, index) {
+            self.scalar = ScalarMode::Plain;
+            self.can_start_quote = false;
+        }
+        self.boundary = Boundary::Delimiter;
+    }
+
+    /// Updates explicit key indicator state at `bytes[index]`.
+    fn handle_question(&mut self, bytes: &[u8], index: usize) {
+        let structural = self.scalar != ScalarMode::Plain
+            && matches!(bytes.get(index + 1), None | Some(b' ' | b'\t'));
+        if !structural {
+            self.scalar = ScalarMode::Plain;
+            self.can_start_quote = false;
+        }
+        self.boundary = Boundary::Content;
+    }
+
+    /// Opens a block scalar at `bytes[index]` when its header is valid.
+    fn open_block_scalar(&mut self, bytes: &[u8], index: usize, header_indent: usize) -> bool {
+        let Some(header) = block_scalar_header(&bytes[index + 1..]) else {
+            return false;
+        };
+        self.scalar = ScalarMode::None;
+        self.block_scalar = Some(BlockScalar {
+            header_indent,
+            content_indent: header
+                .explicit_indent
+                .map(|digit| header_indent.saturating_add(digit)),
+        });
+        true
+    }
+
+    /// Starts or continues a plain scalar at the current byte.
+    fn start_plain_scalar(&mut self) {
+        self.scalar = ScalarMode::Plain;
+        self.boundary = Boundary::Content;
+        self.can_start_quote = false;
+    }
+
+    /// Processes one byte outside a quoted scalar.
+    ///
+    /// `value_base_indent` tracks the indentation of the enclosing mapping key
+    /// so continuation lines of a plain scalar value cannot start quotes.
+    ///
+    /// Returns `true` when the rest of the line must be ignored, either after
+    /// a comment starts or a block scalar opens.
+    fn handle_unquoted(
+        &mut self,
+        bytes: &[u8],
+        index: usize,
+        header_indent: usize,
+        value_base_indent: &mut usize,
+    ) -> Result<bool> {
+        let byte = bytes[index];
+        match byte {
+            b'#' if self.boundary.is_ws() => return Ok(true),
+            b'\'' if self.can_start_quote => {
+                self.scalar = ScalarMode::Single;
+                self.boundary = Boundary::Content;
+                self.can_start_quote = false;
+            }
+            b'"' if self.can_start_quote => {
+                self.scalar = ScalarMode::Double;
+                self.boundary = Boundary::Content;
+                self.can_start_quote = false;
+            }
+            b'&' | b'*' if self.boundary.is_delim() => {
+                reject_anchor_or_alias(bytes, index)?;
+                self.start_plain_scalar();
+            }
+            b'<' if self.boundary.is_delim() && bytes.get(index + 1) == Some(&b'<') => {
+                reject_merge_key(bytes, index)?;
+                self.start_plain_scalar();
+            }
+            b'|' | b'>'
+                if self.boundary.is_delim() && self.can_start_quote && self.flow_depth == 0 =>
+            {
+                if self.open_block_scalar(bytes, index, header_indent) {
+                    return Ok(true);
+                }
+                self.start_plain_scalar();
+            }
+            b':' => self.handle_colon(bytes, index, header_indent, value_base_indent),
+            b'-' => self.handle_dash(bytes, index),
+            b'?' => self.handle_question(bytes, index),
+            b'[' | b'{' | b']' | b'}' | b',' => self.apply_flow_indicator(byte),
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                self.boundary = Boundary::Whitespace;
+            }
+            _ => self.start_plain_scalar(),
+        }
+        Ok(false)
+    }
+}
+
 /// Rejects YAML anchors, aliases, and merge keys before deserialization so
 /// alias expansion cannot allocate unbounded memory prior to structural checks.
+///
+/// Comments follow YAML 1.2: `#` only starts a comment at the beginning of a
+/// line or directly after whitespace, never directly after a delimiter such as
+/// `:`, so `value#tag` keeps scanning as plain scalar text and cannot hide an
+/// anchor in the remainder of the line.
+///
+/// YAML block scalars (`|` and `>`) are tracked so quote characters and
+/// comments inside raw block content cannot desynchronize the quote state and
+/// hide anchors or aliases in later lines.
 fn reject_yaml_aliases_and_merges(input: &str) -> Result<()> {
     if input.len() > MAX_FRONTMATTER_BYTES {
         return Err(TextError::InvalidYaml(format!(
             "frontmatter exceeds maximum size of {MAX_FRONTMATTER_BYTES} bytes"
         )));
     }
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut in_comment = false;
-    let mut prev_delim = true;
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_comment {
-            if b == b'\n' || b == b'\r' {
-                in_comment = false;
-                prev_delim = true;
-            }
-            i += 1;
-            continue;
-        }
-        if in_single {
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-                prev_delim = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-                prev_delim = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'#' if prev_delim => {
-                in_comment = true;
-            }
-            b'\'' if prev_delim => {
-                in_single = true;
-            }
-            b'"' if prev_delim => {
-                in_double = true;
-            }
-            b'&' | b'*' if prev_delim => {
-                if let Some(&next) = bytes.get(i + 1)
-                    && !matches!(next, b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}')
-                {
-                    return Err(TextError::InvalidYaml(
-                        "YAML anchors and aliases are not allowed".to_owned(),
-                    ));
-                }
-                prev_delim = false;
-            }
-            b'<' if prev_delim && bytes.get(i + 1) == Some(&b'<') => {
-                let mut j = i + 2;
-                while matches!(bytes.get(j), Some(b' ' | b'\t')) {
-                    j += 1;
-                }
-                if bytes.get(j) == Some(&b':') {
-                    return Err(TextError::InvalidYaml(
-                        "YAML merge keys are not allowed".to_owned(),
-                    ));
-                }
-                prev_delim = false;
-            }
-            b' ' | b'\t' | b'\r' | b'\n' | b':' | b',' | b'[' | b']' | b'{' | b'}' | b'-' => {
-                prev_delim = true;
-            }
-            _ => {
-                prev_delim = false;
-            }
-        }
-        i += 1;
-    }
-    Ok(())
+    AliasScanner::default().scan(input)
 }
 
 /// Parses frontmatter YAML into a JSON object.
@@ -345,18 +798,151 @@ pub struct SkillDocument {
     pub description: String,
 }
 
+/// Maximum size in bytes of a skill document accepted by [`load_skill`].
+const MAX_SKILL_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Reads a regular, non-symlink UTF-8 skill file within the byte cap.
+fn read_regular_skill_bounded(path: &Path) -> Result<String> {
+    let lstat_meta = std::fs::symlink_metadata(path)?;
+    if !lstat_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "skill path must be a regular non-symlink file",
+        )
+        .into());
+    }
+    let file = std::fs::File::open(path)?;
+    let fd_meta = file.metadata()?;
+    if !fd_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "skill path must be a regular non-symlink file",
+        )
+        .into());
+    }
+    #[cfg(unix)]
+    {
+        if (lstat_meta.dev(), lstat_meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "file changed during open").into(),
+            );
+        }
+    }
+    if fd_meta.len() > MAX_SKILL_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "skill file exceeds maximum size",
+        )
+        .into());
+    }
+    let mut bytes = Vec::new();
+    let mut reader = file.take(MAX_SKILL_FILE_BYTES + 1);
+    reader.read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SKILL_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "skill file exceeds maximum size",
+        )
+        .into());
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error).into())
+}
+
+/// Rejects a path that traverses a symbolic link in any ancestor component.
+///
+/// Every prefix of `path` is inspected without following its final component,
+/// so a symlinked directory in the middle of the path cannot redirect a skill
+/// lookup to a tree outside the caller's control.
+fn reject_symlink_components(path: &Path) -> io::Result<()> {
+    let mut accumulated = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => accumulated.push(component.as_os_str()),
+            Component::Normal(_) | Component::CurDir | Component::ParentDir => {
+                accumulated.push(component.as_os_str());
+                if std::fs::symlink_metadata(&accumulated)?
+                    .file_type()
+                    .is_symlink()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "skill path must not traverse a symbolic link",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `path` to a regular non-symlink `SKILL.md` file within the byte
+/// cap.
+///
+/// Symbolic links are refused before examining the target — both in the final
+/// component and in every ancestor directory — so neither a symlinked
+/// directory nor a symlinked `SKILL.md` can redirect a skill load, and files
+/// over [`MAX_SKILL_FILE_BYTES`] are refused before any read.
+fn resolve_skill_file(path: &Path) -> io::Result<PathBuf> {
+    reject_symlink_components(path)?;
+    let metadata = std::fs::symlink_metadata(path)?;
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "skill path must not be a symbolic link",
+        ));
+    }
+    if file_type.is_dir() {
+        let entry = path.join(SKILL_FILE);
+        let entry_metadata = std::fs::symlink_metadata(&entry)?;
+        if !entry_metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "skill directory must contain a regular non-symlink SKILL.md",
+            ));
+        }
+        if entry_metadata.len() > MAX_SKILL_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "skill file exceeds maximum size",
+            ));
+        }
+        return Ok(entry);
+    }
+    if !file_type.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "skill path must be a regular non-symlink SKILL.md file or directory",
+        ));
+    }
+    if path.file_name() != Some(OsStr::new(SKILL_FILE)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "skill path must end in SKILL.md",
+        ));
+    }
+    if metadata.len() > MAX_SKILL_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "skill file exceeds maximum size",
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
 /// Reads a skill document from a `SKILL.md` path or its containing directory.
+///
+/// The path must resolve to a regular non-symlink `SKILL.md` file within
+/// [`MAX_SKILL_FILE_BYTES`].
 ///
 /// # Errors
 ///
-/// Returns [`TextError::Io`] when the file cannot be read.
+/// Returns [`TextError::Io`] when the file is not a bounded, regular,
+/// non-symlink `SKILL.md` or cannot be read.
 pub fn load_skill(skill_path: &Path) -> Result<SkillDocument> {
-    let path = if skill_path.is_dir() {
-        skill_path.join(SKILL_FILE)
-    } else {
-        skill_path.to_path_buf()
-    };
-    let raw = std::fs::read_to_string(&path)?;
+    let path = resolve_skill_file(skill_path)?;
+    let raw = read_regular_skill_bounded(&path)?;
     let (frontmatter, body) = split_frontmatter(&raw);
     let meta = parse_frontmatter(&frontmatter);
     Ok(SkillDocument {
@@ -400,22 +986,31 @@ fn deduplicate(directories: Vec<PathBuf>) -> Vec<PathBuf> {
     unique
 }
 
-/// Returns the installed skills directory, when one can be derived.
-fn installed_skills_dir() -> Option<PathBuf> {
-    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
-    let hermes_home = std::env::var_os("HERMES_HOME")
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty());
-    let base = hermes_home.or_else(|| home_dir.as_deref().map(|home| home.join(".hermes")))?;
-    Some(expand_tilde(&base, home_dir.as_deref()).join("skills"))
+/// Reports whether `candidate` canonically resolves inside a search directory.
+///
+/// Parent-directory components are rejected outright so `..` traversal never
+/// reaches an explicit-path lookup when search directories are in force.
+fn candidate_within_search_dirs(candidate: &Path, search_dirs: &[PathBuf]) -> bool {
+    if candidate
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(canonical_candidate) = candidate.canonicalize() else {
+        return false;
+    };
+    search_dirs.iter().any(|directory| {
+        directory
+            .canonicalize()
+            .is_ok_and(|canonical_dir| canonical_candidate.starts_with(&canonical_dir))
+    })
 }
 
-/// Resolves a possibly relative path against the current directory.
-fn absolute(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        return path.to_path_buf();
-    }
-    std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+/// Returns an explicit file or directory candidate without following symlinks
+/// or accepting oversized skill files.
+fn direct_skill_candidate(candidate: &Path) -> Option<PathBuf> {
+    resolve_skill_file(candidate).ok()
 }
 
 /// Resolves a skill reference, then scans search directories in order.
@@ -424,20 +1019,14 @@ fn find_skill_in_path(
     skill_name: &str,
     search_dirs: &[PathBuf],
 ) -> Option<PathBuf> {
-    if candidate.is_file() && candidate.file_name() == Some(OsStr::new(SKILL_FILE)) {
-        return Some(candidate.to_path_buf());
-    }
-    if candidate.is_dir() {
-        let entry = candidate.join(SKILL_FILE);
-        if entry.is_file() {
-            return Some(entry);
-        }
+    let direct_allowed =
+        search_dirs.is_empty() || candidate_within_search_dirs(candidate, search_dirs);
+    if direct_allowed && let Some(found) = direct_skill_candidate(candidate) {
+        return Some(found);
     }
     let mut catalog = Vec::new();
     for directory in search_dirs {
-        if directory.is_dir() {
-            catalog.extend(skill_files(directory));
-        }
+        catalog.extend(skill_files(directory));
     }
     let by_directory = catalog.iter().find(|skill_md| {
         skill_md.parent().and_then(Path::file_name) == Some(OsStr::new(skill_name))
@@ -446,7 +1035,7 @@ fn find_skill_in_path(
         return Some(skill_md.clone());
     }
     catalog.into_iter().find(|skill_md| {
-        std::fs::read_to_string(skill_md).is_ok_and(|raw| {
+        read_regular_skill_bounded(skill_md).is_ok_and(|raw| {
             let (frontmatter, _) = split_frontmatter(&raw);
             frontmatter_field_text(parse_frontmatter(&frontmatter).get("name")) == skill_name
         })
@@ -454,25 +1043,31 @@ fn find_skill_in_path(
 }
 
 /// Collects `SKILL.md` files under `root`, sorted by path.
+///
+/// Candidates that traverse a symbolic link — including a symlinked search
+/// root — or exceed [`MAX_SKILL_FILE_BYTES`] are refused, so they can neither
+/// leak skills from outside the root nor enter the catalog oversized.
 fn skill_files(root: &Path) -> Vec<PathBuf> {
-    let installed = installed_skills_dir();
-    let strict_links = installed
-        .as_deref()
-        .is_some_and(|directory| absolute(directory) == absolute(root));
+    let Ok(canonical_root) = root.canonicalize() else {
+        return Vec::new();
+    };
     let mut files = Vec::new();
-    collect_skill_files(root, 0, strict_links, &mut files);
+    collect_skill_files(root, 0, &canonical_root, &mut files);
+    files.retain(|skill_md| resolve_skill_file(skill_md).is_ok());
     files.sort();
     files
 }
 
-/// Walks a directory tree without following directory links.
+/// Walks a directory tree without following symbolic links.
 ///
-/// A linked directory is still recognised through its own `SKILL.md`, while a
-/// linked `SKILL.md` file is skipped under the installed skills directory.
+/// Symbolic `SKILL.md` files and symbolic subdirectories are skipped
+/// unconditionally in every root, and each collected file must canonicalize
+/// inside `canonical_root` so no linked ancestor or mount escape can leak
+/// candidates from outside it.
 fn collect_skill_files(
     directory: &Path,
     depth: usize,
-    strict_links: bool,
+    canonical_root: &Path,
     files: &mut Vec<PathBuf>,
 ) {
     if depth > MAX_DIRECTORY_DEPTH {
@@ -484,26 +1079,21 @@ fn collect_skill_files(
     let mut entries: Vec<std::fs::DirEntry> = entries.filter_map(std::result::Result::ok).collect();
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in &entries {
-        let is_skill_file = entry.file_name().as_os_str() == OsStr::new(SKILL_FILE);
-        let linked = entry.file_type().is_ok_and(|kind| kind.is_symlink());
-        if is_skill_file && (!strict_links || !linked) {
-            files.push(entry.path());
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
         }
-    }
-    for entry in &entries {
-        match entry.file_type() {
-            Ok(kind) if kind.is_symlink() && strict_links => {
-                let mounted = entry.path().join(SKILL_FILE);
-                if std::fs::symlink_metadata(&mounted).is_ok_and(|meta| meta.file_type().is_file())
-                {
-                    files.push(mounted);
-                }
+        if file_type.is_file() && entry.file_name().as_os_str() == OsStr::new(SKILL_FILE) {
+            let path = entry.path();
+            if let Ok(canonical) = path.canonicalize()
+                && canonical.starts_with(canonical_root)
+            {
+                files.push(path);
             }
-            Ok(kind) if kind.is_symlink() => {}
-            Ok(kind) if kind.is_dir() => {
-                collect_skill_files(&entry.path(), depth + 1, strict_links, files);
-            }
-            Ok(_) | Err(_) => {}
+        } else if file_type.is_dir() {
+            collect_skill_files(&entry.path(), depth + 1, canonical_root, files);
         }
     }
 }

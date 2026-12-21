@@ -10,6 +10,8 @@
 
 use std::collections::BTreeSet;
 
+use serde_json::Value;
+
 use crate::frontmatter::{
     collapse_whitespace, frontmatter_field_text, parse_frontmatter, parse_frontmatter_strict,
     split_frontmatter, split_lines,
@@ -25,10 +27,6 @@ const CONTENT_RETENTION: &str = "content_retention";
 const NON_EMPTY: &str = "non_empty";
 /// Identifier of the structural skill check.
 const SKILL_STRUCTURE: &str = "skill_structure";
-/// Marker that opens and closes a fenced code block.
-const FENCE: &[u8] = b"```";
-/// Length of [`FENCE`].
-const FENCE_LEN: usize = 3;
 /// Minimum length of a span that counts as concrete content.
 const MIN_SPAN_CHARS: usize = 3;
 /// Maximum number of lost spans reported in details.
@@ -239,9 +237,15 @@ pub fn check_growth(text: &str, baseline: &str, limits: &ConstraintLimits) -> Co
     )
 }
 
+/// Reports whether a character is YAML whitespace, including Python's
+/// control-space characters.
+fn is_yaml_ws(character: char) -> bool {
+    character.is_whitespace() || matches!(character, '\u{001C}'..='\u{001F}')
+}
+
 /// Trims whitespace matching Python's `str.strip()` (including U+001C..=U+001F).
 fn trim_py(text: &str) -> &str {
-    text.trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '\u{001C}'..='\u{001F}'))
+    text.trim_matches(is_yaml_ws)
 }
 
 /// Returns true when a YAML frontmatter scalar is falsey in YAML 1.1 (PyYAML).
@@ -265,18 +269,381 @@ fn strip_yaml_comment(raw: &str) -> &str {
     raw
 }
 
-/// Checks whether an unquoted YAML 1.1 falsey value was assigned to `key`.
-fn key_has_unquoted_yaml11_false(frontmatter: &str, key: &str) -> bool {
-    for line in frontmatter.lines() {
-        let trimmed = trim_py(line);
-        if let Some(rest) = trimmed.strip_prefix(key)
-            && let Some(val) = trim_py(rest).strip_prefix(':')
-            && is_yaml11_false_scalar(strip_yaml_comment(val))
-        {
-            return true;
+/// Reports whether a trimmed value starts with a quote character.
+fn starts_with_quote(text: &str) -> bool {
+    text.starts_with('\'') || text.starts_with('"')
+}
+
+/// Parses `key: rest` from the start of one block or flow mapping entry.
+///
+/// The returned key keeps any surrounding quotes so callers can decode
+/// escaped characters before comparing it.
+fn parse_mapping_entry(content: &str) -> Option<(&str, &str)> {
+    let content = content.trim_start_matches(is_yaml_ws);
+    if let Some(rest) = content.strip_prefix('"') {
+        let (key, tail) = split_double_quoted(rest)?;
+        return split_mapping_colon(&content[..key.len() + 2], tail);
+    }
+    if let Some(rest) = content.strip_prefix('\'') {
+        let (key, tail) = split_single_quoted(rest)?;
+        return split_mapping_colon(&content[..key.len() + 2], tail);
+    }
+    let (key, tail) = content.split_once(':')?;
+    let key = key.trim_end_matches(is_yaml_ws);
+    if key.is_empty() {
+        return None;
+    }
+    Some((key, tail))
+}
+
+/// Splits the tail after a quoted key at its `:`, skipping separation spaces.
+fn split_mapping_colon<'a>(key: &'a str, tail: &'a str) -> Option<(&'a str, &'a str)> {
+    let tail = tail.trim_start_matches(is_yaml_ws);
+    let rest = tail.strip_prefix(':')?;
+    Some((key, rest))
+}
+
+/// Splits a double-quoted scalar body from its closing quote.
+fn split_double_quoted(text: &str) -> Option<(&str, &str)> {
+    let mut escaped = false;
+    for (index, character) in text.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            return Some((&text[..index], &text[index + 1..]));
         }
     }
+    None
+}
+
+/// Splits a single-quoted scalar body from its closing quote.
+fn split_single_quoted(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\'' {
+            if bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+                continue;
+            }
+            return Some((&text[..index], &text[index + 1..]));
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Reports whether a raw mapping key matches `expected` after YAML decoding.
+///
+/// Plain keys compare directly, single-quoted keys unescape doubled quotes,
+/// and double-quoted keys are decoded by the YAML parser, bounded in length
+/// so a hostile key cannot exercise unbounded parsing work. Keys that cannot
+/// be decoded fail closed to `false`.
+fn raw_key_matches(raw_key: &str, expected: &str) -> bool {
+    let raw_key = raw_key.trim();
+    if raw_key == expected {
+        return true;
+    }
+    if let Some(body) = raw_key
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+    {
+        return body.replace("''", "'") == expected;
+    }
+    if raw_key.len() <= 256
+        && raw_key.len() >= 2
+        && raw_key.starts_with('"')
+        && raw_key.ends_with('"')
+    {
+        return serde_yaml_ng::from_str::<String>(raw_key).is_ok_and(|decoded| decoded == expected);
+    }
     false
+}
+
+/// Reports whether a block mapping value starts on an indented continuation
+/// line with a quote or block-scalar indicator.
+fn continuation_value_is_explicit(lines: &[&str], key_index: usize, key_indent: usize) -> bool {
+    for line in lines.iter().skip(key_index + 1) {
+        let trimmed = trim_py(line);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if leading_spaces(line) <= key_indent {
+            return false;
+        }
+        let content = trim_py(strip_yaml_comment(trimmed));
+        if content.is_empty() {
+            continue;
+        }
+        return starts_with_quote(content) || content.starts_with('|') || content.starts_with('>');
+    }
+    false
+}
+
+/// Finds the first byte that is neither whitespace nor a full-line comment.
+fn first_significant_offset(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'#' => {
+                while index < bytes.len() && !matches!(bytes[index], b'\n' | b'\r') {
+                    index += 1;
+                }
+            }
+            byte if byte.is_ascii_whitespace() => index += 1,
+            _ => return Some(index),
+        }
+    }
+    None
+}
+
+/// Removes YAML comments outside quoted scalars while keeping line breaks.
+fn strip_yaml_comments_outside_quotes(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut prev_ws = true;
+    let mut in_comment = false;
+    while let Some(character) = chars.next() {
+        if in_comment {
+            if character == '\n' || character == '\r' {
+                in_comment = false;
+                output.push(character);
+                prev_ws = true;
+            }
+            continue;
+        }
+        if in_single {
+            output.push(character);
+            if character == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    output.push('\'');
+                    chars.next();
+                } else {
+                    in_single = false;
+                }
+            }
+            prev_ws = false;
+            continue;
+        }
+        if in_double {
+            output.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_double = false;
+            }
+            prev_ws = false;
+            continue;
+        }
+        match character {
+            '#' if prev_ws => {
+                in_comment = true;
+            }
+            '\'' => {
+                in_single = true;
+                output.push(character);
+                prev_ws = false;
+            }
+            '"' => {
+                in_double = true;
+                output.push(character);
+                prev_ws = false;
+            }
+            _ => {
+                output.push(character);
+                prev_ws = is_yaml_ws(character);
+            }
+        }
+    }
+    output
+}
+
+/// Checks one top-level flow mapping entry for an explicitly quoted value.
+///
+/// Returns `false` when a matching entry has an unquoted value or cannot be
+/// parsed; unrelated entries are skipped.
+fn check_flow_entry(entry: &str, key: &str, matched: &mut bool) -> bool {
+    let cleaned = strip_yaml_comments_outside_quotes(entry);
+    if trim_py(&cleaned).is_empty() {
+        return true;
+    }
+    let Some((parsed_key, rest)) = parse_mapping_entry(&cleaned) else {
+        return false;
+    };
+    if !raw_key_matches(parsed_key, key) {
+        return true;
+    }
+    *matched = true;
+    let value = trim_py(rest);
+    starts_with_quote(value) || value.starts_with('|') || value.starts_with('>')
+}
+
+/// Advances past a quoted scalar beginning at `start`.
+fn skip_quoted_scalar(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut index = start + 1;
+    while index < bytes.len() {
+        if quote == b'"' && bytes[index] == b'\\' {
+            index += 2;
+        } else if bytes[index] == quote {
+            if quote == b'\'' && bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+            } else {
+                return index + 1;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    bytes.len()
+}
+
+/// Reports whether every top-level flow mapping entry for `key` has an
+/// explicitly quoted value.
+fn flow_mapping_value_is_explicit(frontmatter: &str, key: &str) -> bool {
+    let Some(start) = first_significant_offset(frontmatter) else {
+        return false;
+    };
+    let bytes = frontmatter.as_bytes();
+    if bytes.get(start) != Some(&b'{') {
+        return false;
+    }
+    let mut index = start + 1;
+    let mut entry_start = index;
+    let mut brace_depth = 1_usize;
+    let mut bracket_depth = 0_usize;
+    let mut prev_ws = true;
+    let mut prev_delim = true;
+    let mut matched = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match byte {
+            b'#' if prev_ws => {
+                while index < bytes.len() && !matches!(bytes[index], b'\n' | b'\r') {
+                    index += 1;
+                }
+                continue;
+            }
+            b'\'' | b'"' if prev_delim => {
+                index = skip_quoted_scalar(bytes, index, byte);
+                prev_delim = false;
+                prev_ws = false;
+                continue;
+            }
+            b'{' => {
+                brace_depth += 1;
+                prev_delim = true;
+                prev_ws = false;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth == 0 {
+                    if !check_flow_entry(&frontmatter[entry_start..index], key, &mut matched) {
+                        return false;
+                    }
+                    return matched;
+                }
+                prev_delim = true;
+                prev_ws = false;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                prev_delim = true;
+                prev_ws = false;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                prev_delim = true;
+                prev_ws = false;
+            }
+            b',' if brace_depth == 1 && bracket_depth == 0 => {
+                if !check_flow_entry(&frontmatter[entry_start..index], key, &mut matched) {
+                    return false;
+                }
+                entry_start = index + 1;
+                prev_delim = true;
+                prev_ws = true;
+            }
+            _ => {
+                prev_ws = byte.is_ascii_whitespace();
+                prev_delim = matches!(
+                    byte,
+                    b' ' | b'\t' | b'\r' | b'\n' | b':' | b',' | b'[' | b']' | b'{' | b'}'
+                );
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Reports whether every raw top-level block mapping entry for `key` has an
+/// explicitly quoted or block-scalar value.
+fn block_mapping_value_is_explicit(frontmatter: &str, key: &str) -> bool {
+    let lines = split_lines(frontmatter);
+    let mut matched = false;
+    for (index, line) in lines.iter().enumerate() {
+        if leading_spaces(line) != 0 {
+            continue;
+        }
+        let content = trim_py(line);
+        if content.is_empty() || content.starts_with('#') {
+            continue;
+        }
+        let Some((parsed_key, rest)) = parse_mapping_entry(content) else {
+            continue;
+        };
+        if !raw_key_matches(parsed_key, key) {
+            continue;
+        }
+        matched = true;
+        let raw_value = trim_py(rest);
+        if starts_with_quote(raw_value) || raw_value.starts_with('|') || raw_value.starts_with('>')
+        {
+            continue;
+        }
+        let value = if raw_value.starts_with('#') {
+            ""
+        } else {
+            trim_py(strip_yaml_comment(raw_value))
+        };
+        if value.is_empty() && continuation_value_is_explicit(&lines, index, 0) {
+            continue;
+        }
+        return false;
+    }
+    matched
+}
+
+/// Reports whether the raw top-level mapping entry for `key` unambiguously has
+/// a single-quoted, double-quoted, or block-scalar value.
+fn key_value_is_explicitly_quoted_or_block(frontmatter: &str, key: &str) -> bool {
+    let Some(start) = first_significant_offset(frontmatter) else {
+        return false;
+    };
+    if frontmatter.as_bytes().get(start) == Some(&b'{') {
+        return flow_mapping_value_is_explicit(frontmatter, key);
+    }
+    block_mapping_value_is_explicit(frontmatter, key)
+}
+
+/// Reports whether `key` parsed to a YAML 1.1 falsey scalar that was not
+/// written as an explicitly quoted or block-scalar value.
+fn field_is_unquoted_yaml11_false(frontmatter: &str, meta: &Value, key: &str) -> bool {
+    let Some(Value::String(value)) = meta.get(key) else {
+        return false;
+    };
+    if !is_yaml11_false_scalar(value) {
+        return false;
+    }
+    !key_value_is_explicitly_quoted_or_block(frontmatter, key)
 }
 
 /// Checks that a skill document is non-empty after trimming.
@@ -314,10 +681,38 @@ pub fn prose_retention_failure(body: &str, original: &str) -> Option<ConstraintR
 }
 
 /// Report whether a body contains nested skill `name` or `description` frontmatter.
+///
+/// Every `---` ... `---` block outside fenced code is considered, not only a
+/// block at the very start of the body. Adjacent delimiter windows overlap so
+/// an unrelated block before a nested skill block cannot hide it.
 pub fn has_nested_frontmatter(body: &str) -> bool {
-    let (nested, _) = split_frontmatter(body);
-    let metadata = parse_frontmatter(&nested);
-    metadata.get("name").is_some() || metadata.get("description").is_some()
+    let fenced = fenced_ranges(body);
+    let mut candidate_start: Option<usize> = None;
+    let mut fence_idx = 0;
+    let mut cursor = 0;
+    while let Some(line) = next_line(body, cursor) {
+        cursor = line.next;
+        while fence_idx < fenced.len() && fenced[fence_idx].1 <= line.start {
+            fence_idx += 1;
+        }
+        if fenced
+            .get(fence_idx)
+            .is_some_and(|&(start, end)| line.start >= start && line.start < end)
+        {
+            continue;
+        }
+        let content = &body[line.start..line.end];
+        if content.trim() == "---" {
+            if let Some(open_end) = candidate_start {
+                let metadata = parse_frontmatter(&body[open_end..line.start]);
+                if metadata.get("name").is_some() || metadata.get("description").is_some() {
+                    return true;
+                }
+            }
+            candidate_start = Some(line.end);
+        }
+    }
+    false
 }
 
 /// Checks that a skill document keeps its concrete content.
@@ -377,9 +772,9 @@ pub fn check_skill_structure(text: &str) -> ConstraintResult {
         }
     }
     let has_name = !trim_py(&frontmatter_field_text(meta.get("name"))).is_empty()
-        && !key_has_unquoted_yaml11_false(&frontmatter, "name");
+        && !field_is_unquoted_yaml11_false(&frontmatter, &meta, "name");
     let has_description = !trim_py(&frontmatter_field_text(meta.get("description"))).is_empty()
-        && !key_has_unquoted_yaml11_false(&frontmatter, "description");
+        && !field_is_unquoted_yaml11_false(&frontmatter, &meta, "description");
     let has_body = !trim_py(&body).is_empty();
     if has_nested_frontmatter(&body) {
         yaml_error = Some("nested skill frontmatter".to_owned());
@@ -444,9 +839,15 @@ fn code_spans(text: &str) -> BTreeSet<String> {
     let mut spans = BTreeSet::new();
     let fenced = fenced_ranges(text);
     for &(start, end) in &fenced {
-        let block = &text[start..end];
-        for line in split_lines(block.trim_matches('`')).into_iter().skip(1) {
-            insert_span(&mut spans, line);
+        let Some(opening) = next_line(text, start) else {
+            continue;
+        };
+        let content_start = opening.next;
+        let closing_line_start = text[..end].rfind(['\n', '\r']).map_or(0, |index| index + 1);
+        if content_start < closing_line_start {
+            for line in split_lines(&text[content_start..closing_line_start]) {
+                insert_span(&mut spans, line);
+            }
         }
     }
     let unfenced = without_ranges(text, &fenced);
@@ -464,27 +865,106 @@ fn insert_span(spans: &mut BTreeSet<String>, raw: &str) {
     }
 }
 
-/// Finds non-overlapping triple-backtick ranges, in document order.
-fn fenced_ranges(text: &str) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let mut ranges = Vec::new();
-    let mut cursor = 0;
-    while let Some(open) = find_from(bytes, cursor, FENCE) {
-        let Some(close) = find_from(bytes, open + FENCE_LEN, FENCE) else {
-            break;
-        };
-        ranges.push((open, close + FENCE_LEN));
-        cursor = close + FENCE_LEN;
-    }
-    ranges
+/// Byte offsets of one line: content bounds plus the next line start.
+#[derive(Clone, Copy)]
+struct LineBounds {
+    /// First byte of the line content.
+    start: usize,
+    /// One past the last byte of the line content, before the break.
+    end: usize,
+    /// First byte of the following line.
+    next: usize,
 }
 
-/// Finds `needle` in `haystack` at or after `start`.
-fn find_from(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
-    let tail = haystack.get(start..)?;
-    tail.windows(needle.len())
-        .position(|window| window == needle)
-        .map(|offset| start + offset)
+/// Returns the bounds of the line starting at `start`.
+fn next_line(text: &str, start: usize) -> Option<LineBounds> {
+    if start >= text.len() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let Some(offset) = bytes[start..]
+        .iter()
+        .position(|&byte| byte == b'\n' || byte == b'\r')
+    else {
+        return Some(LineBounds {
+            start,
+            end: text.len(),
+            next: text.len(),
+        });
+    };
+    let end = start + offset;
+    let mut next = end + 1;
+    if bytes[end] == b'\r' && bytes.get(next) == Some(&b'\n') {
+        next += 1;
+    }
+    Some(LineBounds { start, end, next })
+}
+
+/// Counts leading ASCII spaces on one line.
+fn leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|&byte| byte == b' ').count()
+}
+
+/// Returns the length of a CommonMark opening backtick fence, if present.
+fn opening_fence_len(line: &str) -> Option<usize> {
+    let spaces = leading_spaces(line);
+    if spaces > 3 {
+        return None;
+    }
+    let rest = &line[spaces..];
+    let fence_len = rest.bytes().take_while(|&byte| byte == b'`').count();
+    if fence_len < 3 {
+        return None;
+    }
+    if rest[fence_len..].bytes().any(|byte| byte == b'`') {
+        return None;
+    }
+    Some(fence_len)
+}
+
+/// Returns the length of a closing backtick fence matching `min_len`.
+fn closing_fence_len(line: &str, min_len: usize) -> Option<usize> {
+    let spaces = leading_spaces(line);
+    if spaces > 3 {
+        return None;
+    }
+    let rest = &line[spaces..];
+    let fence_len = rest.bytes().take_while(|&byte| byte == b'`').count();
+    if fence_len < min_len {
+        return None;
+    }
+    if rest[fence_len..]
+        .bytes()
+        .any(|byte| !matches!(byte, b' ' | b'\t'))
+    {
+        return None;
+    }
+    Some(fence_len)
+}
+
+/// Finds closed CommonMark backtick fence ranges, in document order.
+///
+/// Each range starts at the opening fence line start and ends immediately
+/// after the closing backtick run, excluding the closing line's trailing
+/// whitespace and line break.
+fn fenced_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut opening: Option<(usize, usize)> = None;
+    let mut cursor = 0;
+    while let Some(line) = next_line(text, cursor) {
+        cursor = line.next;
+        let content = &text[line.start..line.end];
+        if let Some((open_start, fence_len)) = opening {
+            if let Some(close_len) = closing_fence_len(content, fence_len) {
+                let close_end = line.start + leading_spaces(content) + close_len;
+                ranges.push((open_start, close_end));
+                opening = None;
+            }
+        } else if let Some(fence_len) = opening_fence_len(content) {
+            opening = Some((line.start, fence_len));
+        }
+    }
+    ranges
 }
 
 /// Concatenates the parts of `text` that fall outside `ranges`.

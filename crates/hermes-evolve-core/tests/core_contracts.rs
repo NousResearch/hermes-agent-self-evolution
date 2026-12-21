@@ -162,6 +162,18 @@ fn digest_and_slug_helpers_match() {
     assert_eq!(slugify("a.b_c-d"), "a.b_c-d");
     assert_eq!(slugify("世界"), "skill");
     assert_eq!(slugify(""), "skill");
+    assert_eq!(slugify(".."), "skill");
+    assert_eq!(slugify("."), "skill");
+    assert_eq!(slugify("../"), "skill");
+    assert_eq!(slugify(".ssh"), "ssh");
+    assert_eq!(slugify("..foo.."), "foo");
+    assert_eq!(slugify("a..b"), "a-b");
+    for hostile in ["..", ".", "../", ".ssh", "..foo..", "a..b"] {
+        let slug = slugify(hostile);
+        assert!(!slug.contains(".."), "{hostile} -> {slug}");
+        assert!(!slug.starts_with('.'), "{hostile} -> {slug}");
+        assert!(!slug.ends_with('.'), "{hostile} -> {slug}");
+    }
 }
 
 #[test]
