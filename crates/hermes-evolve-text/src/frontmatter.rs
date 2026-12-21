@@ -184,8 +184,9 @@ const MAX_FRONTMATTER_BYTES: usize = 256 * 1024;
 
 /// Active block-scalar tracking for the pre-parse alias scanner.
 struct BlockScalar {
-    /// Indentation of the line that opened the block scalar.
-    header_indent: usize,
+    /// Indentation of the enclosing block collection, or `None` for a
+    /// block scalar opened at the document root with no enclosing collection.
+    header_indent: Option<usize>,
     /// Content indentation once discovered, or the explicit indicator value.
     content_indent: Option<usize>,
 }
@@ -229,14 +230,17 @@ fn block_scalar_header(rest: &[u8]) -> Option<BlockScalarHeader> {
 
 /// Computes the effective indentation of a YAML node header line.
 ///
-/// Compact sequence mappings such as `  - description: |` indent the mapping
-/// key at column 4, not at the column of the `-` indicator (2). Each leading
-/// `-` indicator followed by spaces, a tab, or end of line advances the
-/// effective indentation to the column where the following node begins.
+/// Compact nested collections indent the enclosed node past each leading
+/// block indicator: `  - description: |` indents the mapping key at column 4,
+/// not at the column of the `-` indicator (2), and `? key: |`, `: key: |`, or
+/// `- ? key: |` indent the key past the explicit-key, value, and entry
+/// indicators the same way. Each leading `-`, `?`, or `:` indicator followed
+/// by spaces, a tab, or end of line advances the effective indentation to the
+/// column where the following node begins.
 fn effective_header_indent(line: &str) -> usize {
     let bytes = line.as_bytes();
     let mut index = bytes.iter().take_while(|&&byte| byte == b' ').count();
-    while bytes.get(index) == Some(&b'-') {
+    while matches!(bytes.get(index), Some(b'-' | b'?' | b':')) {
         let next = index + 1;
         match bytes.get(next) {
             None => {
@@ -254,6 +258,54 @@ fn effective_header_indent(line: &str) -> usize {
         }
     }
     index
+}
+
+/// Reports whether `bytes` is a YAML document marker (`---` or `...`) at
+/// column 0 followed by a space, a tab, or the end of the line.
+fn is_document_marker(bytes: &[u8]) -> bool {
+    let marker: &[u8] = match bytes.first() {
+        Some(b'-') => b"---",
+        Some(b'.') => b"...",
+        _ => return false,
+    };
+    bytes.starts_with(marker) && matches!(bytes.get(3), None | Some(b' ' | b'\t'))
+}
+
+/// Returns the end of the YAML node tag token starting at `bytes[index]`.
+///
+/// A verbatim tag (`!<...>`) ends after its closing `>` or at the end of the
+/// line when the angle bracket is never closed. A shorthand tag ends at the
+/// first whitespace or flow indicator, since neither can appear inside a
+/// shorthand tag.
+fn tag_token_end(bytes: &[u8], index: usize) -> usize {
+    if bytes.get(index + 1) == Some(&b'<') {
+        let mut end = index + 2;
+        while end < bytes.len() && bytes[end] != b'>' {
+            end += 1;
+        }
+        return if end < bytes.len() {
+            end + 1
+        } else {
+            bytes.len()
+        };
+    }
+    let mut end = index;
+    while end < bytes.len()
+        && !matches!(bytes[end], b' ' | b'\t' | b',' | b'[' | b']' | b'{' | b'}')
+    {
+        end += 1;
+    }
+    end
+}
+
+/// Reports whether a line contains only spaces and tabs.
+fn blank_line(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&byte| matches!(byte, b' ' | b'\t'))
+}
+
+/// Returns the number of leading spaces in a line.
+fn line_indent(bytes: &[u8]) -> usize {
+    bytes.iter().take_while(|&&byte| byte == b' ').count()
 }
 
 /// Reports whether a `:` followed by `next` is a YAML mapping delimiter.
@@ -351,6 +403,15 @@ struct AliasScanner {
     plain_continuation: Option<usize>,
     /// Active block scalar, when one has been opened.
     block_scalar: Option<BlockScalar>,
+    /// Indentation a block scalar inherits when its `|` or `>` header opens on
+    /// a later line than the `:`, `-`, `?`, or tag that expects its value.
+    pending_block_indent: Option<usize>,
+    /// Indentation of the enclosing collection for a block scalar opened later
+    /// on the current line: the mapping key column after a `:`, or the column of
+    /// the last `-`/`?` block indicator.
+    line_block_parent: Option<usize>,
+    /// Whether a mapping colon or block indicator appeared on the current line.
+    line_has_indicator: bool,
 }
 
 impl Default for AliasScanner {
@@ -363,12 +424,19 @@ impl Default for AliasScanner {
             flow_depth: 0,
             plain_continuation: None,
             block_scalar: None,
+            pending_block_indent: None,
+            line_block_parent: None,
+            line_has_indicator: false,
         }
     }
 }
 
 impl AliasScanner {
     /// Scans every line of `input`, rejecting anchors, aliases, and merge keys.
+    ///
+    /// A document that ends inside an unterminated quoted scalar or flow
+    /// collection fails closed, because the remainder it swallowed cannot be
+    /// proven free of anchors and aliases.
     fn scan(&mut self, input: &str) -> Result<()> {
         for span in line_spans(input) {
             let line = &input[span.start..span.end];
@@ -377,32 +445,46 @@ impl AliasScanner {
             }
             self.scan_line(line)?;
         }
+        if matches!(self.scalar, ScalarMode::Single | ScalarMode::Double) {
+            return Err(TextError::InvalidYaml(
+                "unterminated quoted scalar in frontmatter".to_owned(),
+            ));
+        }
+        if self.flow_depth > 0 {
+            return Err(TextError::InvalidYaml(
+                "unterminated flow collection in frontmatter".to_owned(),
+            ));
+        }
         Ok(())
     }
 
     /// Reports whether `line` belongs to the active block scalar body.
     ///
     /// The first non-blank line after a block-scalar header determines the
-    /// content indentation. When it is not indented past the header's effective
-    /// indentation, the block scalar ends immediately and the line is scanned
-    /// normally.
+    /// content indentation. For a block scalar nested in a collection at column
+    /// `n`, that line must be indented past `n`; a document-root block scalar
+    /// accepts any first non-blank line and can then only be closed by a YAML
+    /// document marker (`---` or `...` at column 0). When a line is not part of
+    /// the body, the block scalar ends and the line is scanned normally.
     fn skip_block_scalar_line(&mut self, line: &str) -> bool {
         let bytes = line.as_bytes();
-        let blank = bytes.iter().all(|&byte| matches!(byte, b' ' | b'\t'));
-        let line_indent = bytes.iter().take_while(|&&byte| byte == b' ').count();
         let keep = match self.block_scalar.as_mut() {
             None => return false,
-            Some(_) if blank => true,
+            Some(_) if is_document_marker(bytes) => false,
+            Some(_) if blank_line(bytes) => true,
             Some(active) => match active.content_indent {
-                None => {
-                    if line_indent > active.header_indent {
-                        active.content_indent = Some(line_indent);
+                None => match active.header_indent {
+                    None => {
+                        active.content_indent = Some(line_indent(bytes));
                         true
-                    } else {
-                        false
                     }
-                }
-                Some(min_indent) => line_indent >= min_indent,
+                    Some(parent) if line_indent(bytes) > parent => {
+                        active.content_indent = Some(line_indent(bytes));
+                        true
+                    }
+                    Some(_) => false,
+                },
+                Some(min_indent) => line_indent(bytes) >= min_indent,
             },
         };
         if !keep {
@@ -415,7 +497,7 @@ impl AliasScanner {
     /// Scans one logical line outside an active block scalar.
     fn scan_line(&mut self, line: &str) -> Result<()> {
         let bytes = line.as_bytes();
-        if bytes.iter().all(|&byte| matches!(byte, b' ' | b'\t')) {
+        if blank_line(bytes) {
             if self.scalar == ScalarMode::Double {
                 self.escaped = false;
             } else if self.scalar == ScalarMode::None {
@@ -423,18 +505,23 @@ impl AliasScanner {
             }
             return Ok(());
         }
-        let line_indent = bytes.iter().take_while(|&&byte| byte == b' ').count();
-        let continuation_base = self.plain_continuation.filter(|&base| line_indent > base);
+        let indent = line_indent(bytes);
+        let continuation_base = self.plain_continuation.filter(|&base| indent > base);
         if continuation_base.is_none() && self.scalar == ScalarMode::Plain {
             self.scalar = ScalarMode::None;
         }
         self.can_start_quote = continuation_base.is_none();
-        let mut value_base_indent = continuation_base.unwrap_or(line_indent);
+        let mut value_base_indent = continuation_base.unwrap_or(indent);
         self.plain_continuation = None;
         let header_indent = effective_header_indent(line);
+        self.line_block_parent = self.pending_block_indent;
+        self.line_has_indicator = false;
         let mut index = 0;
         while index < bytes.len() {
             if self.advance_quote(bytes, &mut index) {
+                continue;
+            }
+            if self.advance_tag(bytes, &mut index)? {
                 continue;
             }
             if self.handle_unquoted(bytes, index, header_indent, &mut value_base_indent)? {
@@ -450,6 +537,17 @@ impl AliasScanner {
         if self.scalar == ScalarMode::Plain {
             self.plain_continuation = Some(value_base_indent);
         }
+        self.pending_block_indent = if self.block_scalar.is_some()
+            || matches!(
+                self.scalar,
+                ScalarMode::Plain | ScalarMode::Single | ScalarMode::Double
+            )
+            || self.flow_depth > 0
+        {
+            None
+        } else {
+            self.line_block_parent
+        };
         Ok(())
     }
 
@@ -490,13 +588,49 @@ impl AliasScanner {
         }
     }
 
+    /// Consumes a YAML node tag starting at `bytes[*index]`.
+    ///
+    /// A tag is recognized only at value-start position, so `!` inside plain
+    /// scalar text stays plain. The `!!merge` tag — in shorthand or verbatim
+    /// `!<tag:yaml.org,2002:merge>` form — is rejected outright; any other tag
+    /// is consumed so the node it marks — a quoted scalar, a flow collection,
+    /// an anchor, or a block scalar header — still scans accurately.
+    /// Returns `true` when a tag token was consumed.
+    fn advance_tag(&mut self, bytes: &[u8], index: &mut usize) -> Result<bool> {
+        if bytes[*index] != b'!' || !self.boundary.is_delim() || !self.can_start_quote {
+            return Ok(false);
+        }
+        let end = tag_token_end(bytes, *index);
+        let tag = &bytes[*index..end];
+        if tag == b"!!merge".as_slice() || tag == b"!<tag:yaml.org,2002:merge>".as_slice() {
+            return Err(TextError::InvalidYaml(
+                "YAML merge tags are not allowed".to_owned(),
+            ));
+        }
+        *index = end;
+        self.scalar = ScalarMode::None;
+        self.can_start_quote = true;
+        self.boundary = Boundary::Delimiter;
+        Ok(true)
+    }
+
     /// Updates flow nesting and scalar state for a flow indicator byte.
-    fn apply_flow_indicator(&mut self, byte: u8) {
+    ///
+    /// Entering a flow collection deeper than [`MAX_DEPTH`] is rejected here,
+    /// before the YAML parser recurses into the collection, so hostile
+    /// nesting cannot exhaust the stack ahead of the depth accounting that
+    /// runs after parsing.
+    fn apply_flow_indicator(&mut self, byte: u8) -> Result<()> {
         let structural = match byte {
             b'[' | b'{' => {
                 let structural = self.can_start_quote || self.flow_depth > 0;
                 if structural {
                     self.flow_depth = self.flow_depth.saturating_add(1);
+                    if self.flow_depth > MAX_DEPTH {
+                        return Err(TextError::InvalidYaml(
+                            "YAML frontmatter exceeds maximum nesting depth".to_owned(),
+                        ));
+                    }
                 }
                 structural
             }
@@ -515,7 +649,9 @@ impl AliasScanner {
             self.scalar = ScalarMode::Plain;
         }
         self.can_start_quote = structural;
+        self.line_block_parent = None;
         self.boundary = Boundary::Delimiter;
+        Ok(())
     }
 
     /// Updates mapping colon state at `bytes[index]`.
@@ -532,6 +668,8 @@ impl AliasScanner {
             is_mapping_colon(next) || (self.flow_depth > 0 && matches!(next, Some(b'"' | b'\'')));
         if mapping {
             *value_base_indent = header_indent;
+            self.line_block_parent = Some(header_indent);
+            self.line_has_indicator = true;
         }
         self.scalar = if mapping {
             ScalarMode::None
@@ -542,36 +680,54 @@ impl AliasScanner {
     }
 
     /// Updates block sequence indicator state at `bytes[index]`.
+    ///
+    /// A structural `-` records its own column: a block scalar opened later on
+    /// this line belongs to the sequence starting at that column.
     fn handle_dash(&mut self, bytes: &[u8], index: usize) {
         if self.scalar == ScalarMode::Plain || !is_block_sequence_indicator(bytes, index) {
             self.scalar = ScalarMode::Plain;
             self.can_start_quote = false;
+            self.line_block_parent = None;
+        } else {
+            self.line_block_parent = Some(index);
+            self.line_has_indicator = true;
         }
         self.boundary = Boundary::Delimiter;
     }
 
     /// Updates explicit key indicator state at `bytes[index]`.
+    ///
+    /// A structural `?` records its own column: a block scalar opened later on
+    /// this line belongs to the mapping starting at that column.
     fn handle_question(&mut self, bytes: &[u8], index: usize) {
         let structural = self.scalar != ScalarMode::Plain
             && matches!(bytes.get(index + 1), None | Some(b' ' | b'\t'));
-        if !structural {
+        if structural {
+            self.line_block_parent = Some(index);
+            self.line_has_indicator = true;
+        } else {
             self.scalar = ScalarMode::Plain;
             self.can_start_quote = false;
+            self.line_block_parent = None;
         }
         self.boundary = Boundary::Content;
     }
 
     /// Opens a block scalar at `bytes[index]` when its header is valid.
-    fn open_block_scalar(&mut self, bytes: &[u8], index: usize, header_indent: usize) -> bool {
+    ///
+    /// `parent` is the column of the enclosing block collection, or `None` for
+    /// a document-root block scalar. An explicit indentation digit counts from
+    /// that parent column, or from column zero at the document root.
+    fn open_block_scalar(&mut self, bytes: &[u8], index: usize, parent: Option<usize>) -> bool {
         let Some(header) = block_scalar_header(&bytes[index + 1..]) else {
             return false;
         };
         self.scalar = ScalarMode::None;
         self.block_scalar = Some(BlockScalar {
-            header_indent,
+            header_indent: parent,
             content_indent: header
                 .explicit_indent
-                .map(|digit| header_indent.saturating_add(digit)),
+                .map(|digit| parent.map_or(digit, |base| base.saturating_add(digit))),
         });
         true
     }
@@ -581,6 +737,7 @@ impl AliasScanner {
         self.scalar = ScalarMode::Plain;
         self.boundary = Boundary::Content;
         self.can_start_quote = false;
+        self.line_block_parent = None;
     }
 
     /// Processes one byte outside a quoted scalar.
@@ -604,11 +761,13 @@ impl AliasScanner {
                 self.scalar = ScalarMode::Single;
                 self.boundary = Boundary::Content;
                 self.can_start_quote = false;
+                self.line_block_parent = None;
             }
             b'"' if self.can_start_quote => {
                 self.scalar = ScalarMode::Double;
                 self.boundary = Boundary::Content;
                 self.can_start_quote = false;
+                self.line_block_parent = None;
             }
             b'&' | b'*' if self.boundary.is_delim() => {
                 reject_anchor_or_alias(bytes, index)?;
@@ -621,7 +780,12 @@ impl AliasScanner {
             b'|' | b'>'
                 if self.boundary.is_delim() && self.can_start_quote && self.flow_depth == 0 =>
             {
-                if self.open_block_scalar(bytes, index, header_indent) {
+                let parent = if self.line_has_indicator {
+                    self.line_block_parent
+                } else {
+                    self.pending_block_indent
+                };
+                if self.open_block_scalar(bytes, index, parent) {
                     return Ok(true);
                 }
                 self.start_plain_scalar();
@@ -629,7 +793,7 @@ impl AliasScanner {
             b':' => self.handle_colon(bytes, index, header_indent, value_base_indent),
             b'-' => self.handle_dash(bytes, index),
             b'?' => self.handle_question(bytes, index),
-            b'[' | b'{' | b']' | b'}' | b',' => self.apply_flow_indicator(byte),
+            b'[' | b'{' | b']' | b'}' | b',' => self.apply_flow_indicator(byte)?,
             b' ' | b'\t' | b'\r' | b'\n' => {
                 self.boundary = Boundary::Whitespace;
             }
@@ -649,7 +813,16 @@ impl AliasScanner {
 ///
 /// YAML block scalars (`|` and `>`) are tracked so quote characters and
 /// comments inside raw block content cannot desynchronize the quote state and
-/// hide anchors or aliases in later lines.
+/// hide anchors or aliases in later lines. The enclosing collection's column —
+/// the mapping key after a `:`, the last `-`/`?` block indicator, or the
+/// pending value position on an earlier line — bounds the block body, and a
+/// document-root block scalar only ends at a document marker.
+///
+/// Node tags (`!...`) are consumed at value-start position so the tagged node
+/// still scans accurately; the `!!merge` tag and its verbatim form
+/// `!<tag:yaml.org,2002:merge>` are rejected outright. A document that ends
+/// inside an unterminated quoted scalar or flow collection is rejected,
+/// because the swallowed remainder cannot be proven anchor-free.
 fn reject_yaml_aliases_and_merges(input: &str) -> Result<()> {
     if input.len() > MAX_FRONTMATTER_BYTES {
         return Err(TextError::InvalidYaml(format!(
@@ -1125,7 +1298,7 @@ impl Converter {
             YamlValue::String(text) => Ok(Value::String(text.clone())),
             YamlValue::Sequence(items) => self.convert_sequence(items, depth),
             YamlValue::Mapping(entries) => self.convert_mapping(entries, depth),
-            YamlValue::Tagged(tagged) => self.convert(&tagged.value, depth),
+            YamlValue::Tagged(tagged) => self.convert(&tagged.value, depth + 1),
         }
     }
 
@@ -1211,7 +1384,11 @@ fn number_is_zero(number: &serde_json::Number) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::split_lines;
+    use super::{
+        MAX_DEPTH, parse_frontmatter, parse_frontmatter_strict, reject_yaml_aliases_and_merges,
+        split_lines,
+    };
+    use serde_json::json;
 
     #[test]
     fn split_lines_matches_reference_boundaries() {
@@ -1223,5 +1400,173 @@ mod tests {
             vec!["a", "b", "c", "d", "e", "f"]
         );
         assert_eq!(split_lines("a\n\n"), vec!["a", ""]);
+    }
+
+    fn assert_anchor_rejected(input: &str) {
+        let error = reject_yaml_aliases_and_merges(input).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid YAML: YAML anchors and aliases are not allowed"
+        );
+    }
+
+    #[test]
+    fn sequence_block_scalar_quote_cannot_hide_anchor() {
+        assert_anchor_rejected("items:\n- |\n  \"\n- &a [1, 2]\n- *a");
+        assert_anchor_rejected("items:\n- |\n  \"\"\n- &a [1, 2]\n- *a");
+    }
+
+    #[test]
+    fn sequence_block_scalar_explicit_indent_cannot_hide_anchor() {
+        assert_anchor_rejected("- |2\n  \"\n- &a [1, 2]\n- *a");
+    }
+
+    #[test]
+    fn nested_sequence_block_scalar_cannot_hide_anchor() {
+        assert_anchor_rejected("- - |\n   \"\n  - &a [1, 2]\n  - *a");
+    }
+
+    #[test]
+    fn block_scalar_header_on_next_line_cannot_hide_anchor() {
+        assert_anchor_rejected("foo:\n  |\n  \"\nbar: &a [1, 2]\nbaz: *a");
+    }
+
+    #[test]
+    fn tagged_block_scalar_header_scans_accurately() {
+        assert_anchor_rejected("foo: !!str |\n  \"\nbar: &a [1, 2]\nbaz: *a");
+        assert_anchor_rejected("- !!str |\n  \"\n- &a [1, 2]\n- *a");
+        assert_anchor_rejected("foo: !!str &a");
+        let parsed = parse_frontmatter_strict("foo: !!str \"a & b\"\nbar: 1\n").unwrap();
+        assert_eq!(parsed["foo"], json!("a & b"));
+        assert_eq!(parsed["bar"], json!(1));
+    }
+
+    #[test]
+    fn explicit_key_block_scalar_cannot_hide_anchor() {
+        assert_anchor_rejected("? |\n  \"\n: &a [1, 2]");
+    }
+
+    #[test]
+    fn explicit_key_compact_mapping_block_scalar_cannot_hide_anchor() {
+        assert_anchor_rejected("? key: |\n  &a x: 1\n  &b y: *a\n: 1");
+    }
+
+    #[test]
+    fn indented_explicit_key_compact_mapping_block_scalar_cannot_hide_anchor() {
+        assert_anchor_rejected("  ? key: |1\n   &a x: 1\n   &b y: *a\n  : 1");
+    }
+
+    #[test]
+    fn sequence_explicit_key_compact_mapping_block_scalar_cannot_hide_anchor() {
+        assert_anchor_rejected("- ? key: |\n    &a x: 1\n    &b y: *a\n  : 1");
+    }
+
+    #[test]
+    fn value_indicator_compact_mapping_block_scalar_cannot_hide_anchor() {
+        assert_anchor_rejected(": key: |\n  &a x: 1\n  &b y: *a");
+    }
+
+    #[test]
+    fn compact_mapping_block_scalar_cannot_hide_anchor() {
+        assert_anchor_rejected("  - a: |\n      \"\n  - b: &a [1, 2]");
+    }
+
+    #[test]
+    fn merge_tag_is_rejected() {
+        let error = reject_yaml_aliases_and_merges("foo: !!merge").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid YAML: YAML merge tags are not allowed"
+        );
+        assert!(parse_frontmatter_strict("foo: !!merge").is_err());
+        assert_eq!(
+            parse_frontmatter_strict("foo: !!str merge\n").unwrap()["foo"],
+            json!("merge")
+        );
+    }
+
+    #[test]
+    fn verbatim_merge_tag_is_rejected() {
+        let input = "foo: !<tag:yaml.org,2002:merge>";
+        let error = reject_yaml_aliases_and_merges(input).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid YAML: YAML merge tags are not allowed"
+        );
+        assert!(parse_frontmatter_strict(input).is_err());
+    }
+
+    #[test]
+    fn sequence_block_scalar_body_keeps_literal_anchor_text() {
+        let input = concat!(
+            "items:\n",
+            "- |\n",
+            "  keeps & anchor, * alias, and <<: merge markers as text\n",
+            "- plain\n"
+        );
+        let parsed = parse_frontmatter_strict(input).unwrap();
+        assert_eq!(
+            parsed["items"][0],
+            json!("keeps & anchor, * alias, and <<: merge markers as text\n")
+        );
+        assert_eq!(parsed["items"][1], json!("plain"));
+    }
+
+    #[test]
+    fn mapping_block_scalar_body_keeps_literal_anchor_text() {
+        let input =
+            "description: |\n  holds & anchors, * aliases, and <<: merge keys\nname: demo\n";
+        let parsed = parse_frontmatter_strict(input).unwrap();
+        assert_eq!(parsed["name"], json!("demo"));
+        assert_eq!(
+            parsed["description"].as_str().unwrap().trim(),
+            "holds & anchors, * aliases, and <<: merge keys"
+        );
+    }
+
+    #[test]
+    fn explicit_indent_block_scalar_bounds_the_body() {
+        let input = "text: |2\n  keeps & and * inside\nnext: 1\n";
+        let parsed = parse_frontmatter_strict(input).unwrap();
+        assert_eq!(
+            parsed["text"].as_str().unwrap().trim(),
+            "keeps & and * inside"
+        );
+        assert_eq!(parsed["next"], json!(1));
+    }
+
+    #[test]
+    fn root_block_scalar_ends_at_document_marker() {
+        let input = "|\ncontent & stays raw\n--- # next document\n&a [1, 2]\n";
+        assert_anchor_rejected(input);
+    }
+
+    #[test]
+    fn unterminated_quote_or_flow_fails_closed() {
+        let quote = reject_yaml_aliases_and_merges("name: \"unclosed\nvalue: &a [1]").unwrap_err();
+        assert_eq!(
+            quote.to_string(),
+            "invalid YAML: unterminated quoted scalar in frontmatter"
+        );
+        let flow = reject_yaml_aliases_and_merges("list: [1,\n2").unwrap_err();
+        assert_eq!(
+            flow.to_string(),
+            "invalid YAML: unterminated flow collection in frontmatter"
+        );
+        let parsed = parse_frontmatter_strict("list: [1,\n  2]\ntext: \"a\n  b\"\n").unwrap();
+        assert_eq!(parsed["list"], json!([1, 2]));
+        assert_eq!(parsed["text"], json!("a b"));
+    }
+
+    #[test]
+    fn deeply_nested_flow_collection_is_rejected_before_parsing() {
+        let input = "[".repeat(MAX_DEPTH + 1) + &"]".repeat(MAX_DEPTH + 1);
+        let error = reject_yaml_aliases_and_merges(&input).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid YAML: YAML frontmatter exceeds maximum nesting depth"
+        );
+        assert!(parse_frontmatter_strict(&input).is_err());
+        assert_eq!(parse_frontmatter(&input), json!({}));
     }
 }
