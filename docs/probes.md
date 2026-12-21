@@ -117,7 +117,7 @@ behavior while the probe never samples it. With `"diagnose_dead": true` in the h
 samples the candidate arm within the same preflighted budget:
 
 * all candidate samples fail -> `ProbeOutcome.lost_behavior` is true and the outcome carries a `diagnostic`
-  note; the report lists the ids in `lost_behaviors` and `summary()` names them as `[report only]`;
+  note; the report lists the ids in `lost_behaviors` and `summary()` gives their count as `[report only]`;
 * a mix -> the `diagnostic` note records the split, without calling it a loss;
 * a responder error in this extra arm is captured in `diagnostic` and does not turn the probe into `error`.
 
@@ -136,7 +136,7 @@ that redundancy currently hides, without blocking evolution.
   a symlink or non-regular file, a missing or ambiguous paragraph anchor, or an invalid exact removal.
 * The sidecar is read once, before optimization, so later edits during the run cannot change the gate.
 * Opt-in is explicit. A sidecar without a valid header is rejected. The header must contain exactly
-  `version: 1`, an integer `samples` from 2 to 5 (A/A needs at least two), and an integer `max_model_calls` from
+  integer `version: 1` (not `true` or `1.0`), an integer `samples` from 2 to 5 (A/A needs at least two), and an integer `max_model_calls` from
   1 to 375; it may additionally set the boolean `diagnose_dead` (default `false`). Unknown keys are still rejected.
 * Budget preflight runs before transmission. The worst case is `probes × 3 arms × samples`, and if it exceeds
   `max_model_calls` the sidecar is rejected at load time, before any model call or `--dry-run` exit. `evolve_skill`

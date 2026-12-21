@@ -252,7 +252,7 @@ def _header(obj, where: str) -> tuple[int, int, bool]:
                              '{"lesson_probes": {"version": 1, "samples": N, "max_model_calls": M}}')
     h = obj["lesson_probes"]
     unknown = set(h) - (_HEADER_KEYS | _HEADER_OPTIONAL_KEYS)
-    if unknown or not _HEADER_KEYS <= set(h) or h["version"] != 1:
+    if unknown or not _HEADER_KEYS <= set(h) or type(h["version"]) is not int or h["version"] != 1:
         raise ProbeFileError(f"{where}: header needs exactly version=1, samples, max_model_calls "
                              f"(optional: {', '.join(sorted(_HEADER_OPTIONAL_KEYS))})")
     samples, budget = h["samples"], h["max_model_calls"]
@@ -357,9 +357,9 @@ class ProbeOutcome:
     lesion_passed: Optional[bool] = None
     candidate_passed: Optional[bool] = None  # None for non-gating or inconclusive candidate
     detail: str = ""
-    diagnostic: str = ""  # report-only finding for a non-gating probe (e.g. lost behavior)
     samples: dict = field(default_factory=dict)  # arm -> list of per-sample pass/fail
     required: bool = False
+    diagnostic: str = ""  # report-only finding for a non-gating probe (e.g. lost behavior)
 
     @property
     def regressed(self) -> bool:
@@ -658,9 +658,9 @@ def gate(probes: Optional[list[LessonProbe]], baseline: str, candidate: str, res
     report = run_probes(baseline, candidate, probes, responder, stop_on=(BudgetExhausted,))
     if report.passed:
         msg = f"Lesson probes OK: {report.summary()}"
-    elif report.regressions:
+    elif report.verdict == "regression":
         msg = "Lost behavior guarded by lesson(s): " + ", ".join(o.lesson_id for o in report.regressions)
-    elif report.uncovered_required:
+    elif report.verdict == "inconclusive" and report.uncovered_required:
         msg = f"Required lesson coverage missing: {report.summary()}"
     elif report.verdict == "inconclusive":
         msg = f"Lesson probes inconclusive (unstable behavior, not a regression): {report.summary()}"
