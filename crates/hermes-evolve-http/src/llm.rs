@@ -343,7 +343,10 @@ fn retry_delay(attempt: u32) -> Duration {
 
 /// Resolve the transport policy for one endpoint URL.
 ///
-/// Returns `(https_only, require_public_ip)`. Plain HTTP is reserved for local
+/// Returns `(https_only, require_public_ip)`. Only `http` and `https` schemes
+/// are accepted, even for local endpoint hosts, so URLs like
+/// `ftp://127.0.0.1/...`, `file://localhost/...`, or scheme-less bases fail
+/// closed at client construction time. Plain HTTP is reserved for local
 /// endpoint hosts (loopback or RFC1918/ULA literals and `localhost` names), so
 /// a local HTTP endpoint stays usable when `--allow-remote-endpoint` is set
 /// for a mixed local-HTTP plus remote-HTTPS configuration. Every non-local
@@ -353,6 +356,11 @@ fn transport_policy(
     scheme: Option<&str>,
     endpoint_is_local: bool,
 ) -> std::result::Result<(bool, bool), LmError> {
+    if !matches!(scheme, Some("http" | "https")) {
+        return Err(LmError::Config(
+            "endpoint URLs must use an http or https scheme".to_owned(),
+        ));
+    }
     let scheme_is_https = scheme == Some("https");
     if !scheme_is_https && !endpoint_is_local {
         return Err(LmError::Config(
@@ -368,6 +376,26 @@ fn transport_policy(
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use hermes_evolve_lm::roles::Role;
+
+    fn binding(api_base: &str, allow_remote: bool) -> RoleBinding {
+        RoleBinding {
+            role: Role::Task,
+            model: "test/completion".to_owned(),
+            timeout_seconds: 2.0,
+            num_retries: 0,
+            cache: false,
+            trial_id: None,
+            expected_served_model: None,
+            temperature: None,
+            max_tokens: None,
+            endpoint: Some(
+                Endpoint::new(api_base, None, allow_remote).expect("validated endpoint"),
+            ),
+            api_key: None,
+            model_type: Some("chat".to_owned()),
+        }
+    }
 
     #[test]
     fn transport_policy_keeps_local_plaintext_usable_with_remote_permission() {
@@ -380,16 +408,72 @@ mod tests {
         assert_eq!(transport_policy(Some("https"), false), Ok((true, true)));
 
         // Remote plaintext is refused with the same error surfaced by the
-        // endpoint guard, and a missing scheme counts as non-HTTPS.
-        for scheme in [Some("http"), None] {
-            let error = transport_policy(scheme, false).expect_err("remote plaintext");
-            assert!(matches!(error, LmError::Config(_)));
-            assert!(
-                error
-                    .to_string()
-                    .contains("remote endpoints must use https"),
-                "{error}"
-            );
+        // endpoint guard.
+        let error = transport_policy(Some("http"), false).expect_err("remote plaintext");
+        assert!(matches!(error, LmError::Config(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("remote endpoints must use https"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn transport_policy_rejects_non_http_schemes_even_for_local_endpoints() {
+        // A local host never opens the door to other schemes: ftp, file, and
+        // scheme-less URLs fail closed at client construction time.
+        for scheme in [Some("ftp"), Some("file"), Some("gopher"), None] {
+            for endpoint_is_local in [true, false] {
+                let error = transport_policy(scheme, endpoint_is_local).expect_err("scheme guard");
+                assert!(matches!(error, LmError::Config(_)), "{scheme:?}: {error}");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("must use an http or https scheme"),
+                    "{scheme:?}: {error}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn from_binding_accepts_http_local_and_https_remote_endpoints() {
+        let local = binding("http://127.0.0.1:8000/v1", false);
+        let local_client = HttpLlmClient::from_binding(&local).expect("local HTTP client");
+        assert!(format!("{local_client:?}").contains("127.0.0.1"));
+
+        let remote = binding("https://api.example.com/v1", true);
+        let remote_client = HttpLlmClient::from_binding(&remote).expect("remote HTTPS client");
+        assert!(format!("{remote_client:?}").contains("api.example.com"));
+    }
+
+    #[test]
+    fn from_binding_fails_closed_for_non_http_schemes_and_scheme_less_bases() {
+        // Endpoint validation refuses these bases before a binding can carry
+        // them, and `from_binding` re-runs that validation on every call, so
+        // they can never reach agent construction.
+        for (api_base, scheme) in [
+            ("ftp://127.0.0.1:8000/v1", Some("ftp")),
+            ("file://localhost/etc/passwd", Some("file")),
+            ("127.0.0.1:8000/v1", None),
+        ] {
+            let error = Endpoint::new(api_base, None, true).expect_err("invalid api base");
+            assert!(matches!(error, LmError::Config(_)), "{api_base}: {error}");
+
+            // The transport policy gate inside `from_binding` also fails
+            // closed for these schemes even when the host is local.
+            let error = transport_policy(scheme, true).expect_err("scheme guard");
+            assert!(matches!(error, LmError::Config(_)), "{api_base}: {error}");
+        }
+    }
+
+    #[test]
+    fn from_binding_rejects_local_bases_that_smuggle_credentials() {
+        // A stray `@` outside the authority survives endpoint validation,
+        // and the client constructor still refuses the base.
+        let binding = binding("http://127.0.0.1:8000/v1@user", false);
+        let error = HttpLlmClient::from_binding(&binding).expect_err("smuggled credentials");
+        assert!(matches!(error, LmError::Config(_)));
     }
 }

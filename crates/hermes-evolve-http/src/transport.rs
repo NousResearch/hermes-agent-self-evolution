@@ -187,7 +187,61 @@ fn valid_path(path: &str) -> bool {
         return false;
     }
     let path_only = path.split_once('?').map_or(path, |(path, _)| path);
-    !path_only.split('/').any(|segment| segment == "..")
+    if path_only.contains('\\') {
+        return false;
+    }
+    !path_only.split('/').any(is_forbidden_segment)
+}
+
+/// Report whether one path segment is unsafe once percent escapes decode.
+///
+/// A segment is forbidden when its percent encoding is malformed (a `%` not
+/// followed by two hexadecimal digits), when it decodes to a dot segment
+/// (`.` or `..`) that normalizes the path, or when it decodes to a hidden
+/// separator or NUL byte that could change how the target routes the
+/// request. Only the path portion is inspected; query strings keep their
+/// ordinary percent-encoded form.
+fn is_forbidden_segment(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'%' {
+            match percent_escape(bytes, index) {
+                Some(value) => {
+                    decoded.push(value);
+                    index += 3;
+                }
+                None => return true,
+            }
+        } else {
+            decoded.push(byte);
+            index += 1;
+        }
+    }
+    decoded == b"."
+        || decoded == b".."
+        || decoded.contains(&b'/')
+        || decoded.contains(&b'\\')
+        || decoded.contains(&b'\0')
+}
+
+/// Decode the percent escape at `index`, requiring two hexadecimal digits.
+fn percent_escape(bytes: &[u8], index: usize) -> Option<u8> {
+    let high = hex_value(*bytes.get(index + 1)?)?;
+    let low = hex_value(*bytes.get(index + 2)?)?;
+    Some(high * 16 + low)
+}
+
+/// Decode one hexadecimal digit.
+fn hex_value(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn validate_headers(headers: &BTreeMap<String, String>) -> hermes_evolve_continuation::Result<()> {
@@ -242,4 +296,132 @@ fn invalid_target() -> ContinuationError {
 
 fn invalid_header() -> ContinuationError {
     ContinuationError::Value("invalid HTTPS request header".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request_with_path<'a>(
+        path: &'a str,
+        headers: &'a BTreeMap<String, String>,
+    ) -> HttpRequest<'a> {
+        HttpRequest {
+            scheme: "https",
+            host: "example.com",
+            port: 443,
+            path,
+            headers,
+            body: b"",
+            timeout_seconds: 1.0,
+        }
+    }
+
+    #[test]
+    fn valid_path_accepts_well_formed_paths() {
+        for path in [
+            "/",
+            "/v1",
+            "/v1/",
+            "/v1/chat/completions",
+            "/v1/models",
+            "/v1/models?limit=10",
+            "/v1/models?q=a%20b",
+            "/v1/models?next=/admin",
+            "/api/report%20final.pdf",
+            "/caf%C3%A9/menu",
+        ] {
+            assert!(valid_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn valid_path_rejects_traversal_and_encoded_separator_bypasses() {
+        for path in [
+            // Existing refusals stay in force: no leading slash, whitespace,
+            // control bytes, fragments, empty segments, and dot segments.
+            "v1/models",
+            "/v1/models ",
+            "/v1/mod\tels",
+            "/v1/mo\x00dels",
+            "/safe#fragment",
+            "//evil.example/path",
+            "/safe/../etc/passwd",
+            "/..",
+            "/a/./b",
+            // Backslashes act as separators on some upstreams.
+            "/v1\\admin",
+            "/v1/admin\\",
+            // Encoded separators split segments after upstream decoding.
+            "/v1/%2Fadmin",
+            "/v1/%2fadmin",
+            "/..%2fadmin",
+            "/..%2Fadmin",
+            "/v1/%5cadmin",
+            "/v1/%5Cadmin",
+            // Encoded dot segments normalize to traversal.
+            "/%2e%2e/admin",
+            "/%2E%2E/admin",
+            "/.%2e/admin",
+            "/%2e/admin",
+            "/%2e/foo",
+            "/v1/%2e",
+            "/v1/%2e%2e",
+            "/v1/.%2e",
+            // Encoded NUL bytes terminate strings in C-based upstreams.
+            "/v1/%00foo",
+            "/v1/foo%00",
+            "/%00",
+            // Malformed percent escapes fail closed.
+            "/v1/%",
+            "/v1/%2",
+            "/v1/%ZZ",
+            "/v1/%zz",
+            "/v1/foo%2",
+            "/v1/%-1",
+        ] {
+            assert!(!valid_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn request_target_refuses_unsafe_paths_before_connecting() {
+        for path in [
+            "/%2e%2e/admin",
+            "/..%2fadmin",
+            "/.%2e/admin",
+            "/v1/%2Fadmin",
+            "/v1\\admin",
+            "/v1/%5cadmin",
+            "/v1/%00foo",
+            "/%2e/foo",
+        ] {
+            let headers = BTreeMap::new();
+            let request = request_with_path(path, &headers);
+            assert!(
+                matches!(
+                    RequestTarget::new(&request),
+                    Err(ContinuationError::Value(_))
+                ),
+                "unsafe path was accepted: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_target_accepts_well_formed_paths() {
+        for path in [
+            "/v1/chat/completions",
+            "/v1/models?limit=10",
+            "/v1/models?q=a%20b",
+        ] {
+            let headers = BTreeMap::new();
+            let request = request_with_path(path, &headers);
+            let target = match RequestTarget::new(&request) {
+                Ok(target) => target,
+                Err(error) => panic!("safe path was rejected: {path}: {error}"),
+            };
+            assert_eq!(target.host, "example.com", "{path}");
+        }
+    }
 }
