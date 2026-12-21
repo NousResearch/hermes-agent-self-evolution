@@ -643,15 +643,26 @@ impl HermesSessionImporter {
         let message_columns = table_columns(&conn, "messages")?;
         let mut where_clauses = Vec::new();
         let mut params: Vec<SqlValue> = Vec::new();
-        if session_columns.contains("source") && !self.excluded_sources.is_empty() {
+        let source_column = if session_columns.contains("source") {
+            Some("source")
+        } else if session_columns.contains("platform") {
+            Some("platform")
+        } else {
+            None
+        };
+        if let Some(column) = source_column
+            && !self.excluded_sources.is_empty()
+        {
             let placeholders = vec!["?"; self.excluded_sources.len()].join(",");
-            where_clauses.push(format!("COALESCE(source, '') NOT IN ({placeholders})"));
+            where_clauses.push(format!("COALESCE({column}, '') NOT IN ({placeholders})"));
             for source in &self.excluded_sources {
                 params.push(SqlValue::Text(source.clone()));
             }
         }
         let order = if session_columns.contains("started_at") {
             "started_at DESC"
+        } else if session_columns.contains("created_at") {
+            "created_at DESC, rowid DESC"
         } else {
             "rowid DESC"
         };
@@ -686,6 +697,8 @@ impl HermesSessionImporter {
         };
         let calls_column = if message_columns.contains("tool_calls") {
             "tool_calls"
+        } else if message_columns.contains("tool_calls_json") {
+            "tool_calls_json"
         } else {
             "NULL"
         };
@@ -695,7 +708,11 @@ impl HermesSessionImporter {
         if message_columns.contains("active") {
             message_sql.push_str(" AND active = 1");
         }
-        message_sql.push_str(" ORDER BY id");
+        if message_columns.contains("seq") {
+            message_sql.push_str(" ORDER BY seq ASC, id ASC");
+        } else {
+            message_sql.push_str(" ORDER BY id");
+        }
         let has_parent = session_columns.contains("parent_session_id");
         let mut roots: HashMap<String, String> = HashMap::new();
         let mut messages: Vec<SessionMessage> = Vec::new();

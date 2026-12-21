@@ -924,6 +924,274 @@ fn hermes_pairs_answers_not_tool_progress_in_both_layouts() {
 }
 
 #[test]
+fn hermes_legacy_double_encoded_tool_calls_are_decoded_once() {
+    let temporary = tempdir().unwrap();
+    let db_path = temporary.path().join("state.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY);
+         INSERT INTO sessions VALUES ('s');
+         CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_calls TEXT);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages(session_id, role, content, tool_calls) VALUES ('s', 'user', 'Please review the double encoded calls', NULL)",
+        (),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages(session_id, role, content, tool_calls) VALUES ('s', 'assistant', 'This tool progress must be skipped', ?1)",
+        rusqlite::params![r#""[]""#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages(session_id, role, content, tool_calls) VALUES ('s', 'assistant', 'The real final answer', '[]')",
+        (),
+    )
+    .unwrap();
+    drop(conn);
+
+    let importer = HermesSessionImporter::new().with_state_db(&db_path);
+    let messages = importer.extract_from_state_db(&db_path, 0);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0].task_input,
+        "Please review the double encoded calls"
+    );
+    assert_eq!(
+        messages[0].assistant_response.as_deref(),
+        Some("The real final answer")
+    );
+
+    assert!(has_tool_calls(&json!(r#""[]""#)));
+    assert!(!has_tool_calls(&json!("[]")));
+}
+
+fn rust_hermes_schema(path: &Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE sessions (
+             id TEXT PRIMARY KEY,
+             title TEXT,
+             platform TEXT,
+             provider TEXT,
+             model TEXT,
+             cwd TEXT,
+             parent_session_id TEXT,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE TABLE messages (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             session_id TEXT,
+             seq INTEGER,
+             role TEXT,
+             content TEXT,
+             reasoning TEXT,
+             tool_calls_json TEXT,
+             tool_call_id TEXT,
+             tool_name TEXT,
+             created_at REAL,
+             message_uid TEXT,
+             display_kind TEXT
+         );",
+    )
+    .unwrap();
+    conn
+}
+
+fn insert_rust_session(
+    conn: &Connection,
+    id: &str,
+    platform: &str,
+    parent: Option<&str>,
+    created_at: &str,
+) {
+    conn.execute(
+        "INSERT INTO sessions(id, title, platform, provider, model, cwd, parent_session_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'provider', 'snapshot', 'work', ?4, ?5, ?5)",
+        rusqlite::params![id, format!("session {id}"), platform, parent, created_at],
+    )
+    .unwrap();
+}
+
+fn insert_rust_message(
+    conn: &Connection,
+    session_id: &str,
+    seq: i64,
+    role: &str,
+    content: &str,
+    tool_calls_json: Option<&str>,
+) {
+    conn.execute(
+        "INSERT INTO messages(session_id, seq, role, content, reasoning, tool_calls_json, tool_call_id, tool_name, created_at, message_uid, display_kind)
+         VALUES (?1, ?2, ?3, ?4, NULL, ?5, NULL, NULL, ?2, ?6, 'message')",
+        rusqlite::params![
+            session_id,
+            seq,
+            role,
+            content,
+            tool_calls_json,
+            format!("{session_id}-{seq}")
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn hermes_rust_schema_excludes_platform_and_orders_sessions_newest_first() {
+    let temporary = tempdir().unwrap();
+    let db_path = temporary.path().join("state.db");
+    let conn = rust_hermes_schema(&db_path);
+    for (id, platform, created_at) in [
+        ("s-cron", "cron", "2026-12-21T13:00:00Z"),
+        ("s-sub", "subagent", "2026-12-21T12:00:00Z"),
+        ("s-newest", "cli", "2026-12-21T11:00:00Z"),
+        ("s-telegram", "telegram", "2026-12-21T10:00:00Z"),
+        ("s-cli", "cli", "2026-12-21T10:00:00Z"),
+    ] {
+        insert_rust_session(&conn, id, platform, None, created_at);
+        insert_rust_message(
+            &conn,
+            id,
+            0,
+            "user",
+            &format!("Please review session {id} notes"),
+            None,
+        );
+        insert_rust_message(&conn, id, 1, "assistant", &format!("Reviewed {id}."), None);
+    }
+    drop(conn);
+
+    let importer = HermesSessionImporter::new().with_state_db(&db_path);
+    let messages = importer.extract_messages(0);
+    let summary: Vec<(&str, Option<&str>)> = messages
+        .iter()
+        .map(|message| (message.task_input.as_str(), message.session_id.as_deref()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("Please review session s-newest notes", Some("s-newest")),
+            ("Please review session s-cli notes", Some("s-cli")),
+            ("Please review session s-telegram notes", Some("s-telegram")),
+        ]
+    );
+}
+
+#[test]
+fn hermes_rust_schema_orders_by_seq_and_parses_tool_calls_json() {
+    let temporary = tempdir().unwrap();
+    let db_path = temporary.path().join("state.db");
+    let conn = rust_hermes_schema(&db_path);
+    insert_rust_session(&conn, "s", "cli", None, "2026-12-21T10:00:00Z");
+    insert_rust_message(&conn, "s", 2, "assistant", "The final answer.", None);
+    insert_rust_message(
+        &conn,
+        "s",
+        0,
+        "user",
+        "Please summarize the release notes",
+        None,
+    );
+    insert_rust_message(
+        &conn,
+        "s",
+        1,
+        "assistant",
+        "Working on it.",
+        Some(r#"[{"id":"call_1","name":"read_file","arguments":{}}]"#),
+    );
+    insert_rust_message(&conn, "s", 3, "user", "Now verify the final totals", None);
+    insert_rust_message(&conn, "s", 4, "assistant", "Verified.", Some("[]"));
+    insert_rust_message(&conn, "s", 5, "user", "And check the empty payload", None);
+    insert_rust_message(
+        &conn,
+        "s",
+        6,
+        "assistant",
+        "Empty payload checked.",
+        Some(""),
+    );
+    insert_rust_message(&conn, "s", 7, "user", "And the null payload", None);
+    insert_rust_message(&conn, "s", 8, "assistant", "Null payload checked.", None);
+    drop(conn);
+
+    let importer = HermesSessionImporter::new().with_state_db(&db_path);
+    let messages = importer.extract_from_state_db(&db_path, 0);
+    let summary: Vec<(&str, &str)> = messages
+        .iter()
+        .map(|message| {
+            (
+                message.task_input.as_str(),
+                message.assistant_response.as_deref().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("Please summarize the release notes", "The final answer."),
+            ("Now verify the final totals", "Verified."),
+            ("And check the empty payload", "Empty payload checked."),
+            ("And the null payload", "Null payload checked."),
+        ]
+    );
+    assert!(has_tool_calls(&json!(
+        r#"[{"id":"call_1","name":"read_file","arguments":{}}]"#
+    )));
+    assert!(!has_tool_calls(&json!("[]")));
+    assert!(!has_tool_calls(&json!("")));
+    assert!(!has_tool_calls(&Value::Null));
+}
+
+#[test]
+fn hermes_rust_schema_preserves_parent_session_lineage() {
+    let temporary = tempdir().unwrap();
+    let db_path = temporary.path().join("state.db");
+    let conn = rust_hermes_schema(&db_path);
+    insert_rust_session(&conn, "root", "cli", None, "2026-12-21T10:00:00Z");
+    insert_rust_session(&conn, "child", "cli", Some("root"), "2026-12-21T11:00:00Z");
+    for id in ["root", "child"] {
+        insert_rust_message(
+            &conn,
+            id,
+            0,
+            "user",
+            &format!("Please inspect {id} report details"),
+            None,
+        );
+        insert_rust_message(
+            &conn,
+            id,
+            1,
+            "assistant",
+            &format!("Inspected {id} report."),
+            None,
+        );
+    }
+    drop(conn);
+
+    let importer = HermesSessionImporter::new().with_state_db(&db_path);
+    let messages = importer.extract_from_state_db(&db_path, 0);
+    assert_eq!(messages.len(), 2);
+    let child = messages
+        .iter()
+        .find(|message| message.session_id.as_deref() == Some("child"))
+        .unwrap();
+    let root = messages
+        .iter()
+        .find(|message| message.session_id.as_deref() == Some("root"))
+        .unwrap();
+    assert_eq!(
+        child.assistant_response.as_deref(),
+        Some("Inspected child report.")
+    );
+    assert_eq!(child.lineage_root.as_deref(), Some("root"));
+    assert_eq!(group_key(child), group_key(root));
+}
+
+#[test]
 fn hermes_lineage_crosses_import_cap_and_handles_cycles() {
     let temporary = tempdir().unwrap();
     let db_path = temporary.path().join("state.db");
