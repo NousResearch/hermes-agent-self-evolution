@@ -13,7 +13,7 @@ use hermes_evolve_core::local_probe::LOCAL_MODELS;
 use serde_json::Value;
 
 use crate::error::{ContinuationError, Result};
-use crate::nous::{self, MODELS, NOUS_API_KEY_ENV, Nous};
+use crate::nous::{self, MODELS, NOUS_API_KEY_ENV, Nous, PROTOCOL};
 use crate::policies::{self, PolicyRegistry};
 use crate::pyjson::{PyJson, python_float_repr};
 use crate::pytext;
@@ -680,7 +680,7 @@ fn build_run_model(
 ) -> Option<Box<dyn Model>> {
     if remote {
         let client = match prepare_nous(&args.model, limit, receipts_path, context) {
-            Ok(client) => client,
+            Ok(client) => client.with_action_protocol(),
             Err(error) => {
                 outcome.code = 2;
                 outcome.line_err(&error.to_string());
@@ -798,6 +798,10 @@ fn write_run_plan(
     fields.push(("provider".to_owned(), PyJson::Str(args.provider.clone())));
     if remote {
         fields.push((
+            "action_protocol".to_owned(),
+            PyJson::Str(PROTOCOL.to_owned()),
+        ));
+        fields.push((
             "receipt_binding".to_owned(),
             PyJson::Str("sha256-v1".to_owned()),
         ));
@@ -879,6 +883,11 @@ fn execute_run_grid(
     if remote {
         match nous::verify_meter(&rows, receipts_path) {
             Ok(summary) => {
+                let Some(format_pass_calls) = summary.format_pass_calls else {
+                    outcome.code = 2;
+                    outcome.line_err("missing action evidence");
+                    return None;
+                };
                 if !summary.bound {
                     outcome.code = 2;
                     outcome.line_err("missing ordered receipt binding");
@@ -889,6 +898,10 @@ fn execute_run_grid(
                     outcome.line_err("Nous reported cost must be finite");
                     return None;
                 }
+                outcome.line_out(&format!(
+                    "Strict ACTION calls: {format_pass_calls} / {}",
+                    summary.requests
+                ));
                 outcome.line_out(&format!(
                     "Nous reported cost: {}",
                     python_float_repr(summary.cost)
@@ -926,6 +939,12 @@ fn write_run_report(
         report_fields.push((
             "nous".to_owned(),
             PyJson::Object(vec![
+                (
+                    "format_pass_calls".to_owned(),
+                    summary.format_pass_calls.map_or(PyJson::Null, |passes| {
+                        PyJson::Int(i128::try_from(passes).unwrap_or(i128::MAX))
+                    }),
+                ),
                 ("cost".to_owned(), PyJson::Float(summary.cost)),
                 (
                     "requests".to_owned(),
@@ -1124,6 +1143,12 @@ fn verify_report_inputs(args: &ReportArgs, outcome: &mut CliOutcome) -> Result<(
             "unexpected Nous receipts for non-Nous replay",
         ));
     }
+    if let Some(protocol) = object.get("action_protocol")
+        && (!remote || protocol.as_str() != Some(PROTOCOL))
+    {
+        return Err(ContinuationError::value("unknown action protocol"));
+    }
+    let protocol = object.remove("action_protocol");
     let tagged = object.contains_key("receipt_binding");
     if tagged {
         let binding = object.remove("receipt_binding");
@@ -1143,6 +1168,11 @@ fn verify_report_inputs(args: &ReportArgs, outcome: &mut CliOutcome) -> Result<(
     let episodes = runner::verify_episodes_value(&episodes, &Value::Object((*object).clone()))?;
     if remote {
         let meter = nous::verify_meter(&episodes, &receipts_path)?;
+        if protocol.is_none() != meter.format_pass_calls.is_none() {
+            return Err(ContinuationError::value(
+                "action protocol disagrees with receipts",
+            ));
+        }
         if !meter.cost.is_finite() {
             return Err(ContinuationError::runtime(
                 "Nous reported cost must be finite",
@@ -1155,6 +1185,18 @@ fn verify_report_inputs(args: &ReportArgs, outcome: &mut CliOutcome) -> Result<(
         }
         if !tagged {
             outcome.line_err("legacy unbound receipts: request order not verified");
+        }
+        match (protocol.is_some(), meter.format_pass_calls) {
+            (false, None) => outcome.line_out("Strict ACTION calls: unknown"),
+            (true, Some(passes)) => outcome.line_out(&format!(
+                "Strict ACTION calls: {passes} / {}",
+                meter.requests
+            )),
+            _ => {
+                return Err(ContinuationError::value(
+                    "action protocol disagrees with receipts",
+                ));
+            }
         }
         outcome.line_out(&format!(
             "Nous reported cost: {}",

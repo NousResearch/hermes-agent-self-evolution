@@ -31,6 +31,7 @@
 //! If no usage arrived, check provider billing before retrying; missing usage
 //! is not a zero charge.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::Write as _;
@@ -46,6 +47,7 @@ use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value};
 
+use crate::envs::parse_action;
 use crate::error::{ContinuationError, Result};
 use crate::pyjson::PyJson;
 use crate::pytext;
@@ -57,10 +59,10 @@ use crate::util::{MAX_RECORD_BYTES, read_text_bounded};
 
 pub use hermes_evolve_lm::nous::{
     MAX_NUM_PREDICT, MODELS, MeterSummary, NOUS_API_KEY_ENV, NOUS_HOST, NOUS_PATH,
-    NOUS_TIMEOUT_SECONDS, NUM_CTX, NousResult, NousRoute, PROVIDER, REASONING_EFFORT, Receipt,
-    USER_AGENT, assemble_stream, finish_completion, parse_record, receipt_hash, request_headers,
-    resolve_nous_key, resolve_nous_key_from, validate_nous_status, validate_num_predict,
-    verify_meter as verify_meter_records, verify_meter_jsonl,
+    NOUS_TIMEOUT_SECONDS, NUM_CTX, NousResult, NousRoute, PROTOCOL, PROVIDER, REASONING_EFFORT,
+    Receipt, USER_AGENT, action_link, assemble_stream, finish_completion, parse_record,
+    receipt_hash, request_headers, resolve_nous_key, resolve_nous_key_from, validate_nous_status,
+    validate_num_predict, verify_meter as verify_meter_records, verify_meter_jsonl,
 };
 
 /// Receipt-backed client for the explicit Nous route.
@@ -70,6 +72,7 @@ pub struct Nous {
     receipts: PathBuf,
     transport: Arc<dyn HttpTransport>,
     bind_output: bool,
+    action_position: Option<Cell<usize>>,
 }
 
 impl fmt::Debug for Nous {
@@ -162,6 +165,7 @@ impl Nous {
             receipts,
             transport,
             bind_output: false,
+            action_position: None,
         }
     }
 
@@ -188,6 +192,23 @@ impl Nous {
         self.bind_output
     }
 
+    /// Record linked action evidence with every stop or length receipt.
+    ///
+    /// The first captured response uses position zero; each later captured
+    /// response increments the position in receipt order. Captured receipts
+    /// carry the response digest, the strict format verdict and an action link
+    /// over the request digest, response digest, position, finish reason,
+    /// normalized action and verdict.
+    pub fn with_action_protocol(mut self) -> Self {
+        self.action_position = Some(Cell::new(0));
+        self
+    }
+
+    /// Return whether receipts record linked action evidence.
+    pub fn records_action_protocol(&self) -> bool {
+        self.action_position.is_some()
+    }
+
     /// Return the exact serialized request body for these messages.
     ///
     /// Callers may digest the returned body before dispatching it.
@@ -212,7 +233,7 @@ impl Nous {
             ));
         }
         let mut state = StreamState::default();
-        let read = self.read_stream(&mut state, lines);
+        let read = self.read_stream(&mut state, lines, request_hash);
         let mut receipt_line: Option<String> = None;
         if !state.usage.is_empty() {
             // A later parse or transport failure must not erase reported spend.
@@ -270,6 +291,7 @@ impl Nous {
         &self,
         state: &mut StreamState,
         lines: impl IntoIterator<Item = &'a str>,
+        request_hash: &str,
     ) -> Result<()> {
         for line in lines {
             if line
@@ -319,7 +341,16 @@ impl Nous {
                 "partial Nous usage update; check billing before retrying",
             ));
         }
-        if is_single_finish(&state.finishes, "stop") && self.bind_output {
+        let stop = is_single_finish(&state.finishes, "stop");
+        let length = is_single_finish(&state.finishes, "length");
+        if let Some(position) = &self.action_position
+            && (stop || length)
+        {
+            let evidence =
+                capture_action(&state.text, &state.finishes, request_hash, position.get());
+            state.action_evidence = Some(evidence);
+            position.set(position.get().saturating_add(1));
+        } else if stop && self.bind_output {
             state.output_digest = Some(sha256_str(&state.text));
         }
         state.complete = true;
@@ -362,6 +393,13 @@ impl Model for Nous {
     }
 }
 
+/// Linked action evidence captured from one completed response.
+struct ActionEvidence {
+    output_sha256: String,
+    strict_action: bool,
+    action_link: String,
+}
+
 /// Assembled state of one Nous stream, retained across stream failures.
 #[derive(Default)]
 struct StreamState {
@@ -374,6 +412,7 @@ struct StreamState {
     event_error: bool,
     complete: bool,
     output_digest: Option<String>,
+    action_evidence: Option<ActionEvidence>,
 }
 
 /// One parsed stream event with its duplicate-key flag.
@@ -680,10 +719,91 @@ fn stream_receipt_json(state: &StreamState, num_predict: u32, request_hash: &str
     }
     if !state.complete {
         entries.push(("stream_failed".to_owned(), PyJson::Bool(true)));
+    } else if let Some(evidence) = &state.action_evidence {
+        entries.push((
+            "output_sha256".to_owned(),
+            PyJson::Str(evidence.output_sha256.clone()),
+        ));
+        entries.push((
+            "strict_action".to_owned(),
+            PyJson::Bool(evidence.strict_action),
+        ));
+        entries.push((
+            "action_link".to_owned(),
+            PyJson::Str(evidence.action_link.clone()),
+        ));
     } else if let Some(digest) = &state.output_digest {
         entries.push(("output_sha256".to_owned(), PyJson::Str(digest.clone())));
     }
     PyJson::Object(entries)
+}
+
+/// Capture linked action evidence from one completed response.
+///
+/// The normalized action mirrors the stored episode label: incomplete replies
+/// keep their marker and unparsed replies omit the response snippet.
+fn capture_action(
+    answer: &str,
+    finish: &[Value],
+    request_hash: &str,
+    position: usize,
+) -> ActionEvidence {
+    let tokens = if is_single_finish(finish, "stop") {
+        parse_action(answer)
+    } else {
+        None
+    };
+    let action = if is_single_finish(finish, "length") {
+        "<incomplete:length>".to_owned()
+    } else if pytext::strip(answer).is_empty() {
+        "<incomplete:empty>".to_owned()
+    } else {
+        tokens.map_or_else(
+            || "<unparsed:redacted>".to_owned(),
+            |tokens| tokens.join(" "),
+        )
+    };
+    let strict_action = is_single_finish(finish, "stop") && is_strict_action(answer);
+    let output_sha256 = sha256_str(answer);
+    let link = action_link(
+        request_hash,
+        &output_sha256,
+        &Value::Array(finish.to_vec()),
+        &Value::String(action),
+        strict_action,
+        position,
+    );
+    ActionEvidence {
+        output_sha256,
+        strict_action,
+        action_link: link,
+    }
+}
+
+/// Report whether a stop reply is exactly one strict action line.
+///
+/// The line is `ACTION: ` followed by one to four single-space-separated ASCII
+/// tokens of letters, digits, `_` or `-`, each one to 24 characters long.
+fn is_strict_action(answer: &str) -> bool {
+    let Some(rest) = answer.strip_prefix("ACTION: ") else {
+        return false;
+    };
+    let mut count = 0_usize;
+    for token in rest.split(' ') {
+        count = count.saturating_add(1);
+        if count > 4 || !is_strict_token(token) {
+            return false;
+        }
+    }
+    count > 0
+}
+
+/// Report whether one token matches the strict action-token grammar.
+fn is_strict_token(token: &str) -> bool {
+    (1..=24).contains(&token.len())
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 /// Copy one optional receipt field, treating an explicit null as absent.

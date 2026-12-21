@@ -18,6 +18,8 @@ use crate::roles::SecretKey;
 pub const MODELS: [&str; 2] = ["anthropic/claude-opus-5.5", "openai/gpt-6.3-astra"];
 /// Provider label recorded in receipts.
 pub const PROVIDER: &str = "nous";
+/// Protocol label recorded with linked action evidence.
+pub const PROTOCOL: &str = "action-v1";
 /// Environment variable holding the route credential.
 pub const NOUS_API_KEY_ENV: &str = "NOUS_API_KEY";
 /// Fixed route host.
@@ -673,6 +675,30 @@ pub fn receipt_hash(receipt: &Value) -> String {
     sha256_str(&sorted)
 }
 
+/// Return the SHA-256 link for one captured action record.
+///
+/// The hashed payload is the protocol label, the receipt position, the request
+/// and response digests, the finish list, the normalized action and the strict
+/// format verdict, serialized with sorted keys.
+pub fn action_link(
+    request_sha256: &str,
+    output_sha256: &str,
+    finish: &Value,
+    action: &Value,
+    strict_action: bool,
+    position: usize,
+) -> String {
+    receipt_hash(&Value::Array(vec![
+        Value::String(PROTOCOL.to_owned()),
+        Value::from(position),
+        Value::String(request_sha256.to_owned()),
+        Value::String(output_sha256.to_owned()),
+        finish.clone(),
+        action.clone(),
+        Value::Bool(strict_action),
+    ]))
+}
+
 fn write_sorted_json(value: &Value, output: &mut String) {
     match value {
         Value::Null => output.push_str("null"),
@@ -875,6 +901,10 @@ impl<'de> Visitor<'de> for RecordVisitor {
 /// Summary returned after reconciling episode rows with receipt records.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeterSummary {
+    /// Number of receipts whose reply was one strict action line, when the
+    /// receipts carry linked action evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_pass_calls: Option<usize>,
     /// Summed reported cost across receipts.
     pub cost: f64,
     /// Number of receipt records.
@@ -916,12 +946,19 @@ pub fn verify_meter(rows: &[Value], receipts: &[Value]) -> Result<MeterSummary> 
         .iter()
         .any(|receipt| receipt.get("request_sha256").is_some())
         || rows.iter().any(|row| row.get("receipt_sha256").is_some());
+    let witnessed = receipts.iter().any(|receipt| {
+        receipt.get("action_link").is_some() || receipt.get("strict_action").is_some()
+    });
+    if witnessed && !bound {
+        return Err(invalid("action protocol disagrees with receipts"));
+    }
     let mut offset = 0_usize;
     let mut costs = Vec::with_capacity(receipts.len());
     for row in rows {
         let calls = row_calls(row)?;
         let calls_u64 =
             u64::try_from(calls).map_err(|_| invalid("invalid continuation call count"))?;
+        let start = offset;
         let end = offset
             .checked_add(calls)
             .ok_or_else(|| invalid("invalid continuation call count"))?;
@@ -948,7 +985,7 @@ pub fn verify_meter(rows: &[Value], receipts: &[Value]) -> Result<MeterSummary> 
         {
             return Err(invalid("episode usage differs from receipts"));
         }
-        verify_group_actions(row, group)?;
+        verify_group_actions(row, group, start, witnessed)?;
         for receipt in group {
             let cost = receipt
                 .get("cost")
@@ -958,7 +995,21 @@ pub fn verify_meter(rows: &[Value], receipts: &[Value]) -> Result<MeterSummary> 
             costs.push(cost);
         }
     }
+    let format_pass_calls = if witnessed {
+        let mut passes = 0_usize;
+        for receipt in receipts {
+            if matches!(receipt.get("strict_action"), Some(Value::Bool(true))) {
+                passes = passes
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("action witness count overflow"))?;
+            }
+        }
+        Some(passes)
+    } else {
+        None
+    };
     Ok(MeterSummary {
+        format_pass_calls,
         cost: sum_f64(&costs),
         requests: receipts.len(),
         bound,
@@ -1062,18 +1113,19 @@ fn summarize_group(model: &str, group: &[Value]) -> Result<(u64, u64)> {
     Ok((prompt_total, output_total))
 }
 
-fn verify_group_actions(row: &Value, group: &[Value]) -> Result<()> {
+fn verify_group_actions(row: &Value, group: &[Value], start: usize, witnessed: bool) -> Result<()> {
     let actions = row
         .get("actions")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid("expected continuation actions"))?;
     if actions.len() != group.len() {
-        return Err(invalid(
-            "expected continuation actions to match receipt count",
-        ));
+        return Err(invalid("action count differs from receipts"));
     }
     let row_num_predict = row.get("num_predict").and_then(Value::as_u64);
-    for (receipt, action) in group.iter().zip(actions.iter()) {
+    for (index, (receipt, action)) in group.iter().zip(actions.iter()).enumerate() {
+        if witnessed {
+            verify_action_witness(receipt, action, start.saturating_add(index))?;
+        }
         let receipt_num_predict = receipt
             .get("num_predict")
             .and_then(Value::as_u64)
@@ -1107,6 +1159,38 @@ fn verify_group_actions(row: &Value, group: &[Value]) -> Result<()> {
             .and_then(Value::as_u64)
             .ok_or_else(|| invalid("invalid token count"))?;
         validate_cache_writes(cache, prompt)?;
+    }
+    Ok(())
+}
+
+/// Check one receipt's captured action link against its episode action.
+fn verify_action_witness(receipt: &Value, action: &Value, position: usize) -> Result<()> {
+    let mismatch = || invalid("action witness mismatch");
+    let Some(strict_action) = receipt.get("strict_action").and_then(Value::as_bool) else {
+        return Err(mismatch());
+    };
+    let Some(output_sha256) = receipt.get("output_sha256").and_then(Value::as_str) else {
+        return Err(mismatch());
+    };
+    if !is_sha256_hex(output_sha256) {
+        return Err(mismatch());
+    }
+    let Some(request_sha256) = receipt.get("request_sha256").and_then(Value::as_str) else {
+        return Err(mismatch());
+    };
+    let Some(finish) = receipt.get("finish") else {
+        return Err(mismatch());
+    };
+    let expected = action_link(
+        request_sha256,
+        output_sha256,
+        finish,
+        action,
+        strict_action,
+        position,
+    );
+    if receipt.get("action_link").and_then(Value::as_str) != Some(expected.as_str()) {
+        return Err(mismatch());
     }
     Ok(())
 }

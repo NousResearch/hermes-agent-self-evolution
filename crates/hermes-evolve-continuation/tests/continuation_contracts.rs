@@ -1965,14 +1965,17 @@ fn cli_remote_nous_grid_and_receipt_binding_contracts() {
         &context,
     );
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(outcome.stdout.contains("Strict ACTION calls: 4 / 4"));
     assert!(outcome.stdout.contains("Nous reported cost:"));
     let plan: Value = serde_json::from_str(&fs::read_to_string(&plan_path).unwrap()).unwrap();
     assert_eq!(plan["provider"], "nous");
+    assert_eq!(plan["action_protocol"], "action-v1");
     assert_eq!(plan["receipt_binding"], "sha256-v1");
     assert_eq!(plan["num_predict"], 1536);
     let report: Value =
         serde_json::from_str(&fs::read_to_string(sibling(&out, ".report.json")).unwrap()).unwrap();
     assert!(report["nous"]["bound"].as_bool().unwrap());
+    assert_eq!(report["nous"]["format_pass_calls"], 4);
     assert_eq!(report["nous"]["requests"], 4);
     assert!((report["nous"]["cost"].as_f64().unwrap() - 0.04).abs() < 1e-12);
 
@@ -1996,6 +1999,11 @@ fn cli_remote_nous_grid_and_receipt_binding_contracts() {
     assert_eq!(body_hashes.len(), 4);
     let receipt_records = read_jsonl(&receipts_path);
     assert_eq!(receipt_records.len(), 4);
+    assert!(
+        receipt_records
+            .iter()
+            .all(|receipt| receipt["strict_action"] == json!(true))
+    );
     let receipt_hashes: BTreeSet<String> = receipt_records
         .iter()
         .map(|receipt| receipt["request_sha256"].as_str().unwrap().to_owned())
@@ -2004,8 +2012,20 @@ fn cli_remote_nous_grid_and_receipt_binding_contracts() {
 
     let report_run = cli::run(&args(&["report", path_str(&out)]));
     assert_eq!(report_run.code, 0, "{}", report_run.stderr);
+    assert!(report_run.stdout.contains("Strict ACTION calls: 4 / 4"));
     assert!(report_run.stdout.contains("Nous reported cost:"));
     assert!(report_run.stdout.contains("### vault"));
+
+    let mut altered_row = rows[0].clone();
+    altered_row["actions"][0] = json!("audit");
+    fs::write(&out, serde_json::to_string(&altered_row).unwrap()).unwrap();
+    let witness_failure = cli::run(&args(&["report", path_str(&out)]));
+    assert_eq!(witness_failure.code, 2);
+    assert!(
+        witness_failure.stderr.contains("action witness mismatch"),
+        "{}",
+        witness_failure.stderr
+    );
 
     let mut stripped_row = rows[0].clone();
     let _ = stripped_row
@@ -2013,15 +2033,18 @@ fn cli_remote_nous_grid_and_receipt_binding_contracts() {
         .unwrap()
         .remove("receipt_sha256");
     fs::write(&out, serde_json::to_string(&stripped_row).unwrap()).unwrap();
-    let stripped_receipts: Vec<String> = receipt_records
-        .iter()
-        .map(|receipt| {
-            let mut stripped = receipt.clone();
-            let _ = stripped.as_object_mut().unwrap().remove("request_sha256");
-            serde_json::to_string(&stripped).unwrap()
-        })
-        .collect();
-    fs::write(&receipts_path, stripped_receipts.join("\n")).unwrap();
+    let mut stripped_records = receipt_records.clone();
+    for receipt in &mut stripped_records {
+        let _ = receipt.as_object_mut().unwrap().remove("request_sha256");
+    }
+    let write_records = |records: &[Value]| {
+        let lines: Vec<String> = records
+            .iter()
+            .map(|receipt| serde_json::to_string(receipt).unwrap())
+            .collect();
+        fs::write(&receipts_path, lines.join("\n")).unwrap();
+    };
+    write_records(&stripped_records);
     let bound_failure = cli::run(&args(&["report", path_str(&out)]));
     assert_eq!(bound_failure.code, 2);
     assert!(bound_failure.stderr.contains("cannot verify results"));
@@ -2032,9 +2055,32 @@ fn cli_remote_nous_grid_and_receipt_binding_contracts() {
         .unwrap()
         .remove("receipt_binding");
     write_value(&plan_path, &untagged_plan);
+    let partial_downgrade = cli::run(&args(&["report", path_str(&out)]));
+    assert_eq!(partial_downgrade.code, 2);
+    assert!(
+        partial_downgrade
+            .stderr
+            .contains("action protocol disagrees with receipts"),
+        "{}",
+        partial_downgrade.stderr
+    );
+
+    let _ = untagged_plan
+        .as_object_mut()
+        .unwrap()
+        .remove("action_protocol");
+    for receipt in &mut stripped_records {
+        let object = receipt.as_object_mut().unwrap();
+        let _ = object.remove("strict_action");
+        let _ = object.remove("action_link");
+        let _ = object.remove("output_sha256");
+    }
+    write_records(&stripped_records);
+    write_value(&plan_path, &untagged_plan);
     let unbound = cli::run(&args(&["report", path_str(&out)]));
     assert_eq!(unbound.code, 0, "{}", unbound.stderr);
     assert!(unbound.stderr.contains("unbound"));
+    assert!(unbound.stdout.contains("Strict ACTION calls: unknown"));
     assert!(unbound.stdout.contains("Nous reported cost:"));
 }
 

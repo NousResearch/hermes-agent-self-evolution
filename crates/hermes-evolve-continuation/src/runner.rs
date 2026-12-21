@@ -679,15 +679,14 @@ fn reported_tokens(value: Option<&Value>, field: &str) -> Result<Option<u64>> {
 }
 
 /// Build the stored action label for one reply.
-fn action_label(incomplete: Option<&str>, tokens: Option<&[String]>, text: &str) -> String {
+fn action_label(incomplete: Option<&str>, tokens: Option<&[String]>) -> String {
     if let Some(reason) = incomplete {
         return format!("<incomplete:{reason}>");
     }
-    if let Some(tokens) = tokens {
-        return tokens.join(" ");
-    }
-    let prefix: String = text.chars().take(60).collect();
-    format!("<unparsed:{}>", pytext::python_repr(&prefix))
+    tokens.map_or_else(
+        || "<unparsed:redacted>".to_owned(),
+        |tokens| tokens.join(" "),
+    )
 }
 
 /// Run one episode from the checkpoint for a policy arm and bounded model.
@@ -749,11 +748,9 @@ pub fn run_episode(
                 .checked_add(1)
                 .ok_or_else(|| ContinuationError::runtime("parse error count overflow"))?;
         }
-        episode.actions.push(action_label(
-            incomplete.as_deref(),
-            tokens.as_deref(),
-            &text,
-        ));
+        episode
+            .actions
+            .push(action_label(incomplete.as_deref(), tokens.as_deref()));
         let outcome = env.apply(tokens.as_deref());
         if tokens.is_some() && outcome.status == ERROR {
             episode.rejected_actions = episode
