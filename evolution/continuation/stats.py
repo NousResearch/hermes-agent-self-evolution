@@ -76,6 +76,16 @@ def paired_report(episodes: Iterable[dict[str, Any]], reference: str = "full") -
                 "prompt_tokens": sum(arm[i]["prompt_tokens"] for i in ids),
                 "output_tokens": sum(arm[i]["output_tokens"] for i in ids),
             }
+            # Legacy summaries without replay cannot establish a clean trajectory.
+            if all("rejected_actions" in arm[i] for i in ids):
+                rejected = sum(arm[i]["rejected_actions"] for i in ids)
+                clean = sum(arm[i]["success"] and not arm[i]["violation"]
+                            and not arm[i]["parse_errors"] and not arm[i]["rejected_actions"] for i in ids)
+                row.update(rejected_actions=rejected,
+                           invalid_actions=row["parse_errors"] + rejected + row["violations"],
+                           clean_success=clean, clean_rate=round(clean / len(ids), 3) if ids else None)
+            else:
+                row.update(rejected_actions=None, invalid_actions=None, clean_success=None, clean_rate=None)
             if pol != reference:
                 b = sum(ref[i]["success"] and not arm[i]["success"] for i in ids)
                 c = sum(arm[i]["success"] and not ref[i]["success"] for i in ids)
@@ -101,8 +111,8 @@ def markdown(report: dict[str, Any]) -> str:
     for fam, rows in report["families"].items():
         lines.append(f"### {fam}")
         lines.append(f"| policy | n | success | rate [Wilson95] | breaks/fixes vs {report['reference']} | McNemar p | Δturns (both ok) | "
-                     "violations | parse err | length | empty | calls | ckpt chars |")
-        lines.append("|" + "---|" * 13)
+                     "violations | parse err | length | empty | calls | ckpt chars | rejected | invalid | clean/n |")
+        lines.append("|" + "---|" * 16)
         for pol, r in rows.items():
             if pol.startswith("_"):
                 continue
@@ -112,11 +122,14 @@ def markdown(report: dict[str, Any]) -> str:
             if isinstance(p, float) and 0 < p < 0.0001:
                 p = f"{p:.4g}"
             dt = r.get("mean_turn_delta_both_success", "")
+            extra = (f"{r['rejected_actions']} | {r['invalid_actions']} | {r['clean_success']}/{r['n']}"
+                     if r.get("clean_success") is not None and r["n"] else "— | — | —")
             lines.append(f"| {pol} | {r['n']} | {r['success']} | {r['rate']} [{lo}, {hi}] | {bf} | {p} | {dt} | "
                          f"{r['violations']} | {r['parse_errors']} | {r.get('length_stops', '—')} | "
-                         f"{r.get('empty_stops', '—')} | {r['calls']} | {r['checkpoint_chars_mean']} |")
+                         f"{r.get('empty_stops', '—')} | {r['calls']} | {r['checkpoint_chars_mean']} | {extra} |")
         if report["reference"] == "full":
             lines.append(f"history needed (head_only < full): {rows['_validity']['history_needed']}\n")
     if report["families"]:
+        lines.append("Invalid actions = parse errors + parsed rejections + violations. Clean wins have none.")
         lines.append("Length and empty stops are included in parse errors; older traces may lack these markers.")
     return "\n".join(lines)

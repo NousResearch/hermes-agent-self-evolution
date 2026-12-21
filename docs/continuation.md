@@ -53,6 +53,20 @@ A transport failure can leave a partial file or unreported cost; check the
 provider before retrying with a fresh output path. A single dev pair is a
 transport check, not confirmation. Keep model and cache conditions separate.
 
+## Reading clean completions
+
+A **clean win** reaches the goal without a malformed response, a parsed action
+rejected by the environment, or a terminal rule violation. A legal inspection
+still counts as clean. A successful recovery still counts as ordinary success.
+The two rates use the same paired instances; `invalid_actions` counts actions,
+not episodes. For example, two rejected actions followed by success contribute
+one ordinary win, zero clean wins, and two invalid actions.
+
+The report command replays older logs to reconstruct missing rejection counts.
+A supplied count must match replay. Direct summaries of legacy rows without
+replay show unknown clean outcomes, not zero errors. These are descriptive
+metrics only; neither the goal nor the comparison and promotion rules change.
+
 ## Design
 
 - **Order controls**: with three policies, `--policies full,tail,residual --permute` cycles through

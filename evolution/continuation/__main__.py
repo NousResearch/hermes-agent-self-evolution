@@ -120,7 +120,7 @@ def main(argv=None) -> int:
         a.out.touch(exist_ok=False)
         run_grid(specs, pols, model, budget, a.out, alternate=a.alternate, permute=a.permute)
         rows = [load_record(line) for line in a.out.read_text().splitlines()]
-        verify_episodes(rows, **plan)
+        rows = verify_episodes(rows, **plan)
         report = paired_report(rows)
         if remote:
             report["nous"] = nous.verify_meter(rows, receipts)
@@ -150,7 +150,7 @@ def main(argv=None) -> int:
             if tagged and (not remote or plan.pop("receipt_binding") != "sha256-v1"):
                 raise ValueError("unknown continuation receipt binding")
             eps = [load_record(ln) for ln in a.results.read_text().splitlines() if ln.strip()]
-            verify_episodes(eps, **plan)
+            eps = verify_episodes(eps, **plan)
             if remote:
                 meter = nous.verify_meter(eps, receipts)
                 if tagged != meter["bound"]:
