@@ -2,7 +2,10 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 use num_traits::ToPrimitive;
 use serde_json::Value;
@@ -58,6 +61,85 @@ pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8
 pub(crate) fn read_bounded_string(path: &Path, max_bytes: usize) -> Result<String> {
     let bytes = read_bounded_bytes(path, max_bytes)?;
     String::from_utf8(bytes)
+        .map_err(|error| IngestError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))
+}
+
+/// Rejects any symbolic link among the existing prefixes of `path`.
+///
+/// Missing prefixes fail with [`io::ErrorKind::NotFound`] so callers can decide
+/// whether absence is acceptable. Symbolic links fail closed with
+/// [`io::ErrorKind::InvalidInput`].
+pub(crate) fn reject_symlink_components(path: &Path) -> io::Result<()> {
+    let mut accumulated = PathBuf::new();
+    for component in path.components() {
+        accumulated.push(component.as_os_str());
+        if !matches!(component, Component::Prefix(_) | Component::RootDir) {
+            let metadata = fs::symlink_metadata(&accumulated)?;
+            if metadata.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlink: {}", accumulated.display()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads a regular UTF-8 file without following symbolic links.
+///
+/// Returns `Ok(None)` when the file, or one of its parent directories, does not
+/// exist. Ancestor or leaf symbolic links, non-regular files, identity changes
+/// between metadata lookup and open, oversized files, and invalid UTF-8 all
+/// fail closed.
+pub(crate) fn read_regular_string_no_follow(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    match reject_symlink_components(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(IngestError::Io(error)),
+    }
+    let lstat_metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(IngestError::Io(error)),
+    };
+    if !lstat_metadata.file_type().is_file() {
+        return Err(IngestError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: not a regular file", path.display()),
+        )));
+    }
+    let file = fs::OpenOptions::new().read(true).open(path)?;
+    let fd_metadata = file.metadata()?;
+    if !fd_metadata.file_type().is_file() {
+        return Err(IngestError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: not a regular file", path.display()),
+        )));
+    }
+    #[cfg(unix)]
+    {
+        if lstat_metadata.dev() != fd_metadata.dev() || lstat_metadata.ino() != fd_metadata.ino() {
+            return Err(IngestError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{}: file changed during open", path.display()),
+            )));
+        }
+    }
+    if fd_metadata.len() > u64_like(max_bytes) {
+        return Err(too_large_error(path, max_bytes));
+    }
+    let mut bytes = Vec::new();
+    let mut reader = file.take(u64_like(max_bytes).saturating_add(1));
+    reader.read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(too_large_error(path, max_bytes));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
         .map_err(|error| IngestError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))
 }
 

@@ -6,11 +6,12 @@
 //! closure so the crate remains deterministic and offline-testable.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::fs;
+use std::io;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use hermes_evolve_core::EvolutionError;
 use hermes_evolve_core::PyRandom;
 use hermes_evolve_core::config::EvolutionConfig;
 use regex::Regex;
@@ -20,7 +21,8 @@ use crate::error::{IngestError, Result};
 use crate::pyjson;
 use crate::util::{
     byte_prefix, char_count, count_to_f64, f64_to_count, is_word_or_hyphen, json_f64, json_usize,
-    next_after_toward_zero, read_bounded_string, round_decimals, u64_like,
+    next_after_toward_zero, read_bounded_string, read_regular_string_no_follow,
+    reject_symlink_components, round_decimals, u64_like,
 };
 
 /// Valid difficulty labels for an evaluation example.
@@ -44,8 +46,38 @@ pub const MAX_NEAR_PAIRS: usize = 1_000;
 /// Maximum examples accepted by [`diversity_report`].
 pub const MAX_DIVERSITY_ITEMS: usize = 2_000;
 
+/// Maximum case-reference pairs collected while indexing one corpus.
+pub const MAX_CASE_REFERENCES: usize = 1_000_000;
+
+/// Maximum special case-ID candidate probes attempted for one corpus.
+pub const MAX_SPECIAL_ID_PROBES: usize = 2_000_000;
+
 fn cap_exceeded(kind: &str, limit: usize) -> IngestError {
     IngestError::Validation(format!("{kind} limit of {limit} exceeded"))
+}
+
+fn ensure_not_symlink(path: &Path) -> Result<()> {
+    let Err(error) = reject_symlink_components(path) else {
+        return Ok(());
+    };
+    if error.kind() == io::ErrorKind::InvalidInput {
+        return Err(IngestError::Validation(error.to_string()));
+    }
+    if error.kind() == io::ErrorKind::NotFound {
+        return Ok(());
+    }
+    Err(IngestError::Io(error))
+}
+
+fn core_error_to_ingest(error: EvolutionError) -> IngestError {
+    match error {
+        EvolutionError::Value(message)
+        | EvolutionError::InvalidSeed(message)
+        | EvolutionError::InvalidRange(message) => IngestError::Validation(message),
+        EvolutionError::FileNotFound(message) => IngestError::FileNotFound(message),
+        EvolutionError::Io(error) => IngestError::Io(error),
+        EvolutionError::Json(error) => IngestError::Json(error),
+    }
 }
 
 // ── Example records and dataset container ─────────────────────────────────
@@ -253,36 +285,49 @@ impl EvalDataset {
 
     /// Saves dataset splits to JSONL files, creating the directory if needed.
     pub fn save(&self, path: &Path) -> Result<()> {
+        ensure_not_symlink(path)?;
         fs::create_dir_all(path)?;
         for (name, split) in [
             ("train", &self.train),
             ("val", &self.val),
             ("holdout", &self.holdout),
         ] {
-            let file = File::create(path.join(format!("{name}.jsonl")))?;
-            let mut writer = BufWriter::new(file);
+            let mut buffer = String::new();
             for example in split {
-                writeln!(writer, "{}", pyjson::dumps(&example.to_dict(), true, false))?;
+                buffer.push_str(&pyjson::dumps(&example.to_dict(), true, false));
+                buffer.push('\n');
             }
-            writer.flush()?;
+            let target = path.join(format!("{name}.jsonl"));
+            hermes_evolve_core::fs::write_atomic(&target, buffer.as_bytes())
+                .map_err(core_error_to_ingest)?;
         }
         Ok(())
     }
 
     /// Loads dataset splits from JSONL files, ignoring missing split files.
     pub fn load(path: &Path) -> Result<Self> {
+        if let Err(error) = reject_symlink_components(path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(IngestError::Io(error));
+        }
         let mut dataset = Self::default();
         for split_name in ["train", "val", "holdout"] {
             let split_file = path.join(format!("{split_name}.jsonl"));
-            if !split_file.exists() {
+            let Some(text) =
+                read_regular_string_no_follow(&split_file, crate::util::MAX_FILE_BYTES)?
+            else {
                 continue;
-            }
-            let text = read_bounded_string(&split_file, crate::util::MAX_FILE_BYTES)?;
+            };
             let mut examples = Vec::new();
-            for line in hermes_evolve_text::frontmatter::split_lines(&text) {
+            for (index, line) in hermes_evolve_text::frontmatter::split_lines(&text)
+                .into_iter()
+                .enumerate()
+            {
                 if line.trim().is_empty() {
                     continue;
                 }
+                validate_json_numbers(&split_file, index + 1, line)?;
                 let value: Value = serde_json::from_str(line)?;
                 examples.push(EvalExample::from_dict(&value)?);
             }
@@ -487,11 +532,7 @@ pub fn parse_synthetic_examples(output: &str) -> Result<Vec<EvalExample>> {
                 .to_owned(),
         ));
     }
-    let examples = if examples.iter().any(|example| !example.group.is_empty()) {
-        link_related(&examples, Some(NEAR_DUPLICATE))?
-    } else {
-        examples
-    };
+    let examples = link_related(&examples, Some(NEAR_DUPLICATE))?;
     dedupe_near_duplicates(&examples, NEAR_DUPLICATE)
 }
 
@@ -919,28 +960,43 @@ pub fn task_vote_key(text: &str) -> String {
 }
 
 /// Normalizes text to lowercase word tokens separated by single spaces.
+///
+/// Symbol-only inputs fall back to their trimmed lowercase form instead of
+/// collapsing to an empty string.
 pub fn normalize_text(text: &str) -> String {
     let lower = text.to_lowercase();
-    match token_regex() {
+    let normalized = match token_regex() {
         Some(regex) => regex
             .find_iter(&lower)
             .map(|matched| matched.as_str())
             .collect::<Vec<_>>()
             .join(" "),
         None => lower.split_whitespace().collect::<Vec<_>>().join(" "),
+    };
+    if normalized.is_empty() && !text.trim().is_empty() {
+        text.trim().to_lowercase()
+    } else {
+        normalized
     }
 }
 
 /// Returns the set of lowercase word tokens in `text`.
+///
+/// Symbol-only inputs fall back to a single trimmed lowercase token so distinct
+/// symbols never collide as empty sets.
 pub fn token_set(text: &str) -> BTreeSet<String> {
     let lower = text.to_lowercase();
-    match token_regex() {
+    let mut tokens: BTreeSet<String> = match token_regex() {
         Some(regex) => regex
             .find_iter(&lower)
             .map(|matched| matched.as_str().to_owned())
             .collect(),
         None => lower.split_whitespace().map(str::to_owned).collect(),
+    };
+    if tokens.is_empty() && !text.trim().is_empty() {
+        tokens.insert(text.trim().to_lowercase());
     }
+    tokens
 }
 
 /// Jaccard similarity between two token sets; two empty sets are identical.
@@ -980,6 +1036,7 @@ pub fn near_pairs(tokens: &[BTreeSet<String>], threshold: f64) -> Result<Vec<Nea
     let mut index: HashMap<Option<String>, Vec<usize>> = HashMap::new();
     let mut pairs = Vec::new();
     let mut comparisons = 0usize;
+    let mut index_probes = 0usize;
     for (i, row) in tokens.iter().enumerate() {
         let product = threshold * count_to_f64(row.len());
         let required = f64_to_count(next_after_toward_zero(product).ceil());
@@ -1013,6 +1070,13 @@ pub fn near_pairs(tokens: &[BTreeSet<String>], threshold: f64) -> Result<Vec<Nea
             for word in &prefix {
                 if let Some(indices) = index.get(word) {
                     for &j in indices {
+                        index_probes = index_probes.saturating_add(1);
+                        if index_probes > MAX_NEAR_PAIR_COMPARISONS {
+                            return Err(cap_exceeded(
+                                "near-pair comparison",
+                                MAX_NEAR_PAIR_COMPARISONS,
+                            ));
+                        }
                         if comparisons.saturating_add(set.len()) >= MAX_NEAR_PAIR_COMPARISONS {
                             return Err(cap_exceeded(
                                 "near-pair comparison",
@@ -1052,22 +1116,91 @@ pub fn near_pairs(tokens: &[BTreeSet<String>], threshold: f64) -> Result<Vec<Nea
     Ok(pairs)
 }
 
-fn case_references_from_refs(examples: &[&EvalExample]) -> Vec<(usize, usize)> {
-    let mut order: Vec<String> = Vec::new();
-    let mut owners: HashMap<String, usize> = HashMap::new();
-    for (index, example) in examples.iter().enumerate() {
-        if char_count(&example.case_id) >= 4 {
-            if !owners.contains_key(&example.case_id) {
-                order.push(example.case_id.clone());
-            }
-            owners.insert(example.case_id.clone(), index);
+fn word_id_match(
+    text: &str,
+    cursor: usize,
+    word_owners: &HashMap<&str, usize>,
+) -> Option<(usize, usize)> {
+    let mut end = cursor;
+    for (offset, character) in text[cursor..].char_indices() {
+        if !is_word_or_hyphen(character) {
+            break;
+        }
+        end = cursor + offset + character.len_utf8();
+    }
+    if end == cursor {
+        return None;
+    }
+    let token = &text[cursor..end];
+    word_owners.get(token).map(|&owner| (end, owner))
+}
+
+fn special_id_match(
+    text: &str,
+    cursor: usize,
+    first: char,
+    special_by_first: &HashMap<char, Vec<&str>>,
+    rare_owners: &HashMap<&str, usize>,
+    probe_count: &mut usize,
+    max_special_probes: usize,
+) -> Result<Option<(usize, usize)>> {
+    let Some(bucket) = special_by_first.get(&first) else {
+        return Ok(None);
+    };
+    let rest = &text[cursor..];
+    for &id in bucket {
+        *probe_count = probe_count.saturating_add(1);
+        if *probe_count > max_special_probes {
+            return Err(cap_exceeded("case-reference probe", max_special_probes));
+        }
+        if !rest.starts_with(id) {
+            continue;
+        }
+        let end = cursor + id.len();
+        let next_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|character| !is_word_or_hyphen(character));
+        if next_ok && let Some(&owner) = rare_owners.get(id) {
+            return Ok(Some((end, owner)));
         }
     }
-    if owners.is_empty() {
-        return Vec::new();
+    Ok(None)
+}
+
+fn case_references_from_refs_with_caps(
+    examples: &[&EvalExample],
+    max_references: usize,
+    max_special_probes: usize,
+) -> Result<Vec<(usize, usize)>> {
+    let mut word_owners: HashMap<&str, usize> = HashMap::new();
+    let mut rare_owners: HashMap<&str, usize> = HashMap::new();
+    let mut special_by_first: HashMap<char, Vec<&str>> = HashMap::new();
+    let mut seen_special: HashSet<&str> = HashSet::new();
+    for (index, &example) in examples.iter().enumerate() {
+        let case_id = example.case_id.as_str();
+        if char_count(case_id) < 4 {
+            continue;
+        }
+        if case_id.chars().all(is_word_or_hyphen) {
+            word_owners.insert(case_id, index);
+        } else {
+            rare_owners.insert(case_id, index);
+            if seen_special.insert(case_id)
+                && let Some(first) = case_id.chars().next()
+            {
+                special_by_first.entry(first).or_default().push(case_id);
+            }
+        }
     }
-    order.sort_by_key(|id| std::cmp::Reverse(char_count(id)));
+    if word_owners.is_empty() && special_by_first.is_empty() {
+        return Ok(Vec::new());
+    }
+    for bucket in special_by_first.values_mut() {
+        bucket.sort_by_key(|&id| std::cmp::Reverse(char_count(id)));
+    }
     let mut references = Vec::new();
+    let mut probe_count = 0usize;
     for (j, example) in examples.iter().enumerate() {
         let text = &example.task_input;
         let mut cursor = 0usize;
@@ -1076,25 +1209,35 @@ fn case_references_from_refs(examples: &[&EvalExample]) -> Vec<(usize, usize)> {
                 .chars()
                 .next_back()
                 .is_none_or(|character| !is_word_or_hyphen(character));
-            if previous_ok {
-                let mut matched: Option<(&str, usize)> = None;
-                for id in &order {
-                    if text[cursor..].starts_with(id.as_str()) {
-                        let end = cursor + id.len();
-                        let next_ok = text[end..]
-                            .chars()
-                            .next()
-                            .is_none_or(|character| !is_word_or_hyphen(character));
-                        if next_ok {
-                            matched = Some((id.as_str(), end));
-                            break;
+            if previous_ok && let Some(first) = text[cursor..].chars().next() {
+                let word = word_id_match(text, cursor, &word_owners);
+                let special = special_id_match(
+                    text,
+                    cursor,
+                    first,
+                    &special_by_first,
+                    &rare_owners,
+                    &mut probe_count,
+                    max_special_probes,
+                )?;
+                // Both candidates prefix `text[cursor..]`, so the later end
+                // also has the larger character count.
+                let matched = match (word, special) {
+                    (Some((word_end, word_owner)), Some((special_end, special_owner))) => {
+                        if special_end > word_end {
+                            Some((special_end, special_owner))
+                        } else {
+                            Some((word_end, word_owner))
                         }
                     }
-                }
-                if let Some((id, end)) = matched {
-                    if let Some(&owner) = owners.get(id)
-                        && owner != j
-                    {
+                    (Some((end, owner)), None) | (None, Some((end, owner))) => Some((end, owner)),
+                    (None, None) => None,
+                };
+                if let Some((end, owner)) = matched {
+                    if owner != j {
+                        if references.len() >= max_references {
+                            return Err(cap_exceeded("case-reference result", max_references));
+                        }
                         references.push((owner, j));
                     }
                     cursor = end;
@@ -1104,12 +1247,16 @@ fn case_references_from_refs(examples: &[&EvalExample]) -> Vec<(usize, usize)> {
             cursor += text[cursor..].chars().next().map_or(1, char::len_utf8);
         }
     }
-    references
+    Ok(references)
+}
+
+fn case_references_from_refs(examples: &[&EvalExample]) -> Result<Vec<(usize, usize)>> {
+    case_references_from_refs_with_caps(examples, MAX_CASE_REFERENCES, MAX_SPECIAL_ID_PROBES)
 }
 
 /// Returns `(referenced_case_index, referencing_case_index)` pairs for case-ID
 /// mentions in task inputs.
-pub fn case_references(examples: &[EvalExample]) -> Vec<(usize, usize)> {
+pub fn case_references(examples: &[EvalExample]) -> Result<Vec<(usize, usize)>> {
     let refs: Vec<&EvalExample> = examples.iter().collect();
     case_references_from_refs(&refs)
 }
@@ -1178,7 +1325,7 @@ pub fn link_related(examples: &[EvalExample], threshold: Option<f64>) -> Result<
             sets.union(pair.left, pair.right);
         }
     }
-    for (i, j) in case_references(examples) {
+    for (i, j) in case_references(examples)? {
         sets.union(i, j);
     }
     let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -1318,9 +1465,9 @@ pub fn audit_leakage(
         format!("{}:{}", split_names[slot], index - starts[slot] + 1)
     };
     let mut findings = Vec::new();
-    let mut seen_input: HashMap<String, usize> = HashMap::new();
-    let mut seen_id: HashMap<String, usize> = HashMap::new();
-    let mut seen_group: HashMap<String, usize> = HashMap::new();
+    let mut seen_input: HashMap<String, [Option<usize>; 3]> = HashMap::new();
+    let mut seen_id: HashMap<String, [Option<usize>; 3]> = HashMap::new();
+    let mut seen_group: HashMap<String, [Option<usize>; 3]> = HashMap::new();
     for (index, (split_slot, example)) in named.iter().enumerate() {
         let mut keys: Vec<(&str, String)> = Vec::new();
         keys.push(("duplicate_input", normalize_text(&example.task_input)));
@@ -1336,20 +1483,25 @@ pub fn audit_leakage(
                 "duplicate_id" => &mut seen_id,
                 _ => &mut seen_group,
             };
-            let first = *seen.entry(key).or_insert(index);
-            let first_slot = named[first].0;
-            if first_slot != *split_slot {
-                findings.push(LeakageFinding {
-                    kind: kind.to_owned(),
-                    key: format!("{} / {}", location(first), location(index)),
-                    splits: sorted_split_pair(split_names[first_slot], split_names[*split_slot]),
-                    similarity: None,
-                });
+            let slots = seen.entry(key).or_insert([None; 3]);
+            if slots[*split_slot].is_some() {
+                continue;
             }
+            for (prev_slot, first) in slots.iter().take(*split_slot).enumerate() {
+                if let Some(first) = *first {
+                    findings.push(LeakageFinding {
+                        kind: kind.to_owned(),
+                        key: format!("{} / {}", location(first), location(index)),
+                        splits: sorted_split_pair(split_names[prev_slot], split_names[*split_slot]),
+                        similarity: None,
+                    });
+                }
+            }
+            slots[*split_slot] = Some(index);
         }
     }
     let refs: Vec<&EvalExample> = named.iter().map(|(_, example)| *example).collect();
-    for (i, j) in case_references_from_refs(&refs) {
+    for (i, j) in case_references_from_refs(&refs)? {
         if named[i].0 != named[j].0 {
             findings.push(LeakageFinding {
                 kind: "case_reference".to_owned(),
@@ -2165,5 +2317,55 @@ impl GoldenDatasetLoader {
         let examples = Self::read_examples(&golden_file, skill, false)?;
         let linked = link_related(&examples, Some(NEAR_DUPLICATE))?;
         Ok(split_examples(&linked, 0.5, 0.25, seed))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_references_fails_closed_when_special_probe_cap_exceeded() {
+        let examples = [
+            EvalExample::new("plain one", "r").with_case_id("R 0001"),
+            EvalExample::new("plain two", "r").with_case_id("R 0002"),
+            EvalExample::new("plain three", "r").with_case_id("R 0003"),
+            EvalExample::new("plain four", "r").with_case_id("R 0004"),
+            EvalExample::new("review R 9999", "r").with_case_id("REF-1"),
+        ];
+        let refs: Vec<&EvalExample> = examples.iter().collect();
+        let error = case_references_from_refs_with_caps(&refs, MAX_CASE_REFERENCES, 3).unwrap_err();
+        assert!(matches!(&error, IngestError::Validation(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("case-reference probe"), "{message}");
+        assert!(message.contains("limit of 3"), "{message}");
+
+        assert_eq!(
+            case_references_from_refs_with_caps(&refs, MAX_CASE_REFERENCES, 4).unwrap(),
+            Vec::<(usize, usize)>::new()
+        );
+    }
+
+    #[test]
+    fn case_references_fails_closed_when_result_cap_exceeded() {
+        let examples = [
+            EvalExample::new("rule body", "r").with_case_id("R-0001"),
+            EvalExample::new("see R-0001", "r").with_case_id("R-0002"),
+            EvalExample::new("see R-0001", "r").with_case_id("R-0003"),
+            EvalExample::new("see R-0001", "r").with_case_id("R-0004"),
+        ];
+        let refs: Vec<&EvalExample> = examples.iter().collect();
+        let error =
+            case_references_from_refs_with_caps(&refs, 2, MAX_SPECIAL_ID_PROBES).unwrap_err();
+        assert!(matches!(&error, IngestError::Validation(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("case-reference result"), "{message}");
+        assert!(message.contains("limit of 2"), "{message}");
+
+        assert_eq!(
+            case_references_from_refs_with_caps(&refs, 3, MAX_SPECIAL_ID_PROBES).unwrap(),
+            vec![(0, 1), (0, 2), (0, 3)]
+        );
     }
 }

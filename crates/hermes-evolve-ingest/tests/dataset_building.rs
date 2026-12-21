@@ -13,11 +13,11 @@ use hermes_evolve_ingest::IngestError;
 use hermes_evolve_ingest::dataset_builder::{
     EvalDataset, EvalExample, GoldenDatasetLoader, MAX_DIVERSITY_ITEMS, MAX_JSON_RETRY_ATTEMPTS,
     MAX_JSON_SCAN_BYTES, MAX_NEAR_PAIR_COMPARISONS, MAX_NEAR_PAIRS, NEAR_DUPLICATE,
-    SyntheticDatasetBuilder, VALID_DIFFICULTIES, audit_dataset, audit_leakage, cases_from_value,
-    compare_sampling, dedupe_near_duplicates, diversity_report, extract_json_array, jaccard,
-    leakage_errors, link_related, near_pairs, normalize_case, normalize_text,
-    parse_synthetic_examples, repeated_tasks, select_diverse, split_examples, split_overlap_counts,
-    task_vote_key, token_set,
+    SyntheticDatasetBuilder, VALID_DIFFICULTIES, audit_dataset, audit_leakage, case_references,
+    cases_from_value, compare_sampling, dedupe_near_duplicates, diversity_report,
+    extract_json_array, jaccard, leakage_errors, link_related, near_pairs, normalize_case,
+    normalize_text, parse_synthetic_examples, repeated_tasks, select_diverse, split_examples,
+    split_overlap_counts, task_vote_key, token_set,
 };
 use hermes_evolve_ingest::external_importers::{
     BuildOptions, ClaudeCodeImporter, CopilotImporter, FilterOptions, HermesSessionImporter,
@@ -1751,4 +1751,193 @@ fn error_paths_cover_bad_outputs_judges_and_thresholds() {
     let groups = partition_candidates(&[SessionMessage::new("hermes", "x").with_session_id("s")]);
     let total = groups.train.len() + groups.val.len() + groups.holdout.len();
     assert_eq!(total, 1);
+}
+
+// ── Hardening regressions ─────────────────────────────────────────────────
+
+#[test]
+fn case_references_handles_large_unique_id_corpus_fast() {
+    let count = 2_000usize;
+    let mut examples = Vec::with_capacity(count);
+    for index in 0..count {
+        let target = (index + 1) % count;
+        let mut words: Vec<String> = (0..19).map(|w| format!("word{w}")).collect();
+        words.insert(0, format!("C{target:07}"));
+        examples
+            .push(EvalExample::new(words.join(" "), "rubric").with_case_id(format!("C{index:07}")));
+    }
+    let started = std::time::Instant::now();
+    let references = case_references(&examples).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(references.len(), count);
+    for (index, &(owner, source)) in references.iter().enumerate() {
+        assert_eq!(source, index);
+        assert_eq!(owner, (index + 1) % count);
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "case_references took {elapsed:?}"
+    );
+
+    assert_case_id_longest_match_tie_breaking();
+}
+
+fn assert_case_id_longest_match_tie_breaking() {
+    let word_ties = vec![
+        EvalExample::new("plain rule body", "r").with_case_id("case-abc"),
+        EvalExample::new("another rule body", "r").with_case_id("case-abc-extra"),
+        EvalExample::new("review case-abc-extra now", "r").with_case_id("ref-0001"),
+        EvalExample::new("review case-abc now", "r").with_case_id("ref-0002"),
+    ];
+    assert_eq!(case_references(&word_ties).unwrap(), vec![(1, 2), (0, 3)]);
+
+    let special_ties = vec![
+        EvalExample::new("plain", "r").with_case_id("case"),
+        EvalExample::new("plain two", "r").with_case_id("case 123"),
+        EvalExample::new("plain three", "r").with_case_id("case 123 extra"),
+        EvalExample::new("review case 123 extra now", "r").with_case_id("ref-0003"),
+        EvalExample::new("review case 123 now", "r").with_case_id("ref-0004"),
+        EvalExample::new("plain five", "r").with_case_id("R-0007"),
+        EvalExample::new("plain six", "r").with_case_id("R-0007/A"),
+        EvalExample::new("check R-0007/A now", "r").with_case_id("ref-0007"),
+    ];
+    assert_eq!(
+        case_references(&special_ties).unwrap(),
+        vec![(2, 3), (1, 4), (6, 7)]
+    );
+}
+
+#[test]
+fn symbol_only_task_inputs_do_not_collapse_in_dedupe_or_token_set() {
+    assert_eq!(normalize_text("=>"), "=>");
+    assert_eq!(normalize_text("[]"), "[]");
+    assert_eq!(normalize_text("   "), "");
+    assert_eq!(normalize_text("Hello, world!"), "hello world");
+    assert_eq!(token_set("=>"), BTreeSet::from(["=>".to_owned()]));
+    assert_eq!(token_set("[]"), BTreeSet::from(["[]".to_owned()]));
+    assert!(token_set("   ").is_empty());
+    assert_eq!(jaccard(&token_set("=>"), &token_set("[]")), 0.0);
+    let rows = vec![
+        EvalExample::new("=>", "arrow"),
+        EvalExample::new("[]", "brackets"),
+    ];
+    let deduped = dedupe_near_duplicates(&rows, NEAR_DUPLICATE).unwrap();
+    assert_eq!(deduped.len(), 2);
+    assert_eq!(deduped, rows);
+}
+
+#[test]
+fn audit_leakage_reports_val_holdout_leak_when_also_in_train() {
+    let dataset = EvalDataset {
+        train: vec![general_example("shared prompt", "golden")],
+        val: vec![general_example("shared prompt", "golden")],
+        holdout: vec![general_example("shared prompt", "golden")],
+    };
+    let findings = audit_leakage(&dataset, None::<f64>).unwrap();
+    assert_eq!(findings.len(), 3);
+    assert!(
+        findings
+            .iter()
+            .all(|finding| finding.kind == "duplicate_input")
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| finding.key.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "train:1 / val:1",
+            "train:1 / holdout:1",
+            "val:1 / holdout:1"
+        ]
+    );
+    let pairs: Vec<Vec<&str>> = findings
+        .iter()
+        .map(|finding| finding.splits.iter().map(String::as_str).collect())
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            vec!["train", "val"],
+            vec!["holdout", "train"],
+            vec!["holdout", "val"]
+        ]
+    );
+}
+
+#[test]
+fn eval_dataset_save_refuses_symlink_and_load_rejects_oversized_int() {
+    let temporary = tempdir().unwrap();
+
+    #[cfg(unix)]
+    {
+        let target_dir = temporary.path().join("symlink-dataset");
+        fs::create_dir_all(&target_dir).unwrap();
+        let link_target = temporary.path().join("destination.txt");
+        fs::write(&link_target, "unchanged").unwrap();
+        std::os::unix::fs::symlink(&link_target, target_dir.join("train.jsonl")).unwrap();
+        let dataset = EvalDataset {
+            train: vec![EvalExample::new("task", "rubric")],
+            ..EvalDataset::default()
+        };
+        let error = dataset.save(&target_dir).unwrap_err();
+        assert!(matches!(error, IngestError::Validation(_)));
+        assert!(error.to_string().contains("refusing symlink"), "{error}");
+        assert_eq!(fs::read_to_string(&link_target).unwrap(), "unchanged");
+    }
+
+    let invalid_dir = temporary.path().join("oversized");
+    fs::create_dir_all(&invalid_dir).unwrap();
+    fs::write(
+        invalid_dir.join("train.jsonl"),
+        "{\"task_input\": \"x\", \"expected_behavior\": \"y\", \"extra\": 18446744073709551616}\n",
+    )
+    .unwrap();
+    let error = EvalDataset::load(&invalid_dir).unwrap_err();
+    assert!(matches!(error, IngestError::GoldenCase(_)), "{error:?}");
+    assert!(error.to_string().contains("64-bit"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn eval_dataset_load_refuses_symlinked_split_and_ancestor_dir() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = tempdir().unwrap();
+    let valid_line = "{\"task_input\": \"x\", \"expected_behavior\": \"y\"}\n";
+
+    let split_dir = temporary.path().join("symlinked-split");
+    fs::create_dir_all(&split_dir).unwrap();
+    let real_split = temporary.path().join("real-train.jsonl");
+    fs::write(&real_split, valid_line).unwrap();
+    symlink(&real_split, split_dir.join("train.jsonl")).unwrap();
+    let error = EvalDataset::load(&split_dir).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            IngestError::Io(io_error) if io_error.kind() == std::io::ErrorKind::InvalidInput
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("refusing symlink"), "{error}");
+
+    let real_parent = temporary.path().join("real-parent");
+    let real_dataset = real_parent.join("dataset");
+    fs::create_dir_all(&real_dataset).unwrap();
+    fs::write(real_dataset.join("train.jsonl"), valid_line).unwrap();
+    let linked_parent = temporary.path().join("linked-parent");
+    symlink(&real_parent, &linked_parent).unwrap();
+    let error = EvalDataset::load(&linked_parent.join("dataset")).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            IngestError::Io(io_error) if io_error.kind() == std::io::ErrorKind::InvalidInput
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("refusing symlink"), "{error}");
+
+    let loaded = EvalDataset::load(&real_dataset).unwrap();
+    assert_eq!(loaded.train.len(), 1);
+    assert_eq!(loaded.train[0].task_input, "x");
 }
