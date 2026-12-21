@@ -183,7 +183,7 @@ def run_episode(spec: dict[str, Any], policy: str, model: Model, budget: CallBud
         if incomplete:
             ep.actions.append(f"<incomplete:{incomplete}>")
         else:
-            ep.actions.append(" ".join(toks) if toks else f"<unparsed:{text[:60]!r}>")
+            ep.actions.append(" ".join(toks) if toks else "<unparsed:redacted>")
         res = env.apply(toks)
         ep.rejected_actions += toks is not None and res.status == ERROR
         if res.status == VIOLATION:
