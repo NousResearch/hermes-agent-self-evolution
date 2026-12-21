@@ -350,12 +350,12 @@ pub struct ProbeOutcome {
     pub candidate_passed: Option<bool>,
     /// Explanation of the classification.
     pub detail: String,
-    /// Report-only finding for a non-gating probe, such as lost behavior.
-    pub diagnostic: String,
     /// Per-arm samples.
     pub samples: ArmSamples,
     /// Whether this lesson explicitly required discriminating coverage.
     pub required: bool,
+    /// Report-only finding for a non-gating probe, such as lost behavior.
+    pub diagnostic: String,
 }
 
 impl ProbeOutcome {
@@ -368,9 +368,9 @@ impl ProbeOutcome {
             lesion_passed: None,
             candidate_passed: None,
             detail: String::new(),
-            diagnostic: String::new(),
             samples: ArmSamples::default(),
             required: false,
+            diagnostic: String::new(),
         }
     }
 
@@ -1278,7 +1278,11 @@ fn parse_header(
         HEADER_KEYS.contains(&key.as_str()) || HEADER_OPTIONAL_KEYS.contains(&key.as_str())
     });
     let required_keys = HEADER_KEYS.iter().all(|key| header.contains_key(*key));
-    if !known_keys || !required_keys || header.get("version").and_then(Value::as_u64) != Some(1) {
+    let exact_version = matches!(
+        header.get("version"),
+        Some(Value::Number(number)) if number.as_i64() == Some(1) && !number.is_f64()
+    );
+    if !known_keys || !required_keys || !exact_version {
         return Err(ProbeFileError::new(format!(
             "{location}: header needs exactly version=1, samples, max_model_calls (optional: {})",
             HEADER_OPTIONAL_KEYS.join(", ")
@@ -2196,18 +2200,19 @@ fn gate_message(report: &ProbeReport) -> String {
     if report.passed() {
         return format!("Lesson probes OK: {}", report.summary());
     }
-    let regressions = report.regressions();
-    if !regressions.is_empty() {
+    let verdict = report.verdict();
+    if verdict == "regression" {
+        let regressions = report.regressions();
         let ids: Vec<&str> = regressions
             .iter()
             .map(|outcome| outcome.lesson_id.as_str())
             .collect();
         return format!("Lost behavior guarded by lesson(s): {}", ids.join(", "));
     }
-    if !report.uncovered_required().is_empty() {
+    if verdict == "inconclusive" && !report.uncovered_required().is_empty() {
         return format!("Required lesson coverage missing: {}", report.summary());
     }
-    if report.verdict() == "inconclusive" {
+    if verdict == "inconclusive" {
         return format!(
             "Lesson probes inconclusive (unstable behavior, not a regression): {}",
             report.summary()
@@ -2240,4 +2245,111 @@ fn gate_details(report: &ProbeReport) -> Option<String> {
         })
         .collect();
     Some(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{
+        LessonProbe, ProbeOutcome, ProbeReport, ProbeSet, ResponderError, gate, parse_header,
+    };
+
+    fn header_with_version(version: &Value) -> Value {
+        json!({
+            "lesson_probes": {
+                "version": version,
+                "samples": 2,
+                "max_model_calls": 6
+            }
+        })
+    }
+
+    fn test_probe(lesson_id: &str, anchor: &str, scenario: &str) -> LessonProbe {
+        LessonProbe {
+            lesson_id: lesson_id.to_owned(),
+            anchor: anchor.to_owned(),
+            scenario: scenario.to_owned(),
+            must_include: vec!["kept".to_owned()],
+            must_not_include: Vec::new(),
+            must_include_any: Vec::new(),
+            choices: Vec::new(),
+            expect: None,
+            prior_body_sha256: None,
+            required: false,
+        }
+    }
+
+    #[test]
+    fn header_requires_an_exact_integer_version() {
+        for version in [json!(true), json!(1.0), json!("1"), json!(2)] {
+            assert!(parse_header(&header_with_version(&version), "SKILL.probes.jsonl:1").is_err());
+        }
+        assert_eq!(
+            parse_header(&header_with_version(&json!(1)), "SKILL.probes.jsonl:1").ok(),
+            Some((2, 6, false))
+        );
+    }
+
+    #[test]
+    fn gate_reports_error_before_concurrent_regression() {
+        let baseline = "alpha rule\n\nbeta rule";
+        let candidate = "replacement alpha\n\nreplacement beta";
+        let probes = ProbeSet::with_limits(
+            vec![
+                test_probe("regresses", "alpha rule", "regression scenario"),
+                test_probe("errors", "beta rule", "error scenario"),
+            ],
+            2,
+            12,
+        );
+        let mut responder = |text: &str, prompt: &str| -> Result<String, ResponderError> {
+            if prompt == "error scenario" {
+                return Err(ResponderError::failed("ValueError"));
+            }
+            let output = if text == baseline { "kept" } else { "other" };
+            Ok(output.to_owned())
+        };
+        let Some((result, report)) = gate(Some(&probes), baseline, candidate, &mut responder)
+            .ok()
+            .flatten()
+        else {
+            panic!("lesson probe gate failed");
+        };
+
+        assert!(!result.passed);
+        assert_eq!(report.verdict(), "error");
+        assert_eq!(report.regressions().len(), 1);
+        assert!(
+            result
+                .message
+                .contains("Lesson probes cannot vouch for candidate:")
+        );
+        assert!(result.message.contains("verdict error"));
+        assert!(result.message.contains("1 regression"));
+        assert!(
+            !result
+                .message
+                .contains("Lost behavior guarded by lesson(s)")
+        );
+    }
+
+    #[test]
+    fn summary_counts_lost_behaviors_as_report_only() {
+        let mut first = ProbeOutcome::new("lost-a");
+        first.status = "dead".to_owned();
+        first.candidate_passed = Some(false);
+        let mut second = ProbeOutcome::new("lost-b");
+        second.status = "dead".to_owned();
+        second.candidate_passed = Some(false);
+        let report = ProbeReport {
+            outcomes: vec![first, second],
+            ..ProbeReport::default()
+        };
+
+        let summary = report.summary();
+        assert!(summary.contains("2 lost behavior(s) on dead probe(s) [report only]"));
+        assert!(!summary.contains("lost-a"));
+        assert!(!summary.contains("lost-b"));
+    }
 }
