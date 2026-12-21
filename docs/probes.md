@@ -68,6 +68,21 @@ candidate textually identical to the baseline is never sampled, so it cannot reg
 the first match among `invalid`, `error`, `regression`, `inconclusive` (also used when no probe gates), and
 `pass`. Only `pass` lets evolution continue.
 
+## Requiring coverage of a specific lesson
+
+Add `"required": true` to an individual probe object when its lesson must be
+protected. Without this flag, one discriminating probe can let the gate pass
+while another probe is broken, dead or unstable. With it, that missing coverage
+makes the verdict `inconclusive` even if every other lesson passes. It does not
+prove a regression. Errors and demonstrated regressions still take precedence.
+
+For example, if a paging probe fails on the unchanged skill, fix the probe or
+responder before deploying a rewrite that depends on it. Check the report's
+`uncovered_required` list for lesson IDs. A required probe whose baseline and
+lesion discriminate still uses the usual candidate checks, including the
+identical-text shortcut. The flag adds no calls, does not change the budget,
+and defaults to `false`. Older readers reject the new key rather than ignoring it.
+
 ## Testing one insertion without deleting adjacent rules
 
 If a lesson shares a paragraph with other instructions, removing the paragraph can make a probe

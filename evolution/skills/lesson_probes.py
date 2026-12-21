@@ -19,7 +19,8 @@ gate the candidate:
 Sidecar handling fails closed: ``SKILL.probes.jsonl`` absent means "no gate"
 (lesson-like passages are listed as unguarded); present but malformed, oversized,
 ambiguous or orphaned means the gate fails. A present sidecar whose probes all
-turn out dead or broken also fails, since it guards nothing.
+turn out dead or broken also fails, since it guards nothing. A probe marked
+``required: true`` must discriminate even when other probes already gate.
 
 Opt-in is explicit: the sidecar's first entry is a header
 ``{"lesson_probes": {"version": 1, "samples": N, "max_model_calls": M}}``. The worst case,
@@ -55,7 +56,7 @@ MAX_FIELD_CHARS = 2000
 MAX_PHRASES = 10
 MAX_OUTPUT_CHARS = 20_000
 _KEYS = {"lesson_id", "anchor", "scenario", "must_include", "must_not_include", "must_include_any",
-         "choices", "expect", "note", "prior_body_sha256"}
+         "choices", "expect", "note", "prior_body_sha256", "required"}
 _HEADER_KEYS = {"version", "samples", "max_model_calls"}
 MIN_SAMPLES, MAX_SAMPLES = 2, 5
 MAX_MODEL_CALLS = MAX_PROBES * 3 * MAX_SAMPLES
@@ -82,6 +83,7 @@ class LessonProbe:
     choices: tuple[str, ...] = ()
     expect: Optional[str] = None
     prior_body_sha256: Optional[str] = None
+    required: bool = False
 
     def lesion(self, baseline: str) -> Optional[str]:
         if self.prior_body_sha256 is None:
@@ -184,7 +186,10 @@ def _parse_probe(obj, where: str) -> LessonProbe:
     unknown = set(obj) - _KEYS
     if unknown:
         raise ProbeFileError(f"{where}: unknown key(s) {sorted(unknown)}")
-    fields = {}
+    required = obj.get("required", False)
+    if type(required) is not bool:
+        raise ProbeFileError(f"{where}: required must be a boolean")
+    fields = {"required": required}
     for key in ("lesson_id", "anchor", "scenario"):
         val = obj.get(key)
         if not isinstance(val, str) or not val.strip() or len(val) > MAX_FIELD_CHARS:
@@ -338,6 +343,7 @@ class ProbeOutcome:
     candidate_passed: Optional[bool] = None  # None for non-gating or inconclusive candidate
     detail: str = ""
     samples: dict = field(default_factory=dict)  # arm -> list of per-sample pass/fail
+    required: bool = False
 
     @property
     def regressed(self) -> bool:
@@ -365,6 +371,10 @@ class ProbeReport:
         return [o for o in self.outcomes if o.regressed]
 
     @property
+    def uncovered_required(self) -> list[str]:
+        return [o.lesson_id for o in self.outcomes if o.required and o.status != "discriminating"]
+
+    @property
     def verdict(self) -> str:
         """invalid | error | regression | inconclusive | pass (first match wins)."""
         if self.error:
@@ -373,7 +383,7 @@ class ProbeReport:
             return "error"
         if self.regressions:
             return "regression"
-        if any(o.inconclusive for o in self.outcomes) or not self.count("discriminating"):
+        if self.uncovered_required or any(o.inconclusive for o in self.outcomes) or not self.count("discriminating"):
             return "inconclusive"
         return "pass"
 
@@ -386,6 +396,8 @@ class ProbeReport:
             return f"invalid probe sidecar: {self.error}"
         parts = [f"verdict {self.verdict}", f"{self.count('discriminating')}/{len(self.outcomes)} probes gate",
                  f"{len(self.regressions)} regression(s)"]
+        if self.uncovered_required:
+            parts.append("required probes not gating: " + ", ".join(self.uncovered_required))
         inc = sum(o.inconclusive for o in self.outcomes)
         if inc:
             parts.append(f"{inc} inconclusive")
@@ -398,6 +410,7 @@ class ProbeReport:
     def to_dict(self) -> dict:
         return {"passed": self.passed, "verdict": self.verdict, "summary": self.summary(), "error": self.error,
                 "responder_calls": self.responder_calls, "call_budget": self.call_budget, "samples": self.samples,
+                "uncovered_required": self.uncovered_required,
                 "outcomes": [{**asdict(o), "regressed": o.regressed, "inconclusive": o.inconclusive}
                              for o in self.outcomes],
                 "unguarded": self.unguarded}
@@ -451,7 +464,7 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
         return results, why
 
     for p in probes:
-        o = ProbeOutcome(p.lesson_id, "error")
+        o = ProbeOutcome(p.lesson_id, "error", required=p.required)
         report.outcomes.append(o)
         lesion = p.lesion(baseline)
         if lesion is None:
@@ -585,6 +598,8 @@ def gate(probes: Optional[list[LessonProbe]], baseline: str, candidate: str, res
         msg = f"Lesson probes OK: {report.summary()}"
     elif report.regressions:
         msg = "Lost behavior guarded by lesson(s): " + ", ".join(o.lesson_id for o in report.regressions)
+    elif report.uncovered_required:
+        msg = f"Required lesson coverage missing: {report.summary()}"
     elif report.verdict == "inconclusive":
         msg = f"Lesson probes inconclusive (unstable behavior, not a regression): {report.summary()}"
     else:

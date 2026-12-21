@@ -154,6 +154,45 @@ def test_controls_require_two_nonempty_parseable_panels():
             lp._probe({**CHOICE, "controls": bad}, "test")
 
 
+@pytest.mark.parametrize("status", ["broken", "dead", "unstable"])
+def test_required_lesson_needs_coverage_even_when_another_probe_gates(tmp_path, status):
+    base = baseline_body()
+    rows = probe_dicts()[:2]
+    candidate = base.replace(rows[1]["anchor"], "")
+
+    def check():
+        answers = iter({"broken": [False, False], "dead": [True] * 4,
+                        "unstable": [True, False]}[status])
+
+        def respond(text, prompt):
+            if prompt == rows[1]["scenario"]:
+                return "revert commit" if next(answers) else "no match"
+            return extractive_responder(text, prompt)
+
+        return run_probes(base, candidate, _probes(tmp_path, rows), respond)
+
+    optional = check()
+    assert optional.passed and optional.count(status) == 1
+    rows[1]["required"] = True
+    required = check()
+    assert required.verdict == "inconclusive" and not required.regressions
+    assert required.responder_calls == optional.responder_calls
+    assert required.to_dict()["uncovered_required"] == [rows[1]["lesson_id"]]
+    assert rows[1]["lesson_id"] in required.summary()
+
+
+def test_required_probe_is_boolean_and_can_pass_or_regress(tmp_path):
+    row = dict(probe_dicts()[0], required=True)
+    probes = _probes(tmp_path, [row])
+    base = baseline_body()
+    assert run_probes(base, base, probes, extractive_responder).passed
+    lost = run_probes(base, base.replace(row["anchor"], ""), probes, extractive_responder)
+    assert lost.verdict == "regression"
+    for bad in (1, "false", None):
+        with pytest.raises(ProbeFileError, match="required"):
+            _probes(tmp_path, [dict(row, required=bad)])
+
+
 def test_dead_and_broken_never_gate_and_all_dead_fails_closed(tmp_path):
     base = baseline_body()
     dead = {"lesson_id": "dead", "anchor": LESSONS[0][1], "scenario": "Prefer short summaries",
