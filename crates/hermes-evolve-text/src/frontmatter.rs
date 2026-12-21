@@ -237,6 +237,10 @@ fn block_scalar_header(rest: &[u8]) -> Option<BlockScalarHeader> {
 /// indicators the same way. Each leading `-`, `?`, or `:` indicator followed
 /// by spaces, a tab, or end of line advances the effective indentation to the
 /// column where the following node begins.
+///
+/// Block-context mapping colons track the key column directly while scanning,
+/// so this approximation is only consulted for colons inside multi-line flow
+/// collections, where it bounds plain-scalar continuation lines.
 fn effective_header_indent(line: &str) -> usize {
     let bytes = line.as_bytes();
     let mut index = bytes.iter().take_while(|&&byte| byte == b' ').count();
@@ -407,11 +411,16 @@ struct AliasScanner {
     /// a later line than the `:`, `-`, `?`, or tag that expects its value.
     pending_block_indent: Option<usize>,
     /// Indentation of the enclosing collection for a block scalar opened later
-    /// on the current line: the mapping key column after a `:`, or the column of
+    /// on the current line: the mapping key column after a `:`, the explicit
+    /// value indicator's own column when it leads the line, or the column of
     /// the last `-`/`?` block indicator.
     line_block_parent: Option<usize>,
     /// Whether a mapping colon or block indicator appeared on the current line.
     line_has_indicator: bool,
+    /// Column of the first non-indicator node token on the current line, or
+    /// `None` while only whitespace and leading block indicators (`- `, `? `,
+    /// `: `) have been scanned.
+    first_key_col: Option<usize>,
 }
 
 impl Default for AliasScanner {
@@ -427,6 +436,7 @@ impl Default for AliasScanner {
             pending_block_indent: None,
             line_block_parent: None,
             line_has_indicator: false,
+            first_key_col: None,
         }
     }
 }
@@ -516,6 +526,7 @@ impl AliasScanner {
         let header_indent = effective_header_indent(line);
         self.line_block_parent = self.pending_block_indent;
         self.line_has_indicator = false;
+        self.first_key_col = None;
         let mut index = 0;
         while index < bytes.len() {
             if self.advance_quote(bytes, &mut index) {
@@ -607,6 +618,7 @@ impl AliasScanner {
                 "YAML merge tags are not allowed".to_owned(),
             ));
         }
+        self.note_key_token(*index);
         *index = end;
         self.scalar = ScalarMode::None;
         self.can_start_quote = true;
@@ -619,12 +631,15 @@ impl AliasScanner {
     /// Entering a flow collection deeper than [`MAX_DEPTH`] is rejected here,
     /// before the YAML parser recurses into the collection, so hostile
     /// nesting cannot exhaust the stack ahead of the depth accounting that
-    /// runs after parsing.
-    fn apply_flow_indicator(&mut self, byte: u8) -> Result<()> {
+    /// runs after parsing. A flow collection that opens at the top level of
+    /// the line records its column as the line's first key token, so
+    /// `[key]: |` parents its block scalar at the collection's column.
+    fn apply_flow_indicator(&mut self, byte: u8, index: usize) -> Result<()> {
         let structural = match byte {
             b'[' | b'{' => {
                 let structural = self.can_start_quote || self.flow_depth > 0;
                 if structural {
+                    self.note_key_token(index);
                     self.flow_depth = self.flow_depth.saturating_add(1);
                     if self.flow_depth > MAX_DEPTH {
                         return Err(TextError::InvalidYaml(
@@ -655,6 +670,13 @@ impl AliasScanner {
     }
 
     /// Updates mapping colon state at `bytes[index]`.
+    ///
+    /// In block context the enclosing column for a block scalar opened later
+    /// on the line is the first key token's column, or the colon's own column
+    /// when the colon itself is the leading explicit value indicator, so
+    /// `: |` parents at column 0 while `: key: |` and `? key: |` parent at
+    /// the key's column. Inside flow collections the line's effective header
+    /// indentation keeps bounding plain-scalar continuation lines.
     fn handle_colon(
         &mut self,
         bytes: &[u8],
@@ -667,8 +689,13 @@ impl AliasScanner {
         let mapping =
             is_mapping_colon(next) || (self.flow_depth > 0 && matches!(next, Some(b'"' | b'\'')));
         if mapping {
-            *value_base_indent = header_indent;
-            self.line_block_parent = Some(header_indent);
+            let parent = if self.flow_depth == 0 {
+                self.first_key_col.unwrap_or(index)
+            } else {
+                header_indent
+            };
+            *value_base_indent = parent;
+            self.line_block_parent = Some(parent);
             self.line_has_indicator = true;
         }
         self.scalar = if mapping {
@@ -732,8 +759,19 @@ impl AliasScanner {
         true
     }
 
-    /// Starts or continues a plain scalar at the current byte.
-    fn start_plain_scalar(&mut self) {
+    /// Records `index` as the column of the first node token on the line.
+    ///
+    /// A plain or quoted key, a tag, or a flow collection that opens the
+    /// line all anchor later block-context mapping colons at their column.
+    fn note_key_token(&mut self, index: usize) {
+        if self.flow_depth == 0 && self.first_key_col.is_none() {
+            self.first_key_col = Some(index);
+        }
+    }
+
+    /// Starts or continues a plain scalar at `bytes[index]`.
+    fn start_plain_scalar(&mut self, index: usize) {
+        self.note_key_token(index);
         self.scalar = ScalarMode::Plain;
         self.boundary = Boundary::Content;
         self.can_start_quote = false;
@@ -758,12 +796,14 @@ impl AliasScanner {
         match byte {
             b'#' if self.boundary.is_ws() => return Ok(true),
             b'\'' if self.can_start_quote => {
+                self.note_key_token(index);
                 self.scalar = ScalarMode::Single;
                 self.boundary = Boundary::Content;
                 self.can_start_quote = false;
                 self.line_block_parent = None;
             }
             b'"' if self.can_start_quote => {
+                self.note_key_token(index);
                 self.scalar = ScalarMode::Double;
                 self.boundary = Boundary::Content;
                 self.can_start_quote = false;
@@ -771,11 +811,11 @@ impl AliasScanner {
             }
             b'&' | b'*' if self.boundary.is_delim() => {
                 reject_anchor_or_alias(bytes, index)?;
-                self.start_plain_scalar();
+                self.start_plain_scalar(index);
             }
             b'<' if self.boundary.is_delim() && bytes.get(index + 1) == Some(&b'<') => {
                 reject_merge_key(bytes, index)?;
-                self.start_plain_scalar();
+                self.start_plain_scalar(index);
             }
             b'|' | b'>'
                 if self.boundary.is_delim() && self.can_start_quote && self.flow_depth == 0 =>
@@ -788,16 +828,16 @@ impl AliasScanner {
                 if self.open_block_scalar(bytes, index, parent) {
                     return Ok(true);
                 }
-                self.start_plain_scalar();
+                self.start_plain_scalar(index);
             }
             b':' => self.handle_colon(bytes, index, header_indent, value_base_indent),
             b'-' => self.handle_dash(bytes, index),
             b'?' => self.handle_question(bytes, index),
-            b'[' | b'{' | b']' | b'}' | b',' => self.apply_flow_indicator(byte)?,
+            b'[' | b'{' | b']' | b'}' | b',' => self.apply_flow_indicator(byte, index)?,
             b' ' | b'\t' | b'\r' | b'\n' => {
                 self.boundary = Boundary::Whitespace;
             }
-            _ => self.start_plain_scalar(),
+            _ => self.start_plain_scalar(index),
         }
         Ok(false)
     }
@@ -814,9 +854,10 @@ impl AliasScanner {
 /// YAML block scalars (`|` and `>`) are tracked so quote characters and
 /// comments inside raw block content cannot desynchronize the quote state and
 /// hide anchors or aliases in later lines. The enclosing collection's column —
-/// the mapping key after a `:`, the last `-`/`?` block indicator, or the
-/// pending value position on an earlier line — bounds the block body, and a
-/// document-root block scalar only ends at a document marker.
+/// the mapping key after a `:`, the explicit value indicator itself when it
+/// leads the line, the last `-`/`?` block indicator, or the pending value
+/// position on an earlier line — bounds the block body, and a document-root
+/// block scalar only ends at a document marker.
 ///
 /// Node tags (`!...`) are consumed at value-start position so the tagged node
 /// still scans accurately; the `!!merge` tag and its verbatim form
@@ -1464,6 +1505,18 @@ mod tests {
     #[test]
     fn value_indicator_compact_mapping_block_scalar_cannot_hide_anchor() {
         assert_anchor_rejected(": key: |\n  &a x: 1\n  &b y: *a");
+    }
+
+    #[test]
+    fn bare_value_indicator_block_scalar_cannot_hide_anchor() {
+        assert_anchor_rejected("? key\n: |\n  \"\nbar: &a [1, 2]\nbaz: *a");
+        assert_anchor_rejected(": |\n  \"\n- &a [1, 2]");
+    }
+
+    #[test]
+    fn bare_value_indicator_block_scalar_keeps_literal_anchor_text() {
+        let parsed = parse_frontmatter_strict("? description\n: |\n  literal & and *\n").unwrap();
+        assert_eq!(parsed, json!({"description": "literal & and *\n"}));
     }
 
     #[test]
