@@ -944,6 +944,128 @@ fn stats_contracts() {
 }
 
 #[test]
+fn test_recovered_rejection_is_not_a_clean_win_even_in_legacy_replay() {
+    let spec = tasks::load_split("dev", Some(1)).unwrap().remove(0);
+    let family = spec.family.as_str();
+    let plan = VerifyPlan {
+        split: "dev".to_owned(),
+        per_family: 1,
+        policies: command_tokens(&["full"]),
+        model: "reference".to_owned(),
+        family: Some(spec.family.clone()),
+        alternate: false,
+        num_predict: None,
+        permute: false,
+    };
+    let mut replies: Vec<String> = vec!["bogus".to_owned()];
+    replies.extend(spec.reference.iter().cloned());
+    let replies = RefCell::new(replies.into_iter());
+    let actor = ScriptedAgent::new("reference", move |_messages: &[ChatMessage]| {
+        format!(
+            "ACTION: {}",
+            replies.borrow_mut().next().unwrap_or_default()
+        )
+    });
+    let episode = runner::run_episode(
+        &spec,
+        "full",
+        &actor,
+        &CallBudget::new(i64::try_from(spec.budget).unwrap()),
+    )
+    .unwrap();
+    assert!(episode.success);
+    assert_eq!(episode.parse_errors, 0);
+    assert_eq!(episode.rejected_actions, 1);
+    let stored = runner::load_record(&episode.to_stored_row_json()).unwrap();
+    assert_eq!(stored["rejected_actions"], 1);
+    let row = episode.to_value().unwrap();
+    assert_eq!(row["rejected_actions"], 1);
+
+    let mismatched = with_field(&row, "rejected_actions", json!(0));
+    let error = runner::verify_episodes(&[mismatched], &plan)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("rejected_actions"), "{error}");
+
+    let mut legacy = row.clone();
+    let _ = legacy.as_object_mut().unwrap().remove("rejected_actions");
+    let direct = stats::paired_report(std::slice::from_ref(&legacy), "full").unwrap();
+    let direct_value = serde_json::to_value(&direct).unwrap();
+    for key in [
+        "rejected_actions",
+        "invalid_actions",
+        "clean_success",
+        "clean_rate",
+    ] {
+        assert!(
+            direct_value["families"][family]["full"][key].is_null(),
+            "legacy {key} should be unknown"
+        );
+    }
+
+    let verified = runner::verify_episodes(std::slice::from_ref(&legacy), &plan).unwrap();
+    assert_eq!(verified.len(), 1);
+    assert!(legacy.get("rejected_actions").is_none());
+    assert_eq!(verified[0]["rejected_actions"], 1);
+
+    let result = stats::paired_report(&verified, "full").unwrap();
+    let value = serde_json::to_value(&result).unwrap();
+    let arm = &value["families"][family]["full"];
+    assert_eq!(arm["success"], 1);
+    assert_eq!(arm["parse_errors"], 0);
+    assert_eq!(arm["rejected_actions"], 1);
+    assert_eq!(arm["invalid_actions"], 1);
+    assert_eq!(arm["clean_success"], 0);
+    assert_eq!(arm["clean_rate"], json!(0.0));
+    let verified_row = policy_row(&result, family, "full");
+    assert_eq!(verified_row.rejected_actions, Some(1));
+    assert_eq!(verified_row.invalid_actions, Some(1));
+    assert_eq!(verified_row.clean_success, Some(0));
+    assert_eq!(verified_row.clean_rate, Some(0.0));
+}
+
+#[test]
+fn clean_and_legacy_rows_render_distinct_markdown_columns() {
+    let known = with_field(
+        &stats_episode("known-1", "known_family", "full", true, 2),
+        "rejected_actions",
+        json!(1),
+    );
+    let empty_pair = with_field(
+        &stats_episode("other-1", "known_family", "head_only", true, 2),
+        "rejected_actions",
+        json!(0),
+    );
+    let legacy = stats_episode("legacy-1", "legacy_family", "full", true, 2);
+    let report = stats::paired_report(&[known, empty_pair, legacy], "full").unwrap();
+    assert_eq!(
+        policy_row(&report, "known_family", "full").clean_success,
+        Some(0)
+    );
+    assert_eq!(
+        policy_row(&report, "known_family", "full").invalid_actions,
+        Some(1)
+    );
+    assert_eq!(
+        policy_row(&report, "legacy_family", "full").clean_success,
+        None
+    );
+
+    let markdown = stats::markdown(&report);
+    assert!(markdown.contains("| rejected | invalid | clean/n |"));
+    let separator = format!("|{}", "---|".repeat(16));
+    assert!(markdown.lines().any(|line| line == separator.as_str()));
+    assert!(markdown.contains("| 1 | 1 | 0/1 |"));
+    assert!(markdown.matches("| — | — | — |").count() >= 2);
+    let footer =
+        "Invalid actions = parse errors + parsed rejections + violations. Clean wins have none.";
+    assert!(markdown.contains(footer));
+    let footer_at = markdown.find(footer).unwrap();
+    let length_at = markdown.find("Length and empty stops").unwrap();
+    assert!(footer_at < length_at);
+}
+
+#[test]
 fn stats_rare_and_empty_contracts() {
     let mut rare = Vec::new();
     for index in 0..16 {

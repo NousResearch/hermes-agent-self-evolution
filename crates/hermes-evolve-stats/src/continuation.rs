@@ -117,6 +117,9 @@ pub struct Episode {
     pub prompt_tokens: u64,
     /// Output tokens metered for the episode.
     pub output_tokens: u64,
+    /// Parsed actions rejected by the environment; absent in legacy rows.
+    #[serde(default)]
+    pub rejected_actions: Option<u64>,
 }
 
 /// Status applied when an episode does not carry one.
@@ -153,6 +156,14 @@ pub struct PolicyRow {
     pub prompt_tokens: u64,
     /// Output tokens across paired instances.
     pub output_tokens: u64,
+    /// Parsed actions rejected by the environment, when every paired row reports them.
+    pub rejected_actions: Option<u64>,
+    /// Parse errors plus parsed rejections plus violations, when fully known.
+    pub invalid_actions: Option<u64>,
+    /// Successful instances with no parse errors, rejections, or violations.
+    pub clean_success: Option<u64>,
+    /// Clean success rate rounded to three decimals (`None` without pairs).
+    pub clean_rate: Option<f64>,
     /// Reference breaks caused by the arm (non-reference policies only).
     pub breaks_vs_ref: Option<u64>,
     /// Reference failures fixed by the arm (non-reference policies only).
@@ -346,6 +357,9 @@ fn policy_row(
     let mut checkpoint_chars = 0u128;
     let mut prompt_tokens = 0u128;
     let mut output_tokens = 0u128;
+    let mut rejected_total = 0u128;
+    let mut clean_total = 0u64;
+    let mut rejected_known = true;
     for id in &ids {
         let episode = &arm[*id];
         if episode.success {
@@ -353,6 +367,19 @@ fn policy_row(
         }
         violations += u128::from(episode.violation);
         parse_errors += u128::from(episode.parse_errors);
+        match episode.rejected_actions {
+            Some(rejected) => {
+                rejected_total += u128::from(rejected);
+                if episode.success
+                    && episode.violation == 0
+                    && episode.parse_errors == 0
+                    && rejected == 0
+                {
+                    clean_total += 1;
+                }
+            }
+            None => rejected_known = false,
+        }
         length_stops += episode
             .actions
             .iter()
@@ -380,6 +407,19 @@ fn policy_row(
     } else {
         Some(round_places(exact_ratio(checkpoint_chars, n), 1))
     };
+    // Legacy summaries without replay cannot establish a clean trajectory.
+    let (rejected_actions, invalid_actions, clean_success, clean_rate) = if rejected_known {
+        let rejected = narrow_u64(rejected_total)?;
+        let invalid = narrow_u64(parse_errors + rejected_total + violations)?;
+        let clean_rate = if ids.is_empty() {
+            None
+        } else {
+            Some(round_places(exact_ratio(u128::from(clean_total), n), 3))
+        };
+        (Some(rejected), Some(invalid), Some(clean_total), clean_rate)
+    } else {
+        (None, None, None, None)
+    };
     let extras = if is_reference {
         (None, None, None, None, None)
     } else {
@@ -399,6 +439,10 @@ fn policy_row(
         checkpoint_chars_mean,
         prompt_tokens: narrow_u64(prompt_tokens)?,
         output_tokens: narrow_u64(output_tokens)?,
+        rejected_actions,
+        invalid_actions,
+        clean_success,
+        clean_rate,
         breaks_vs_ref: extras.0,
         fixes_vs_ref: extras.1,
         mcnemar_p: extras.2,
@@ -498,10 +542,11 @@ pub fn markdown(report: &PairedReport) -> String {
         lines.push(format!("### {family}"));
         lines.push(format!(
             "| policy | n | success | rate [Wilson95] | breaks/fixes vs {} | McNemar p | \
-             Δturns (both ok) | violations | parse err | length | empty | calls | ckpt chars |",
+             Δturns (both ok) | violations | parse err | length | empty | calls | ckpt chars | \
+             rejected | invalid | clean/n |",
             report.reference
         ));
-        lines.push(format!("|{}", "---|".repeat(13)));
+        lines.push(format!("|{}", "---|".repeat(16)));
         for (policy, row) in &family_report.rows {
             lines.push(policy_line(policy, row));
         }
@@ -515,6 +560,10 @@ pub fn markdown(report: &PairedReport) -> String {
         }
     }
     if !report.families.is_empty() {
+        lines.push(
+            "Invalid actions = parse errors + parsed rejections + violations. Clean wins have none."
+                .to_owned(),
+        );
         lines.push(
             "Length and empty stops are included in parse errors; older traces may lack \
              these markers."
@@ -550,10 +599,17 @@ fn policy_line(policy: &str, row: &PolicyRow) -> String {
         (Some(_), Some(value)) => repr_f64(*value),
         (Some(_), None) => "None".to_owned(),
     };
+    let n = row.n;
+    let extra = match (row.rejected_actions, row.invalid_actions, row.clean_success) {
+        (Some(rejected), Some(invalid), Some(clean)) if n > 0 => {
+            format!("{rejected} | {invalid} | {clean}/{n}")
+        }
+        _ => "— | — | —".to_owned(),
+    };
     format!(
         "| {policy} | {} | {} | {rate} [{lo}, {hi}] | {bf} | {p} | {dt} | {} | {} | {} | {} | \
-         {} | {chars} |",
-        row.n,
+         {} | {chars} | {extra} |",
+        n,
         row.success,
         row.violations,
         row.parse_errors,

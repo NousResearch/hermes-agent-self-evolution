@@ -859,11 +859,14 @@ fn execute_run_grid(
         num_predict: model_limit,
         permute: args.permute,
     };
-    if let Err(error) = runner::verify_episodes(&rows, &verify_plan) {
-        outcome.code = 2;
-        outcome.line_err(&error.to_string());
-        return None;
-    }
+    let rows = match runner::verify_episodes(&rows, &verify_plan) {
+        Ok(rows) => rows,
+        Err(error) => {
+            outcome.code = 2;
+            outcome.line_err(&error.to_string());
+            return None;
+        }
+    };
     let report = match stats::paired_report(&rows, "full") {
         Ok(report) => report,
         Err(error) => {
@@ -1137,7 +1140,7 @@ fn verify_report_inputs(args: &ReportArgs, outcome: &mut CliOutcome) -> Result<(
             episodes.push(runner::load_record(line)?);
         }
     }
-    runner::verify_episodes_value(&episodes, &Value::Object((*object).clone()))?;
+    let episodes = runner::verify_episodes_value(&episodes, &Value::Object((*object).clone()))?;
     if remote {
         let meter = nous::verify_meter(&episodes, &receipts_path)?;
         if !meter.cost.is_finite() {

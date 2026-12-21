@@ -122,6 +122,21 @@ fn row_u64(object: &Map<String, Value>, key: &str) -> Result<u64> {
     }
 }
 
+/// Extract an optional unsigned counter, distinguishing absence from zero.
+fn row_optional_u64(object: &Map<String, Value>, key: &str) -> Result<Option<u64>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(u64::from(*flag))),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| ContinuationError::value(format!("invalid {key} field"))),
+        Some(_) => Err(ContinuationError::value(format!(
+            "missing or invalid {key} field"
+        ))),
+    }
+}
+
 /// Extract the violation counter field.
 fn row_violation(object: &Map<String, Value>) -> Result<u64> {
     match object.get("violation") {
@@ -169,6 +184,7 @@ fn row_to_stats(object: &Map<String, Value>, num_predict: Option<Number>) -> Res
         checkpoint_chars: row_u64(object, "checkpoint_chars")?,
         prompt_tokens: row_u64(object, "prompt_tokens")?,
         output_tokens: row_u64(object, "output_tokens")?,
+        rejected_actions: row_optional_u64(object, "rejected_actions")?,
     })
 }
 
@@ -281,6 +297,13 @@ fn row_pyjson(row: &PolicyRow) -> PyJson {
             "output_tokens".to_owned(),
             PyJson::Int(i128::from(row.output_tokens)),
         ),
+        (
+            "rejected_actions".to_owned(),
+            opt_uint(row.rejected_actions),
+        ),
+        ("invalid_actions".to_owned(), opt_uint(row.invalid_actions)),
+        ("clean_success".to_owned(), opt_uint(row.clean_success)),
+        ("clean_rate".to_owned(), opt_float(row.clean_rate)),
     ];
     if row.breaks_vs_ref.is_some() {
         entries.push(("breaks_vs_ref".to_owned(), opt_uint(row.breaks_vs_ref)));
@@ -384,7 +407,7 @@ impl Serialize for RowView<'_> {
     {
         let row = self.0;
         let reference = row.breaks_vs_ref.is_none();
-        let mut map = serializer.serialize_map(Some(if reference { 13 } else { 18 }))?;
+        let mut map = serializer.serialize_map(Some(if reference { 17 } else { 22 }))?;
         map.serialize_entry("n", &row.n)?;
         map.serialize_entry("success", &row.success)?;
         map.serialize_entry("rate", &row.rate)?;
@@ -398,6 +421,10 @@ impl Serialize for RowView<'_> {
         map.serialize_entry("checkpoint_chars_mean", &row.checkpoint_chars_mean)?;
         map.serialize_entry("prompt_tokens", &row.prompt_tokens)?;
         map.serialize_entry("output_tokens", &row.output_tokens)?;
+        map.serialize_entry("rejected_actions", &row.rejected_actions)?;
+        map.serialize_entry("invalid_actions", &row.invalid_actions)?;
+        map.serialize_entry("clean_success", &row.clean_success)?;
+        map.serialize_entry("clean_rate", &row.clean_rate)?;
         if !reference {
             map.serialize_entry("breaks_vs_ref", &row.breaks_vs_ref)?;
             map.serialize_entry("fixes_vs_ref", &row.fixes_vs_ref)?;

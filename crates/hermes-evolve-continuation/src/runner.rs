@@ -19,7 +19,7 @@ use hermes_evolve_lm::client::ChatMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::envs::{VIOLATION, parse_action};
+use crate::envs::{ERROR, VIOLATION, parse_action};
 use crate::error::{ContinuationError, Result};
 use crate::policies::{POLICY_NAMES, call_default_policy};
 use crate::pyjson::PyJson;
@@ -266,6 +266,9 @@ pub struct Episode {
     /// Ordered receipt digests when the route reports them.
     #[serde(default)]
     pub receipt_sha256: Vec<String>,
+    /// Parsed actions rejected by the environment.
+    #[serde(default)]
+    pub rejected_actions: usize,
 }
 
 /// Default status applied when an episode record omits it.
@@ -296,6 +299,7 @@ impl Episode {
             actions: Vec::new(),
             num_predict: None,
             receipt_sha256: Vec::new(),
+            rejected_actions: 0,
         }
     }
 
@@ -377,6 +381,10 @@ impl Episode {
                 ),
             ));
         }
+        entries.push((
+            "rejected_actions".to_owned(),
+            PyJson::Int(i128::try_from(self.rejected_actions).unwrap_or(i128::MAX)),
+        ));
         PyJson::Object(entries)
     }
 }
@@ -747,6 +755,12 @@ pub fn run_episode(
             &text,
         ));
         let outcome = env.apply(tokens.as_deref());
+        if tokens.is_some() && outcome.status == ERROR {
+            episode.rejected_actions = episode
+                .rejected_actions
+                .checked_add(1)
+                .ok_or_else(|| ContinuationError::runtime("rejected action count overflow"))?;
+        }
         if outcome.status == VIOLATION {
             episode.violation = true;
             break;
@@ -870,8 +884,8 @@ fn validate_plan(plan: &VerifyPlan) -> Result<()> {
     Ok(())
 }
 
-/// Re-execute logged actions against the frozen grid rather than trusting wins.
-pub fn verify_episodes(rows: &[Value], plan: &VerifyPlan) -> Result<()> {
+/// Replay the frozen grid and return copies with legacy rejections reconstructed.
+pub fn verify_episodes(rows: &[Value], plan: &VerifyPlan) -> Result<Vec<Value>> {
     validate_plan(plan)?;
     let mut specs = load_split(&plan.split, Some(plan.per_family))?;
     if let Some(family) = &plan.family {
@@ -887,10 +901,11 @@ pub fn verify_episodes(rows: &[Value], plan: &VerifyPlan) -> Result<()> {
     if grid.is_empty() || rows.len() != grid.len() {
         return Err(ContinuationError::value("incomplete grid"));
     }
+    let mut verified = Vec::with_capacity(rows.len());
     for (row, (spec, policy)) in rows.iter().zip(grid.iter()) {
-        verify_row(row, spec, policy, plan)?;
+        verified.push(verify_row(row, spec, policy, plan)?);
     }
-    Ok(())
+    Ok(verified)
 }
 
 /// Parse and validate one plan object before replay verification.
@@ -904,8 +919,8 @@ fn parse_flag(value: Option<&Value>, default: bool) -> Result<bool> {
     }
 }
 
-/// Verify rows against a JSON plan object using reference argument defaults.
-pub fn verify_episodes_value(rows: &[Value], plan: &Value) -> Result<()> {
+/// Verify rows against a JSON plan object and return reconstructed copies.
+pub fn verify_episodes_value(rows: &[Value], plan: &Value) -> Result<Vec<Value>> {
     let object = plan.as_object().ok_or_else(invalid_grid_plan)?;
     for key in object.keys() {
         if !matches!(
@@ -974,7 +989,7 @@ pub fn verify_episodes_value(rows: &[Value], plan: &Value) -> Result<()> {
 }
 
 /// Verify one recorded row against its replayed episode.
-fn verify_row(row: &Value, spec: &Spec, policy: &str, plan: &VerifyPlan) -> Result<()> {
+fn verify_row(row: &Value, spec: &Spec, policy: &str, plan: &VerifyPlan) -> Result<Value> {
     let Some(object) = row.as_object() else {
         return Err(ContinuationError::value("invalid replay actions"));
     };
@@ -990,7 +1005,17 @@ fn verify_row(row: &Value, spec: &Spec, policy: &str, plan: &VerifyPlan) -> Resu
     }
     let replay = replay_actions(spec, policy, &plan.model, &actions, plan.num_predict)?;
     validate_replay_usage(row, &replay)?;
-    compare_replay(row, &replay, &actions, spec, policy)
+    let mut verified = row.clone();
+    if let Some(map) = verified.as_object_mut()
+        && !map.contains_key("rejected_actions")
+    {
+        map.insert(
+            "rejected_actions".to_owned(),
+            Value::from(replay.rejected_actions),
+        );
+    }
+    compare_replay(&verified, &replay, &actions, spec, policy)?;
+    Ok(verified)
 }
 
 /// Replay one action list through a scripted responder.
@@ -1057,7 +1082,7 @@ fn compare_replay(
     spec: &Spec,
     policy: &str,
 ) -> Result<()> {
-    const KEYS: [&str; 15] = [
+    const KEYS: [&str; 16] = [
         "instance",
         "family",
         "policy",
@@ -1073,6 +1098,7 @@ fn compare_replay(
         "status",
         "actions",
         "num_predict",
+        "rejected_actions",
     ];
     for key in KEYS {
         let expected = replay_expected(replay, key, original_actions);
@@ -1121,6 +1147,7 @@ fn replay_expected(replay: &Episode, key: &str, original_actions: &[String]) -> 
         "num_predict" => replay
             .num_predict
             .map_or(Value::Null, |limit| Value::from(u64::from(limit))),
+        "rejected_actions" => Value::from(replay.rejected_actions),
         _ => Value::Null,
     }
 }
