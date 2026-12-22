@@ -479,6 +479,9 @@ pub fn write_atomic_detailed(path: &Path, bytes: &[u8]) -> Result<()> {
 /// `O_NOFOLLOW` is applied where its platform value is known, failing closed
 /// otherwise, so a temporary path swapped for a symbolic link is never
 /// followed.
+// The Result return type keeps signature parity with the #[cfg(unix)] body,
+// whose apply_no_follow call can fail; non-Unix builds never error here.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn temp_open_options() -> std::io::Result<OpenOptions> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -529,6 +532,9 @@ fn apply_file_mode(file: &File, mode: Option<u32>) -> Result<()> {
 }
 
 /// Non-Unix platforms keep their default temporary permissions.
+// The Result return type keeps signature parity with the #[cfg(unix)]
+// implementation above, which can fail; this stub never errors.
+#[allow(clippy::unnecessary_wraps)]
 #[cfg(not(unix))]
 fn apply_file_mode(_file: &File, _mode: Option<u32>) -> Result<()> {
     Ok(())

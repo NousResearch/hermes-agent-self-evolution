@@ -140,7 +140,8 @@ impl Fraction {
         })
     }
 
-    fn from_ratio(value: BigRational) -> Self {
+    /// Wrap an exact rational value for holdout arithmetic and `n/d` display.
+    pub fn from_ratio(value: BigRational) -> Self {
         Self {
             value,
             decimal: None,
@@ -394,6 +395,29 @@ pub fn heuristic_score(expected_behavior: &str, agent_output: &str) -> (f64, Str
     };
     let score = at_most(0.3 + 0.7 * overlap, 1.0);
     (score, feedback)
+}
+
+/// Exact holdout counterpart of [`heuristic_score`]; keeps equal keyword
+/// changes tied.
+///
+/// A blank output scores exact zero and a rubric without keywords scores the
+/// exact neutral one half. Otherwise the score is the exact rational
+/// `3/10 + 7/10 * overlap`, so equal keyword changes stay comparable without
+/// float rounding.
+pub fn heuristic_ratio(expected_behavior: &str, agent_output: &str) -> Fraction {
+    if trim_python(agent_output).is_empty() {
+        return Fraction::zero();
+    }
+    let rubric_terms = keywords(expected_behavior);
+    if rubric_terms.is_empty() {
+        return Fraction::from_ratio(BigRational::new(BigInt::from(1_u8), BigInt::from(2_u8)));
+    }
+    let output_terms = keywords(agent_output);
+    let matched = rubric_terms.intersection(&output_terms).count();
+    let overlap = BigRational::new(BigInt::from(matched), BigInt::from(rubric_terms.len()));
+    let score = BigRational::new(BigInt::from(3_u8), BigInt::from(10_u8))
+        + BigRational::new(BigInt::from(7_u8), BigInt::from(10_u8)) * overlap;
+    Fraction::from_ratio(score)
 }
 
 /// Extract sorted, meaningful lowercase keywords from text.

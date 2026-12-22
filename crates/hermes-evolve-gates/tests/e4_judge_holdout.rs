@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use hermes_evolve_gates::error::GatesError;
 use hermes_evolve_gates::fitness::{FitnessScore, ScoreValue, parse_score};
+use hermes_evolve_gates::heuristic_ratio;
 use hermes_evolve_gates::judge::{
     JudgeAdapter, JudgeCompletion, JudgeRequest, JudgeResult, LLMJudge, RubricJudge,
     score_judge_result,
@@ -334,11 +335,50 @@ fn holdout_metric_is_exact_and_refuses_ordinary_float_scoring() {
     );
     assert!(metric.score(&gold, &prediction).is_err());
     assert!(metric.evaluate(&gold, &prediction).is_err());
-    assert!(
+    // A judge-less holdout metric preserves exact keyword ratios instead.
+    assert_eq!(
         make_skill_metric_holdout(None, None, None)
             .holdout_score(&gold, &prediction)
-            .is_err()
+            .unwrap()
+            .to_string(),
+        "3/10"
     );
+}
+
+#[test]
+fn heuristic_ratio_keeps_exact_keyword_overlap_tied() {
+    let gold = GoldExample::new("task", "alpha bravo charlie");
+    let metric = make_skill_metric_holdout(None, None, None);
+    let scores: Vec<String> = ["nothing", "alpha", "alpha bravo", "alpha bravo charlie"]
+        .iter()
+        .map(|text| {
+            metric
+                .holdout_score(&gold, &Prediction::new(*text))
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(scores, ["3/10", "8/15", "23/30", "1"]);
+    // The ratios match the direct reference scorer without float rounding.
+    for (text, expected) in [
+        ("nothing", "3/10"),
+        ("alpha", "8/15"),
+        ("alpha bravo", "23/30"),
+        ("alpha bravo charlie", "1"),
+    ] {
+        assert_eq!(
+            heuristic_ratio("alpha bravo charlie", text)
+                .to_string()
+                .as_str(),
+            expected
+        );
+    }
+    // Blank output scores exact zero and rubrics without keywords score one half.
+    assert_eq!(
+        heuristic_ratio("alpha bravo charlie", "  \n\t").to_string(),
+        "0"
+    );
+    assert_eq!(heuristic_ratio("", "anything").to_string(), "1/2");
 }
 
 #[test]

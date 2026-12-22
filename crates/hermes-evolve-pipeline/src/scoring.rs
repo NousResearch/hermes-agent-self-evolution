@@ -31,15 +31,15 @@ pub(crate) struct ScoredHoldout {
     pub baseline_scores: Vec<f64>,
     /// Candidate score for each holdout example in dataset order.
     pub evolved_scores: Vec<f64>,
-    /// Exact baseline scores when the judge holdout metric is active.
+    /// Exact baseline scores when the holdout metric stays exact.
     pub baseline_exact_scores: Option<Vec<Fraction>>,
-    /// Exact candidate scores when the judge holdout metric is active.
+    /// Exact candidate scores when the holdout metric stays exact.
     pub evolved_exact_scores: Option<Vec<Fraction>>,
     /// First arm executed per example: `0` baseline, `1` candidate.
     pub first_arm: Vec<u8>,
 }
 
-/// One score in either the ordinary or exact judge-holdout representation.
+/// One score in either the ordinary float or exact holdout representation.
 enum ExampleScore {
     Float(f64),
     Exact(Fraction, f64),

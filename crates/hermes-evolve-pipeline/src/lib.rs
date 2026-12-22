@@ -13,6 +13,7 @@ pub mod diff;
 pub mod error;
 pub mod fsutil;
 pub mod judge_client;
+pub mod keyword_tail;
 pub mod mock;
 pub mod optimizer;
 pub mod options;

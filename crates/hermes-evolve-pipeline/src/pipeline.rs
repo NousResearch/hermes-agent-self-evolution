@@ -26,24 +26,24 @@ use hermes_evolve_optimize::skill_module::{
     MAX_SKILL_FILE_BYTES, SkillDocument, SkillPredictor, find_skill, load_skill, reassemble_skill,
     skill_search_dirs,
 };
-use hermes_evolve_stats::permutation::{
-    PairedPermutationOptions, paired_permutation_pvalue, paired_permutation_pvalue_exact,
-};
+use hermes_evolve_stats::permutation::{PairedPermutationOptions, paired_permutation_pvalue_exact};
 use hermes_evolve_text::constraints::char_count;
+use num_rational::BigRational;
 use serde_json::{Map, Value};
 
 use crate::artifacts::RunDirectory;
 use crate::dataset::{
     DatasetProvider, DatasetRequest, HoldoutUnit, audit_dataset, exact_unit_means, holdout_units,
-    split_overlap_counts, unit_means, validate_dataset_limits,
+    split_overlap_counts, validate_dataset_limits,
 };
 use crate::diff::unified_diff;
 use crate::error::{PipelineError, Result};
 use crate::fsutil;
+use crate::keyword_tail::keyword_tail;
 use crate::optimizer::{OptimizeRequest, SkillOptimizer, body_char_budget};
 use crate::options::{EvalSource, MetricKind, PipelineOptions};
 use crate::scoring::{ScoreFailure, ScoredHoldout, score_pairs};
-use crate::util::{elapsed_seconds, ensure_finite, json_count, json_f64, mean_finite, seed_i64};
+use crate::util::{elapsed_seconds, ensure_finite, json_count, json_f64, seed_i64};
 use crate::{
     EXIT_BUDGET, EXIT_ERROR, EXIT_NO_IMPROVEMENT, EXIT_OK, EXIT_SKIPPED, MAX_CANDIDATE_BYTES,
     MAX_DATASET_EXAMPLES, MAX_FROZEN_SKILL_SIZE, MIN_HOLDOUT_EXAMPLES, MIN_TRAIN_EXAMPLES,
@@ -51,6 +51,13 @@ use crate::{
 
 /// Fatal message reported when the baseline skill cannot be parsed or validated.
 const INVALID_BASELINE_SKILL: &str = "Invalid baseline skill; repair it before optimization";
+
+/// Largest mixed keyword vote count the bounded tail histogram handles.
+const KEYWORD_TAIL_MAX_N: usize = 512;
+/// State bound for the bounded keyword tail histogram.
+const KEYWORD_TAIL_MAX_STATES: usize = 20_000;
+/// Exact enumeration cutoff the paired test uses for keyword holdout scores.
+const HEURISTIC_EXACT_MAX_N: usize = 24;
 
 /// Final status of one evolution run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -915,7 +922,12 @@ fn execute_run(
             value_map([("constraints_passed", Value::Null)]),
         );
     }
-    if prepared.options.metric == MetricKind::Judge {
+    if matches!(
+        prepared.options.metric,
+        MetricKind::Judge | MetricKind::Heuristic
+    ) {
+        // Holdout scoring keeps judge composites and keyword ratios exact;
+        // literal exact labels score as ordinary floats like the reference.
         metric = metric.with_holdout(true);
     }
     let context = FinishContext {
@@ -1720,9 +1732,23 @@ struct HoldoutStats {
     p_value: f64,
     significant: bool,
     judge_unit_ratios: Option<(Vec<String>, Vec<String>)>,
+    heuristic_unit_ratios: Option<(Vec<String>, Vec<String>)>,
+    heuristic_exact_max_n: Option<usize>,
+    heuristic_histogram: Option<HeuristicHistogram>,
+}
+
+/// Bounds and usage of the bounded keyword tail count.
+struct HeuristicHistogram {
+    max_n: usize,
+    max_states: usize,
+    used: bool,
 }
 
 /// Compute unit means, paired p-value, and significance verdict.
+///
+/// Every metric keeps exact unit means: judge composites and keyword ratios
+/// arrive as exact rationals, and literal float scores convert exactly like
+/// the reference means.
 fn compute_stats(
     prepared: &PreparedRun,
     units: &[HoldoutUnit],
@@ -1737,47 +1763,33 @@ fn compute_stats(
         (Some(baseline), Some(evolved)) => {
             compute_exact_stats(prepared, units, scored, baseline, evolved)
         }
-        (None, None) => compute_float_stats(prepared, units, scored),
+        (None, None) => {
+            let baseline = float_fractions(&scored.baseline_scores)?;
+            let evolved = float_fractions(&scored.evolved_scores)?;
+            compute_exact_stats(prepared, units, scored, &baseline, &evolved)
+        }
         _ => Err(PipelineError::Value(
             "holdout score representations must match".to_owned(),
         )),
     }
 }
 
-/// Compute ordinary holdout statistics for heuristic and literal metrics.
-fn compute_float_stats(
-    prepared: &PreparedRun,
-    units: &[HoldoutUnit],
-    scored: &ScoredHoldout,
-) -> Result<HoldoutStats> {
-    let baseline_units = unit_means(units, &scored.baseline_scores)?;
-    let evolved_units = unit_means(units, &scored.evolved_scores)?;
-    let avg_baseline = mean_finite(&baseline_units)?;
-    let avg_evolved = mean_finite(&evolved_units)?;
-    let improvement = ensure_finite(avg_evolved - avg_baseline, "improvement")?;
-    let p_value = paired_permutation_pvalue(
-        &baseline_units,
-        &evolved_units,
-        permutation_options(prepared)?,
-    )?;
-    let p_value = ensure_finite(p_value, "p_value")?;
-    let significant = improvement > 0.0 && p_value < prepared.config.significance_alpha;
-    Ok(HoldoutStats {
-        baseline_scores: scored.baseline_scores.clone(),
-        evolved_scores: scored.evolved_scores.clone(),
-        first_arm: scored.first_arm.clone(),
-        baseline_units,
-        evolved_units,
-        avg_baseline,
-        avg_evolved,
-        improvement,
-        p_value,
-        significant,
-        judge_unit_ratios: None,
-    })
+/// Convert holdout float scores to their exact rational values.
+///
+/// Every score reaching this point is finite, so the conversion mirrors the
+/// reference `Fraction(float)` exactly.
+fn float_fractions(scores: &[f64]) -> Result<Vec<Fraction>> {
+    scores
+        .iter()
+        .map(|score| {
+            BigRational::from_float(*score)
+                .map(Fraction::from_ratio)
+                .ok_or_else(|| PipelineError::Value("holdout scores must be finite".to_owned()))
+        })
+        .collect()
 }
 
-/// Compute judge holdout statistics without converting exact scores to floats.
+/// Compute holdout statistics without converting exact scores to floats.
 fn compute_exact_stats(
     prepared: &PreparedRun,
     units: &[HoldoutUnit],
@@ -1798,20 +1810,57 @@ fn compute_exact_stats(
         .cloned()
         .collect();
     let evolved_ratios: Vec<_> = evolved_exact.iter().map(Fraction::ratio).cloned().collect();
-    let p_value = paired_permutation_pvalue_exact(
-        &baseline_ratios,
-        &evolved_ratios,
-        permutation_options(prepared)?,
-    )?;
+    let heuristic = prepared.options.metric == MetricKind::Heuristic;
+    let (p_value, heuristic_histogram) = if heuristic {
+        // Use the full bounded meet-in-the-middle range for keyword scores.
+        // Above 24, requesting enumeration would trigger an exponential walk.
+        let tail = keyword_tail(
+            &baseline_exact,
+            &evolved_exact,
+            KEYWORD_TAIL_MAX_N,
+            KEYWORD_TAIL_MAX_STATES,
+        );
+        let histogram = HeuristicHistogram {
+            max_n: KEYWORD_TAIL_MAX_N,
+            max_states: KEYWORD_TAIL_MAX_STATES,
+            used: tail.is_some(),
+        };
+        let options = PairedPermutationOptions {
+            exact_max_n: HEURISTIC_EXACT_MAX_N,
+            ..permutation_options(prepared)?
+        };
+        let p_value = match tail {
+            Some(tail) => tail,
+            None => paired_permutation_pvalue_exact(&baseline_ratios, &evolved_ratios, options)?,
+        };
+        (p_value, Some(histogram))
+    } else {
+        (
+            paired_permutation_pvalue_exact(
+                &baseline_ratios,
+                &evolved_ratios,
+                permutation_options(prepared)?,
+            )?,
+            None,
+        )
+    };
     let p_value = ensure_finite(p_value, "p_value")?;
     let significant =
         improvement_exact > Fraction::zero() && p_value < prepared.config.significance_alpha;
     let baseline_units = exact_float_slice(&baseline_exact, "baseline_unit_scores")?;
     let evolved_units = exact_float_slice(&evolved_exact, "evolved_unit_scores")?;
-    let judge_unit_ratios = Some((
-        baseline_exact.iter().map(ToString::to_string).collect(),
-        evolved_exact.iter().map(ToString::to_string).collect(),
-    ));
+    let judge_unit_ratios = (prepared.options.metric == MetricKind::Judge).then(|| {
+        (
+            baseline_exact.iter().map(ToString::to_string).collect(),
+            evolved_exact.iter().map(ToString::to_string).collect(),
+        )
+    });
+    let heuristic_unit_ratios = heuristic.then(|| {
+        (
+            baseline_exact.iter().map(ToString::to_string).collect(),
+            evolved_exact.iter().map(ToString::to_string).collect(),
+        )
+    });
     Ok(HoldoutStats {
         baseline_scores: scored.baseline_scores.clone(),
         evolved_scores: scored.evolved_scores.clone(),
@@ -1824,6 +1873,9 @@ fn compute_exact_stats(
         p_value,
         significant,
         judge_unit_ratios,
+        heuristic_unit_ratios,
+        heuristic_exact_max_n: heuristic.then_some(HEURISTIC_EXACT_MAX_N),
+        heuristic_histogram,
     })
 }
 
@@ -1927,6 +1979,34 @@ fn success_extras(
     if let Some((baseline, evolved)) = &stats.judge_unit_ratios {
         extras.insert(
             "judge_unit_ratios".to_owned(),
+            Value::Object(value_map([
+                (
+                    "baseline",
+                    Value::Array(baseline.iter().cloned().map(Value::String).collect()),
+                ),
+                (
+                    "evolved",
+                    Value::Array(evolved.iter().cloned().map(Value::String).collect()),
+                ),
+            ])),
+        );
+    }
+    if let Some(max_n) = stats.heuristic_exact_max_n {
+        extras.insert("heuristic_exact_max_n".to_owned(), json_count(max_n)?);
+    }
+    if let Some(histogram) = &stats.heuristic_histogram {
+        extras.insert(
+            "heuristic_histogram".to_owned(),
+            Value::Object(value_map([
+                ("max_n", Value::from(histogram.max_n)),
+                ("max_states", Value::from(histogram.max_states)),
+                ("used", Value::Bool(histogram.used)),
+            ])),
+        );
+    }
+    if let Some((baseline, evolved)) = &stats.heuristic_unit_ratios {
+        extras.insert(
+            "heuristic_unit_ratios".to_owned(),
             Value::Object(value_map([
                 (
                     "baseline",

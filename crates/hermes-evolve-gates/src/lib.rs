@@ -26,8 +26,8 @@ pub use constraints::{
 };
 pub use error::{GatesError, Result};
 pub use fitness::{
-    FitnessScore, Fraction, ScoreValue, canonical_object, exact_target, heuristic_score,
-    parse_score,
+    FitnessScore, Fraction, ScoreValue, canonical_object, exact_target, heuristic_ratio,
+    heuristic_score, parse_score,
 };
 pub use judge::{
     JudgeAdapter, JudgeCompletion, JudgeRequest, JudgeResult, LLMJudge, RubricJudge,

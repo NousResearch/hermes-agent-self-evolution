@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{GatesError, Result};
 use crate::fitness::{
-    Fraction, at_least_zero, at_most, canonical_object, exact_target, heuristic_score,
+    Fraction, at_least_zero, at_most, canonical_object, exact_target, heuristic_ratio,
+    heuristic_score,
 };
 use crate::judge::LLMJudge;
 use crate::pycompat::trim_python;
@@ -119,13 +120,17 @@ impl SkillMetric {
         self
     }
 
-    /// Enable exact judge-only holdout scoring through [`Self::holdout_score`].
+    /// Enable exact holdout scoring through [`Self::holdout_score`].
+    ///
+    /// Judge metrics preserve their decimal composite and heuristic metrics
+    /// preserve keyword ratios as exact fractions; literal `exact` labels keep
+    /// ordinary float scoring because they carry no rounding to preserve.
     pub fn with_holdout(mut self, holdout: bool) -> Self {
         self.holdout = holdout;
         self
     }
 
-    /// Report whether exact judge-only holdout scoring is enabled.
+    /// Report whether exact holdout scoring is enabled.
     pub fn is_holdout(&self) -> bool {
         self.holdout
     }
@@ -135,20 +140,22 @@ impl SkillMetric {
         self.judge.as_ref().is_some_and(LLMJudge::failed)
     }
 
-    /// Score a judge prediction exactly, without mixing in a heuristic fallback.
+    /// Score one holdout prediction exactly, without mixing in float rounding.
+    ///
+    /// Judge metrics return the exact decimal composite and judge-less
+    /// heuristic metrics return the exact keyword ratio. Never pass a holdout
+    /// metric to the optimizer; use [`Self::evaluate`] instead.
     pub fn holdout_score(&self, gold: &GoldExample, prediction: &Prediction) -> Result<Fraction> {
-        if !self.holdout || self.exact || self.judge.is_none() {
+        if !self.holdout || self.exact {
             return Err(GatesError::Value(
-                "Holdout scoring requires a judge metric".to_owned(),
+                "Holdout scoring requires a judge or heuristic metric".to_owned(),
             ));
         }
         if trim_python(&prediction.output).is_empty() {
             return Ok(Fraction::zero());
         }
         let Some(judge) = &self.judge else {
-            return Err(GatesError::Value(
-                "Holdout scoring requires a judge metric".to_owned(),
-            ));
+            return Ok(heuristic_ratio(&gold.expected_behavior, &prediction.output));
         };
         judge
             .score(
@@ -248,7 +255,10 @@ pub fn make_skill_metric(
     SkillMetric::new(judge, artifact_size, max_size, exact)
 }
 
-/// Build an exact judge-only holdout metric; never use it for optimization.
+/// Build an exact holdout metric; never use it for optimization.
+///
+/// With a judge the metric preserves decimal composites; without one it
+/// preserves heuristic keyword ratios. Both stay exact fractions.
 pub fn make_skill_metric_holdout(
     judge: Option<LLMJudge>,
     artifact_size: Option<usize>,

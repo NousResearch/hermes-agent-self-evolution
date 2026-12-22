@@ -24,6 +24,7 @@ use hermes_evolve_core::config::EvolutionConfig;
 use hermes_evolve_core::digest::sha256_str;
 use hermes_evolve_core::pyrand::PyRandom;
 use hermes_evolve_dataset::types::{DatasetSplit, EvalExample};
+use hermes_evolve_gates::{Fraction, GoldExample, Prediction, make_skill_metric_holdout};
 use hermes_evolve_ingest::external_importers::{
     ClaudeCodeImporter, CopilotImporter, HermesSessionImporter, Importers, RelevanceJudge,
     ScoringRequest,
@@ -34,11 +35,12 @@ use hermes_evolve_lm::roles::{EvolutionSpec, FactoryOptions, ModelFactory, Role,
 use hermes_evolve_optimize::lesson_probes::{ResponderError, SIDECAR_NAME, load_probes};
 use hermes_evolve_optimize::skill_module::SkillPredictor;
 use hermes_evolve_pipeline::dataset::{
-    DatasetProvider, DatasetRequest, GoldenDatasetProvider, RawDatasetProvider,
-    SessionDatasetProvider, SyntheticDatasetProvider,
+    DatasetProvider, DatasetRequest, GoldenDatasetProvider, HoldoutUnit, RawDatasetProvider,
+    SessionDatasetProvider, SyntheticDatasetProvider, exact_unit_means,
 };
 use hermes_evolve_pipeline::diff::unified_diff;
 use hermes_evolve_pipeline::fsutil;
+use hermes_evolve_pipeline::keyword_tail::keyword_tail;
 use hermes_evolve_pipeline::mock::{
     OptimizeSummary, ScriptedJudge, ScriptedPredictor, StaticDatasetProvider, StaticOptimizer,
     StaticSyntheticGenerator, StaticTestGate, judge_result,
@@ -51,6 +53,9 @@ use hermes_evolve_pipeline::{
     PipelineError,
 };
 use hermes_evolve_report::library::inspect_run;
+use hermes_evolve_stats::permutation::{PairedPermutationOptions, paired_permutation_pvalue_exact};
+use num_bigint::BigInt;
+use num_rational::BigRational;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -137,6 +142,31 @@ fn heuristic_predictor(holdout: &[EvalExample]) -> ScriptedPredictor {
         predictor = predictor.with_response(EVOLVED_BODY, row.task_input.as_str(), GOOD_OUTPUT);
     }
     predictor
+}
+
+/// Build an exact whole-number fraction.
+fn whole_fraction(value: i64) -> Fraction {
+    Fraction::from_ratio(BigRational::from_integer(BigInt::from(value)))
+}
+
+/// Convert exact fractions to the rational inputs of the paired test.
+fn test_ratios(values: &[Fraction]) -> Vec<BigRational> {
+    values.iter().map(|value| value.ratio().clone()).collect()
+}
+
+/// Render a JSON array holding one repeated ratio string.
+fn ratio_array(value: &str, count: usize) -> Value {
+    Value::Array(vec![Value::String(value.to_owned()); count])
+}
+
+/// Render the keyword output covering `hits` rubric words.
+fn keyword_hits(words: &[&str], hits: i64) -> String {
+    let hits = usize::try_from(hits.max(0)).unwrap();
+    if hits == 0 {
+        "none".to_owned()
+    } else {
+        words[..hits].join(" ")
+    }
 }
 
 /// Encode examples as JSONL rows.
@@ -888,6 +918,13 @@ fn heuristic_gain_is_proxy_only() {
     let baseline_score = result.metrics["baseline_score"].as_f64().unwrap();
     assert!((baseline_score - 0.3).abs() < 1e-12);
     assert_eq!(result.metrics["evolved_score"], json!(1.0));
+    assert_eq!(
+        result.metrics["heuristic_unit_ratios"],
+        json!({
+            "baseline": ratio_array("3/10", 8),
+            "evolved": ratio_array("1", 8),
+        })
+    );
     let p_value = result.metrics["p_value"].as_f64().unwrap();
     assert!((p_value - 1.0 / 256.0).abs() < 1e-12);
     assert_eq!(result.metrics["seed"], json!(0));
@@ -900,6 +937,163 @@ fn heuristic_gain_is_proxy_only() {
         json!({"train/val": 0, "train/holdout": 0, "val/holdout": 0})
     );
     assert_eq!(fs::read_to_string(&skill).unwrap(), original);
+}
+
+#[test]
+fn keyword_holdout_counts_equal_gains_as_ties() {
+    let metric = make_skill_metric_holdout(None, None, None);
+    let gold = GoldExample::new("task", "alpha bravo charlie");
+    let scores: Vec<Fraction> = ["nothing", "alpha", "alpha bravo", "alpha bravo charlie"]
+        .iter()
+        .map(|text| {
+            metric
+                .holdout_score(&gold, &Prediction::new(*text))
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        scores.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["3/10", "8/15", "23/30", "1"]
+    );
+    let ratios = test_ratios(&scores);
+    for (last, expected_p) in [((2, 3), 4.0 / 64.0), ((0, 2), 3.0 / 64.0)] {
+        let pairs = [(0, 1), (0, 2), (0, 2), (0, 2), (1, 0), last];
+        let baseline: Vec<BigRational> = pairs.iter().map(|(a, _)| ratios[*a].clone()).collect();
+        let candidate: Vec<BigRational> = pairs.iter().map(|(_, b)| ratios[*b].clone()).collect();
+        let p_value = paired_permutation_pvalue_exact(
+            &baseline,
+            &candidate,
+            PairedPermutationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(p_value, expected_p);
+    }
+}
+
+#[test]
+fn grouped_binary_scores_keep_equal_thirds_tied() {
+    // One loss and five gains. Any of three one-hit changes can be the loss
+    // without changing the total; the all-positive pattern also qualifies.
+    let pairs = [(0, 1), (0, 2), (0, 2), (0, 2), (1, 0), (2, 3)];
+    let mut units = Vec::new();
+    for unit in 0..pairs.len() {
+        for _ in 0..3 {
+            units.push(HoldoutUnit::Group(format!("unit-{unit}")));
+        }
+    }
+    let arm_scores = |arm: usize| -> Vec<Fraction> {
+        pairs
+            .iter()
+            .flat_map(|pair| {
+                let value = if arm == 0 { pair.0 } else { pair.1 };
+                (0..3).map(move |j| whole_fraction(i64::from(j < value)))
+            })
+            .collect()
+    };
+    let baseline = exact_unit_means(&units, &arm_scores(0)).unwrap();
+    let evolved = exact_unit_means(&units, &arm_scores(1)).unwrap();
+    assert_eq!(
+        baseline.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["0", "0", "0", "0", "1/3", "2/3"]
+    );
+    assert_eq!(
+        evolved.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["1/3", "2/3", "2/3", "2/3", "0", "1"]
+    );
+    let p_value = paired_permutation_pvalue_exact(
+        &test_ratios(&baseline),
+        &test_ratios(&evolved),
+        PairedPermutationOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(p_value, 4.0 / 64.0);
+}
+
+#[test]
+fn keyword_tail_respects_ties_complements_and_resource_bounds() {
+    let count = |steps: &[i64], states: usize| {
+        let baseline = vec![Fraction::zero(); steps.len()];
+        let evolved: Vec<Fraction> = steps.iter().map(|step| whole_fraction(*step)).collect();
+        keyword_tail(&baseline, &evolved, 512, states)
+    };
+
+    let mut ties = vec![1; 24];
+    ties.push(-24);
+    assert_eq!(count(&ties, 20_000), Some(16_777_217.0 / 33_554_432.0));
+    let mut complement = vec![-1; 24];
+    complement.push(25);
+    assert_eq!(count(&complement, 20_000), Some(0.5));
+    let mut bounded = vec![-1; 24];
+    bounded.push(2);
+    assert_eq!(count(&bounded, 20_000), Some(1.0 - 25.0 / 33_554_432.0));
+    let mut states = vec![1; 24];
+    states.push(-2);
+    assert_eq!(count(&states, 2), None);
+    let mut votes = vec![1; 512];
+    votes.push(-2);
+    assert_eq!(count(&votes, 20_000), None);
+}
+
+#[test]
+fn mixed_keyword_holdout_counts_the_exact_tail() {
+    let case_one: Vec<i64> = vec![
+        -1, -1, -1, 1, 2, 3, 1, 2, 3, 2, -2, 2, -2, -1, 1, 1, -1, 1, 3, 1,
+    ];
+    let mut case_two: Vec<i64> = vec![-1; 8];
+    case_two.extend([1; 16]);
+    case_two.push(2);
+    for (steps, expected, histogram) in [
+        (case_one, 51_674.0 / 1_048_576.0, false),
+        (case_two, 1_461_677.0 / 33_554_432.0, true),
+    ] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let skill = write_skill(root, "labels", BASELINE_BODY);
+        let rubric = "alpha bravo charlie";
+        let words = ["alpha", "bravo", "charlie"];
+        let mut rows: Vec<EvalExample> = (0..steps.len() + 4)
+            .map(|index| EvalExample::new(format!("Case {index}"), rubric))
+            .collect();
+        let holdout: Vec<EvalExample> = rows.drain(0..steps.len()).collect();
+        let train: Vec<EvalExample> = rows.drain(0..2).collect();
+        let val = rows;
+        let mut predictor = ScriptedPredictor::new().with_fallback("none");
+        for (index, step) in steps.iter().enumerate() {
+            let task = format!("Case {index}");
+            predictor = predictor
+                .with_response(BASELINE_BODY, task.clone(), keyword_hits(&words, -*step))
+                .with_response(EVOLVED_BODY, task.clone(), keyword_hits(&words, *step));
+        }
+        let provider = StaticDatasetProvider::new(DatasetSplit {
+            train,
+            val,
+            holdout,
+        });
+        let mut options = base_options(&skill, root);
+        options.metric = MetricKind::Heuristic;
+        let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+        let result = evolve(
+            &options,
+            PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+                .with_timestamp(TIMESTAMP),
+        )
+        .unwrap();
+        assert_eq!(result.status, RunStatus::ProxyGain);
+        assert_eq!(result.exit_code(), EXIT_NO_IMPROVEMENT);
+        assert_eq!(result.metrics["status"], json!("proxy_gain"));
+        let p_value = result.metrics["p_value"].as_f64().unwrap();
+        assert_eq!(p_value, expected);
+        assert_eq!(
+            result.metrics["heuristic_histogram"]["used"],
+            json!(histogram)
+        );
+        assert_eq!(result.metrics["heuristic_histogram"]["max_n"], json!(512));
+        assert_eq!(
+            result.metrics["heuristic_histogram"]["max_states"],
+            json!(20_000)
+        );
+        assert_eq!(result.metrics["heuristic_exact_max_n"], json!(24));
+    }
 }
 
 #[test]
