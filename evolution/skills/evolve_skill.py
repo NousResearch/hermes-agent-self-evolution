@@ -18,6 +18,7 @@ Exit codes:
 import difflib
 import hashlib
 import json
+import math
 import random
 import re
 import sys
@@ -245,6 +246,35 @@ def _means(units, scores):
     for key, score in zip(units, scores, strict=True):
         buckets.setdefault(key, []).append(score)
     return [sum(map(Fraction, values)) / len(values) for values in buckets.values()]
+
+
+def _keyword_tail(baseline, evolved, *, max_n: int, max_states: int) -> float | None:
+    """Exact sign-flip tail for 25 to ``max_n`` mixed changes, or None if out of bounds.
+
+    Keyword ratios repeat few distinct sums. ``max_states`` limits both work and
+    memory per vote. This stays out of core/stats.py, whose bytes pin sealed verdicts.
+    """
+    diffs = [Fraction(e) - Fraction(b) for b, e in zip(baseline, evolved, strict=True) if e != b]
+    n = len(diffs)
+    if not 24 < n <= max_n or len(set(map(abs, diffs))) == 1 or min(diffs) > 0 or max(diffs) < 0:
+        return None
+    scale = math.lcm(*(d.denominator for d in diffs))
+    steps = [int(d * scale) for d in diffs]
+    losses, gains = -sum(v for v in steps if v < 0), sum(v for v in steps if v > 0)
+    # Count flipped subsets summing to at most losses, via the smaller side.
+    cap = min(losses, gains - 1)
+    counts = {0: 1}
+    for weight in sorted(map(abs, steps), reverse=True):
+        merged = counts.copy()
+        for value, count in counts.items():
+            target = value + weight
+            if target <= cap:
+                if target not in merged and len(merged) >= max_states:
+                    return None
+                merged[target] = merged.get(target, 0) + count
+        counts = merged
+    hits = sum(counts.values())
+    return (hits if cap == losses else (1 << n) - hits) / (1 << n)
 
 
 def _score_holdout(module, examples, metric) -> list[float | Fraction]:
@@ -733,8 +763,13 @@ def evolve(
         # Use the full bounded meet-in-the-middle range for keyword scores.
         # Above 24, requesting enumeration would trigger an exponential walk.
         metrics["heuristic_exact_max_n"] = 24
-        p_value = paired_permutation_pvalue(
-            base_units, new_units, seed=config.seed, exact_max_n=metrics["heuristic_exact_max_n"])
+        bounds = {"max_n": 512, "max_states": 20_000}
+        p_value = _keyword_tail(base_units, new_units, **bounds)
+        # Reports without this field used the shared test alone.
+        metrics["heuristic_histogram"] = {**bounds, "used": p_value is not None}
+        if p_value is None:
+            p_value = paired_permutation_pvalue(
+                base_units, new_units, seed=config.seed, exact_max_n=metrics["heuristic_exact_max_n"])
     else:
         p_value = paired_permutation_pvalue(base_units, new_units, seed=config.seed)
     significant = improvement > 0 and p_value < config.significance_alpha
