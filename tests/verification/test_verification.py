@@ -354,3 +354,45 @@ def test_decoding_year_from_identifier_cannot_win(run):
     assert verdict['candidate_mean'] == 0
     assert verdict['by_kind']['year']['candidate'] == 1
     assert verdict['primary_tasks'] == 3 * verdict['hidden_papers']
+
+
+def test_one_regressed_paper_rejects_an_otherwise_significant_gain(papers, run):
+    hidden = sorted({t["paper"] for t in run["sealed"]["tasks"]})
+    run["control"] = _arm(papers, run["sealed"], CONTROL, set(hidden[1:]))
+    run["candidate"] = _arm(papers, run["sealed"], CANDIDATE, {hidden[0]})
+    v = _eval(run)
+    assert v["p_value"] < 0.05 and v["delta"] >= 0.05 and v["regressed_papers"] == 1
+    assert v["decision"] == "reject"
+
+
+def _leak_into_control(r):
+    blob = "\n".join(t["answer"] for t in r["sealed"]["tasks"]).encode()
+    r["control_blob"] = blob
+    r["frozen"] = harness.freeze(r["manifest"], blob, CANDIDATE)
+    r["control"]["artifact_sha256"] = hashlib.sha256(blob).hexdigest()
+
+
+def _long_response(r):
+    out = r["candidate"]["responses"]
+    out[next(iter(out))] = "x" * (harness.MAX_RESPONSE_CHARS + 1)
+
+
+@pytest.mark.parametrize("corrupt,match", [
+    (lambda r: r["frozen"].update(control_sha256="0" * 64), "control_sha256"),
+    (_leak_into_control, "leaked into control"),
+    (_long_response, "too long"),
+    (lambda r: (r["manifest"].update(grader_sha256="0" * 64), _resign(r)), "grader changed"),
+])
+def test_unchecked_integrity_paths_fail_closed(run, corrupt, match):
+    corrupt(run)
+    with pytest.raises(VerificationError, match=match):
+        harness.evaluate(run["manifest"], run["sealed"], run["frozen"], run.get("control_blob", CONTROL),
+                         CANDIDATE, run["control"], run["candidate"])
+
+
+def test_response_at_length_cap_is_scored(run):
+    out = run["candidate"]["responses"]
+    task = next(t for t in run["sealed"]["tasks"] if t["kind"] == "title")
+    out[task["id"]] = "x" * harness.MAX_RESPONSE_CHARS
+    verdict = _eval(run)
+    assert any(row["task"] == task["id"] for row in verdict["candidate_feedback"])
