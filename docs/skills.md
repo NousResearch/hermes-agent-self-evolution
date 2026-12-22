@@ -80,7 +80,7 @@ Use a dedicated factory per concurrent run to keep the breakdown attributable.
 | Exit code | Meaning |
 |-----------|---------|
 | 0 | Successful dry run, or improved: passed every constraint and significantly beat the baseline |
-| 1 | Error (skill not found, bad arguments, provider failure) |
+| 1 | Error (skill not found, bad arguments, provider failure, or lesson probe measurement failure) |
 | 2 | Command-line usage error |
 | 3 | No deployable improvement: unchanged, failed constraints, or gain not significant |
 | 4 | Skipped: need ≥2 train and ≥1 holdout row; `--apply` also needs ≥5 independent holdout votes at α=0.05 |

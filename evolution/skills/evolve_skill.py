@@ -696,6 +696,12 @@ def evolve(
             return budget_stop("lesson_probes")
         evolved_constraints.append(probe_result)
         (run_dir / "lesson_probes.json").write_text(json.dumps(probe_report.to_dict(), indent=2), encoding="utf-8")
+        if probe_report.verdict in {"error", "invalid"}:
+            # A missing measurement cannot establish that the edit lost a lesson.
+            console.print("[red]Lesson probe evaluation failed; no verdict. See lesson_probes.json.[/red]")
+            return finish("evaluation_failed", failure_stage="lesson_probes",
+                          failure_type=f"lesson_probe_{probe_report.verdict}", constraints_passed=None,
+                          baseline_score=None, evolved_score=None, improvement=None, p_value=None)
     all_pass = _print_constraints(evolved_constraints)
     constraint_report = [
         {"name": c.constraint_name, "passed": c.passed, "message": c.message} for c in evolved_constraints
