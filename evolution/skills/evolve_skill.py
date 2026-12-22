@@ -724,6 +724,12 @@ def evolve(
                 probes, skill["body"].strip(), evolved_body, lp.dspy_responder(task_lm))
         except BudgetExhausted:
             return budget_stop("lesson_probes")
+        # Bind offline repeats to the configured task route, not just the skill and its sidecar.
+        role = factory.roles["task"]
+        endpoint = role.endpoint or factory.endpoint
+        route = [role.model, role.expected_served_model, role.temperature, role.max_tokens,
+                 endpoint.api_base if endpoint else None]
+        probe_report.identity["responder"] = "task:" + _sha256(json.dumps(route))
         evolved_constraints.append(probe_result)
         (run_dir / "lesson_probes.json").write_text(json.dumps(probe_report.to_dict(), indent=2), encoding="utf-8")
         if probe_report.verdict in {"error", "invalid"}:

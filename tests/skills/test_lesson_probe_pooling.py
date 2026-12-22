@@ -16,7 +16,7 @@ PROBES = [lp._parse_probe(d, f"fixture:{d['lesson_id']}") for d in probe_dicts()
 
 
 def _run(candidate, responder, samples=2, probes=PROBES, **kw):
-    return run_probes(BASE, candidate, probes, responder, samples=samples,
+    return run_probes(BASE, candidate, probes, responder, samples=samples, responder_id="fixture:v1",
                       max_model_calls=len(probes) * 3 * samples, **kw).to_dict()
 
 
@@ -113,6 +113,27 @@ def test_public_fixture_pooled_detects_at_least_status_changes(cand_name):
 
 def _pair():
     return [_run(variant(reword=IDS), lp.extractive_responder) for _ in range(2)]
+
+
+@pytest.mark.parametrize("label", [None, "", "  ", 1])
+def test_unbound_responder_is_not_repeat_evidence(label):
+    reports = _pair()
+    for report in reports:
+        if label is None:
+            report["identity"].pop("responder", None)
+        else:
+            report["identity"]["responder"] = label
+    with pytest.raises(IncompatibleEvidence, match="responder"):
+        pool_repeats(reports)
+
+
+def test_diagnostic_arm_is_a_separate_sample_stream():
+    candidate = variant(reword=IDS[:1])
+    rows = [_run(candidate, lp.extractive_responder, diagnose_dead=True) for _ in range(2)]
+    assert pool_repeats(rows)["identity"]["diagnose_dead"] is True
+    rows[1]["identity"]["diagnose_dead"] = False
+    with pytest.raises(IncompatibleEvidence, match="diagnose_dead"):
+        pool_repeats(rows)
 
 
 def _mut_legacy(r):

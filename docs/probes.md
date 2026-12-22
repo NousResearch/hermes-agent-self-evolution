@@ -136,7 +136,10 @@ catches, with no more calls: in the e86/noise audit, label changes were never ah
 5–45 reruns for 95% detection, against 1–15 for pooled samples. That audit used a synthetic responder.
 
 Every report now records an `identity`: digests of the baseline, the candidate and the parsed probes, plus
-`samples`, `diagnose_dead`, `identical`, and `responder` when it is run through the CLI.
+`samples`, `diagnose_dead`, `identical`, and the CLI responder label. `evolve_skill` binds the configured
+model, expected served model, sampling settings and endpoint via a digest. This is not a verified service receipt.
+Direct `run_probes` callers must supply a stable `responder_id` to pool reports. Unlabelled runs, errors and
+incomplete diagnostic arms are not comparable; pooling refuses them.
 `lesson_probes.pool_repeats(reports)` and `python -m evolution.skills.lesson_probes pool R1.json R2.json …
 [--report P.json]` pool saved `lesson_probes.json` reports. They make no model calls. For each probe and arm
 they report one of these states:
