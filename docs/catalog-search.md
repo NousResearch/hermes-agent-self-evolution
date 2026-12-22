@@ -10,6 +10,15 @@ python -m evolution.factory.catalog --skills-dir ../hermes/skills \
   --routing-root ../r-routing --seeds 24 --policies 60 --output development.json
 ```
 
+`--query-cache` (off by default) gives the search graders of one run a shared
+incremental BM25 decision cache (`evolution.factory.query_cache`). It stores
+routing decisions only: each loss is still scored against the example's own
+label. The cache lives for one `develop` call. Replay keeps the public
+grader, and any selector other than the default lexical router uses the public
+path. The report is the same, field for field. On the public catalog (one CPU,
+3 alternating reps) median benchmark CPU was 1.14–1.19x lower (paired reps
+1.12–1.21x), with grade logs identical at 24x60, 8x120 and 48x20 seeds x policies.
+
 The saved JSON includes `development.runs[method][i].crossover` for each seed.
 It counts scored crossover children and reports `refuted` attempts separately:
 a contract violation stops grading and is not a task failure vector. A `count_wins`
