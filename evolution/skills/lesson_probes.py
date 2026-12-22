@@ -50,6 +50,7 @@ import hashlib
 import json
 import re
 import sys
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -384,6 +385,7 @@ class ProbeReport:
     unguarded: list[str] = field(default_factory=list)
     error: Optional[str] = None  # sidecar-level failure
     identity: dict = field(default_factory=dict)  # what was compared; pool_repeats requires equality
+    run_id: Optional[str] = None  # which execution drew the samples; pool_repeats requires distinct ids
 
     def count(self, status: str) -> int:
         return sum(o.status == status for o in self.outcomes)
@@ -444,11 +446,15 @@ class ProbeReport:
                               "lost_behavior": o.lost_behavior}
                              for o in self.outcomes],
                 "lost_behaviors": [o.lesson_id for o in self.lost_behaviors],
-                "unguarded": self.unguarded, "identity": self.identity}
+                "unguarded": self.unguarded, "identity": self.identity, "run_id": self.run_id}
 
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _valid_run_id(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
 
 
 def run_identity(baseline: str, candidate: str, probes: list[LessonProbe], samples: int,
@@ -464,7 +470,7 @@ def run_identity(baseline: str, candidate: str, probes: list[LessonProbe], sampl
 def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], responder: Responder,
                samples: Optional[int] = None, max_model_calls: Optional[int] = None, *,
                responder_id: Optional[str] = None, stop_on: tuple[type[Exception], ...] = (),
-               diagnose_dead: Optional[bool] = None) -> ProbeReport:
+               diagnose_dead: Optional[bool] = None, run_id: Optional[str] = None) -> ProbeReport:
     """Classify each probe by lesion with an A/A reliability veto, then test the candidate.
 
     Every arm (baseline, lesion, candidate) is sampled ``samples`` times with
@@ -476,7 +482,11 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
     reports a lost behavior (``lost_behavior``/``lost_behaviors``) without
     changing attribution or the verdict.
     The worst-case call count is checked against ``max_model_calls`` before any call.
+    Each execution gets a fresh ``run_id``. When ``responder`` replays saved answers, pass the
+    original report's ``run_id``: rescoring them is not a new repeat.
     """
+    if run_id is not None and not _valid_run_id(run_id):
+        raise ValueError("run_id must be 32 lowercase hex characters")
     samples = samples if samples is not None else getattr(probes, "samples", MIN_SAMPLES)
     budget = max_model_calls if max_model_calls is not None else getattr(probes, "max_model_calls", None)
     if diagnose_dead is None:
@@ -488,7 +498,7 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
     need = worst_case_calls(len(probes), samples)
     if budget is None or need > budget:
         raise ProbeFileError(f"preflight: up to {need} model calls needed, budget {budget}")
-    report = ProbeReport(call_budget=need, samples=samples,
+    report = ProbeReport(call_budget=need, samples=samples, run_id=run_id or uuid.uuid4().hex,
                          identity=run_identity(baseline, candidate, probes, samples, diagnose_dead))
     if responder_id is not None:
         report.identity["responder"] = responder_id
@@ -598,7 +608,7 @@ _IDENTITY_KEYS = {"roster", "baseline_sha256", "candidate_sha256", "probes_sha25
 
 
 class IncompatibleEvidence(ValueError):
-    """Saved reports cannot be pooled: different inputs, legacy shape or inconsistent samples."""
+    """Saved reports cannot be pooled: different inputs, a repeated run, legacy shape or inconsistent samples."""
 
 
 def _expected(s: dict, identical: bool, diagnose_dead: bool) -> tuple[str, set]:
@@ -632,12 +642,15 @@ def pool_repeats(reports: list) -> dict:
     over the samples actually drawn; ``skipped`` when no repeat reached it, and
     ``identical_shortcut`` for a candidate equal to the baseline (never sampled). It never
     changes a probe status or a verdict. Raises ``IncompatibleEvidence`` unless every report
-    carries the same identity and its samples are exactly what ``run_probes`` records.
+    carries the same identity, a ``run_id`` no other report has, and exactly the samples
+    ``run_probes`` records. Reports saved before run ids are refused: equal results are normal
+    for real repeats, so nothing in them can tell a repeat from a copy.
     """
     if not reports:
         raise IncompatibleEvidence("no reports to pool")
     dicts = [r.to_dict() if isinstance(r, ProbeReport) else r for r in reports]
     first = None
+    seen: dict[str, int] = {}
     for i, d in enumerate(dicts, 1):
         if not isinstance(d, dict):
             raise IncompatibleEvidence(f"report {i}: not a JSON object")
@@ -659,6 +672,13 @@ def pool_repeats(reports: list) -> dict:
         elif ident != first:
             diff = sorted(k for k in set(ident) | set(first) if ident.get(k) != first.get(k))
             raise IncompatibleEvidence(f"report {i}: identity differs from report 1 in {diff}")
+        run_id = d.get("run_id")
+        if not _valid_run_id(run_id):
+            raise IncompatibleEvidence(f"report {i}: missing or invalid run_id (saved before run ids?); "
+                                       "cannot tell a repeat from a copy")
+        if run_id in seen:
+            raise IncompatibleEvidence(f"report {i}: same run_id as report {seen[run_id]}; one run is not two repeats")
+        seen[run_id] = i
         if d.get("samples") != ident["samples"] or not isinstance(d.get("outcomes"), list):
             raise IncompatibleEvidence(f"report {i}: samples/outcomes do not match identity")
     n, identical, dd = first["samples"], first["identical"], first["diagnose_dead"]
@@ -720,7 +740,7 @@ def pool_repeats(reports: list) -> dict:
         probes.append({"lesson_id": lid, "statuses": statuses, "status_changed": len(statuses) > 1,
                        "unstable_arms": [a for a in ARMS if arms[a]["state"] == "mixed"], "arms": arms})
     return {"report_only": True, "repeats": len(dicts), "identity": first,
-            "verdicts": [d.get("verdict") for d in dicts],
+            "run_ids": list(seen), "verdicts": [d.get("verdict") for d in dicts],
             "unstable": [p["lesson_id"] for p in probes if p["unstable_arms"]],
             "status_changed": [p["lesson_id"] for p in probes if p["status_changed"]],
             "probes": probes}

@@ -159,10 +159,23 @@ of trusted files, not authenticity: rewriting all inputs and their identity can 
 Verdicts are listed as recorded, and
 `pool_repeats` never changes a status, a verdict or a default.
 
+Every execution also records a random `run_id`, which stays with the saved report. Pooling requires a
+different one in each report and lists them as `run_ids`, in the same order as `verdicts`. Three cases need care:
+
+* **Copied reports** are refused, even if renamed or edited elsewhere. Equal results alone are not a
+  duplicate: a stable responder gives equal results on every real repeat.
+* **Replayed answers** are not a new run. When a responder replays saved answers, pass the original id with
+  `run_probes(..., run_id=...)`. Without it the replay gets a new id and pooling cannot detect the reuse.
+* **Reports saved before `run_id` existed** are refused, even alone. Rerun the gate to pool them; do not add ids
+  by hand. The gate itself, its verdicts and the saved files are unaffected.
+
+A `run_id` separates executions. It does not show that their samples are statistically independent.
+
 Pooling refuses `IncompatibleEvidence`, and the CLI prints `REFUSED` and exits 2, when:
 
 * a report is missing its identity (a legacy report) or carries a sidecar error;
 * the identities differ in any field, including responder;
+* a report has no valid `run_id`, or two reports share one;
 * the probe roster or order differs;
 * an arm holds anything other than exactly `samples` booleans;
 * the recorded status, the set of arms or `candidate_passed` disagrees with what `run_probes` would derive

@@ -148,18 +148,19 @@ def test_pool_rejects_contradictions_even_when_repeated(change):
         r = _run(BASE, respond)
     else:
         r = _run(BASE, lp.extractive_responder)
-    pool_repeats([r, r])
+    twin = {**r, "run_id": "0" * 32}  # shares every outcome with r, so both carry the contradiction
+    pool_repeats([r, twin])
     row = r["outcomes"][0]
     if change == "renamed":
         row["lesson_id"] += "-changed"
     elif change == "required":
         row["required"] = not row["required"]
     elif change == "verdict":
-        r["verdict"] = "regression"
+        r["verdict"] = twin["verdict"] = "regression"
     else:
         row["candidate_passed"] = not row["candidate_passed"]
-    with pytest.raises(IncompatibleEvidence):
-        pool_repeats([r, r])
+    with pytest.raises(IncompatibleEvidence, match="inconsistent|roster"):
+        pool_repeats([r, twin])
 
 
 def test_escaped_surrogate_in_scenario_does_not_break_identity():
@@ -245,3 +246,72 @@ def test_cli_pool_accepts_matching_and_refuses_mismatched_reports(tmp_path, caps
     assert json.loads(out.read_text())["repeats"] == 2
     assert lp.main(["pool", str(paths[0]), str(paths[2])]) == 2
     assert "REFUSED" in capsys.readouterr().out
+
+
+def test_each_run_has_its_own_id_that_survives_saving():
+    reports = [run_probes(BASE, BASE, PROBES[:1], lp.extractive_responder, samples=2, max_model_calls=6,
+                          responder_id="fixture:v1") for _ in range(2)]
+    saved = [json.loads(json.dumps(r.to_dict())) for r in reports]
+    assert [r.run_id for r in reports] == [d["run_id"] for d in saved] == [r.to_dict()["run_id"] for r in reports]
+    assert saved[0]["run_id"] != saved[1]["run_id"]
+    # Equal results from two executions are two repeats; only the id tells them from a copy.
+    assert {**saved[0], "run_id": None} == {**saved[1], "run_id": None}
+    pooled = pool_repeats(saved)
+    assert pooled["repeats"] == 2 and pooled["run_ids"] == [d["run_id"] for d in saved]
+
+
+@pytest.mark.parametrize("copy_of", ["same_object", "reloaded", "edited", "report_object"])
+def test_one_run_counted_twice_is_refused(copy_of):
+    report = run_probes(BASE, variant(reword=IDS), PROBES, lp.extractive_responder, samples=2,
+                        max_model_calls=len(PROBES) * 6, responder_id="fixture:v1")
+    first = report.to_dict()
+    second = {"same_object": first, "reloaded": json.loads(json.dumps(first)),
+              "edited": {**first, "unguarded": ["changed"]}, "report_object": report}[copy_of]
+    other = _run(variant(reword=IDS), lp.extractive_responder)
+    with pytest.raises(IncompatibleEvidence, match="report 3: same run_id as report 1"):
+        pool_repeats([first, other, second])
+
+
+def test_rescored_saved_answers_keep_the_original_run_id():
+    answers = []
+
+    def live(text, prompt):
+        answers.append(lp.extractive_responder(text, prompt))
+        return answers[-1]
+
+    original = _run(variant(reword=IDS), live)
+    recorded = iter(answers)
+    replay = _run(variant(reword=IDS), lambda *_: next(recorded), run_id=original["run_id"])
+    assert replay == original
+    with pytest.raises(IncompatibleEvidence, match="same run_id"):
+        pool_repeats([original, replay])
+
+
+@pytest.mark.parametrize("run_id", ["", "panel:1", "A" * 32, "a" * 31, "a" * 32 + "\n", 7])
+def test_malformed_run_id_is_refused_before_any_call_and_when_pooling(run_id):
+    calls = []
+    with pytest.raises(ValueError, match="run_id"):
+        _run(BASE, lambda *a: calls.append(a) or "", run_id=run_id)
+    assert not calls
+    reports = _pair()
+    reports[1]["run_id"] = run_id
+    with pytest.raises(IncompatibleEvidence, match="report 2: missing or invalid run_id"):
+        pool_repeats(reports)
+
+
+@pytest.mark.parametrize("legacy", [(0,), (1,), (0, 1)])
+def test_reports_saved_before_run_ids_are_refused_not_assumed_distinct(legacy):
+    reports = _pair()
+    for i in legacy:
+        del reports[i]["run_id"]
+    with pytest.raises(IncompatibleEvidence, match=f"report {legacy[0] + 1}: missing or invalid run_id"):
+        pool_repeats(reports)
+
+
+def test_cli_pool_refuses_a_copied_report_and_writes_nothing(tmp_path, capsys):
+    first, copied, out = (tmp_path / n for n in ("r1.json", "r2.json", "pooled.json"))
+    first.write_text(json.dumps(_pair()[0]), encoding="utf-8")
+    copied.write_bytes(first.read_bytes())
+    assert lp.main(["pool", str(first), str(copied), "--report", str(out)]) == 2
+    assert "REFUSED report 2: same run_id as report 1" in capsys.readouterr().out
+    assert not out.exists()
