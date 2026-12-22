@@ -10,6 +10,15 @@ python -m evolution.factory.catalog --skills-dir ../hermes/skills \
   --routing-root ../r-routing --seeds 24 --policies 60 --output development.json
 ```
 
+By default the benchmark independently replays **only the first supplied seed**
+for each method. Add `--replay-all` to verify every method and seed before
+selection. This reruns each search with a fresh uncached public grader even
+when `--query-cache` is enabled. A mismatch aborts before writing the report.
+A successful full run adds `development.replayed_seeds` to the JSON. Other
+fields, including the search budgets and commitments, are unchanged. Allow
+roughly another search worth of CPU time. This checks reproducibility on the
+same inputs, not the correctness of the shared grading rule.
+
 `--query-cache` (off by default) gives the search graders of one run a shared
 incremental BM25 decision cache (`evolution.factory.query_cache`). It stores
 routing decisions only: each loss is still scored against the example's own

@@ -264,7 +264,7 @@ def _descs(base, cand):
             if e.description != f.description}
 
 
-def develop(catalog, train, dev, *, seeds, policies, handwritten=None, query_cache=False):
+def develop(catalog, train, dev, *, seeds, policies, handwritten=None, query_cache=False, replay_all=False):
     """Everything up to the frozen winner. Never receives the test split.
 
     ``query_cache=True`` shares one incremental decision cache across the
@@ -309,7 +309,7 @@ def develop(catalog, train, dev, *, seeds, policies, handwritten=None, query_cac
                 grade = make_grader(catalog, slots, train, selector, query_cache=qc)
                 cfg = dict(radices=radices, baseline=baseline, tasks=tasks, budget=budget, seed=seed, method=method, radius=MAX_EDITS)
                 res = search(grade, **cfg)
-                if seed == seeds[0]:
+                if replay_all or seed == seeds[0]:
                     replay(res, make_grader(catalog, slots, train, selector), **cfg)
                 win = tuple(res['winner'])
                 cand = build(catalog, slots, win)
@@ -354,7 +354,7 @@ def develop(catalog, train, dev, *, seeds, policies, handwritten=None, query_cac
         arm_scores[k] = dict(train_hits=t, dev_hits=d, train=round(t / nt, 4), dev=round(d / nd, 4),
                              tokens=c.token_cost, changed=len(_descs(catalog, c)))
     frozen = max(arms, key=lambda k: arm_scores[k]['dev_hits'])  # original on ties
-    return dict(
+    report = dict(
         train_n=nt, dev_n=nd,
         selector=dict(threshold=selector.threshold, margin=selector.margin),
         slots=[dict(s, options=[list(o) for o in s['options']]) for s in slots],
@@ -362,10 +362,13 @@ def develop(catalog, train, dev, *, seeds, policies, handwritten=None, query_cac
         methods=summary, paired_dev=paired, selected_method=method, consensus=how,
         arms=arm_scores, frozen=frozen, frozen_descriptions=_descs(catalog, arms[frozen]),
         frozen_digest=digest(_descs(catalog, arms[frozen])),
-    ), arms[frozen], selector
+    )
+    if replay_all:
+        report['replayed_seeds'] = list(seeds)
+    return report, arms[frozen], selector
 
 
-def run_benchmark(skills_dir, dataset_path, *, seeds, policies, query_cache=False):
+def run_benchmark(skills_dir, dataset_path, *, seeds, policies, query_cache=False, replay_all=False):
     routing, *_ = _r()
     catalog = routing.SkillCatalog.from_skills_dir(Path(skills_dir))
     catalog = routing.SkillCatalog(tuple(replace(e, body='') for e in catalog.entries))
@@ -374,7 +377,7 @@ def run_benchmark(skills_dir, dataset_path, *, seeds, policies, query_cache=Fals
     if not rep.ok:
         raise ValueError('dataset integrity failed: ' + '; '.join(rep.errors[:5]))
     dev_report, _, _ = develop(catalog, dataset.split('train'), dataset.split('dev'),
-                                           seeds=seeds, policies=policies, query_cache=query_cache)
+                               seeds=seeds, policies=policies, query_cache=query_cache, replay_all=replay_all)
     out = dict(catalog=dict(skills=len(catalog.entries), digest=catalog.digest(), tokens=catalog.token_cost),
                dataset_digest=dataset.digest(), protocol='development only', development=dev_report)
     return out
@@ -390,6 +393,8 @@ def main(argv=None):
     ap.add_argument('--first-seed', type=int, default=0)
     ap.add_argument('--policies', type=int, default=60, help='grade budget = policies x |train|')
     ap.add_argument('--output', type=Path)
+    ap.add_argument('--replay-all', action='store_true',
+                    help='verify every search seed with a fresh uncached grader (default: first seed per method)')
     ap.add_argument('--query-cache', action='store_true',
                     help='share an incremental decision cache across search graders (same report, faster)')
     args = ap.parse_args(argv)
@@ -400,7 +405,7 @@ def main(argv=None):
         routing, *_ = _r()
         data = args.dataset or Path(routing.__file__).with_name('data') / 'hermes_public_v1.jsonl'
         report = run_benchmark(args.skills_dir, data, seeds=list(range(args.first_seed, args.first_seed + args.seeds)),
-                               policies=args.policies, query_cache=args.query_cache)
+                               policies=args.policies, query_cache=args.query_cache, replay_all=args.replay_all)
     except (ImportError, OSError, ValueError) as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2
