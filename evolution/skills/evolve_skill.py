@@ -729,7 +729,14 @@ def evolve(
     avg_baseline = sum(base_units) / len(base_units)
     avg_evolved = sum(new_units) / len(new_units)
     improvement = avg_evolved - avg_baseline
-    p_value = paired_permutation_pvalue(base_units, new_units, seed=config.seed)
+    if metric == "heuristic":
+        # Use the full bounded meet-in-the-middle range for keyword scores.
+        # Above 24, requesting enumeration would trigger an exponential walk.
+        metrics["heuristic_exact_max_n"] = 24
+        p_value = paired_permutation_pvalue(
+            base_units, new_units, seed=config.seed, exact_max_n=metrics["heuristic_exact_max_n"])
+    else:
+        p_value = paired_permutation_pvalue(base_units, new_units, seed=config.seed)
     significant = improvement > 0 and p_value < config.significance_alpha
 
     # Only reporting needs floats. Rounding before unit means or paired
