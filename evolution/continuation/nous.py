@@ -5,6 +5,7 @@ import re
 import json
 import math
 import os
+import sys
 import threading
 import time
 
@@ -55,14 +56,13 @@ def request_body(model, limit, messages):
 
 def _stream_event(data):
     """Discard ambiguous keys but let the caller persist independent usage before failing."""
-    duplicate = False
+    duplicate = set()
 
     def unique_fields(pairs):
-        nonlocal duplicate
         fields, seen = {}, set()
         for key, value in pairs:
             if key in seen:
-                duplicate = True
+                duplicate.add(key)
                 fields.pop(key, None)
             else:
                 seen.add(key)
@@ -91,46 +91,166 @@ def _smoke_authorization(model, limit, authorize):
     raise ValueError("the lesson smoke scope only sends a pinned public lesson probe")
 
 
-class _SmokeStream:
-    """Terminal discipline for the lesson smoke scope only; the continuation parser is unchanged.
+# Closed grammars for the lesson smoke. Anything else in these fields is refused without being
+# stored or quoted, because a malformed field can carry reply text into the receipt.
+SMOKE_FINISHES = ("stop", "length")
+SMOKE_CACHE_KEYS = ("cached_tokens", "cache_write_tokens")
+_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}")
+# Once the reply is over (a finish or a violation) only billing can still arrive. These bound the
+# wait for [DONE]; a 4096-token reply needs about 8k lines.
+_BILLING_LINES, _BILLING_SECONDS = 16384, 60
 
-    States: ``open`` -> ``finished`` (exactly one choice carried a finish_reason) -> ``done`` ([DONE]).
-    Every chunk with a nonempty ``choices`` list must hold exactly one index-0 choice object, and no
-    choice may follow the finish; usage-only trailers (no or empty ``choices``) stay legal after it.
-    Any violation raises, so the receipt is flushed billing-only (``stream_failed``).
+
+def is_model_id(value):
+    return isinstance(value, str) and _MODEL_ID.fullmatch(value) is not None
+
+
+def is_count(value):
+    return type(value) is int and value >= 0
+
+
+def is_charge(value):
+    # Bounded by the largest float so a huge JSON integer cannot overflow later cost arithmetic.
+    return type(value) in (int, float) and 0 <= value <= sys.float_info.max
+
+
+class _SmokeStream:
+    """Strict reader for the lesson smoke scope only; the continuation parser is unchanged.
+
+    ``data: [DONE]`` is the terminal sentinel of the OpenAI-style SSE stream (SSE itself has none).
+    It ends the reply: nothing after it is read, so nothing after it is accepted, refused or
+    billed here. A server that sends a charge after [DONE] can only be reconciled at the Portal.
+
+    Before [DONE], every nonempty ``choices`` list holds exactly one index-0 choice, whose
+    ``finish_reason`` is absent, null, "stop" or "length"; no choice may follow the finish, while
+    usage-only trailers may. The first violation is kept and raised by ``read``, but usage is still
+    collected up to [DONE], EOF or the billing bounds, so a trailing or contradictory charge is
+    recorded. ``None`` in ``costs`` means a charge was reported in an unusable form.
     """
 
-    def __init__(self):
-        self.state = "open"
+    def __init__(self, models, text, finishes, usage, costs):
+        self.models, self.text, self.finishes, self.usage, self.costs = models, text, finishes, usage, costs
+        self.violation = None
+        self.partial = False
 
-    def choices(self, event):
-        if self.state == "done":
-            raise ValueError("Nous stream continued after [DONE]; check billing before retrying")
+    def _refuse(self, message):
+        if self.violation is None:
+            self.violation = ValueError(message + "; check billing before retrying")
+
+    def read(self, response):
+        """Fill the shared evidence; return whether the last usage update was partial, or raise."""
+        lines, deadline, done = 0, None, False
+        try:
+            for line in response:
+                if line.startswith(b"event:") and line[6:].strip() == b"error":
+                    self._refuse("Nous stream reported an error")
+                elif line.startswith(b"data:"):
+                    data = line[5:].strip()
+                    if data == b"[DONE]":
+                        done = True
+                        break
+                    self._event(data)
+                if self.finishes or self.violation is not None:
+                    lines += 1
+                    deadline = deadline or time.monotonic() + _BILLING_SECONDS
+                    if lines > _BILLING_LINES or time.monotonic() > deadline:
+                        self._refuse("Nous stream kept going without [DONE]")
+                        break
+        except Exception as exc:
+            if self.violation is None:
+                raise
+            raise self.violation from exc  # the transport also failed while collecting billing
+        if done and not self.finishes:
+            self._refuse("Nous stream reached [DONE] without a finish")
+        elif not done:
+            self._refuse("Nous stream ended without [DONE]")
+        if self.violation is not None:
+            raise self.violation
+        return self.partial
+
+    def _event(self, data):
+        try:
+            event, duplicate = _stream_event(data)
+        except (ValueError, RecursionError):
+            return self._refuse("malformed Nous stream event")
+        self._usage(event.get("usage"), duplicate)
+        if duplicate:
+            self._refuse("duplicate Nous stream field")
+        if event.get("error") is not None:
+            self._refuse("Nous stream reported an error")
+        if self.violation is None:
+            self._reply(event)
+
+    def _charge(self, cost):
+        if cost not in self.costs:
+            self.costs.append(cost)
+
+    def _usage(self, reported, duplicate):
+        if duplicate & {"usage", "cost"}:
+            self._charge(None)  # contradictory within one event: never pick one
+        if reported is None:
+            return
+        if not isinstance(reported, dict):
+            self._charge(None)
+            return self._refuse("invalid Nous usage")
+        seen = set()
+        for key in ("prompt_tokens", "completion_tokens", "cost"):
+            value = reported.get(key)
+            if value is None:
+                continue
+            seen.add(key)
+            if not (is_charge if key == "cost" else is_count)(value):
+                self._refuse("invalid Nous " + key)
+                if key == "cost":
+                    self._charge(None)
+                continue
+            self.usage[key] = value
+            if key == "cost":
+                self._charge(value)
+        details = reported.get("prompt_tokens_details")
+        if details is not None and not isinstance(details, dict):
+            self._refuse("invalid Nous cache details")
+            details = None
+        # Other detail keys (audio and so on) are not metered here and are not stored.
+        cache = {k: details[k] for k in SMOKE_CACHE_KEYS if details and details.get(k) is not None}
+        previous = self.usage.get("prompt_tokens_details", {})
+        self.partial = (not self.usage.keys() - {"prompt_tokens_details"} <= seen
+                        or not previous.keys() <= cache.keys())
+        if not all(map(is_count, cache.values())):
+            self._refuse("invalid Nous cache details")
+        valid = {k: v for k, v in cache.items() if is_count(v)}
+        if previous or valid:
+            self.usage["prompt_tokens_details"] = previous | valid
+
+    def _reply(self, event):
+        model = event.get("model")
+        if model is not None:
+            if not is_model_id(model):
+                return self._refuse("invalid Nous model")
+            self.models.add(model)
         choices = event.get("choices", [])
         if not isinstance(choices, list):
-            raise ValueError("invalid Nous choices")
+            return self._refuse("invalid Nous choices")
         if not choices:
-            return []  # usage-only (or empty) chunk: legal before and after the finish
-        if self.state == "finished":
-            raise ValueError("Nous stream sent a choice after its finish; check billing before retrying")
-        if len(choices) != 1:
-            raise ValueError("expected exactly one choice per Nous smoke chunk")
-        (choice,) = choices
-        if (not isinstance(choice, dict) or type(choice.get("index")) is not int or choice["index"] != 0
-                or not isinstance(choice.get("delta", {}), dict)):
-            raise ValueError("expected one index-0 Nous choice")
-        if choice.get("finish_reason"):
-            self.state = "finished"
-        return choices
-
-    def done(self):
-        if self.state != "finished":
-            raise ValueError("Nous stream reached [DONE] without a finish; check billing before retrying")
-        self.state = "done"
-
-    def end(self):
-        if self.state != "done":
-            raise ValueError("Nous stream ended without [DONE]; check billing before retrying")
+            return  # usage-only (or empty) chunk: legal before and after the finish
+        if self.finishes:
+            return self._refuse("Nous stream sent a choice after its finish")
+        if len(choices) != 1 or not isinstance(choices[0], dict):
+            return self._refuse("expected exactly one choice per Nous smoke chunk")
+        choice = choices[0]
+        delta, finish = choice.get("delta", {}), choice.get("finish_reason")
+        if type(choice.get("index")) is not int or choice["index"] != 0 or not isinstance(delta, dict):
+            return self._refuse("expected one index-0 Nous choice")
+        # Checked before the text is kept: false, "", 0, objects and unknown strings are not "open".
+        if finish is not None and not (isinstance(finish, str) and finish in SMOKE_FINISHES):
+            return self._refuse("unsupported Nous finish_reason")
+        content = delta.get("content")
+        if content is not None and not isinstance(content, str):
+            return self._refuse("invalid Nous content")
+        if content is not None:
+            self.text.append(content)
+        if finish is not None:
+            self.finishes.append(finish)
 
 
 class Nous:
@@ -192,10 +312,12 @@ class Nous:
         models, text, finishes = set(), [], []
         usage = {}
         costs = []
-        partial = event_error = done = False
+        partial = event_error = False
         complete = False
-        stream = _SmokeStream() if getattr(self, "require_done", False) else None
         try:
+            if getattr(self, "require_done", False):
+                partial = _SmokeStream(models, text, finishes, usage, costs).read(response)
+                response = ()  # fully read; the inherited parser below is for the other scopes
             for line in response:
                 if line.startswith(b"event:") and line[6:].strip() == b"error":
                     event_error = True
@@ -203,9 +325,6 @@ class Nous:
                     continue
                 data = line[5:].strip()
                 if data == b"[DONE]":
-                    if stream is not None:
-                        stream.done()
-                    done = True
                     break
                 event, duplicate = _stream_event(data)
                 if event.get("usage") is not None:
@@ -235,7 +354,7 @@ class Nous:
                     if not isinstance(event["model"], str):
                         raise ValueError("invalid Nous model")
                     models.add(event["model"])
-                for choice in (event.get("choices", []) if stream is None else stream.choices(event)):
+                for choice in event.get("choices", []):
                     if choice.get("index") != 0:
                         raise ValueError("expected one completion")
                     content = choice.get("delta", {}).get("content")
@@ -247,8 +366,6 @@ class Nous:
                         finishes.append(choice["finish_reason"])
             if event_error:
                 raise ValueError("Nous stream reported an error")
-            if stream is not None:
-                stream.end()
             if len(costs) > 1:
                 raise ValueError("conflicting Nous charges; reconcile billing before retrying")
             if partial:
@@ -264,7 +381,7 @@ class Nous:
             complete = True
         finally:
             # A later parse or transport failure must not erase already reported spend.
-            if usage:
+            if usage or costs:
                 receipt = dict(provider="nous", models=sorted(models), prompt=usage.get("prompt_tokens"),
                                output=usage.get("completion_tokens"), cost=usage.get("cost"),
                                cache=usage.get("prompt_tokens_details") or {}, finish=finishes,

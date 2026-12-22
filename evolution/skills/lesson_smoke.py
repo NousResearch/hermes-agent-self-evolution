@@ -11,10 +11,13 @@ system message, the probe prompt as the user message), sent once through
 unchanged. ``Nous`` itself enforces the smoke scope: it needs the planned body digest
 (one pinned public probe) and a cap covering that body's worst case, sends at most one
 request (claimed atomically, so concurrent calls on one client cannot both dispatch) and holds
-the stream to one terminal state machine: one index-0 choice per nonempty chunk, no choice
-after the finish (usage-only trailers stay legal) and a final ``[DONE]``; any violation,
-including a clean EOF, is billing-only. ``verify`` checks the exact row and receipt shapes,
-including the baseline ``arm``. Every flag is required; an unknown mode, mismatched model, request count
+the stream to one closed grammar: one index-0 choice per nonempty chunk, a ``finish_reason``
+of null, "stop" or "length", no choice after the finish (usage-only trailers stay legal) and
+``[DONE]``. Any violation, including a clean EOF, is billing-only: the offending value is
+neither stored nor quoted, and charges are still collected until ``[DONE]``. Contradictory or
+unusable charges leave ``cost`` null and are listed in ``reported_costs``. ``[DONE]`` ends the
+reply; later bytes are never read, so a charge sent there is not seen here. ``verify`` checks
+the exact row and receipt shapes, value types and the baseline ``arm``. Every flag is required; an unknown mode, mismatched model, request count
 other than 1, or a worst-case charge above ``--max-usd`` exits 2 before any file or
 client exists. There are no retries and no fallback route.
 
@@ -28,6 +31,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -102,8 +106,9 @@ RECEIPT_KEYS = frozenset({"provider", "models", "prompt", "output", "cost", "cac
                           "request_sha256"})
 
 
-def _count(value):
-    return value is None or (type(value) is int and value >= 0)
+def _same(a, b):
+    """Equality of saved JSON values that also separates 1, 1.0 and true."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
 def _receipt_shape_error(receipt, ok):
@@ -118,22 +123,27 @@ def _receipt_shape_error(receipt, ok):
     if "stream_failed" in receipt and failed is not True:
         return "receipt stream flag is malformed"
     if "output_sha256" in receipt and (failed or not isinstance(receipt["output_sha256"], str)
-                                       or len(receipt["output_sha256"]) != 64):
+                                       or not re.fullmatch("[0-9a-f]{64}", receipt["output_sha256"])):
         return "receipt output digest is malformed or on a failed stream"
     if "reported_costs" in receipt:
-        costs = receipt["reported_costs"]
+        costs = receipt["reported_costs"]  # null: a charge arrived in an unusable form
         if (not failed or receipt["cost"] is not None or not isinstance(costs, list) or len(costs) < 2
-                or len(set(map(repr, costs))) != len(costs)):
+                or not all(c is None or nous.is_charge(c) for c in costs) or len(set(costs)) != len(costs)):
             return "receipt conflicting charges are malformed"
-    cost = receipt["cost"]
-    if cost is not None and (type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0):
+    if receipt["cost"] is not None and not nous.is_charge(receipt["cost"]):
         return "receipt cost is malformed"
-    if not (_count(receipt["prompt"]) and _count(receipt["output"])):
+    if not all(receipt[k] is None or nous.is_count(receipt[k]) for k in ("prompt", "output")):
         return "receipt token counts are malformed"
-    if (not isinstance(receipt["models"], list) or not all(isinstance(m, str) for m in receipt["models"])
-            or not isinstance(receipt["finish"], list) or not all(isinstance(f, str) for f in receipt["finish"])
-            or not isinstance(receipt["cache"], dict)):
-        return "receipt models, finish or cache are malformed"
+    models, finish, cache = receipt["models"], receipt["finish"], receipt["cache"]
+    if not isinstance(models, list) or not all(map(nous.is_model_id, models)) or models != sorted(set(models)):
+        return "receipt models are malformed"
+    # A completed stream carries exactly one supported finish; a failed one may have stopped before it.
+    if (not isinstance(finish, list) or len(finish) > 1 or (not failed and not finish)
+            or not all(isinstance(f, str) and f in nous.SMOKE_FINISHES for f in finish)):
+        return "receipt finish is outside the supported grammar"
+    if (not isinstance(cache, dict) or not set(cache) <= set(nous.SMOKE_CACHE_KEYS)
+            or not all(map(nous.is_count, cache.values()))):
+        return "receipt cache is malformed"
     if receipt["provider"] != "nous" or type(receipt["num_predict"]) is not int:
         return "receipt route or limit is malformed"
     return None
@@ -151,7 +161,7 @@ def _plan(model, max_tokens, max_usd, lesson_id):
 
 def _billing(receipt):
     cost = receipt.get("cost") if receipt else None
-    priced = type(cost) in (int, float) and math.isfinite(cost) and cost >= 0
+    priced = nous.is_charge(cost)
     return dict(receipts=1 if receipt else 0, cost=cost if priced else None, priced=priced,
                 input_tokens=receipt.get("prompt") if receipt else None,
                 output_tokens=receipt.get("output") if receipt else None,
@@ -260,7 +270,7 @@ def verify(out):
     validate_num_predict(plan["max_tokens"])
     if cap_error(plan.get("max_usd"), plan.get("worst_case_usd")):
         raise ValueError("plan charge cap is not a usable reservation: " + cap_error(plan.get("max_usd"), plan.get("worst_case_usd")))
-    if plan != _plan(plan["model"], plan["max_tokens"], plan["max_usd"], plan["lesson_id"]):
+    if not _same(plan, _plan(plan["model"], plan["max_tokens"], plan["max_usd"], plan["lesson_id"])):
         raise ValueError("plan does not match the pinned public probe, prices or request")
     records = [nous.load_record(line) for line in receipts.read_text().splitlines()]
     if len(records) > 1 or any(r.get("request_sha256") != plan["expected_request_sha256"] for r in records):
@@ -284,16 +294,10 @@ def verify(out):
         if row.get("receipt_sha256") != (nous._receipt_hash(receipt) if receipt else None):
             raise ValueError("failure row is not bound to this receipt")
         if receipt is not None:
-            if (receipt.get("provider") != "nous" or type(receipt.get("num_predict")) is not int
-                    or receipt["num_predict"] != plan["max_tokens"]):
-                raise ValueError("failure receipt route or limit differs from plan")
-            if "stream_failed" in receipt and receipt["stream_failed"] is not True:
-                raise ValueError("failure receipt stream flag is malformed")
-            models = receipt.get("models")
-            if not isinstance(models, list) or not all(isinstance(m, str) for m in models):
-                raise ValueError("failure receipt models are malformed")
+            if receipt["num_predict"] != plan["max_tokens"]:
+                raise ValueError("failure receipt limit differs from plan")
         billing = _billing(receipt)
-        if {k: row.get(k) for k in billing} != billing:
+        if not _same({k: row.get(k) for k in billing}, billing):
             raise ValueError("failure row billing differs from receipt")
         return dict(status="failed", scorable=False, reason=row.get("reason"),
                     receipt_sha256=row["receipt_sha256"],
@@ -315,6 +319,9 @@ def verify(out):
     receipt = records[0]
     if row.get("returned") != plan["model"] or receipt.get("models") != [plan["model"]]:
         raise ValueError("returned model differs from plan")
+    if not _same([row["input_tokens"], row["output_tokens"], row["cost"]],
+                 [receipt["prompt"], receipt["output"], receipt["cost"]]):
+        raise ValueError("result usage differs from receipt")
     meter = nous.verify_meter([dict(model=plan["model"], calls=1, actions=["decision"], num_predict=plan["max_tokens"],
                                     prompt_tokens=row["input_tokens"], output_tokens=row["output_tokens"],
                                     prompt_tokens_reported_calls=1, receipt_sha256=[row["receipt_sha256"]])],
@@ -326,7 +333,7 @@ def verify(out):
     if row["output_tokens"] > plan["max_tokens"] or receipt.get("output_sha256") != _sha(row["output"]):
         raise ValueError("output exceeds cap or differs from receipt")
     check = _check(PROBES[plan["lesson_id"]], row["output"])
-    if {k: row.get(k) for k in check} != check:
+    if not _same({k: row.get(k) for k in check}, check):
         raise ValueError("probe verdict differs from recorded output")
     return dict(meter, status="ok", scorable=False, gate_eligible=False, **check)
 

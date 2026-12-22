@@ -525,3 +525,177 @@ def test_verify_rejects_failure_rows_outside_the_written_shape(tmp_path, monkeyp
     assert lesson_smoke.main(["verify", str(out)]) == 2
     out.write_text(json.dumps(row))
     assert lesson_smoke.main(["verify", str(out)]) == 4
+
+
+USAGE = dict(prompt_tokens=120, completion_tokens=14, cost=0.0004)
+SECRET = "ANSWER: do-not-commit"
+DONE = b"data: [DONE]"
+
+
+def _reply(content=SECRET, **choice):
+    return [dict(dict(index=0, delta={"content": content}), **choice)]
+
+
+def _run_stream(tmp_path, monkeypatch, *lines):
+    """Run and verify the real CLI on exact stream lines; an exception in ``lines`` is raised there."""
+    sent, read = [], []
+
+    def stream(self):
+        for line in lines:
+            if isinstance(line, Exception):
+                raise line
+            read.append(line)
+            yield line
+
+    _wire(monkeypatch, sent)
+    monkeypatch.setattr(nous.http.client.HTTPSConnection, "__iter__", stream)
+    out = tmp_path / "smoke.json"
+    code = lesson_smoke.main(_args(out))
+    raw = out.with_suffix(".receipts.jsonl").read_text()
+    assert len(sent) == 1 and len(raw.splitlines()) <= 1
+    if code:
+        assert SECRET not in raw + out.read_text()  # neither the receipt nor the reason quotes the reply
+    return code, json.loads(raw) if raw else None, json.loads(out.read_text()), read, \
+        lesson_smoke.main(["verify", str(out)])
+
+
+MODEL = dict(model=APPROVED[0])
+STOP = _chunk(_reply(finish_reason="stop"), **MODEL)
+PAID = _chunk(_reply(finish_reason="stop"), **MODEL, usage=USAGE)
+TRAILER = _chunk([], usage=USAGE)
+
+
+@pytest.mark.parametrize("finish", [False, True, 0, 1, 0.0, "", " stop", "STOP", "stop\n", "bogus", SECRET, "tool_calls",
+                                    "content_filter", [], ["stop"], {}, {"text": SECRET}, {"stop": 1}])
+@pytest.mark.parametrize("paid_with", ["same chunk", "trailer"])
+def test_malformed_finish_is_billing_only_and_never_stored(tmp_path, monkeypatch, finish, paid_with):
+    bad = _chunk(_reply(finish_reason=finish), **MODEL, **(dict(usage=USAGE) if paid_with == "same chunk" else {}))
+    code, receipt, row, _, verified = _run_stream(
+        tmp_path, monkeypatch, bad, _chunk(_reply("", finish_reason="stop")), TRAILER, DONE)
+    assert (code, verified) == (3, 4)
+    assert receipt["stream_failed"] is True and receipt["finish"] == [] and receipt["cost"] == row["cost"] == 0.0004
+    assert "finish_reason" in row["reason"]
+
+
+def test_null_and_absent_finish_stay_open(tmp_path, monkeypatch):
+    code, receipt, row, _, verified = _run_stream(
+        tmp_path, monkeypatch, _chunk(_reply("ANSWER: "), **MODEL), _chunk(_reply("do-not", finish_reason=None)),
+        _chunk(_reply("-commit", finish_reason="stop")), TRAILER, DONE)
+    assert (code, verified) == (0, 0) and row["output"] == SECRET and receipt["finish"] == ["stop"]
+
+
+def test_done_is_terminal_and_nothing_after_it_is_read(tmp_path, monkeypatch):
+    late = _chunk(_reply("later"), usage=dict(USAGE, cost=0.12))
+    code, receipt, row, read, verified = _run_stream(
+        tmp_path, monkeypatch, PAID, DONE, late, DONE, AssertionError("read past [DONE]"))
+    assert (code, verified) == (0, 0) and read == [PAID, DONE] and row["cost"] == 0.0004
+    assert "reported_costs" not in receipt
+
+
+def test_done_also_ends_billing_collection_after_a_violation(tmp_path, monkeypatch):
+    code, receipt, row, read, verified = _run_stream(
+        tmp_path, monkeypatch, STOP, _chunk(_reply("x")), DONE, TRAILER, AssertionError("read past [DONE]"))
+    assert (code, verified) == (3, 4) and len(read) == 3 and receipt is None and row["cost"] is None
+
+
+@pytest.mark.parametrize("name, lines, cost, reported", [
+    ("violation before the only trailer", [STOP, _chunk(_reply("x")), TRAILER, DONE], 0.0004, None),
+    ("malformed json before the trailer", [STOP, b"data: {", TRAILER, DONE], 0.0004, None),
+    ("error event before the trailer", [STOP, b"event: error", b"data: {}", TRAILER, DONE], 0.0004, None),
+    ("two charges", [PAID, _chunk([], usage=dict(USAGE, cost=0.1)), DONE], None, [0.0004, 0.1]),
+    ("two charges around a violation", [PAID, _chunk(_reply("x")), _chunk([], usage=dict(USAGE, cost=0.1)), DONE],
+     None, [0.0004, 0.1]),
+    ("two charges, no [DONE]", [PAID, _chunk([], usage=dict(USAGE, cost=0.1))], None, [0.0004, 0.1]),
+    ("zero then charged", [_chunk([], usage=dict(USAGE, cost=0)), PAID, DONE], None, [0, 0.0004]),
+    ("unusable second charge", [PAID, _chunk([], usage=dict(USAGE, cost=SECRET)), DONE], None, [0.0004, None]),
+    ("unusable usage", [PAID, _chunk([], usage=SECRET), DONE], None, [0.0004, None]),
+    ("duplicate cost keys", [PAID, b'data: {"usage":{"cost":0.1,"cost":0.2}}', DONE], None, [0.0004, None]),
+    ("only an unusable charge", [STOP, _chunk([], usage=dict(USAGE, cost=True)), DONE], None, None),
+    ("negative charge", [STOP, _chunk([], usage=dict(USAGE, cost=-1)), DONE], None, None),
+    ("nan charge", [STOP, _chunk([], usage=dict(USAGE, cost=float("nan"))), DONE], None, None),
+    ("overflowing charge", [STOP, _chunk([], usage=dict(USAGE, cost=10 ** 400)), DONE], None, None),
+    ("only duplicate usage keys", [STOP, b'data: {"usage":{"cost":0.1},"usage":{"cost":0.2}}', DONE], None, None),
+    ("text token count", [STOP, _chunk([], usage=dict(USAGE, prompt_tokens=SECRET)), DONE], 0.0004, None),
+    ("float token count", [STOP, _chunk([], usage=dict(USAGE, completion_tokens=14.0)), DONE], 0.0004, None),
+    ("text cache count", [STOP, _chunk([], usage=dict(USAGE, prompt_tokens_details={"cached_tokens": SECRET})), DONE],
+     0.0004, None),
+    ("list cache details", [STOP, _chunk([], usage=dict(USAGE, prompt_tokens_details=[SECRET])), DONE], 0.0004, None),
+    ("partial last usage", [PAID, _chunk([], usage=dict(cost=0.0004)), DONE], 0.0004, None),
+    ("text model", [_chunk(_reply(finish_reason="stop"), model=SECRET, usage=USAGE), DONE], 0.0004, None),
+    ("empty model", [_chunk(_reply(finish_reason="stop"), model="", usage=USAGE), DONE], 0.0004, None),
+    ("text content list", [_chunk(_reply([SECRET], finish_reason="stop"), usage=USAGE), DONE], 0.0004, None),
+])
+def test_charges_before_done_are_kept_and_contradictions_never_priced(tmp_path, monkeypatch, name, lines, cost, reported):
+    code, receipt, row, _, verified = _run_stream(tmp_path, monkeypatch, *lines)
+    assert (code, verified) == (3, 4), row["reason"]
+    assert receipt["stream_failed"] is True and receipt["cost"] == row["cost"] == cost
+    assert receipt.get("reported_costs") == reported and row["priced"] is (cost is not None)
+
+
+def test_first_violation_survives_a_reset_while_collecting_billing(tmp_path, monkeypatch):
+    code, receipt, row, _, verified = _run_stream(
+        tmp_path, monkeypatch, PAID, _chunk(_reply("x")), ConnectionResetError("reset"))
+    assert (code, verified) == (3, 4) and receipt["cost"] == 0.0004
+    assert "after its finish" in row["reason"]
+
+
+@pytest.mark.parametrize("first", [PAID, _chunk(_reply(finish_reason=False), **MODEL, usage=USAGE)])
+@pytest.mark.parametrize("bound, value", [("_BILLING_LINES", 5), ("_BILLING_SECONDS", -1)])
+def test_waiting_for_done_is_bounded(tmp_path, monkeypatch, first, bound, value):
+    monkeypatch.setattr(nous, bound, value)
+    code, receipt, _, read, verified = _run_stream(tmp_path, monkeypatch, first, *[b": keep-alive"] * 50, DONE)
+    assert (code, verified) == (3, 4) and len(read) <= 6 and receipt["cost"] == 0.0004
+
+
+def test_unmetered_usage_details_are_not_stored(tmp_path, monkeypatch):
+    details = {"cached_tokens": 5, "cache_write_tokens": 0, "audio_tokens": 0, SECRET: 1}
+    code, receipt, _, _, verified = _run_stream(
+        tmp_path, monkeypatch, STOP, _chunk([], usage=dict(USAGE, prompt_tokens_details=details)), DONE)
+    assert (code, verified) == (0, 0) and receipt["cache"] == {"cached_tokens": 5, "cache_write_tokens": 0}
+
+
+@pytest.mark.parametrize("change", [dict(probe_passed=1), dict(input_tokens=120.0), dict(output_tokens=14.0)])
+def test_verify_separates_json_types_in_ok_rows(tmp_path, monkeypatch, change):
+    _wire(monkeypatch, [])
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out)) == 0
+    out.write_text(json.dumps(dict(json.loads(out.read_text()), **change)))
+    assert lesson_smoke.main(["verify", str(out)]) == 2
+
+
+def test_verify_separates_json_types_in_plans_and_failure_rows(tmp_path, monkeypatch):
+    _wire(monkeypatch, [], finish="length")
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out)) == 3 and lesson_smoke.main(["verify", str(out)]) == 4
+    plan = out.with_suffix(".plan.json")
+    for path, change in [(out, dict(receipts=1.0)), (out, dict(receipts=True)), (out, dict(priced=1)),
+                         (out, dict(input_tokens=120.0)), (plan, dict(samples=1.0)), (plan, dict(samples=True))]:
+        original = path.read_text()
+        path.write_text(json.dumps(dict(json.loads(original), **change)))
+        assert lesson_smoke.main(["verify", str(out)]) == 2, change
+        path.write_text(original)
+
+
+@pytest.mark.parametrize("change", [
+    dict(finish=["bogus"]), dict(finish=["stop", "stop"]), dict(finish=[{"text": SECRET}]), dict(finish=[False]),
+    dict(models=[SECRET]), dict(cache={"audio_tokens": 1}), dict(cache={"cached_tokens": 1.0}),
+    dict(cost=None, reported_costs=[0.1, "0.2"]), dict(cost=None, reported_costs=[0.1, 0.1]),
+])
+def test_verify_rejects_rehashed_receipts_outside_the_closed_grammar(tmp_path, monkeypatch, change):
+    _, receipt, row, _, verified = _run_stream(tmp_path, monkeypatch, PAID, b"data: {", DONE)
+    assert verified == 4
+    out, edited = tmp_path / "smoke.json", dict(receipt, **change)
+    out.with_suffix(".receipts.jsonl").write_text(json.dumps(edited) + "\n")
+    out.write_text(json.dumps(dict(row, receipt_sha256=nous._receipt_hash(edited), **lesson_smoke._billing(edited))))
+    assert lesson_smoke.main(["verify", str(out)]) == 2
+
+
+def test_verify_requires_a_finish_on_a_completed_stream(tmp_path, monkeypatch):
+    _wire(monkeypatch, [], finish="length")
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out)) == 3
+    path = out.with_suffix(".receipts.jsonl")
+    edited = dict(json.loads(path.read_text()), finish=[])
+    path.write_text(json.dumps(edited) + "\n")
+    out.write_text(json.dumps(dict(json.loads(out.read_text()), receipt_sha256=nous._receipt_hash(edited))))
+    assert lesson_smoke.main(["verify", str(out)]) == 2
