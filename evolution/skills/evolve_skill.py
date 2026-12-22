@@ -244,7 +244,7 @@ def _means(units, scores):
     buckets = {}
     for key, score in zip(units, scores, strict=True):
         buckets.setdefault(key, []).append(score)
-    return [sum(values) / len(values) for values in buckets.values()]
+    return [sum(map(Fraction, values)) / len(values) for values in buckets.values()]
 
 
 def _score_holdout(module, examples, metric) -> list[float | Fraction]:
@@ -739,9 +739,9 @@ def evolve(
         metrics["judge_unit_ratios"] = {
             "baseline": [str(v) for v in base_units], "evolved": [str(v) for v in new_units],
         }
-        avg_baseline, avg_evolved, improvement = map(float, (avg_baseline, avg_evolved, improvement))
-        base_units, new_units = list(map(float, base_units)), list(map(float, new_units))
-        baseline_scores, evolved_scores = list(map(float, baseline_scores)), list(map(float, evolved_scores))
+    avg_baseline, avg_evolved, improvement = map(float, (avg_baseline, avg_evolved, improvement))
+    base_units, new_units = list(map(float, base_units)), list(map(float, new_units))
+    baseline_scores, evolved_scores = list(map(float, baseline_scores)), list(map(float, evolved_scores))
 
     # ── 9. Report results ───────────────────────────────────────────────
     table = Table(title="Evolution Results")
