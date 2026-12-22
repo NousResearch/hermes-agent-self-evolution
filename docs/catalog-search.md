@@ -28,6 +28,21 @@ path. The report is the same, field for field. On the public catalog (one CPU,
 3 alternating reps) median benchmark CPU was 1.14–1.19x lower (paired reps
 1.12–1.21x), with grade logs identical at 24x60, 8x120 and 48x20 seeds x policies.
 
+`--reuse-grades` (off by default) lets later seeds and methods read losses an
+earlier search in the same run already computed for the same candidate. One
+search never repeats a candidate, so a single seed gains almost nothing. The
+store lives for one `develop` call and holds at most 10,000 candidates. The
+catalog, slots, train examples and selector settings are compared by value
+around every search, and any change aborts the run. Only the unmodified
+default lexical router qualifies; other selectors are graded in full. Replay
+never reads it. Search budgets still count reused grades, and the report is
+byte-identical. On the public catalog at 24 seeds x 60 policies, 1,156 of 5,832
+candidates (69,649 of 302,275 grades) were repeats. Median paired wall time was
+1.13x lower there (2.71 to 2.48 s), 1.15x at 8x120, 1.18x at 48x20 and 1.03x at
+1x60 (7 shuffled reps, one pinned core on a loaded host, so single pairs vary).
+That is about a quarter second per run: useful for repeated sweeps, not a
+change in what the search finds. It combines with `--query-cache`.
+
 The saved JSON includes `development.runs[method][i].crossover` for each seed.
 It counts scored crossover children and reports `refuted` attempts separately:
 a contract violation stops grading and is not a task failure vector. A `count_wins`
