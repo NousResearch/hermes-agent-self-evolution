@@ -517,6 +517,8 @@ struct PaperStats {
     cand: Vec<f64>,
     task_losses: u64,
     primary_tasks: u64,
+    control_total: f64,
+    candidate_total: f64,
 }
 
 fn grade_tasks(
@@ -577,6 +579,8 @@ fn summarize_papers(per_paper: &BTreeMap<String, ArmScores>) -> Result<PaperStat
         cand: Vec::with_capacity(per_paper.len()),
         task_losses: 0,
         primary_tasks: 0,
+        control_total: 0.0,
+        candidate_total: 0.0,
     };
     for row in per_paper.values() {
         if row.control.len() != row.candidate.len() {
@@ -586,6 +590,8 @@ fn summarize_papers(per_paper: &BTreeMap<String, ArmScores>) -> Result<PaperStat
         }
         stats.base.push(mean(&row.control)?);
         stats.cand.push(mean(&row.candidate)?);
+        stats.control_total += row.control.iter().sum::<f64>();
+        stats.candidate_total += row.candidate.iter().sum::<f64>();
         stats.primary_tasks += u64::try_from(row.control.len()).unwrap_or(0);
         for (left, right) in row.control.iter().zip(&row.candidate) {
             if right < left {
@@ -808,13 +814,15 @@ pub fn evaluate_with_policy(
     });
     let graded = grade_tasks(&tasks, &arms, &universe, &expected)?;
     let stats = summarize_papers(&graded.per_paper)?;
-    let differences: Vec<f64> = stats
-        .base
-        .iter()
-        .zip(&stats.cand)
-        .map(|(left, right)| right - left)
-        .collect();
-    let delta = mean(&differences)?;
+    // Count primary gains over exact sums before dividing: averaging rounded
+    // per-paper thirds can put a true 6/120 gain below the inclusive 0.05 gate.
+    let delta = if stats.primary_tasks == 0 {
+        0.0
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let primary_tasks = stats.primary_tasks as f64;
+        (stats.candidate_total - stats.control_total) / primary_tasks
+    };
     let p_value = hermes_evolve_stats::permutation::paired_permutation_pvalue_default(
         &stats.base,
         &stats.cand,

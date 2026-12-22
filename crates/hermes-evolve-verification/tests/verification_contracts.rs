@@ -125,6 +125,15 @@ fn response_arm(tasks: &[Value], artifact: &[u8], correct: bool) -> Value {
     })
 }
 
+fn set_response(arm: &mut Value, id: &str, answer: &str) -> VResult<()> {
+    let responses = arm
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| VerificationError::Integrity("missing responses".to_owned()))?;
+    responses.insert(id.to_owned(), Value::String(answer.to_owned()));
+    Ok(())
+}
+
 fn report(digest_byte: char, order: &[&str], failed: &[&str]) -> Value {
     let mut nodes = serde_json::Map::new();
     for node in ["a", "b", "c"] {
@@ -436,6 +445,80 @@ fn harness_seal_evaluate_replay_contract() -> TestResult {
     );
     let hidden_papers = sample_papers(1);
     assert!(harness::scan_leaks(&hidden_papers[0].arxiv_id, &hidden_papers, "text").is_err());
+    Ok(())
+}
+
+#[test]
+fn primary_gain_boundaries() -> TestResult {
+    let cases = [
+        (39_usize, 6_usize, "accept"),
+        (40, 6, "accept"),
+        (41, 6, "reject"),
+        (20, 4, "reject"),
+        (20, 5, "accept"),
+    ];
+    for (count, wins, decision) in cases {
+        for other_answers_correct in [false, true] {
+            let papers = sample_papers(2 * count);
+            let (manifest, sealed) = harness::seal(&papers, 11, 0.5, None, false)?;
+            let tasks = sealed
+                .get("tasks")
+                .and_then(Value::as_array)
+                .ok_or_else(|| VerificationError::Integrity("missing tasks".to_owned()))?;
+            let mut hidden_papers: Vec<String> = tasks
+                .iter()
+                .filter_map(|task| task.get("paper").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            hidden_papers.sort();
+            hidden_papers.dedup();
+            assert_eq!(hidden_papers.len(), count);
+            let win_papers: BTreeSet<&str> = hidden_papers
+                .iter()
+                .take(wins)
+                .map(String::as_str)
+                .collect();
+            let control_artifact = b"control artifact";
+            let candidate_artifact = b"candidate artifact";
+            let mut control = response_arm(tasks, control_artifact, other_answers_correct);
+            let mut candidate = response_arm(tasks, candidate_artifact, other_answers_correct);
+            for task in tasks {
+                if task.get("kind").and_then(Value::as_str) != Some("title") {
+                    continue;
+                }
+                let Some(paper) = task.get("paper").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !win_papers.contains(paper) {
+                    continue;
+                }
+                let id = task
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| VerificationError::Integrity("missing task id".to_owned()))?;
+                let answer = task.get("answer").and_then(Value::as_str).ok_or_else(|| {
+                    VerificationError::Integrity("missing task answer".to_owned())
+                })?;
+                set_response(&mut control, id, "I am not sure.")?;
+                set_response(&mut candidate, id, answer)?;
+            }
+            let frozen = harness::freeze(&manifest, control_artifact, candidate_artifact)?;
+            let verdict = harness::evaluate(
+                &manifest,
+                &sealed,
+                &frozen,
+                control_artifact,
+                candidate_artifact,
+                &control,
+                &candidate,
+            )?;
+            let exponent = i32::try_from(wins)?;
+            assert_eq!(verdict["p_value"].as_f64(), Some(2f64.powi(-exponent)));
+            assert_eq!(verdict["decision"].as_str(), Some(decision));
+            let expected_delta =
+                f64::from(u32::try_from(wins)?) / f64::from(u32::try_from(3 * count)?);
+            assert_eq!(verdict["delta"].as_f64(), Some(expected_delta));
+        }
+    }
     Ok(())
 }
 

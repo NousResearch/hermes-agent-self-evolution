@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::Path;
 
+use num_rational::BigRational;
 use serde::Deserialize;
 use serde_json::{Number, Value, json};
 
@@ -23,6 +24,7 @@ use hermes_evolve_stats::economics::{
 use hermes_evolve_stats::pair_gate::{PlanInput, Spending, Status, boundaries, decide, plan, tail};
 use hermes_evolve_stats::permutation::{
     PairedPermutationOptions, paired_permutation_pvalue, paired_permutation_pvalue_default,
+    paired_permutation_pvalue_exact,
 };
 
 #[derive(Deserialize)]
@@ -145,6 +147,95 @@ fn permutation_extremes() {
     };
     assert_eq!(seed(7), 0.0008499575021248938);
     assert_eq!(seed(0), 0.0010499475026248687);
+}
+
+#[test]
+fn unanimous_unequal_gains_have_an_exact_tail_without_sampling() {
+    // Seventeen improvements cross the usual enumeration cutoff. Ties add no signs.
+    let base: Vec<f64> = std::iter::repeat_n(0.0, 17).chain([1.0]).collect();
+    let improved: Vec<f64> = [1.0 / 3.0, 2.0 / 3.0]
+        .iter()
+        .copied()
+        .cycle()
+        .take(16)
+        .chain([1.0, 1.0])
+        .collect();
+    let unanimous_tail_17 = 1.0 / 131_072.0;
+    for seed in [0, 7] {
+        let opts = PairedPermutationOptions {
+            seed,
+            ..Default::default()
+        };
+        assert_eq!(
+            paired_permutation_pvalue(&base, &improved, opts).unwrap(),
+            unanimous_tail_17
+        );
+        assert_eq!(
+            paired_permutation_pvalue(&improved, &base, opts).unwrap(),
+            1.0
+        );
+    }
+    let exact = |values: &[f64]| -> Vec<BigRational> {
+        values
+            .iter()
+            .map(|value| BigRational::from_float(*value).unwrap())
+            .collect()
+    };
+    let opts = PairedPermutationOptions::default();
+    assert_eq!(
+        paired_permutation_pvalue_exact(&exact(&base), &exact(&improved), opts).unwrap(),
+        unanimous_tail_17
+    );
+    assert_eq!(
+        paired_permutation_pvalue_exact(&exact(&improved), &exact(&base), opts).unwrap(),
+        1.0
+    );
+    let zeros = vec![0.0_f64; 1075];
+    let evolved: Vec<f64> = [1.0, 2.0]
+        .into_iter()
+        .chain(std::iter::repeat_n(1.0, 1073))
+        .collect();
+    assert_eq!(
+        paired_permutation_pvalue_default(&zeros, &evolved).unwrap(),
+        f64::from_bits(1)
+    );
+}
+
+#[test]
+fn unanimous_tail_handles_ieee754_subnormal_boundaries() {
+    let exact = |values: &[f64]| -> Vec<BigRational> {
+        values
+            .iter()
+            .map(|value| BigRational::from_float(*value).unwrap())
+            .collect()
+    };
+    let cases: [(usize, u64); 4] = [
+        (1023, 1_u64 << 51),
+        (1024, 1_u64 << 50),
+        (1074, 1),
+        (1075, 1),
+    ];
+    for (n, bits) in cases {
+        let baseline = vec![0.0_f64; n];
+        let evolved = vec![1.0_f64; n];
+        let expected = f64::from_bits(bits);
+        assert_eq!(
+            paired_permutation_pvalue(&baseline, &evolved, PairedPermutationOptions::default())
+                .unwrap(),
+            expected,
+            "float tail at n={n}"
+        );
+        assert_eq!(
+            paired_permutation_pvalue_exact(
+                &exact(&baseline),
+                &exact(&evolved),
+                PairedPermutationOptions::default(),
+            )
+            .unwrap(),
+            expected,
+            "exact tail at n={n}"
+        );
+    }
 }
 
 #[test]

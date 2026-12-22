@@ -84,6 +84,14 @@ pub fn paired_permutation_pvalue(
         ));
     }
     let n = diffs.len();
+    // The observed sum is an endpoint: only the all-positive assignment
+    // attains the maximum, and every assignment reaches at least the minimum.
+    if diffs.iter().all(|&diff| diff > 0.0) {
+        return Ok(neg_pow2_floored(n));
+    }
+    if diffs.iter().all(|&diff| diff < 0.0) {
+        return Ok(1.0);
+    }
     let first = diffs[0].abs().to_bits();
     if n <= 8192 && diffs.iter().all(|diff| diff.abs().to_bits() == first) {
         // Equal magnitudes: the sign-flip statistic is binomial.
@@ -127,6 +135,14 @@ pub fn paired_permutation_pvalue_exact(
         return Ok(1.0);
     }
     let n = diffs.len();
+    // Exact endpoint: a unanimous gain has a single maximal sign assignment,
+    // while a unanimous loss is reached by every assignment.
+    if diffs.iter().all(Signed::is_positive) {
+        return Ok(neg_pow2_floored(n));
+    }
+    if diffs.iter().all(Signed::is_negative) {
+        return Ok(1.0);
+    }
     let first = diffs[0].abs();
     if n <= 8192 && diffs.iter().all(|diff| diff.abs() == first) {
         let directions: Vec<f64> = diffs
@@ -164,6 +180,21 @@ fn scaled_rational_weights(diffs: &[BigRational]) -> Vec<BigInt> {
 /// Mirrors [`paired_permutation_pvalue`].
 pub fn paired_permutation_pvalue_default(baseline: &[f64], evolved: &[f64]) -> Result<f64> {
     paired_permutation_pvalue(baseline, evolved, PairedPermutationOptions::default())
+}
+
+/// Exact `2^-n`, floored at the smallest positive subnormal.
+///
+/// Builds the IEEE-754 bit pattern directly because `powi(-n)` computes
+/// `1.0 / 2f64.powi(n)` and therefore loses every subnormal from `2^-1023`
+/// through `2^-1074` when the positive power overflows.
+fn neg_pow2_floored(n: usize) -> f64 {
+    if n >= 1074 {
+        SMALLEST_POSITIVE
+    } else if n >= 1023 {
+        f64::from_bits(1_u64 << (1074 - n))
+    } else {
+        f64::from_bits(((1023 - n) as u64) << 52)
+    }
 }
 
 /// Exact binomial tail for differences that all share one magnitude.

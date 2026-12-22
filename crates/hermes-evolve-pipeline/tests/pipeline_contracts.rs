@@ -1095,6 +1095,12 @@ fn lesson_probe_inconclusive_fails_constraints_and_writes_report() {
     let (_temp, result, calls) = evolve_with_blocked_lesson(BlockedLesson::Inconclusive);
     assert_eq!(result.status, RunStatus::ConstraintsFailed);
     assert_eq!(result.exit_code(), EXIT_NO_IMPROVEMENT);
+    let constraints = result.metrics["constraints"].as_array().unwrap();
+    let probe_entry = constraints
+        .iter()
+        .find(|entry| entry.get("name") == Some(&json!("lesson_probes")))
+        .unwrap();
+    assert_eq!(probe_entry.get("passed"), Some(&Value::Bool(false)));
     let run_dir = result.output_dir.unwrap();
     let report: Value =
         serde_json::from_str(&fs::read_to_string(run_dir.join("lesson_probes.json")).unwrap())
@@ -1123,6 +1129,11 @@ fn lesson_probe_unavailable_returns_evaluation_failed_without_a_regression() {
         serde_json::from_str(&fs::read_to_string(run_dir.join("lesson_probes.json")).unwrap())
             .unwrap();
     assert_eq!(report["verdict"], json!("error"));
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(run_dir.join("metrics.json")).unwrap()).unwrap();
+    assert_eq!(saved["failure_type"], json!("lesson_probe_error"));
+    assert_eq!(saved["constraints_passed"], Value::Null);
+    assert!(saved.get("constraints").is_none());
     let baseline = fs::read_to_string(temp.path().join("skills/operations/SKILL.md")).unwrap();
     assert_eq!(
         fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap(),
@@ -1130,7 +1141,7 @@ fn lesson_probe_unavailable_returns_evaluation_failed_without_a_regression() {
     );
     assert_eq!(fs::read_to_string(run_dir.join("skill.diff")).unwrap(), "");
     let candidate = fs::read_to_string(run_dir.join("evolved_candidate.md")).unwrap();
-    assert!(candidate.contains("record what changed"));
+    assert_eq!(candidate, skill_doc("operations", LESSON_CANDIDATE_BODY));
     let candidate_diff = fs::read_to_string(run_dir.join("candidate.diff")).unwrap();
     assert!(candidate_diff.contains("Always take a backup"));
 }
@@ -1157,6 +1168,11 @@ fn lesson_probe_invalid_returns_evaluation_failed_without_a_regression() {
             .unwrap();
     assert_eq!(report["verdict"], json!("invalid"));
     assert!(!report["error"].is_null());
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(run_dir.join("metrics.json")).unwrap()).unwrap();
+    assert_eq!(saved["failure_type"], json!("lesson_probe_invalid"));
+    assert_eq!(saved["constraints_passed"], Value::Null);
+    assert!(saved.get("constraints").is_none());
     let baseline = fs::read_to_string(temp.path().join("skills/operations/SKILL.md")).unwrap();
     assert_eq!(
         fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap(),
@@ -1164,7 +1180,7 @@ fn lesson_probe_invalid_returns_evaluation_failed_without_a_regression() {
     );
     assert_eq!(fs::read_to_string(run_dir.join("skill.diff")).unwrap(), "");
     let candidate = fs::read_to_string(run_dir.join("evolved_candidate.md")).unwrap();
-    assert!(candidate.contains("record what changed"));
+    assert_eq!(candidate, skill_doc("operations", LESSON_CANDIDATE_BODY));
     let candidate_diff = fs::read_to_string(run_dir.join("candidate.diff")).unwrap();
     assert!(candidate_diff.contains("Always take a backup"));
 }
