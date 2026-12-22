@@ -15,7 +15,10 @@ the stream to one closed grammar: one index-0 choice per nonempty chunk, a ``fin
 of null, "stop" or "length", no choice after the finish (usage-only trailers stay legal) and
 ``[DONE]``. Any violation, including a clean EOF, is billing-only: the offending value is
 neither stored nor quoted, and charges are still collected until ``[DONE]``. Contradictory or
-unusable charges leave ``cost`` null and are listed in ``reported_costs``. ``[DONE]`` ends the
+unusable charges leave ``cost`` null. ``reported_costs`` lists them only when there are at least
+two distinct entries (null marks an unusable one); a sole unusable charge leaves just the null
+``cost``. A key repeated anywhere fails the smoke, but only a repeated root ``usage`` or
+``usage.cost`` makes the charge unusable. ``[DONE]`` ends the
 reply; later bytes are never read, so a charge sent there is not seen here. ``verify`` checks
 the exact row and receipt shapes, value types and the baseline ``arm``. Every flag is required; an unknown mode, mismatched model, request count
 other than 1, or a worst-case charge above ``--max-usd`` exits 2 before any file or

@@ -54,15 +54,26 @@ def request_body(model, limit, messages):
                            reasoning_effort="medium", stream=True, stream_options={"include_usage": True}))
 
 
+class _Fields(dict):
+    """One JSON object without its repeated keys, which are named in ``duplicate``."""
+    duplicate = frozenset()
+
+
 def _stream_event(data):
-    """Discard ambiguous keys but let the caller persist independent usage before failing."""
-    duplicate = set()
+    """Discard ambiguous keys but let the caller persist independent usage before failing.
+
+    Returns the event and whether any object in it, at any depth, repeated a key. Each object also
+    names its own repeated keys, so a caller can tell ``usage.cost`` from an unrelated ``cost``.
+    """
+    duplicate = False
 
     def unique_fields(pairs):
-        fields, seen = {}, set()
+        nonlocal duplicate
+        fields, seen = _Fields(), set()
         for key, value in pairs:
             if key in seen:
-                duplicate.add(key)
+                duplicate = True
+                fields.duplicate |= {key}
                 fields.pop(key, None)
             else:
                 seen.add(key)
@@ -125,7 +136,9 @@ class _SmokeStream:
     ``finish_reason`` is absent, null, "stop" or "length"; no choice may follow the finish, while
     usage-only trailers may. The first violation is kept and raised by ``read``, but usage is still
     collected up to [DONE], EOF or the billing bounds, so a trailing or contradictory charge is
-    recorded. ``None`` in ``costs`` means a charge was reported in an unusable form.
+    recorded. ``None`` in ``costs`` means a charge was reported in an unusable form. A key repeated
+    anywhere in an event is a violation, but it makes the charge unusable only when it is the root
+    ``usage`` or ``usage.cost`` itself; a repeated ``metadata.cost`` says nothing about the charge.
     """
 
     def __init__(self, models, text, finishes, usage, costs):
@@ -173,7 +186,10 @@ class _SmokeStream:
             event, duplicate = _stream_event(data)
         except (ValueError, RecursionError):
             return self._refuse("malformed Nous stream event")
-        self._usage(event.get("usage"), duplicate)
+        reported = event.get("usage")
+        if "usage" in event.duplicate or (isinstance(reported, _Fields) and "cost" in reported.duplicate):
+            self._charge(None)  # contradictory within one event: never pick one
+        self._usage(reported)
         if duplicate:
             self._refuse("duplicate Nous stream field")
         if event.get("error") is not None:
@@ -185,9 +201,7 @@ class _SmokeStream:
         if cost not in self.costs:
             self.costs.append(cost)
 
-    def _usage(self, reported, duplicate):
-        if duplicate & {"usage", "cost"}:
-            self._charge(None)  # contradictory within one event: never pick one
+    def _usage(self, reported):
         if reported is None:
             return
         if not isinstance(reported, dict):

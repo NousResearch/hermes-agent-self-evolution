@@ -632,6 +632,46 @@ def test_charges_before_done_are_kept_and_contradictions_never_priced(tmp_path, 
     assert receipt.get("reported_costs") == reported and row["priced"] is (cost is not None)
 
 
+OFF_PATH = [
+    b'{"metadata":{"cost":1,"cost":2}}',
+    b'{"metadata":{"usage":1,"usage":2}}',
+    b'{"cost":1,"cost":2}',                                     # root cost is not the metered field
+    b'{"metadata":{"usage":{"cost":1,"cost":2}}}',
+    b'{"metadata":{"usage":{"cost":1},"usage":{"cost":2}}}',
+    b'{"id":"a","id":"b"}',
+    b'{"metadata":{},"metadata":{"usage":{"cost":1,"cost":2}}}',  # inside a dropped value
+]
+
+
+@pytest.mark.parametrize("lines", [[PAID, b"data: " + x] for x in OFF_PATH] + [
+    [PAID[:-1] + b"," + x[1:]] for x in OFF_PATH] + [[PAID, b"data: " + x] for x in (  # PAID itself, extended
+    b'{"choices":[{"usage":{"cost":1,"cost":2}}]}',
+    b'{"usage":{"cost":0.0004,"cost_details":{"cost":1,"cost":2}}}',
+    b'{"usage":{"cost":0.0004,"prompt_tokens":120,"prompt_tokens":121}}',
+    b'{"usage":{"cost":0.0004,"usage":1,"usage":2}}',
+)])
+def test_duplicates_outside_the_charge_path_fail_but_stay_priced(tmp_path, monkeypatch, lines):
+    code, receipt, row, _, verified = _run_stream(tmp_path, monkeypatch, *lines, DONE)
+    assert (code, verified) == (3, 4) and "duplicate" in row["reason"]
+    assert receipt["stream_failed"] is True and receipt["cost"] == row["cost"] == 0.0004
+    assert "reported_costs" not in receipt and row["priced"] is True
+
+
+@pytest.mark.parametrize("line", [
+    b'{"usage":{"cost":0.1,"cost":0.1}}',
+    b'{"usage":{"cost":0.1,"\\u0063ost":0.2}}',  # an escaped spelling is the same key
+    b'{"usage":{"cost":0.1,"cost":null}}',
+    b'{"usage":{"cost":0.1},"usage":{"cost":0.1}}',
+    b'{"usage":{"cost":0.1},"usage":null}',
+    b'{"usage":{"cost":0.1},"usage":{"cost":0.1},"usage":{"cost":0.1}}',
+    b'{"metadata":{"cost":1,"cost":2},"usage":{"cost":0.1,"cost":0.2}}',
+])
+def test_duplicates_on_the_charge_path_are_never_priced(tmp_path, monkeypatch, line):
+    code, receipt, row, _, verified = _run_stream(tmp_path, monkeypatch, PAID, b"data: " + line, DONE)
+    assert (code, verified) == (3, 4) and "duplicate" in row["reason"]
+    assert receipt["cost"] is None and receipt["reported_costs"] == [0.0004, None] and row["priced"] is False
+
+
 def test_first_violation_survives_a_reset_while_collecting_billing(tmp_path, monkeypatch):
     code, receipt, row, _, verified = _run_stream(
         tmp_path, monkeypatch, PAID, _chunk(_reply("x")), ConnectionResetError("reset"))
