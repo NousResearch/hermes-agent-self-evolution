@@ -383,6 +383,7 @@ class ProbeReport:
     samples: int = 0
     unguarded: list[str] = field(default_factory=list)
     error: Optional[str] = None  # sidecar-level failure
+    identity: dict = field(default_factory=dict)  # what was compared; pool_repeats requires equality
 
     def count(self, status: str) -> int:
         return sum(o.status == status for o in self.outcomes)
@@ -443,12 +444,26 @@ class ProbeReport:
                               "lost_behavior": o.lost_behavior}
                              for o in self.outcomes],
                 "lost_behaviors": [o.lesson_id for o in self.lost_behaviors],
-                "unguarded": self.unguarded}
+                "unguarded": self.unguarded, "identity": self.identity}
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def run_identity(baseline: str, candidate: str, probes: list[LessonProbe], samples: int,
+                 diagnose_dead: bool) -> dict:
+    """Digests of everything a repeat must hold fixed. Responder identity is added by the caller."""
+    spec = json.dumps([asdict(p) for p in probes], sort_keys=True)
+    return {"baseline_sha256": _sha(baseline), "candidate_sha256": _sha(candidate),
+            "probes_sha256": _sha(spec), "roster": [[p.lesson_id, p.required] for p in probes],
+            "samples": samples, "diagnose_dead": bool(diagnose_dead),
+            "identical": candidate == baseline}
 
 
 def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], responder: Responder,
                samples: Optional[int] = None, max_model_calls: Optional[int] = None, *,
-               stop_on: tuple[type[Exception], ...] = (),
+               responder_id: Optional[str] = None, stop_on: tuple[type[Exception], ...] = (),
                diagnose_dead: Optional[bool] = None) -> ProbeReport:
     """Classify each probe by lesion with an A/A reliability veto, then test the candidate.
 
@@ -473,7 +488,10 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
     need = worst_case_calls(len(probes), samples)
     if budget is None or need > budget:
         raise ProbeFileError(f"preflight: up to {need} model calls needed, budget {budget}")
-    report = ProbeReport(call_budget=need, samples=samples)
+    report = ProbeReport(call_budget=need, samples=samples,
+                         identity=run_identity(baseline, candidate, probes, samples, diagnose_dead))
+    if responder_id is not None:
+        report.identity["responder"] = responder_id
     # Callers can supply a ProbeSet loaded without a baseline. Check the whole
     # exact-control set before the first responder call, not one probe at a time.
     for p in probes:
@@ -571,6 +589,141 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
 
     report.unguarded = unguarded_lessons(baseline, probes)
     return report
+
+
+# ── Offline pooled instability diagnostic (report only) ─────────────────────
+
+ARMS = ("baseline", "lesion", "candidate")
+_IDENTITY_KEYS = {"roster", "baseline_sha256", "candidate_sha256", "probes_sha256", "samples", "diagnose_dead", "identical"}
+
+
+class IncompatibleEvidence(ValueError):
+    """Saved reports cannot be pooled: different inputs, legacy shape or inconsistent samples."""
+
+
+def _expected(s: dict, identical: bool, diagnose_dead: bool) -> tuple[str, set]:
+    """Status and permitted arms that ``run_probes`` would record for these raw samples."""
+    mixed = lambda arm: len(set(s[arm])) > 1  # noqa: E731
+    if "baseline" not in s:
+        return "error", set()
+    if mixed("baseline"):
+        return "unstable", {"baseline"}
+    if not s["baseline"][0]:
+        return "broken", {"baseline"}
+    if "lesion" not in s:
+        return "error", {"baseline"}
+    if mixed("lesion"):
+        return "unstable", {"baseline", "lesion"}
+    if s["lesion"][0]:  # incomplete diagnostic runs cannot be pooled
+        return "dead", set(ARMS) if diagnose_dead and not identical else {"baseline", "lesion"}
+    if identical:
+        return "discriminating", {"baseline", "lesion"}
+    if "candidate" not in s:
+        return "error", {"baseline", "lesion"}
+    return "discriminating", set(ARMS)
+
+
+def pool_repeats(reports: list) -> dict:
+    """Pool raw per-arm samples from repeated runs of the *same* gate (report only).
+
+    A whole-gate rerun can flip between constant labels (e.g. dead, then kept) without
+    any single run seeing mixed samples. Pooling the raw outcomes detects that more often
+    than comparing status labels (e86/noise). Each arm is ``mixed``, ``pass`` or ``fail``
+    over the samples actually drawn; ``skipped`` when no repeat reached it, and
+    ``identical_shortcut`` for a candidate equal to the baseline (never sampled). It never
+    changes a probe status or a verdict. Raises ``IncompatibleEvidence`` unless every report
+    carries the same identity and its samples are exactly what ``run_probes`` records.
+    """
+    if not reports:
+        raise IncompatibleEvidence("no reports to pool")
+    dicts = [r.to_dict() if isinstance(r, ProbeReport) else r for r in reports]
+    first = None
+    for i, d in enumerate(dicts, 1):
+        if not isinstance(d, dict):
+            raise IncompatibleEvidence(f"report {i}: not a JSON object")
+        if d.get("error"):
+            raise IncompatibleEvidence(f"report {i}: invalid sidecar run ({d['error']})")
+        ident = d.get("identity")
+        if not isinstance(ident, dict) or not _IDENTITY_KEYS <= set(ident) <= _IDENTITY_KEYS | {"responder"}:
+            raise IncompatibleEvidence(f"report {i}: missing or unknown identity (legacy report?)")
+        if not isinstance(ident.get("responder"), str) or not ident["responder"].strip():
+            raise IncompatibleEvidence(f"report {i}: missing responder identity")
+        if (type(ident["samples"]) is not int or not MIN_SAMPLES <= ident["samples"] <= MAX_SAMPLES
+                or type(ident["identical"]) is not bool or type(ident["diagnose_dead"]) is not bool
+                or any(not isinstance(ident[k], str) or not re.fullmatch(r"[0-9a-f]{64}", ident[k])
+                       for k in ("baseline_sha256", "candidate_sha256", "probes_sha256"))
+                or ident["identical"] != (ident["baseline_sha256"] == ident["candidate_sha256"])):
+            raise IncompatibleEvidence(f"report {i}: invalid gate identity")
+        if first is None:
+            first = ident
+        elif ident != first:
+            diff = sorted(k for k in set(ident) | set(first) if ident.get(k) != first.get(k))
+            raise IncompatibleEvidence(f"report {i}: identity differs from report 1 in {diff}")
+        if d.get("samples") != ident["samples"] or not isinstance(d.get("outcomes"), list):
+            raise IncompatibleEvidence(f"report {i}: samples/outcomes do not match identity")
+    n, identical, dd = first["samples"], first["identical"], first["diagnose_dead"]
+    order = [o.get("lesson_id") if isinstance(o, dict) else None for o in dicts[0]["outcomes"]]
+    if not order or not all(isinstance(k, str) and k for k in order) or len(set(order)) != len(order):
+        raise IncompatibleEvidence("report 1: outcomes need unique lesson_ids")
+    for i, d in enumerate(dicts, 1):
+        if [o.get("lesson_id") if isinstance(o, dict) else None for o in d["outcomes"]] != order:
+            raise IncompatibleEvidence(f"report {i}: probe roster or order differs from report 1")
+        roster = [[o["lesson_id"], o.get("required")] for o in d["outcomes"]]
+        if any(type(flag) is not bool for _, flag in roster) or roster != first["roster"]:
+            raise IncompatibleEvidence(f"report {i}: roster or required flags differ from identity")
+        expected = ProbeReport(samples=n, call_budget=worst_case_calls(len(order), n))
+        for o in d["outcomes"]:
+            s, where = o.get("samples"), f"report {i} probe {o['lesson_id']!r}"
+            if not isinstance(s, dict) or not set(s) <= set(ARMS) or any(
+                    not isinstance(v, list) or len(v) != n or any(type(x) is not bool for x in v)
+                    for v in s.values()):
+                raise IncompatibleEvidence(f"{where}: samples must be {n} booleans per known arm")
+            status, allowed = _expected(s, identical, dd)
+            if status == "error" or o.get("status") != status or set(s) != allowed:
+                raise IncompatibleEvidence(f"{where}: status {o.get('status')!r} inconsistent with raw samples")
+            def value(arm):
+                draws = s.get(arm, [])
+                return draws[0] if len(set(draws)) == 1 else None
+
+            reused = identical and (status == "discriminating" or (dd and status == "dead"))
+            row = ProbeOutcome(o["lesson_id"], status, value("baseline"), value("lesion"),
+                               True if reused else value("candidate"), required=o["required"])
+            for attr in ("baseline_passed", "lesion_passed", "candidate_passed", "regressed",
+                          "inconclusive", "lost_behavior"):
+                if attr not in o or o[attr] is not getattr(row, attr):
+                    raise IncompatibleEvidence(f"{where}: {attr} inconsistent with raw samples")
+            expected.outcomes.append(row)
+        drawn_count = sum(len(v) for o in d["outcomes"] for v in o["samples"].values())
+        if type(d.get("responder_calls")) is not int or d["responder_calls"] != drawn_count:
+            raise IncompatibleEvidence(f"report {i}: responder_calls inconsistent with raw samples")
+        expected.responder_calls = drawn_count
+        canonical = expected.to_dict()
+        for key in ("passed", "verdict", "summary", "lost_behaviors", "uncovered_required", "call_budget"):
+            if type(d.get(key)) is not type(canonical[key]) or d[key] != canonical[key]:
+                raise IncompatibleEvidence(f"report {i}: {key} inconsistent with raw samples")
+    probes = []
+    for j, lid in enumerate(order):
+        outs = [d["outcomes"][j] for d in dicts]
+        arms = {}
+        for arm in ARMS:
+            drawn = [o["samples"][arm] for o in outs if arm in o["samples"]]
+            pooled = [x for v in drawn for x in v]
+            # The shortcut only applies where run_probes reached the candidate step.
+            reached = any(o["status"] == "discriminating" or (dd and o["status"] == "dead") for o in outs)
+            if not drawn:
+                state = "identical_shortcut" if arm == "candidate" and identical and reached else "skipped"
+            else:
+                state = "mixed" if len(set(pooled)) > 1 else "pass" if pooled[0] else "fail"
+            arms[arm] = {"state": state, "repeats_sampled": len(drawn), "passed": sum(pooled),
+                         "drawn": len(pooled), "mixed_within_a_repeat": any(len(set(v)) > 1 for v in drawn)}
+        statuses = sorted({o["status"] for o in outs})
+        probes.append({"lesson_id": lid, "statuses": statuses, "status_changed": len(statuses) > 1,
+                       "unstable_arms": [a for a in ARMS if arms[a]["state"] == "mixed"], "arms": arms})
+    return {"report_only": True, "repeats": len(dicts), "identity": first,
+            "verdicts": [d.get("verdict") for d in dicts],
+            "unstable": [p["lesson_id"] for p in probes if p["unstable_arms"]],
+            "status_changed": [p["lesson_id"] for p in probes if p["status_changed"]],
+            "probes": probes}
 
 
 _MARKERS = re.compile(
@@ -679,7 +832,31 @@ def _body(path: Path) -> str:
     return split_frontmatter(path.read_text(encoding="utf-8"))[1]
 
 
+def pool_main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="python -m evolution.skills.lesson_probes pool",
+                                 description="Offline, report-only: pool raw samples from repeated reports.")
+    ap.add_argument("reports", nargs="+", type=Path, help="lesson_probes.json reports from identical runs")
+    ap.add_argument("--report", type=Path, help="write pooled JSON here")
+    a = ap.parse_args(argv)
+    try:
+        pooled = pool_repeats([json.loads(p.read_text(encoding="utf-8")) for p in a.reports])
+    except (IncompatibleEvidence, json.JSONDecodeError) as e:
+        print(f"REFUSED {e}")
+        return 2
+    for p in pooled["probes"]:
+        arms = " ".join(f"{k}={v['state']}({v['passed']}/{v['drawn']})" for k, v in p["arms"].items())
+        print(f"  {p['lesson_id']}: {'/'.join(p['statuses'])}; {arms}")
+    print(f"{pooled['repeats']} repeats; unstable: {', '.join(pooled['unstable']) or 'none'}; "
+          f"status changed: {', '.join(pooled['status_changed']) or 'none'} [report only]")
+    if a.report:
+        a.report.write_text(json.dumps(pooled, indent=2), encoding="utf-8")
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["pool"]:
+        return pool_main(argv[1:])
     ap = argparse.ArgumentParser(prog="python -m evolution.skills.lesson_probes",
                                  description="Run lesion-validated lesson probes against a candidate skill.")
     ap.add_argument("--baseline", required=True, type=Path, help="baseline SKILL.md")
@@ -711,7 +888,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             ap.error("--responder must be 'extractive' or 'model:<id>'")
         print(f"preflight: ≤{probes.worst_case_calls} model calls (budget {probes.max_model_calls}, "
               f"{probes.samples} samples/arm)")
-        report = run_probes(baseline, candidate, probes, responder)
+        report = run_probes(baseline, candidate, probes, responder, responder_id=a.responder)
     for o in report.outcomes:
         note = f" [{o.diagnostic}]" if o.diagnostic else ""
         print(f"  {o.status:15} {o.lesson_id}: {o.detail}{note}")
