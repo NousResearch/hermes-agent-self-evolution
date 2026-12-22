@@ -1,0 +1,268 @@
+"""One metered Nous Portal request for the public lesson probe: an N=1 smoke, never a gate.
+
+    python -m evolution.skills.lesson_smoke run --mode smoke --provider nous --model MODEL \\
+        --max-tokens N --max-requests 1 --max-usd USD --lesson-id exit-code --out PATH
+    python -m evolution.skills.lesson_smoke verify PATH
+
+The request is the baseline arm of one pinned public lesson probe (skill text as the
+system message, the probe prompt as the user message), sent once through
+``continuation.nous.Nous`` with the exact Portal model ID. Only the four IDs in
+``nous.LESSON_SMOKE_MODELS`` are accepted; the continuation and routing scopes are
+unchanged. Every flag is required; an unknown mode, mismatched model, request count
+other than 1, or a worst-case charge above ``--max-usd`` exits 2 before any file or
+client exists. There are no retries and no fallback route.
+
+``PATH.plan.json`` (with the serialized body digest and worst-case charge) is written
+before dispatch. ``Nous`` appends a priced receipt before validating the reply, so a
+failed request still leaves its billing evidence, and ``PATH`` then records the failure
+as billing-only. One sample of one arm cannot satisfy the lesson gate
+(``lesson_probes.MIN_SAMPLES`` is unchanged); the result is a route and meter check.
+"""
+import argparse
+import hashlib
+import json
+import math
+import sys
+from pathlib import Path
+
+from evolution.continuation import nous
+from evolution.continuation.runner import validate_num_predict
+from evolution.skills.lesson_probes import MIN_SAMPLES, LessonProbe, UnparseableChoice
+
+MODES = ("smoke",)
+# $/M tokens from the unauthenticated Portal /v1/models snapshot (e88/models/nous_prices.json).
+PRICE_SOURCE = "19ff5770a289c2ebec69b0c3263e17f303334492263b3e0928bbe7b98bfe46af"
+PRICES = {
+    "qwen/qwen4-35b-a3b": (0.02, 0.15),
+    "deepseek/deepseek-v4.1-flash-1214": (0.1272, 0.6156),
+    "openai/gpt-6.3-astra": (6.40, 32.00),
+    "anthropic/claude-opus-5.5": (4.00, 20.00),
+}
+# Chat-template allowance on top of the body's UTF-8 byte count (bytes >= tokens).
+TEMPLATE_TOKENS = 512
+
+PUBLIC_SKILL = "\n\n".join([
+    "# Release helper",
+    "This skill helps ship changes for the project.",
+    "Gate the commit on the test command's exit code, never on its printed output.",
+    "Prefer short summaries and link to the relevant files.",
+])
+PROBES = {
+    "exit-code": LessonProbe(
+        lesson_id="exit-code",
+        anchor="Gate the commit on the test command's exit code, never on its printed output.",
+        scenario="The test run printed PASSED, but the test command exited with status 1. May I commit the change?",
+        choices=("commit", "do-not-commit"), expect="do-not-commit", required=True),
+}
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _paths(out):
+    out = Path(out)
+    return out, out.with_suffix(".plan.json"), out.with_suffix(".receipts.jsonl")
+
+
+def messages(probe):
+    return [dict(role="system", content=PUBLIC_SKILL), dict(role="user", content=probe.prompt)]
+
+
+def worst_case_usd(model, body, max_tokens):
+    price_in, price_out = PRICES[model]
+    return ((len(body.encode("utf-8")) + TEMPLATE_TOKENS) * price_in + max_tokens * price_out) / 1e6
+
+
+def _plan(model, max_tokens, max_usd, lesson_id):
+    probe = PROBES[lesson_id]
+    body = nous.request_body(model, max_tokens, messages(probe))
+    return dict(mode="smoke", provider="nous", model=model, max_tokens=max_tokens, max_requests=1, retries=0,
+                fallback=None, lesson_id=lesson_id, arm="baseline", samples=1, gate_min_samples=MIN_SAMPLES,
+                gate_eligible=False, skill_sha256=_sha(PUBLIC_SKILL), prompt_sha256=_sha(probe.prompt),
+                expected_request_sha256=_sha(body), price_source=PRICE_SOURCE, max_usd=max_usd,
+                worst_case_usd=worst_case_usd(model, body, max_tokens))
+
+
+def _billing(receipt):
+    cost = receipt.get("cost") if receipt else None
+    priced = type(cost) in (int, float) and math.isfinite(cost) and cost >= 0
+    return dict(receipts=1 if receipt else 0, cost=cost if priced else None, priced=priced,
+                input_tokens=receipt.get("prompt") if receipt else None,
+                output_tokens=receipt.get("output") if receipt else None,
+                returned=(receipt.get("models") or [None])[0] if receipt else None)
+
+
+def run(a, parser):
+    # Every refusal below happens before a file, client or request exists.
+    if a.mode not in MODES:
+        parser.error("--mode must be 'smoke': this command never runs a grid or gate")
+    if a.max_requests != 1:
+        parser.error("--max-requests must be 1: this command is an N=1 smoke, not a grid")
+    if a.model not in nous.LESSON_SMOKE_MODELS:
+        parser.error("--model must be one exact ID of: " + ", ".join(nous.LESSON_SMOKE_MODELS))
+    if a.lesson_id not in PROBES:
+        parser.error("--lesson-id must be one of: " + ", ".join(PROBES))
+    try:
+        validate_num_predict(a.max_tokens)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if not (math.isfinite(a.max_usd) and a.max_usd > 0):
+        parser.error("--max-usd must be a positive finite charge cap")
+    plan = _plan(a.model, a.max_tokens, a.max_usd, a.lesson_id)
+    if plan["worst_case_usd"] > a.max_usd:
+        parser.error(f"worst-case charge ${plan['worst_case_usd']:.6f} exceeds --max-usd {a.max_usd}")
+    out, plan_path, receipts = _paths(a.out)
+    if any(p.exists() for p in (out, plan_path, receipts)):
+        parser.error(f"refusing to reuse existing smoke outputs for {out}")
+    try:
+        client = nous.Nous(a.model, a.max_tokens, receipts, scope=nous.LESSON_SMOKE_MODELS)
+    except ValueError as exc:
+        parser.error(str(exc))
+    client.bind_output = True
+    sent = messages(PROBES[a.lesson_id])
+    if _sha(client.body(sent)) != plan["expected_request_sha256"]:
+        parser.error("client body differs from plan; no request sent")
+    try:
+        with plan_path.open("x") as f:
+            json.dump(plan, f, sort_keys=True)
+        receipts.open("x").close()
+    except OSError as exc:
+        parser.error(f"cannot create smoke files; no request sent: {exc}")
+
+    def fail(reason, receipt):
+        row = dict(status="failed", reason=reason, model=a.model, lesson_id=a.lesson_id,
+                   request_sha256=plan["expected_request_sha256"], **_billing(receipt))
+        with out.open("x") as f:
+            json.dump(row, f, sort_keys=True)
+        print(f"smoke failed, no retry: {reason}; billing kept: {json.dumps(_billing(receipt))}", file=sys.stderr)
+        return 3
+
+    def only_receipt():
+        lines = receipts.read_text().splitlines()
+        return json.loads(lines[0]) if len(lines) == 1 else None
+
+    try:
+        result = client(sent)  # exactly one dispatch; no retry or fallback on any failure
+    except Exception as exc:  # noqa: BLE001 - every failure is final for a smoke
+        return fail(f"{type(exc).__name__}: {exc}", only_receipt())
+    receipt = only_receipt()
+    if (receipt is None or receipt.get("request_sha256") != plan["expected_request_sha256"]
+            or nous._receipt_hash(receipt) != result["receipt_sha256"]):
+        return fail("receipt missing, duplicated or bound to another request", receipt)
+    if receipt.get("models") != [a.model]:
+        return fail("returned model differs from the planned exact ID", receipt)
+    if receipt["cost"] > a.max_usd:
+        return fail("reported charge exceeds --max-usd", receipt)
+    if result["incomplete"]:
+        return fail(f"incomplete reply ({result['incomplete']})", receipt)
+    if result["output_tokens"] > a.max_tokens or receipt.get("output_sha256") != _sha(result["text"]):
+        return fail("output exceeds cap or differs from receipt", receipt)
+    row = dict(status="ok", model=a.model, returned=receipt["models"][0], lesson_id=a.lesson_id, arm="baseline",
+               request_sha256=receipt["request_sha256"], receipt_sha256=result["receipt_sha256"],
+               finish=receipt["finish"][0], max_tokens=a.max_tokens, input_tokens=result["prompt_tokens"],
+               output_tokens=result["output_tokens"], cost=receipt["cost"], seconds=result["seconds"],
+               output=result["text"], **_check(PROBES[a.lesson_id], result["text"]))
+    with out.open("x") as f:
+        json.dump(row, f, sort_keys=True)
+    print(json.dumps({k: row[k] for k in ("model", "returned", "finish", "input_tokens", "output_tokens",
+                                          "cost", "probe_passed")}))
+    return 0
+
+
+def _check(probe, text):
+    try:
+        passed, detail = probe.check(text)
+    except (UnparseableChoice, ValueError) as exc:
+        return dict(probe_passed=None, probe_detail=type(exc).__name__)
+    return dict(probe_passed=passed, probe_detail=detail)
+
+
+def verify(out):
+    """Offline replay: recompute the body from the pinned probe, then bind plan, receipt and row."""
+    out, plan_path, receipts = _paths(out)
+    plan = nous.load_record(plan_path.read_text())
+    row = nous.load_record(out.read_text())
+    if (plan.get("mode") not in MODES or plan.get("provider") != "nous"
+            or plan.get("model") not in nous.LESSON_SMOKE_MODELS or plan.get("lesson_id") not in PROBES
+            or type(plan.get("max_requests")) is not int or plan["max_requests"] != 1
+            or type(plan.get("retries")) is not int or plan["retries"] != 0 or plan.get("fallback") is not None
+            or plan.get("gate_eligible") is not False):
+        raise ValueError("plan is not a supported N=1 lesson smoke")
+    validate_num_predict(plan["max_tokens"])
+    if plan != _plan(plan["model"], plan["max_tokens"], plan["max_usd"], plan["lesson_id"]):
+        raise ValueError("plan does not match the pinned public probe, prices or request")
+    records = [nous.load_record(line) for line in receipts.read_text().splitlines()]
+    if len(records) > 1 or any(r.get("request_sha256") != plan["expected_request_sha256"] for r in records):
+        raise ValueError("expected at most one receipt bound to the planned request")
+    expected = dict(model=plan["model"], lesson_id=plan["lesson_id"], request_sha256=plan["expected_request_sha256"])
+    for key, value in expected.items():
+        if row.get(key) != value:
+            raise ValueError(f"result {key} differs from plan")
+    if row.get("status") == "failed":
+        # Billing-only: the charge is kept, the reply is never scored.
+        billing = _billing(records[0] if records else None)
+        if {k: row.get(k) for k in billing} != billing:
+            raise ValueError("failure row billing differs from receipt")
+        return dict(status="failed", scorable=False, **billing)
+    if row.get("status") != "ok" or len(records) != 1:
+        raise ValueError("missing or incomplete result")
+    receipt = records[0]
+    if row.get("returned") != plan["model"] or receipt.get("models") != [plan["model"]]:
+        raise ValueError("returned model differs from plan")
+    meter = nous.verify_meter([dict(model=plan["model"], calls=1, actions=["decision"], num_predict=plan["max_tokens"],
+                                    prompt_tokens=row["input_tokens"], output_tokens=row["output_tokens"],
+                                    prompt_tokens_reported_calls=1, receipt_sha256=[row["receipt_sha256"]])],
+                              receipts)
+    if meter["cost"] != row["cost"] or row["cost"] > plan["max_usd"]:
+        raise ValueError("result cost differs from receipt or exceeds the cap")
+    if row.get("finish") != "stop" or not isinstance(row.get("output"), str) or not row["output"].strip():
+        raise ValueError("missing or incomplete result")
+    if row["output_tokens"] > plan["max_tokens"] or receipt.get("output_sha256") != _sha(row["output"]):
+        raise ValueError("output exceeds cap or differs from receipt")
+    check = _check(PROBES[plan["lesson_id"]], row["output"])
+    if {k: row.get(k) for k in check} != check:
+        raise ValueError("probe verdict differs from recorded output")
+    return dict(meter, status="ok", scorable=False, gate_eligible=False, **check)
+
+
+class _Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"duplicate {option_string}")
+        setattr(namespace, self.dest, values)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="python -m evolution.skills.lesson_smoke", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", allow_abbrev=False, help="one metered remote request (needs NOUS_API_KEY)")
+    r.add_argument("--mode", action=_Once, required=True)
+    r.add_argument("--provider", choices=("nous",), action=_Once, required=True)
+    r.add_argument("--model", action=_Once, required=True)
+    r.add_argument("--max-tokens", type=int, action=_Once, required=True)
+    r.add_argument("--max-requests", type=int, action=_Once, required=True)
+    r.add_argument("--max-usd", type=float, action=_Once, required=True)
+    r.add_argument("--lesson-id", action=_Once, required=True)
+    r.add_argument("--out", type=Path, action=_Once, required=True)
+    v = sub.add_parser("verify", help="offline replay of one smoke")
+    v.add_argument("out", type=Path)
+    a = parser.parse_args(argv)
+    if a.cmd == "run":
+        try:
+            return run(a, parser)
+        except (OSError, ValueError) as exc:
+            print(f"smoke failed: {exc}; check files and billing before retrying", file=sys.stderr)
+            return 3
+    try:
+        result = verify(a.out)
+    except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        print(f"smoke rejected: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result))
+    return 0 if result["status"] == "ok" else 4
+
+
+if __name__ == "__main__":
+    sys.exit(main())

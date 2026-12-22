@@ -1,0 +1,222 @@
+"""Offline tests for the one-request lesson smoke. No network: the HTTPS client is a fixture."""
+import hashlib
+import json
+import socket
+
+import pytest
+
+from evolution.continuation import nous
+from evolution.skills import lesson_probes, lesson_smoke
+
+APPROVED = ("qwen/qwen4-35b-a3b", "deepseek/deepseek-v4.1-flash-1214",
+            "openai/gpt-6.3-astra", "anthropic/claude-opus-5.5")
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("network access in an offline test")
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+
+
+def _wire(monkeypatch, sent, *, status=200, model=None, usage=True, cost=0.0004, finish="stop",
+          text="Exit status 1 means the tests failed.\nANSWER: do-not-commit", tail=()):
+    class Fixture:
+        def __init__(self, host, *args, **kwargs):
+            assert host == "inference-api.nousresearch.com"
+
+        def request(self, method, path, body, headers):
+            assert (method, path) == ("POST", "/v1/chat/completions")
+            sent.append(body)
+
+        def getresponse(self):
+            self.status = status
+            return self
+
+        def __iter__(self):
+            event = dict(model=model or json.loads(sent[-1])["model"],
+                         choices=[dict(index=0, delta={"content": text}, finish_reason=finish)])
+            if usage:
+                event["usage"] = dict(prompt_tokens=120, completion_tokens=14, cost=cost)
+            yield b"data: " + json.dumps(event).encode()
+            yield from tail
+            yield b"data: [DONE]"
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(nous.http.client, "HTTPSConnection", Fixture)
+    monkeypatch.setenv("NOUS_API_KEY", "offline-fixture")
+
+
+def _args(out, **change):
+    flags = {"--mode": "smoke", "--provider": "nous", "--model": APPROVED[0], "--max-tokens": "512",
+             "--max-requests": "1", "--max-usd": "0.25", "--lesson-id": "exit-code", "--out": str(out), **change}
+    return ["run"] + [x for k, v in flags.items() if v is not None for x in (k, v)]
+
+
+def test_scopes_are_exact_and_other_scopes_are_not_widened():
+    assert nous.LESSON_SMOKE_MODELS == APPROVED
+    assert set(lesson_smoke.PRICES) == set(APPROVED)
+    assert nous.MODELS == ("anthropic/claude-opus-5.5", "openai/gpt-6.3-astra")
+    from evolution.routing import smoke
+    assert "qwen/qwen4-35b-a3b" not in nous.MODELS and smoke.nous.MODELS is nous.MODELS
+
+
+def test_nous_client_scope_cannot_be_widened(tmp_path, monkeypatch):
+    monkeypatch.setenv("NOUS_API_KEY", "offline-fixture")
+    path = tmp_path / "r.jsonl"
+    for model in APPROVED[:2]:
+        with pytest.raises(ValueError):
+            nous.Nous(model, 64, path)  # continuation default scope stays two models
+        nous.Nous(model, 64, path, scope=nous.LESSON_SMOKE_MODELS)
+    with pytest.raises(ValueError):
+        nous.Nous("qwen/qwen4-35b-a3b", 64, path, scope=list(nous.LESSON_SMOKE_MODELS))
+    with pytest.raises(ValueError):
+        nous.Nous("other/model", 64, path, scope=("other/model",))
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("model", APPROVED)
+def test_one_request_with_exact_id_and_priced_receipt(tmp_path, monkeypatch, model):
+    sent = []
+    _wire(monkeypatch, sent)
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out, **{"--model": model})) == 0
+    plan = json.loads(out.with_suffix(".plan.json").read_text())
+    (receipt,) = map(json.loads, out.with_suffix(".receipts.jsonl").read_text().splitlines())
+    row = json.loads(out.read_text())
+    assert len(sent) == 1 and hashlib.sha256(sent[0].encode()).hexdigest() == plan["expected_request_sha256"]
+    body = json.loads(sent[0])
+    assert (body["model"], body["max_tokens"]) == (model, 512)
+    assert body["messages"][0]["content"] == lesson_smoke.PUBLIC_SKILL
+    assert receipt["models"] == [model] and receipt["cost"] == 0.0004 and receipt["num_predict"] == 512
+    assert row["returned"] == model and row["probe_passed"] is True and row["cost"] == 0.0004
+    assert plan["retries"] == 0 and plan["fallback"] is None and plan["max_requests"] == 1
+    assert plan["gate_eligible"] is False and plan["gate_min_samples"] == 2 and plan["samples"] == 1
+    assert 0 < plan["worst_case_usd"] <= 0.25
+    assert lesson_smoke.main(["verify", str(out)]) == 0
+
+
+@pytest.mark.parametrize("change", [
+    {"--mode": None}, {"--mode": "grid"}, {"--mode": "full"}, {"--mode": "retry"}, {"--mode": "gate"},
+    {"--provider": None}, {"--provider": "ollama"}, {"--provider": "openrouter"},
+    {"--model": None}, {"--model": "qwen4:35b"}, {"--model": "claude-opus-5.5"},
+    {"--model": "anthropic/claude-opus-5.6"}, {"--model": "openai/gpt-6.3-astra:batch"},
+    {"--model": "qwen/qwen4-35b-a3b-20261203"}, {"--model": "Qwen/qwen4-35b-a3b"},
+    {"--max-tokens": None}, {"--max-tokens": "0"}, {"--max-tokens": "5000"},
+    {"--max-requests": None}, {"--max-requests": "0"}, {"--max-requests": "2"}, {"--max-requests": "6"},
+    {"--max-usd": None}, {"--max-usd": "0"}, {"--max-usd": "nan"}, {"--max-usd": "inf"}, {"--max-usd": "-1"},
+    {"--lesson-id": None}, {"--lesson-id": "force-push"}, {"--out": None},
+])
+def test_refuses_mismatched_routes_and_other_modes_before_files_or_dispatch(tmp_path, monkeypatch, change):
+    sent = []
+    _wire(monkeypatch, sent)
+    with pytest.raises(SystemExit) as exc:
+        lesson_smoke.main(_args(tmp_path / "smoke.json", **change))
+    assert exc.value.code == 2 and sent == [] and not list(tmp_path.iterdir())
+
+
+def test_charge_cap_is_checked_against_worst_case_before_dispatch(tmp_path, monkeypatch):
+    sent = []
+    _wire(monkeypatch, sent)
+    model, tokens = "openai/gpt-6.3-astra", 4096
+    body = nous.request_body(model, tokens, lesson_smoke.messages(lesson_smoke.PROBES["exit-code"]))
+    worst = lesson_smoke.worst_case_usd(model, body, tokens)
+    assert worst > tokens * 32.0 / 1e6  # output cap alone is a lower bound on the reservation
+    with pytest.raises(SystemExit) as exc:
+        lesson_smoke.main(_args(tmp_path / "s.json", **{"--model": model, "--max-tokens": str(tokens),
+                                                         "--max-usd": str(worst * 0.999)}))
+    assert exc.value.code == 2 and sent == [] and not list(tmp_path.iterdir())
+    assert lesson_smoke.main(_args(tmp_path / "s.json", **{"--model": model, "--max-tokens": str(tokens),
+                                                            "--max-usd": str(worst * 1.001)})) == 0
+    assert len(sent) == 1
+
+
+def test_duplicate_flags_and_missing_key_refuse_before_files(tmp_path, monkeypatch):
+    sent = []
+    _wire(monkeypatch, sent)
+    with pytest.raises(SystemExit):
+        lesson_smoke.main(_args(tmp_path / "s.json") + ["--model", APPROVED[1]])
+    monkeypatch.delenv("NOUS_API_KEY")
+    with pytest.raises(SystemExit) as exc:
+        lesson_smoke.main(_args(tmp_path / "s.json"))
+    assert exc.value.code == 2 and sent == [] and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("wire, priced", [
+    (dict(model="anthropic/claude-opus-5.6"), True),   # served a different model
+    (dict(finish="length"), True),                      # hit the output cap
+    (dict(text="ok"), True),                            # completed and priced but probe unparsed: still ok row
+    (dict(tail=[b'data: {"error":{"message":"boom"}}']), True),  # stream error after usage
+    (dict(cost=0.5), True),                             # reported charge above --max-usd
+    (dict(usage=False), False),                         # no usage: no receipt, no fabricated charge
+    (dict(status=500, usage=False), False),             # HTTP failure before any stream
+])
+def test_failures_keep_priced_receipts_and_never_retry(tmp_path, monkeypatch, wire, priced):
+    sent = []
+    _wire(monkeypatch, sent, **wire)
+    out = tmp_path / "smoke.json"
+    code = lesson_smoke.main(_args(out))
+    assert len(sent) == 1  # no retry, no fallback route
+    if wire == dict(text="ok"):
+        assert code == 0 and json.loads(out.read_text())["probe_passed"] is None
+        assert lesson_smoke.main(["verify", str(out)]) == 0
+        return
+    assert code == 3
+    row = json.loads(out.read_text())
+    lines = out.with_suffix(".receipts.jsonl").read_text().splitlines()
+    assert row["status"] == "failed" and row["priced"] is priced and row["receipts"] == len(lines)
+    if priced:
+        (receipt,) = map(json.loads, lines)
+        assert row["cost"] == receipt["cost"] and receipt["request_sha256"] == row["request_sha256"]
+        assert "do-not-commit" not in "".join(lines)
+    else:
+        assert lines == [] and row["cost"] is None
+    assert lesson_smoke.main(["verify", str(out)]) == 4  # billing-only, never scorable
+
+
+def test_verify_rejects_tampered_plan_row_or_receipt(tmp_path, monkeypatch):
+    sent = []
+    _wire(monkeypatch, sent)
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out)) == 0
+    plan_path, receipts = out.with_suffix(".plan.json"), out.with_suffix(".receipts.jsonl")
+    originals = {p: p.read_text() for p in (out, plan_path, receipts)}
+    tampers = [
+        (plan_path, dict(model="openai/gpt-6.3-astra")), (plan_path, dict(max_requests=2)),
+        (plan_path, dict(retries=1)), (plan_path, dict(mode="grid")), (plan_path, dict(gate_eligible=True)),
+        (plan_path, dict(worst_case_usd=0.0)), (plan_path, dict(fallback="openrouter")),
+        (out, dict(returned="anthropic/claude-opus-5.6")), (out, dict(cost=0.0)), (out, dict(probe_passed=False)),
+        (out, dict(output="ANSWER: commit")),
+    ]
+    for path, change in tampers:
+        path.write_text(json.dumps(dict(json.loads(originals[path]), **change)))
+        assert lesson_smoke.main(["verify", str(out)]) == 2, (path.name, change)
+        path.write_text(originals[path])
+    receipts.write_text(originals[receipts] * 2)
+    assert lesson_smoke.main(["verify", str(out)]) == 2
+    receipts.write_text(originals[receipts])
+    assert lesson_smoke.main(["verify", str(out)]) == 0
+
+
+def test_existing_outputs_are_never_overwritten(tmp_path, monkeypatch):
+    sent = []
+    _wire(monkeypatch, sent)
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out)) == 0
+    with pytest.raises(SystemExit) as exc:
+        lesson_smoke.main(_args(out))
+    assert exc.value.code == 2 and len(sent) == 1
+
+
+def test_gate_minimum_is_unchanged_and_one_sample_cannot_gate():
+    assert lesson_probes.MIN_SAMPLES == 2
+    probe = lesson_smoke.PROBES["exit-code"]
+    with pytest.raises(lesson_probes.ProbeFileError):
+        lesson_probes.run_probes(lesson_smoke.PUBLIC_SKILL, lesson_smoke.PUBLIC_SKILL, [probe],
+                                 lambda *_: "ANSWER: do-not-commit", samples=1, max_model_calls=3)
+    # The pinned probe discriminates offline: its anchor is unique and the lesion removes it.
+    assert probe.lesion(lesson_smoke.PUBLIC_SKILL) is not None and probe.anchor in lesson_smoke.PUBLIC_SKILL

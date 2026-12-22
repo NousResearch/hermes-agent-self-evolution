@@ -35,6 +35,11 @@ def _capture(answer, finish, request_hash, position):
 
 
 MODELS = ("anthropic/claude-opus-5.5", "openai/gpt-6.3-astra")
+# Exact Portal IDs approved for the one-request lesson smoke only
+# (evolution.skills.lesson_smoke). Continuation and routing keep MODELS.
+LESSON_SMOKE_MODELS = ("qwen/qwen4-35b-a3b", "deepseek/deepseek-v4.1-flash-1214",
+                       "openai/gpt-6.3-astra", "anthropic/claude-opus-5.5")
+_SCOPES = (MODELS, LESSON_SMOKE_MODELS)
 
 
 def _receipt_hash(receipt):
@@ -70,9 +75,10 @@ def _stream_event(data):
 
 
 class Nous:
-    def __init__(self, model, limit, receipts):
+    def __init__(self, model, limit, receipts, scope=MODELS):
         validate_num_predict(limit)
-        if model not in MODELS:
+        # Only the two named scopes exist; a caller cannot pass its own list.
+        if not any(scope is s for s in _SCOPES) or model not in scope:
             raise ValueError("choose a supported Nous model")
         self.key = os.environ.get("NOUS_API_KEY", "").strip()
         if not self.key:
