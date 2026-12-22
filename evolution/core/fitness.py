@@ -232,6 +232,16 @@ def heuristic_score(expected_behavior: str, agent_output: str) -> tuple[float, s
     return min(1.0, 0.3 + 0.7 * overlap), feedback
 
 
+def heuristic_ratio(expected_behavior: str, agent_output: str) -> Fraction:
+    """Exact holdout counterpart of heuristic_score; keeps equal keyword changes tied."""
+    if not agent_output.strip():
+        return Fraction(0)
+    expected = _keywords(expected_behavior)
+    if not expected:
+        return Fraction(1, 2)
+    return Fraction(3, 10) + Fraction(7, 10) * Fraction(len(expected & _keywords(agent_output)), len(expected))
+
+
 def _canonical_object(text):
     def unique(pairs):
         obj = dict(pairs)
@@ -269,8 +279,8 @@ def make_skill_metric(
     heuristic scorer unless exact=True selects literal golden answers. When GEPA asks for predictor-level feedback
     (``pred_name`` is set) the metric returns ``dspy.Prediction(score,
     feedback)``; otherwise it returns a bare float, which is what MIPROv2 and
-    holdout evaluation expect. For judge-only ``holdout=True``, return a Fraction
-    instead; never pass that metric to the optimizer.
+    ordinary evaluation expect. For ``holdout=True``, preserve judge and
+    keyword ratios as fractions; never pass that metric to the optimizer.
     """
 
     def metric(gold, pred, trace=None, pred_name=None, pred_trace=None, *args, **kwargs):
@@ -309,6 +319,8 @@ def make_skill_metric(
             if holdout:
                 return fs.holdout_composite()
             score, feedback = fs.composite, fs.feedback
+        elif holdout:
+            return heuristic_ratio(expected, agent_output)
         else:
             score, feedback = heuristic_score(expected, agent_output)
 

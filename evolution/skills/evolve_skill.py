@@ -717,7 +717,7 @@ def evolve(
         with dspy.context(lm=task_lm):
             baseline_scores, evolved_scores, order = _score_pairs(
                 baseline_module, optimized_module, holdout,
-                make_skill_metric(judge, holdout=True) if judge is not None else metric_fn, units, config.seed)
+                make_skill_metric(judge, exact=metric == "exact", holdout=True), units, config.seed)
     except BudgetExhausted:
         return budget_stop("holdout")
     except Exception as exc:
@@ -737,6 +737,10 @@ def evolve(
     if judge is not None:
         # Keep the exact inputs alongside the existing numeric JSON fields for replay.
         metrics["judge_unit_ratios"] = {
+            "baseline": [str(v) for v in base_units], "evolved": [str(v) for v in new_units],
+        }
+    if metric == "heuristic":
+        metrics["heuristic_unit_ratios"] = {
             "baseline": [str(v) for v in base_units], "evolved": [str(v) for v in new_units],
         }
     avg_baseline, avg_evolved, improvement = map(float, (avg_baseline, avg_evolved, improvement))

@@ -62,6 +62,7 @@ def test_keyword_win_is_not_a_quality_verdict(tmp_path, monkeypatch, metric):
         assert metrics["status"] == "not_improved"
         return
     assert metrics["baseline_scores"] == [0.3] * 8 and metrics["evolved_scores"] == [1.0] * 8
+    assert metrics["heuristic_unit_ratios"] == {"baseline": ["3/10"] * 8, "evolved": ["1"] * 8}
     assert metrics["p_value"] == 1 / 256
     assert metrics["status"] == "proxy_gain" and run.exit_code == 3
     assert "Evolution improved skill" not in run.output
