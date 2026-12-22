@@ -717,7 +717,7 @@ def evolve(
         with dspy.context(lm=task_lm):
             baseline_scores, evolved_scores, order = _score_pairs(
                 baseline_module, optimized_module, holdout,
-                make_skill_metric(judge, holdout=True) if judge is not None else metric_fn, units, config.seed)
+                make_skill_metric(judge, exact=metric == "exact", holdout=True), units, config.seed)
     except BudgetExhausted:
         return budget_stop("holdout")
     except Exception as exc:
@@ -729,7 +729,14 @@ def evolve(
     avg_baseline = sum(base_units) / len(base_units)
     avg_evolved = sum(new_units) / len(new_units)
     improvement = avg_evolved - avg_baseline
-    p_value = paired_permutation_pvalue(base_units, new_units, seed=config.seed)
+    if metric == "heuristic":
+        # Use the full bounded meet-in-the-middle range for keyword scores.
+        # Above 24, requesting enumeration would trigger an exponential walk.
+        metrics["heuristic_exact_max_n"] = 24
+        p_value = paired_permutation_pvalue(
+            base_units, new_units, seed=config.seed, exact_max_n=metrics["heuristic_exact_max_n"])
+    else:
+        p_value = paired_permutation_pvalue(base_units, new_units, seed=config.seed)
     significant = improvement > 0 and p_value < config.significance_alpha
 
     # Only reporting needs floats. Rounding before unit means or paired
@@ -737,6 +744,10 @@ def evolve(
     if judge is not None:
         # Keep the exact inputs alongside the existing numeric JSON fields for replay.
         metrics["judge_unit_ratios"] = {
+            "baseline": [str(v) for v in base_units], "evolved": [str(v) for v in new_units],
+        }
+    if metric == "heuristic":
+        metrics["heuristic_unit_ratios"] = {
             "baseline": [str(v) for v in base_units], "evolved": [str(v) for v in new_units],
         }
     avg_baseline, avg_evolved, improvement = map(float, (avg_baseline, avg_evolved, improvement))
