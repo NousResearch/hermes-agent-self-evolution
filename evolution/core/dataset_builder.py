@@ -644,7 +644,8 @@ class GoldenDatasetLoader:
         return examples
 
     @staticmethod
-    def load(path: Path, skill: Optional[str] = None, seed: int = 0, strict: bool = True) -> EvalDataset:
+    def load(path: Path, skill: Optional[str] = None, seed: int = 0, strict: bool = True,
+             *, require_complete_splits: bool = False) -> EvalDataset:
         """Load a golden dataset. If no splits exist, auto-split the single file.
 
         Single files are split group-aware after linking related cases, so
@@ -653,11 +654,23 @@ class GoldenDatasetLoader:
         (shared id/group, case reference or identical input across splits) raises.
         """
         path = Path(path)
-        if path.is_dir() and (path / "train.jsonl").exists():
+        names = ("train", "val", "holdout")
+        if require_complete_splits and path.is_dir():
+            # Even a dangling split symlink signals a saved assignment. Never
+            # replace it with a different split reconstructed from golden.jsonl.
+            files = {f"{name}.jsonl" for name in names}
+            saved = files.intersection(p.name for p in path.iterdir())
+            if saved and saved != files:
+                missing = ", ".join(sorted(files - saved))
+                raise GoldenCaseError(f"Incomplete current split directory: missing {missing}")
+            use_splits = bool(saved)
+        else:
+            use_splits = path.is_dir() and (path / "train.jsonl").exists()
+        if use_splits:
             dataset = EvalDataset()
-            for name in ("train", "val", "holdout"):
+            for name in names:
                 split_file = path / f"{name}.jsonl"
-                if split_file.exists():
+                if require_complete_splits or split_file.exists():
                     setattr(dataset, name, GoldenDatasetLoader.read_examples(split_file, skill, allow_empty=True))
             errors = audit_leakage(dataset, threshold=None)
             if strict and errors:
@@ -677,6 +690,29 @@ class GoldenDatasetLoader:
         return split_examples(examples, seed=seed)
 
 
+def _previous_exposure(dataset: EvalDataset, previous: Path, skill: Optional[str]) -> list[dict]:
+    """Compare the holdout to actual past development rows, never a reconstructed split."""
+    def keys(row):
+        yield "task", task_vote_key(row.task_input)
+        if row.case_id:
+            yield "id", row.case_id
+        # link_related generates these from row positions, not durable identities.
+        if row.group and not re.fullmatch(r"linked:[0-9]+:*", row.group):
+            yield "group", row.group
+
+    seen = {}
+    for split in ("train", "val"):
+        path = previous / f"{split}.jsonl"
+        rows = GoldenDatasetLoader.read_examples(path, skill, allow_empty=True)
+        for index, row in enumerate(rows, 1):
+            for key in keys(row):
+                seen.setdefault(key, f"{split}:{index}")
+    if not seen or not dataset.holdout:
+        raise GoldenCaseError("History audit needs previous development rows and a current holdout")
+    return [{"holdout": i, "previous": seen[key], "kind": key[0]}
+            for i, row in enumerate(dataset.holdout, 1) for key in keys(row) if key in seen]
+
+
 def _main(argv: Optional[list[str]] = None) -> int:
     import argparse
 
@@ -686,6 +722,7 @@ def _main(argv: Optional[list[str]] = None) -> int:
     a = sub.add_parser("audit", help="validate, split, and report leakage/diversity")
     a.add_argument("path", type=Path)
     a.add_argument("--skill")
+    a.add_argument("--previous", type=Path, action="append", help="check holdout against a saved train/val directory")
     a.add_argument("--seed", type=int, default=0)
     c = sub.add_parser("compare-sampling", help="seeded diverse selection vs random baseline")
     c.add_argument("path", type=Path)
@@ -693,10 +730,16 @@ def _main(argv: Optional[list[str]] = None) -> int:
     c.add_argument("--trials", type=int, default=50)
     args = parser.parse_args(argv)
 
+    histories = getattr(args, "previous", None) or []
     try:
+        if len(histories) > 1:
+            raise GoldenCaseError("Use --previous once per audit; run separately for each history")
         dataset = GoldenDatasetLoader.load(args.path, getattr(args, "skill", None),
-                                           seed=getattr(args, "seed", 0))
-    except (GoldenCaseError, FileNotFoundError) as e:
+                                           seed=getattr(args, "seed", 0),
+                                           require_complete_splits=bool(histories))
+        if histories:
+            exposure = _previous_exposure(dataset, histories[0], args.skill)
+    except (GoldenCaseError, OSError) as e:
         print(json.dumps({"ok": False, "error": str(e)}))
         return 1
     if args.cmd == "compare-sampling":
@@ -712,6 +755,9 @@ def _main(argv: Optional[list[str]] = None) -> int:
         "diversity": diversity_report(dataset.all_examples),
         "leakage": findings,
     }
+    if histories:
+        report["previous_exposure"] = exposure
+        report["ok"] = report["ok"] and not exposure
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 
@@ -748,11 +794,13 @@ class SyntheticDatasetBuilder:
         - An expected_behavior rubric (what a good response should contain/do, NOT exact text)
         - A difficulty level (easy, medium, hard)
         - A category (what aspect of the skill this tests)
+        - A group string shared by variants of the same source scenario, not by
+          unrelated tasks in the same category. Use an empty string for standalone cases.
         """
         artifact_text: str = dspy.InputField(desc="The full text of the skill/tool/prompt being tested")
         artifact_type: str = dspy.InputField(desc="Type: 'skill', 'tool_description', or 'prompt_section'")
         num_cases: int = dspy.InputField(desc="Number of test cases to generate")
-        test_cases: str = dspy.OutputField(desc="JSON array of test cases, each with: task_input, expected_behavior, difficulty, category")
+        test_cases: str = dspy.OutputField(desc="JSON array of test cases, each with: task_input, expected_behavior, difficulty, category, group")
 
     def __init__(self, config: EvolutionConfig, *, lm=None):
         self.config = config
@@ -797,6 +845,8 @@ class SyntheticDatasetBuilder:
             expected = _as_text(c.get("expected_behavior"))
             if not task_input or not expected:
                 continue
+            if c.get("group") is not None and not isinstance(c["group"], str):
+                raise invalid_cases("Synthetic case group must be a string")
             difficulty = _as_text(c.get("difficulty")).lower()
             examples.append(EvalExample(
                 task_input=task_input,
@@ -804,12 +854,17 @@ class SyntheticDatasetBuilder:
                 difficulty=difficulty if difficulty in ("easy", "medium", "hard") else "medium",
                 category=_as_text(c.get("category")) or "general",
                 source="synthetic",
+                group=_as_text(c.get("group")),
             ))
         if not examples:
             raise invalid_cases("LLM returned no usable test cases (each needs task_input and expected_behavior)")
         # Generators collapse onto near-identical scenarios; keep the first of
         # each near-duplicate cluster so one scenario can't sit in train and
         # holdout at once.
+        # A discarded duplicate can connect two declared families. Link first,
+        # keeping legacy ungrouped output on the original split path.
+        if any(ex.group for ex in examples):
+            examples = link_related(examples)
         examples = dedupe_near_duplicates(examples)
 
         return split_examples(examples, self.config.train_ratio, self.config.val_ratio)

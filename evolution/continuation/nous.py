@@ -8,7 +8,31 @@ import os
 import time
 
 from evolution.verification.economics import summarize
+from .envs import parse_action
 from .runner import load_record, validate_num_predict
+
+PROTOCOL = "action-v1"
+
+
+def _link(receipt, position, action):
+    return _receipt_hash([
+        PROTOCOL, position, receipt["request_sha256"], receipt["output_sha256"],
+        receipt["finish"], action, receipt["strict_action"],
+    ])
+
+
+def _capture(answer, finish, request_hash, position):
+    tokens = parse_action(answer) if finish == ["stop"] else None
+    if finish == ["length"] or not answer.strip():
+        action = "<incomplete:length>" if finish == ["length"] else "<incomplete:empty>"
+    else:
+        action = " ".join(tokens) if tokens else "<unparsed:redacted>"
+    strict = finish == ["stop"] and bool(re.fullmatch(
+        r"ACTION: [A-Za-z0-9_-]{1,24}(?: [A-Za-z0-9_-]{1,24}){0,3}", answer))
+    fields = dict(output_sha256=hashlib.sha256(answer.encode()).hexdigest(), strict_action=strict)
+    fields["action_link"] = _link(dict(fields, request_sha256=request_hash, finish=finish), position, action)
+    return fields
+
 
 MODELS = ("anthropic/claude-opus-5.5", "openai/gpt-6.3-astra")
 
@@ -134,7 +158,11 @@ class Nous:
                 raise ValueError("partial Nous usage update; check billing before retrying")
             answer = "".join(text)
             output_digest = None
-            if finishes == ["stop"] and getattr(self, "bind_output", False):
+            evidence = None
+            if hasattr(self, "action_position") and finishes in (["stop"], ["length"]):
+                evidence = _capture(answer, finishes, request_hash, self.action_position)
+                self.action_position += 1
+            elif finishes == ["stop"] and getattr(self, "bind_output", False):
                 output_digest = hashlib.sha256(answer.encode()).hexdigest()
             complete = True
         finally:
@@ -148,6 +176,8 @@ class Nous:
                     receipt.update(cost=None, reported_costs=costs)
                 if not complete:
                     receipt["stream_failed"] = True
+                elif evidence is not None:
+                    receipt.update(evidence)
                 elif output_digest is not None:
                     receipt["output_sha256"] = output_digest
                 with self.receipts.open("a") as f:
@@ -170,6 +200,9 @@ def verify_meter(rows, path):
     if len(receipts) != sum(row["calls"] for row in rows):
         raise ValueError("incomplete or extra Nous receipts")
     bound = any("request_sha256" in r for r in receipts) or any("receipt_sha256" in row for row in rows)
+    witnessed = any("action_link" in r or "strict_action" in r for r in receipts)
+    if witnessed and not bound:
+        raise ValueError("action protocol disagrees with receipts")
     offset = 0
     for row in rows:
         group = receipts[offset:offset + row["calls"]]
@@ -184,7 +217,15 @@ def verify_meter(rows, path):
         if (totals["prompt"] != row["prompt_tokens"] or totals["output"] != row["output_tokens"]
                 or row["prompt_tokens_reported_calls"] != row["calls"]):
             raise ValueError("episode usage differs from receipts")
-        for receipt, action in zip(group, row["actions"]):
+        if len(group) != len(row["actions"]):
+            raise ValueError("action count differs from receipts")
+        for i, (receipt, action) in enumerate(zip(group, row["actions"]), offset - len(group)):
+            if witnessed:
+                if (type(receipt.get("strict_action")) is not bool
+                        or not isinstance(receipt.get("output_sha256"), str)
+                        or not re.fullmatch("[0-9a-f]{64}", receipt["output_sha256"])
+                        or receipt.get("action_link") != _link(receipt, i, action)):
+                    raise ValueError("action witness mismatch")
             validate_num_predict(receipt["num_predict"])
             expected = "length" if action == "<incomplete:length>" else "stop"
             if (receipt["provider"] != "nous" or receipt["num_predict"] != row["num_predict"]
@@ -194,4 +235,5 @@ def verify_meter(rows, path):
             writes = cache.get("cache_write_tokens", 0)
             if type(writes) is not int or writes < 0 or writes + cache.get("cached_tokens", 0) > receipt["prompt"]:
                 raise ValueError("invalid cache writes")
-    return {"cost": math.fsum(r["cost"] for r in receipts), "requests": len(receipts), "bound": bound}
+    return {"format_pass_calls": sum(r["strict_action"] for r in receipts) if witnessed else None,
+            "cost": math.fsum(r["cost"] for r in receipts), "requests": len(receipts), "bound": bound}

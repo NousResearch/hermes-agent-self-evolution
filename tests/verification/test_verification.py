@@ -8,7 +8,7 @@ import pytest
 
 from evolution.verification import harness
 from evolution.verification.arxiv import (
-    VerificationError, grade, load_papers, parse_atom, split_by_paper, tasks_for,
+    Paper, VerificationError, grade, load_papers, parse_atom, split_by_paper, tasks_for,
 )
 from evolution.verification.cli import main
 
@@ -169,6 +169,48 @@ def test_sealed_task_guard_catches_a_loss_hidden_by_paper_gains(papers):
                 harness.evaluate(*args)
 
 
+@pytest.mark.parametrize("count, wins, decision", [
+    (39, 6, "accept"), (40, 6, "accept"), (41, 6, "reject"),
+    (20, 4, "reject"), (20, 5, "accept"),  # Only five wins clear the significance gate.
+])
+@pytest.mark.parametrize("other_answers_correct", [False, True])
+def test_primary_gain_boundaries(count, wins, decision, other_answers_correct):
+    # Six improved answers among 120 primary tasks meet the inclusive 5% gate.
+    papers = [Paper(f"2301.{i:05d}", f"Offline fixture number {i:03d} end", f"Test Author{i:03d}", 2023)
+              for i in range(1, 2 * count + 1)]
+    manifest, sealed = harness.seal(papers, seed=11, hidden_fraction=0.5)
+    hidden = sorted({t["paper"] for t in sealed["tasks"]})
+    assert len(hidden) == count
+    wrong = set() if other_answers_correct else set(hidden)
+    control = _arm(papers, sealed, CONTROL, wrong)
+    candidate = _arm(papers, sealed, CANDIDATE, wrong)
+    for task in sealed["tasks"]:
+        if task["paper"] in hidden[:wins] and task["kind"] == "title":
+            control["responses"][task["id"]] = "I am not sure."
+            candidate["responses"][task["id"]] = task["answer"]
+    verdict = harness.evaluate(manifest, sealed, harness.freeze(manifest, CONTROL, CANDIDATE),
+                               CONTROL, CANDIDATE, control, candidate)
+    assert verdict["p_value"] == 2 ** -wins
+    assert verdict["decision"] == decision
+    assert verdict["delta"] == wins / (3 * count)
+
+
+def test_primary_means_round_once_at_half_even_boundary():
+    # On Python 3.11, adding 21 rounded thirds puts the mean just below 7/128.
+    papers = [Paper(f"2301.{i:05d}", f"Offline fixture number {i:03d} end", f"Test Author{i:03d}", 2023)
+              for i in range(1, 257)]
+    manifest, sealed = harness.seal(papers, seed=11, hidden_fraction=0.5)
+    hidden = sorted({t["paper"] for t in sealed["tasks"]})
+    control, candidate = (_arm(papers, sealed, blob, set(hidden)) for blob in (CONTROL, CANDIDATE))
+    for task in sealed["tasks"]:
+        if task["kind"] == "title" and task["paper"] in hidden[:21]:
+            for arm in (control, candidate):
+                arm["responses"][task["id"]] = task["answer"]
+    verdict = harness.evaluate(manifest, sealed, harness.freeze(manifest, CONTROL, CANDIDATE),
+                               CONTROL, CANDIDATE, control, candidate)
+    assert verdict["control_mean"] == verdict["candidate_mean"] == 0.054688
+
+
 def test_accepts_real_gain_and_replays(run):
     v = _eval(run)
     assert v["decision"] == "accept" and v["p_value"] < 0.05 and v["regressed_papers"] == 0
@@ -312,3 +354,45 @@ def test_decoding_year_from_identifier_cannot_win(run):
     assert verdict['candidate_mean'] == 0
     assert verdict['by_kind']['year']['candidate'] == 1
     assert verdict['primary_tasks'] == 3 * verdict['hidden_papers']
+
+
+def test_one_regressed_paper_rejects_an_otherwise_significant_gain(papers, run):
+    hidden = sorted({t["paper"] for t in run["sealed"]["tasks"]})
+    run["control"] = _arm(papers, run["sealed"], CONTROL, set(hidden[1:]))
+    run["candidate"] = _arm(papers, run["sealed"], CANDIDATE, {hidden[0]})
+    v = _eval(run)
+    assert v["p_value"] < 0.05 and v["delta"] >= 0.05 and v["regressed_papers"] == 1
+    assert v["decision"] == "reject"
+
+
+def _leak_into_control(r):
+    blob = "\n".join(t["answer"] for t in r["sealed"]["tasks"]).encode()
+    r["control_blob"] = blob
+    r["frozen"] = harness.freeze(r["manifest"], blob, CANDIDATE)
+    r["control"]["artifact_sha256"] = hashlib.sha256(blob).hexdigest()
+
+
+def _long_response(r):
+    out = r["candidate"]["responses"]
+    out[next(iter(out))] = "x" * (harness.MAX_RESPONSE_CHARS + 1)
+
+
+@pytest.mark.parametrize("corrupt,match", [
+    (lambda r: r["frozen"].update(control_sha256="0" * 64), "control_sha256"),
+    (_leak_into_control, "leaked into control"),
+    (_long_response, "too long"),
+    (lambda r: (r["manifest"].update(grader_sha256="0" * 64), _resign(r)), "grader changed"),
+])
+def test_unchecked_integrity_paths_fail_closed(run, corrupt, match):
+    corrupt(run)
+    with pytest.raises(VerificationError, match=match):
+        harness.evaluate(run["manifest"], run["sealed"], run["frozen"], run.get("control_blob", CONTROL),
+                         CANDIDATE, run["control"], run["candidate"])
+
+
+def test_response_at_length_cap_is_scored(run):
+    out = run["candidate"]["responses"]
+    task = next(t for t in run["sealed"]["tasks"] if t["kind"] == "title")
+    out[task["id"]] = "x" * harness.MAX_RESPONSE_CHARS
+    verdict = _eval(run)
+    assert any(row["task"] == task["id"] for row in verdict["candidate_feedback"])

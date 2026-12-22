@@ -97,6 +97,10 @@ def main(argv=None) -> int:
     paired.add_argument("panel")
     timing = sub.add_parser("instruction-timing", help="check prerequisites before tool batches")
     timing.add_argument("panel")
+    delivery = sub.add_parser("instruction-delivery", help="check exact skill delivery for one decision")
+    delivery.add_argument("ledger")
+    delivery.add_argument("capture")
+    delivery.add_argument("--sha256", required=True)
     divergence = sub.add_parser("action-divergence", help="locate the first changed tool batch")
     divergence.add_argument("panel")
     fresh = sub.add_parser("pytest-freshness", help="compare declared inputs with a fresh collection")
@@ -134,7 +138,11 @@ def main(argv=None) -> int:
     bounds_parser.add_argument("observed")
     bounds_parser.add_argument("--sha256", required=True)
     bounds_parser.add_argument("--next", action="store_true", help="suggest a grade to narrow undecided bounds")
-    sub.add_parser("patch-union", help="screen a joint repair against both parents and base").add_argument("panel")
+    pair = sub.add_parser("patch-union", help="screen a joint repair against both parents and base")
+    pair.add_argument("panel")
+    for comparison in (pair, union):
+        comparison.add_argument("--require-complete-gain", action="store_true",
+                            help="also require additional fully passing cases over each comparator")
     collisions = sub.add_parser("outcome-collisions", help="compare lost outcome distinctions on paired cases")
     collisions.add_argument("panel")
     lifecycle = sub.add_parser("kernel-lifecycle", help="check child state, isolation and disposal")
@@ -162,6 +170,15 @@ def main(argv=None) -> int:
     sub.add_parser("page-coverage", help="reconcile read-only page receipts").add_argument("panel")
     a = p.parse_args(argv)
     try:
+        if a.cmd == "instruction-delivery":
+            from hashlib import sha256
+            from .instruction_delivery import verify
+            raw = Path(a.ledger).read_bytes()
+            if sha256(raw).hexdigest() != a.sha256:
+                raise ValueError("dispatch ledger digest mismatch")
+            result = verify(json.loads(raw, object_pairs_hook=_unique), _read(a.capture))
+            print(json.dumps(result, sort_keys=True))
+            return int(result["decision"] == "hold")
         if a.cmd == "trace-audit":
             from .trace_audit import audit
             result = audit(**_read(a.panel))
@@ -198,7 +215,7 @@ def main(argv=None) -> int:
             return int(result["hold"])
         if a.cmd == "union-grades":
             from .patch_union import grades
-            print(json.dumps(grades(_read(a.plan), _read(a.builds)), sort_keys=True))
+            print(json.dumps(grades(_read(a.plan), _read(a.builds), require_complete_gain=a.require_complete_gain), sort_keys=True))
             return 0
         if a.cmd == "selection-bounds":
             from hashlib import sha256
@@ -259,7 +276,7 @@ def main(argv=None) -> int:
             panel = _read(a.panel)
             if a.cmd == "patch-union":
                 from .patch_union import screen
-                result = screen(**panel)
+                result = screen(**panel, require_complete_gain=a.require_complete_gain)
                 print(json.dumps(result, sort_keys=True))
                 return int(result["hold"])
             if a.cmd == "decision-support":

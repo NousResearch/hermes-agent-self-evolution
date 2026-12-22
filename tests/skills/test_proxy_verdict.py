@@ -62,6 +62,7 @@ def test_keyword_win_is_not_a_quality_verdict(tmp_path, monkeypatch, metric):
         assert metrics["status"] == "not_improved"
         return
     assert metrics["baseline_scores"] == [0.3] * 8 and metrics["evolved_scores"] == [1.0] * 8
+    assert metrics["heuristic_unit_ratios"] == {"baseline": ["3/10"] * 8, "evolved": ["1"] * 8}
     assert metrics["p_value"] == 1 / 256
     assert metrics["status"] == "proxy_gain" and run.exit_code == 3
     assert "Evolution improved skill" not in run.output
@@ -77,6 +78,50 @@ def test_default_judge_cannot_grade_golden_contracts(tmp_path, label):
     with pytest.raises(cli.EvolutionError, match="--metric exact"):
         cli.evolve(str(skill), eval_source="golden", dataset_path=str(data),
                    eval_model="openai/task", optimizer_model="openai/refl", apply=True)
+
+
+@pytest.mark.parametrize("steps, expected, histogram", [
+    ([-1, -1, -1, 1, 2, 3, 1, 2, 3, 2, -2, 2, -2, -1, 1, 1, -1, 1, 3, 1], 51674 / 2**20, False),
+    # Of 24 unit steps, at most eight may be negative (six if the double step is negative).
+    ([-1] * 8 + [1] * 16 + [2], 1461677 / 2**25, True),
+])
+def test_mixed_keyword_holdout_counts_the_exact_tail(tmp_path, monkeypatch, steps, expected, histogram):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("---\nname: labels\ndescription: Choose labels.\n---\nReturn applicable labels.\n")
+    words = "alpha bravo charlie".split()
+    rows = [EvalExample(f"Case {i}", " ".join(words)) for i in range(len(steps) + 4)]
+    data = tmp_path / "data"
+    EvalDataset(train=rows[-4:-2], val=rows[-2:], holdout=rows[:-4]).save(data)
+    candidate = cli.SkillModule("Return revised labels.")
+
+    def answer(self, task_input):
+        step = steps[int(task_input.split()[-1])]
+        hits = max(0, step if self is candidate else -step)
+        return SimpleNamespace(output=" ".join(words[:hits]) or "none")
+
+    monkeypatch.setattr(cli.SkillModule, "forward", answer)
+    monkeypatch.setattr(cli, "_make_optimizer", lambda *a, **k: SimpleNamespace(compile=lambda *a, **k: candidate))
+    monkeypatch.setattr(cli.dspy, "configure", lambda **kwargs: None)
+    run = CliRunner().invoke(cli.main, ["--skill", str(skill), "--metric", "heuristic",
+        "--optimizer-model", "openai/refl", "--eval-model", "openai/task", "--eval-source", "golden",
+        "--dataset-path", str(data), "--output-dir", str(tmp_path / "out")], catch_exceptions=False)
+    assert run.exit_code == 3, run.output
+    report = json.loads(next(tmp_path.rglob("metrics.json")).read_text())
+    assert report["p_value"] == expected
+    assert report["heuristic_histogram"]["used"] is histogram
+    assert report["status"] == "proxy_gain"
+    assert report["heuristic_exact_max_n"] == 24
+
+
+def test_keyword_tail_respects_ties_complements_and_resource_bounds():
+    def count(steps, states=20_000):
+        return cli._keyword_tail([0] * len(steps), steps, max_n=512, max_states=states)
+
+    assert count([1] * 24 + [-24]) == (2**24 + 1) / 2**25
+    assert count([-1] * 24 + [25]) == 0.5
+    assert count([-1] * 24 + [2]) == 1 - 25 / 2**25
+    assert count([1] * 24 + [-2], states=2) is None
+    assert count([1] * 512 + [-2]) is None
 
 
 def test_exact_rejects_unlabeled_or_partial_gold(tmp_path):

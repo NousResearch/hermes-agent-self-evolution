@@ -78,9 +78,9 @@ def _load_json(path):
         raise ReplayError(f"Unreadable {path.name}") from exc
 
 
-def _row_score(row, metric):
+def _row_score(row):
     try:
-        return Fraction(row["score"]) if metric == "judge" else float(row["score"])
+        return Fraction(row["score"])
     except (ValueError, ZeroDivisionError, TypeError) as exc:
         raise ReplayError(f"Example {row['example']} arm {row['arm']}: unreadable recorded score") from exc
 
@@ -123,15 +123,15 @@ def _recompute(row, metric):
         fitness = FitnessScore(feedback=judge["feedback"], **{k: judge[k] for k in _JUDGE_DIMENSIONS})
         metric_fn = make_skill_metric(_ReplayJudge(fitness), holdout=True)
     else:
-        metric_fn = make_skill_metric(None, exact=metric == "exact")
-        detail = metric_fn(example, pred, pred_name="replay")
+        detail = make_skill_metric(None, exact=metric == "exact")(example, pred, pred_name="replay")
         if detail.feedback != row["detail"]["feedback"]:
             raise ReplayError(f"Example {row['example']} arm {row['arm']}: feedback does not reproduce")
+        metric_fn = make_skill_metric(None, exact=metric == "exact", holdout=True)
     try:
         score = _score_holdout(lambda **kwargs: pred, [example], metric_fn)[0]
     except (EvolutionError, ValueError) as exc:
         raise ReplayError(f"Example {row['example']} arm {row['arm']}: response does not score ({exc})") from exc
-    if score != _row_score(row, metric):
+    if score != _row_score(row):
         raise ReplayError(f"Example {row['example']} arm {row['arm']}: recorded score does not reproduce "
                           "from the response and judge record")
     return score
@@ -219,7 +219,7 @@ def replay(run_dir: Path) -> dict:
         raise ReplayError("Arm order does not reproduce from the recorded seed")
 
     verdict = _holdout_verdict(unit_ids, scores[0], scores[1], seed=header["seed"], alpha=alpha,
-                               judge=metric == "judge")
+                               metric=metric)
     status = ("improved" if metric != "heuristic" else "proxy_gain") if verdict["significant"] else "not_improved"
     checks = {
         "baseline_scores": verdict["baseline_scores"], "evolved_scores": verdict["evolved_scores"],
@@ -230,6 +230,10 @@ def replay(run_dir: Path) -> dict:
     }
     if metric == "judge":
         checks["judge_unit_ratios"] = verdict["judge_unit_ratios"]
+    if metric == "heuristic":
+        checks["heuristic_unit_ratios"] = verdict["heuristic_unit_ratios"]
+        checks["heuristic_exact_max_n"] = verdict["heuristic_exact_max_n"]
+        checks["heuristic_histogram"] = verdict["heuristic_histogram"]
     for key, value in checks.items():
         if metrics.get(key) != value:
             raise VerdictMismatch(f"Recomputed {key} differs from metrics.json")

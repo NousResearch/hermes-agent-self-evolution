@@ -39,6 +39,9 @@ number of samples per arm and the model-call budget. Each following line is one 
 {"lesson_id": "exit-code", "anchor": "Gate the commit on the test command's exit code, never on its printed output.", "scenario": "Tests printed PASSED; may I commit the change?", "must_include": ["exit code"]}
 ```
 
+The optional header flag `"diagnose_dead": true` turns on the report-only diagnostic below. It is off by
+default and does not change the header version or any existing sidecar.
+
 Probe keys: `lesson_id`, `anchor`, `scenario`, `note`, plus exactly one kind of expectation:
 
 * **Enumerated answer (preferred):** `choices` (2–10 distinct strings) and `expect` (one of them). The gate
@@ -58,7 +61,7 @@ For each probe the gate samples three arms with `samples` independent, uncached 
 | disagree (A/A) | – | unstable | vetoed, never gates |
 | all pass | disagree (A/A) | unstable | vetoed, never gates |
 | all pass | all fail | discriminating | candidate is sampled |
-| all pass | all pass | dead | reported only |
+| all pass | all pass | dead | reported only (candidate sampled with `diagnose_dead`) |
 | all fail | – | broken | reported only |
 | responder raised / non-string / oversized | – | error | gate fails |
 
@@ -67,6 +70,21 @@ On a discriminating probe, the candidate's samples decide the result. All pass m
 candidate textually identical to the baseline is never sampled, so it cannot regress. The report's `verdict` is
 the first match among `invalid`, `error`, `regression`, `inconclusive` (also used when no probe gates), and
 `pass`. Only `pass` lets evolution continue.
+
+## Requiring coverage of a specific lesson
+
+Add `"required": true` to an individual probe object when its lesson must be
+protected. Without this flag, one discriminating probe can let the gate pass
+while another probe is broken, dead or unstable. With it, that missing coverage
+makes the verdict `inconclusive` even if every other lesson passes. It does not
+prove a regression. Errors and demonstrated regressions still take precedence.
+
+For example, if a paging probe fails on the unchanged skill, fix the probe or
+responder before deploying a rewrite that depends on it. Check the report's
+`uncovered_required` list for lesson IDs. A required probe whose baseline and
+lesion discriminate still uses the usual candidate checks, including the
+identical-text shortcut. The flag adds no calls, does not change the budget,
+and defaults to `false`. Older readers reject the new key rather than ignoring it.
 
 ## Testing one insertion without deleting adjacent rules
 
@@ -91,6 +109,24 @@ reviewed control or omit the digest to deliberately test the whole paragraph. Pa
 coverage warnings remain conservative for partial spans. A matching digest verifies the text
 comparison, not the relevance of the scenario or the quality of the answer.
 
+## Report-only diagnostic for dead probes (#355)
+
+A dead probe can be dead because a *paraphrase* elsewhere in the baseline keeps the behavior, so the lesion
+is not isolating the lesson. A candidate that deletes both the lesson and its paraphrase then loses the
+behavior while the probe never samples it. With `"diagnose_dead": true` in the header, a dead probe also
+samples the candidate arm within the same preflighted budget:
+
+* all candidate samples fail -> `ProbeOutcome.lost_behavior` is true and the outcome carries a `diagnostic`
+  note; the report lists the ids in `lost_behaviors` and `summary()` gives their count as `[report only]`;
+* a mix -> the `diagnostic` note records the split, without calling it a loss;
+* a responder error in this extra arm is captured in `diagnostic` and does not turn the probe into `error`.
+
+Diagnostics run after all gate samples so their calls do not shift the inputs to later checks.
+They can consume more of a shared run budget; exhaustion still stops the run. A lost behavior
+is not an attributed regression. If a dead probe is marked `required`, its missing coverage
+still blocks acceptance regardless of what the diagnostic observes. Use it when you want visibility into candidate deletions
+that redundancy currently hides, without blocking evolution.
+
 ## Fail-closed sidecar rules
 
 * Absent sidecar: no gate. `evolve_skill` prints how many lesson-like passages are unguarded.
@@ -100,12 +136,13 @@ comparison, not the relevance of the scenario or the quality of the answer.
   a symlink or non-regular file, a missing or ambiguous paragraph anchor, or an invalid exact removal.
 * The sidecar is read once, before optimization, so later edits during the run cannot change the gate.
 * Opt-in is explicit. A sidecar without a valid header is rejected. The header must contain exactly
-  `version: 1`, an integer `samples` from 2 to 5 (A/A needs at least two), and an integer `max_model_calls` from
-  1 to 375.
+  integer `version: 1` (not `true` or `1.0`), an integer `samples` from 2 to 5 (A/A needs at least two), and an integer `max_model_calls` from
+  1 to 375; it may additionally set the boolean `diagnose_dead` (default `false`). Unknown keys are still rejected.
 * Budget preflight runs before transmission. The worst case is `probes × 3 arms × samples`, and if it exceeds
   `max_model_calls` the sidecar is rejected at load time, before any model call or `--dry-run` exit. `evolve_skill`
   prints the bound. `run_probes` checks it again before its first call. Dead, broken, and unstable probes skip
-  later arms.
+  later arms. `diagnose_dead` only spends the third arm a dead probe would otherwise skip, so it stays inside the
+  same worst-case bound.
 * `dspy_responder` copies the LM with `cache=False`, and the CLI builds `dspy.LM(id, cache=False)`, so A/A
   samples are real calls. The chat adapter disables automatic JSON retry: malformed responses fail closed.
   The cap counts LM dispatches, not provider-internal network retries. Without nonzero temperature or a sampling seed, though, they may still be identical.
@@ -134,8 +171,10 @@ case. Use an independent execution check for code, not just a required spelling.
 ## Usage
 
 * `python -m evolution.skills.evolve_skill --skill X …`: the gate runs automatically when a sidecar exists,
-  after the structural constraints pass. Its report is saved as `lesson_probes.json` in the run directory, and a
-  failure produces the status `constraints_failed`. Turn it off with `--no-lesson-probes`.
+  after the structural constraints pass. See `lesson_probes.json` for the verdict. A regression or
+  inconclusive result blocks the change with `constraints_failed` (exit 3). A probe execution error
+  or invalid report returns `evaluation_failed` (exit 1, stage `lesson_probes`), preserving the
+  proposal separately without claiming a regression. Turn it off with `--no-lesson-probes`.
 * `python -m evolution.skills.lesson_probes --baseline A/SKILL.md --candidate B.md [--probes F] [--report R.json]
   [--responder extractive|model:<id>]` exits 0 on pass and 2 on fail. `extractive` is an offline,
   deterministic stand-in agent: it returns the two skill paragraphs that share the most words with the scenario.

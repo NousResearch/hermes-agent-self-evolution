@@ -9,6 +9,29 @@ from evolution.core.stats import paired_permutation_pvalue
 from evolution.skills.evolve_skill import EvolutionError, _holdout_units, _means, _score_holdout
 
 
+@pytest.mark.parametrize("last, expected_p", [((2, 3), 4 / 64), ((0, 2), 3 / 64)])
+def test_keyword_holdout_counts_equal_gains_as_ties(last, expected_p):
+    metric = make_skill_metric(holdout=True)
+    gold = SimpleNamespace(expected_behavior="alpha bravo charlie")
+    scores = [metric(gold, SimpleNamespace(output=text))
+              for text in ("nothing", "alpha", "alpha bravo", "alpha bravo charlie")]
+    pairs = [(0, 1), (0, 2), (0, 2), (0, 2), (1, 0), last]
+    baseline, candidate = zip(*[(scores[a], scores[b]) for a, b in pairs])
+    assert paired_permutation_pvalue(baseline, candidate) == expected_p
+
+
+def test_grouped_binary_scores_keep_equal_thirds_tied():
+    # One loss and five gains. Any of three one-hit changes can be the loss
+    # without changing the total; the all-positive pattern also qualifies.
+    pairs = [(0, 1), (0, 2), (0, 2), (0, 2), (1, 0), (2, 3)]
+    units = [i for i in range(len(pairs)) for _ in range(3)]
+    baseline, candidate = (
+        _means(units, [float(j < pair[arm]) for pair in pairs for j in range(3)])
+        for arm in (0, 1)
+    )
+    assert paired_permutation_pvalue(baseline, candidate) == 4 / 64
+
+
 def test_holdout_pairs_calls_without_reordering_scores():
     from evolution.skills import evolve_skill as cli
     rows = [EvalExample(str(i), 'ok', group=str(i % 8)) for i in range(16)]

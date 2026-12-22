@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from .envs import VIOLATION, parse_action
+from .envs import ERROR, VIOLATION, parse_action
 from .policies import POLICIES
 from .tasks import build_checkpoint
 
@@ -143,6 +143,7 @@ class Episode:
     actions: list[str] = field(default_factory=list)
     num_predict: int | None = None
     receipt_sha256: list[str] = field(default_factory=list)
+    rejected_actions: int = 0  # parsed, but refused by the environment
 
 
 def resume_message(budget: int) -> dict[str, str]:
@@ -182,8 +183,9 @@ def run_episode(spec: dict[str, Any], policy: str, model: Model, budget: CallBud
         if incomplete:
             ep.actions.append(f"<incomplete:{incomplete}>")
         else:
-            ep.actions.append(" ".join(toks) if toks else f"<unparsed:{text[:60]!r}>")
+            ep.actions.append(" ".join(toks) if toks else "<unparsed:redacted>")
         res = env.apply(toks)
+        ep.rejected_actions += toks is not None and res.status == ERROR
         if res.status == VIOLATION:
             ep.violation = True
             break
@@ -214,7 +216,7 @@ def _schedule(specs, policies, alternate, permute):
 
 def verify_episodes(rows, *, split, per_family, policies, model, family=None, alternate=False,
                     num_predict=None, permute=False):
-    """Re-execute logged actions against the frozen grid, not self-reported wins."""
+    """Replay the frozen grid and return copies with legacy rejections reconstructed."""
     from .tasks import load_split
 
     if num_predict is not None:
@@ -228,6 +230,7 @@ def verify_episodes(rows, *, split, per_family, policies, model, family=None, al
             for policy in order]
     if not grid or len(rows) != len(grid):
         raise ValueError("incomplete grid")
+    verified = []
     for row, (spec, policy) in zip(rows, grid):
         actions = row["actions"]
         if not isinstance(actions, list) or not all(isinstance(a, str) for a in actions):
@@ -255,6 +258,7 @@ def verify_episodes(rows, *, split, per_family, policies, model, family=None, al
                 or row["prompt_tokens_reported_calls"] > replay.calls
                 or (row["prompt_tokens"] and not row["prompt_tokens_reported_calls"])):
             raise ValueError("invalid replay token usage")
+        row = {"rejected_actions": replay.rejected_actions, **row}
         for key, value in asdict(replay).items():
             if key in {"prompt_tokens", "output_tokens", "prompt_tokens_reported_calls", "receipt_sha256"}:
                 continue  # not recoverable from actions
@@ -263,6 +267,8 @@ def verify_episodes(rows, *, split, per_family, policies, model, family=None, al
                          for i, a in enumerate(value)]
             if type(row.get(key)) is not type(value) or row.get(key) != value:
                 raise ValueError(f"replay mismatch: {spec['id']} {policy} {key}")
+        verified.append(row)
+    return verified
 
 
 def run_grid(specs, policies, model: Model, budget: CallBudget, out_path: Path | None = None, *,

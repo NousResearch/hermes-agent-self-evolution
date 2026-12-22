@@ -12,6 +12,12 @@ Run `python -m evolution.skills.evolve_skill --help` for the full option list. P
 
 - `--eval-source golden --dataset-path PATH` loads saved examples. [Audit the splits](dataset.md) before using them.
 - `--eval-source synthetic` asks a model to write examples. `--dataset-model` defaults to the judge model. The judge defaults to `--eval-model`. Record when the same model writes and grades examples.
+  Give variants of one scenario the same `group` string, not a shared category.
+  The builder links declared families before removing near-duplicates, so even
+  a discarded example can connect two groups. Missing, null or blank groups
+  declare no family; other non-string values fail generation. A model can omit
+  or mislabel relationships. Inspect saved groups before claiming transfer:
+  a clean overlap audit alone cannot establish independent examples.
 - `--eval-source sessiondb --allow-session-data` can expose session text to providers and write local artifacts. Use only approved data. [Session sources, ranking and provenance](import.md). The separate external importer requires `--model` for scoring.
 
 Use `--eval-model` for the task and `--optimizer-model` for reflection. Use provider-qualified [LiteLLM model strings](https://docs.litellm.ai/docs/providers). For an explicit endpoint, pass the key **variable name** with `--api-key-env`, never a secret on the command line. See [routing, served model checks and cache controls](models.md).
@@ -56,6 +62,10 @@ Use `--eval-model` for the task and `--optimizer-model` for reflection. Use prov
    (see [Holdout evidence and offline replay](#holdout-evidence-and-offline-replay)).
    `--apply`
    can overwrite the source `SKILL.md`, and only for an improved run.
+   If evaluation fails or runs out of budget after a proposal exists,
+   `evolved_skill.md` contains the baseline and `skill.diff` is empty.
+   Inspect `evolved_candidate.md` and `candidate.diff` for the unverified
+   proposal. Always check `metrics.json` for the verdict before using an edit.
    `elapsed_seconds` measures from dataset construction through the run's
    verdict or stop, excluding initial setup and any later `--apply` write.
    `optimization_seconds` measures optimizer setup and compilation only, when
@@ -73,7 +83,7 @@ Use a dedicated factory per concurrent run to keep the breakdown attributable.
 | Exit code | Meaning |
 |-----------|---------|
 | 0 | Successful dry run, or improved: passed every constraint and significantly beat the baseline |
-| 1 | Error (skill not found, bad arguments, provider failure) |
+| 1 | Error (skill not found, bad arguments, provider failure, or lesson probe measurement failure) |
 | 2 | Command-line usage error |
 | 3 | No deployable improvement: unchanged, failed constraints, or gain not significant |
 | 4 | Skipped: need ≥2 train and ≥1 holdout row; `--apply` also needs ≥5 independent holdout votes at α=0.05 |

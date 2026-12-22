@@ -38,7 +38,14 @@ def _improves(joint, comparators):
     return all(checks < joint for checks in comparators)
 
 
-def grades(plan, builds):
+def _complete(arms):
+    # Only after _passes validates all values and the shared roster.
+    return {name: {case for case, result in arm.items()
+                   if (all(result.values()) if isinstance(result, dict) else result)}
+            for name, arm in arms.items()}
+
+
+def grades(plan, builds, *, require_complete_gain=False):
     """Reuse check sets, never a joint verdict from a different comparison."""
     if not isinstance(plan, dict) or not plan or not isinstance(builds, dict):
         raise ValueError("expected a nonempty comparison map and a build map")
@@ -50,21 +57,30 @@ def grades(plan, builds):
     if builds.keys() - {i for ids in plan.values() for i in ids}:
         raise ValueError("unplanned build")
     passed = _passes(builds)
-    return {key: _improves(passed[ids[3]], (passed[i] for i in ids[:3]))
+    panels = [passed]
+    if require_complete_gain:
+        panels.append(_complete(builds))
+    return {key: all(_improves(p[ids[3]], (p[i] for i in ids[:3])) for p in panels)
             for key, ids in plan.items() if all(i in passed for i in ids)}
 
 
-def screen(*, base, left, right, joint):
+def screen(*, base, left, right, joint, require_complete_gain=False):
     arms = {"base": base, "left": left, "right": right, "joint": joint}
     passed = _passes(arms)
     combined = passed.pop("joint")
     previous = set().union(*passed.values())
     lost = previous - combined
     # Complementary fixes can beat both parents without a joint-only pass.
-    return {
+    report = {
         "lost": sorted(lost),
         "joint_only": sorted(combined - previous),
         "lost_from": {name: sorted(ids - combined) for name, ids in passed.items()},
         "gained_over": {name: sorted(combined - ids) for name, ids in passed.items()},
         "hold": not _improves(combined, passed.values()),
     }
+    if require_complete_gain:
+        complete = _complete(arms)
+        done = complete.pop("joint")
+        report["completed_over"] = {name: sorted(done - old) for name, old in complete.items()}
+        report["hold"] |= not _improves(done, complete.values())
+    return report

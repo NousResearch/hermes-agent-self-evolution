@@ -18,6 +18,7 @@ Exit codes:
 import difflib
 import hashlib
 import json
+import math
 import random
 import re
 import sys
@@ -250,7 +251,36 @@ def _means(units, scores):
     buckets = {}
     for key, score in zip(units, scores, strict=True):
         buckets.setdefault(key, []).append(score)
-    return [sum(values) / len(values) for values in buckets.values()]
+    return [sum(map(Fraction, values)) / len(values) for values in buckets.values()]
+
+
+def _keyword_tail(baseline, evolved, *, max_n: int, max_states: int) -> float | None:
+    """Exact sign-flip tail for 25 to ``max_n`` mixed changes, or None if out of bounds.
+
+    Keyword ratios repeat few distinct sums. ``max_states`` limits both work and
+    memory per vote. This stays out of core/stats.py, whose bytes pin sealed verdicts.
+    """
+    diffs = [Fraction(e) - Fraction(b) for b, e in zip(baseline, evolved, strict=True) if e != b]
+    n = len(diffs)
+    if not 24 < n <= max_n or len(set(map(abs, diffs))) == 1 or min(diffs) > 0 or max(diffs) < 0:
+        return None
+    scale = math.lcm(*(d.denominator for d in diffs))
+    steps = [int(d * scale) for d in diffs]
+    losses, gains = -sum(v for v in steps if v < 0), sum(v for v in steps if v > 0)
+    # Count flipped subsets summing to at most losses, via the smaller side.
+    cap = min(losses, gains - 1)
+    counts = {0: 1}
+    for weight in sorted(map(abs, steps), reverse=True):
+        merged = counts.copy()
+        for value, count in counts.items():
+            target = value + weight
+            if target <= cap:
+                if target not in merged and len(merged) >= max_states:
+                    return None
+                merged[target] = merged.get(target, 0) + count
+        counts = merged
+    hits = sum(counts.values())
+    return (hits if cap == losses else (1 << n) - hits) / (1 << n)
 
 
 def _score_holdout(module, examples, metric, record=None) -> list[float | Fraction]:
@@ -275,7 +305,7 @@ def _holdout_order(units, seed):
     return {unit: rng.getrandbits(1) for unit in dict.fromkeys(units)}
 
 
-def _holdout_verdict(units, baseline_scores, evolved_scores, *, seed, alpha, judge):
+def _holdout_verdict(units, baseline_scores, evolved_scores, *, seed, alpha, metric):
     """Aggregate per-turn scores into the paired verdict.
 
     Evolution and offline replay both call this so the reported score, ranking
@@ -286,22 +316,36 @@ def _holdout_verdict(units, baseline_scores, evolved_scores, *, seed, alpha, jud
     avg_baseline = sum(base_units) / len(base_units)
     avg_evolved = sum(new_units) / len(new_units)
     improvement = avg_evolved - avg_baseline
-    p_value = paired_permutation_pvalue(base_units, new_units, seed=seed)
+    histogram = None
+    if metric == "heuristic":
+        # Use the full bounded meet-in-the-middle range for keyword scores.
+        # Above 24, requesting enumeration would trigger an exponential walk.
+        bounds = {"max_n": 512, "max_states": 20_000}
+        p_value = _keyword_tail(base_units, new_units, **bounds)
+        # Reports without this field used the shared test alone.
+        histogram = {**bounds, "used": p_value is not None}
+        if p_value is None:
+            p_value = paired_permutation_pvalue(base_units, new_units, seed=seed, exact_max_n=24)
+    else:
+        p_value = paired_permutation_pvalue(base_units, new_units, seed=seed)
     significant = improvement > 0 and p_value < alpha
-    ratios = None
+    ratios = keyword_ratios = None
+    if metric == "judge":
+        ratios = {"baseline": [str(v) for v in base_units], "evolved": [str(v) for v in new_units]}
+    if metric == "heuristic":
+        keyword_ratios = {"baseline": [str(v) for v in base_units], "evolved": [str(v) for v in new_units]}
     # Only reporting needs floats. Rounding before unit means or paired
     # subtraction can turn an exact tie into a deciding extra win.
-    if judge:
-        ratios = {"baseline": [str(v) for v in base_units], "evolved": [str(v) for v in new_units]}
-        avg_baseline, avg_evolved, improvement = map(float, (avg_baseline, avg_evolved, improvement))
-        base_units, new_units = list(map(float, base_units)), list(map(float, new_units))
-        baseline_scores, evolved_scores = list(map(float, baseline_scores)), list(map(float, evolved_scores))
+    avg_baseline, avg_evolved, improvement = map(float, (avg_baseline, avg_evolved, improvement))
+    base_units, new_units = list(map(float, base_units)), list(map(float, new_units))
+    baseline_scores, evolved_scores = list(map(float, baseline_scores)), list(map(float, evolved_scores))
     return {
         "baseline_unit_scores": base_units, "evolved_unit_scores": new_units,
         "baseline_scores": baseline_scores, "evolved_scores": evolved_scores,
         "baseline_score": avg_baseline, "evolved_score": avg_evolved,
         "improvement": improvement, "p_value": p_value, "significant": significant,
-        "judge_unit_ratios": ratios,
+        "judge_unit_ratios": ratios, "heuristic_unit_ratios": keyword_ratios,
+        "heuristic_exact_max_n": 24, "heuristic_histogram": histogram,
     }
 
 
@@ -746,14 +790,14 @@ def evolve(
     # ── 6. Extract evolved skill text ───────────────────────────────────
     evolved_body = optimized_module.skill_text.strip()
     evolved_full = reassemble_skill(skill["frontmatter"], evolved_body)
-    (run_dir / "evolved_skill.md").write_text(evolved_full, encoding="utf-8")
+    candidate = run_dir / "evolved_candidate.md"
+    candidate.write_text(evolved_full, encoding="utf-8")
     diff = "".join(difflib.unified_diff(
         baseline_full.splitlines(keepends=True),
         evolved_full.splitlines(keepends=True),
         fromfile="baseline/SKILL.md",
         tofile="evolved/SKILL.md",
     ))
-    (run_dir / "skill.diff").write_text(diff, encoding="utf-8")
 
     metrics = {
         "skill_name": skill["name"],
@@ -780,6 +824,17 @@ def evolve(
     recorder = None
 
     def finish(status: str, **extra) -> dict:
+        # An incomplete evaluation has no reviewable change. Preserve the
+        # proposal separately, including when the holdout parser raises.
+        output = run_dir / "evolved_skill.md"
+        stopped = status in {"budget_exhausted", "evaluation_failed"}
+        if stopped:
+            metrics["candidate_preserved"] = True
+            output.write_text(baseline_full, encoding="utf-8")
+            (run_dir / "candidate.diff").write_text(diff, encoding="utf-8")
+        else:
+            candidate.replace(output)
+        (run_dir / "skill.diff").write_text("" if stopped else diff, encoding="utf-8")
         metrics.update(extra)
         metrics["lm_budget"] = factory.budget.snapshot()
         metrics["elapsed_seconds"] = time.monotonic() - run_start
@@ -794,11 +849,9 @@ def evolve(
     def budget_stop(stage: str) -> dict:
         # Scores would rest on refused calls (GEPA scores failed rollouts as
         # misses), so report N/A — never 0.0 — and keep the candidate for reuse.
-        (run_dir / "evolved_candidate.md").write_text(evolved_full, encoding="utf-8")
-        (run_dir / "evolved_skill.md").write_text(baseline_full, encoding="utf-8")
         console.print(f"[yellow]⚠ LM budget exhausted during {stage} ({factory.budget.exhausted_reason}); "
                       "no holdout verdict. Candidate kept as evolved_candidate.md[/yellow]")
-        return finish("budget_exhausted", budget_stage=stage, candidate_preserved=True,
+        return finish("budget_exhausted", budget_stage=stage,
                       baseline_score=None, evolved_score=None, improvement=None, p_value=None)
 
     if factory.budget.exhausted:
@@ -806,8 +859,6 @@ def evolve(
 
     if factory.budget.failures or (judge is not None and judge.failed):
         console.print("[red]Incomplete optimization: model or judge failure. No holdout verdict.[/red]")
-        (run_dir / "evolved_candidate.md").write_text(evolved_full, encoding="utf-8")
-        (run_dir / "evolved_skill.md").write_text(baseline_full, encoding="utf-8")
         return finish("evaluation_failed", failure_stage="optimization", baseline_score=None,
                       evolved_score=None, improvement=None, p_value=None)
 
@@ -830,6 +881,12 @@ def evolve(
             return budget_stop("lesson_probes")
         evolved_constraints.append(probe_result)
         (run_dir / "lesson_probes.json").write_text(json.dumps(probe_report.to_dict(), indent=2), encoding="utf-8")
+        if probe_report.verdict in {"error", "invalid"}:
+            # A missing measurement cannot establish that the edit lost a lesson.
+            console.print("[red]Lesson probe evaluation failed; no verdict. See lesson_probes.json.[/red]")
+            return finish("evaluation_failed", failure_stage="lesson_probes",
+                          failure_type=f"lesson_probe_{probe_report.verdict}", constraints_passed=None,
+                          baseline_score=None, evolved_score=None, improvement=None, p_value=None)
     all_pass = _print_constraints(evolved_constraints)
     constraint_report = [
         {"name": c.constraint_name, "passed": c.passed, "message": c.message} for c in evolved_constraints
@@ -853,7 +910,7 @@ def evolve(
         with dspy.context(lm=task_lm):
             baseline_scores, evolved_scores, order = _score_pairs(
                 baseline_module, optimized_module, holdout,
-                make_skill_metric(holdout_judge, holdout=True) if judge is not None else metric_fn,
+                make_skill_metric(holdout_judge, exact=metric == "exact", holdout=True),
                 units, config.seed, recorder=recorder)
     except BudgetExhausted:
         return budget_stop("holdout")
@@ -862,10 +919,14 @@ def evolve(
                baseline_score=None, evolved_score=None, improvement=None, p_value=None)
         raise EvolutionError(f"Incomplete holdout ({type(exc).__name__}); no verdict") from exc
     verdict = _holdout_verdict(units, baseline_scores, evolved_scores, seed=config.seed,
-                               alpha=config.significance_alpha, judge=judge is not None)
+                               alpha=config.significance_alpha, metric=metric)
     if judge is not None:
         # Keep the exact inputs alongside the existing numeric JSON fields for replay.
         metrics["judge_unit_ratios"] = verdict["judge_unit_ratios"]
+    if metric == "heuristic":
+        metrics["heuristic_exact_max_n"] = verdict["heuristic_exact_max_n"]
+        metrics["heuristic_histogram"] = verdict["heuristic_histogram"]
+        metrics["heuristic_unit_ratios"] = verdict["heuristic_unit_ratios"]
     avg_baseline, avg_evolved = verdict["baseline_score"], verdict["evolved_score"]
     improvement, p_value, significant = verdict["improvement"], verdict["p_value"], verdict["significant"]
     base_units, new_units = verdict["baseline_unit_scores"], verdict["evolved_unit_scores"]

@@ -16,10 +16,18 @@ gate the candidate:
     broken          baseline fails                 -> reported, never gates
     error           responder raised / bad output  -> gate fails closed
 
+A dead probe may be dead because a *paraphrase* elsewhere keeps the behavior, so
+the behavior can still be lost in a candidate that deletes both copies (#355).
+The opt-in header flag ``"diagnose_dead": true`` samples the candidate on dead
+probes and reports a lost behavior separately (``ProbeOutcome.lost_behavior``,
+``ProbeReport.lost_behaviors``); it never changes attribution or the verdict.
+The ``probes × 3 arms × samples`` preflight already bounds these calls.
+
 Sidecar handling fails closed: ``SKILL.probes.jsonl`` absent means "no gate"
 (lesson-like passages are listed as unguarded); present but malformed, oversized,
 ambiguous or orphaned means the gate fails. A present sidecar whose probes all
-turn out dead or broken also fails, since it guards nothing.
+turn out dead or broken also fails, since it guards nothing. A probe marked
+``required: true`` must discriminate even when other probes already gate.
 
 Opt-in is explicit: the sidecar's first entry is a header
 ``{"lesson_probes": {"version": 1, "samples": N, "max_model_calls": M}}``. The worst case,
@@ -55,8 +63,9 @@ MAX_FIELD_CHARS = 2000
 MAX_PHRASES = 10
 MAX_OUTPUT_CHARS = 20_000
 _KEYS = {"lesson_id", "anchor", "scenario", "must_include", "must_not_include", "must_include_any",
-         "choices", "expect", "note", "prior_body_sha256"}
+         "choices", "expect", "note", "prior_body_sha256", "required"}
 _HEADER_KEYS = {"version", "samples", "max_model_calls"}
+_HEADER_OPTIONAL_KEYS = {"diagnose_dead"}
 MIN_SAMPLES, MAX_SAMPLES = 2, 5
 MAX_MODEL_CALLS = MAX_PROBES * 3 * MAX_SAMPLES
 MAX_CHOICES = 10
@@ -82,6 +91,7 @@ class LessonProbe:
     choices: tuple[str, ...] = ()
     expect: Optional[str] = None
     prior_body_sha256: Optional[str] = None
+    required: bool = False
 
     def lesion(self, baseline: str) -> Optional[str]:
         if self.prior_body_sha256 is None:
@@ -184,7 +194,10 @@ def _parse_probe(obj, where: str) -> LessonProbe:
     unknown = set(obj) - _KEYS
     if unknown:
         raise ProbeFileError(f"{where}: unknown key(s) {sorted(unknown)}")
-    fields = {}
+    required = obj.get("required", False)
+    if type(required) is not bool:
+        raise ProbeFileError(f"{where}: required must be a boolean")
+    fields = {"required": required}
     for key in ("lesson_id", "anchor", "scenario"):
         val = obj.get(key)
         if not isinstance(val, str) or not val.strip() or len(val) > MAX_FIELD_CHARS:
@@ -217,10 +230,12 @@ def _parse_probe(obj, where: str) -> LessonProbe:
 class ProbeSet(list):
     """Probes plus the sidecar's explicit opt-in: samples per arm and model-call budget."""
 
-    def __init__(self, probes=(), samples: int = MIN_SAMPLES, max_model_calls: int = 0):
+    def __init__(self, probes=(), samples: int = MIN_SAMPLES, max_model_calls: int = 0,
+                 diagnose_dead: bool = False):
         super().__init__(probes)
         self.samples = samples
         self.max_model_calls = max_model_calls
+        self.diagnose_dead = diagnose_dead
 
     @property
     def worst_case_calls(self) -> int:
@@ -231,19 +246,24 @@ def worst_case_calls(n_probes: int, samples: int) -> int:
     return n_probes * 3 * samples
 
 
-def _header(obj, where: str) -> tuple[int, int]:
+def _header(obj, where: str) -> tuple[int, int, bool]:
     if not isinstance(obj, dict) or set(obj) != {"lesson_probes"} or not isinstance(obj["lesson_probes"], dict):
         raise ProbeFileError(f"{where}: first entry must be the opt-in header "
                              '{"lesson_probes": {"version": 1, "samples": N, "max_model_calls": M}}')
     h = obj["lesson_probes"]
-    if set(h) != _HEADER_KEYS or h["version"] != 1:
-        raise ProbeFileError(f"{where}: header needs exactly version=1, samples, max_model_calls")
+    unknown = set(h) - (_HEADER_KEYS | _HEADER_OPTIONAL_KEYS)
+    if unknown or not _HEADER_KEYS <= set(h) or type(h["version"]) is not int or h["version"] != 1:
+        raise ProbeFileError(f"{where}: header needs exactly version=1, samples, max_model_calls "
+                             f"(optional: {', '.join(sorted(_HEADER_OPTIONAL_KEYS))})")
     samples, budget = h["samples"], h["max_model_calls"]
     if type(samples) is not int or not MIN_SAMPLES <= samples <= MAX_SAMPLES:
         raise ProbeFileError(f"{where}: samples must be an integer {MIN_SAMPLES}-{MAX_SAMPLES} (A/A needs ≥2)")
     if type(budget) is not int or not 1 <= budget <= MAX_MODEL_CALLS:
         raise ProbeFileError(f"{where}: max_model_calls must be an integer 1-{MAX_MODEL_CALLS}")
-    return samples, budget
+    diagnose_dead = h.get("diagnose_dead", False)
+    if type(diagnose_dead) is not bool:
+        raise ProbeFileError(f"{where}: diagnose_dead must be a boolean")
+    return samples, budget, diagnose_dead
 
 
 
@@ -265,7 +285,7 @@ def load_probes(path: Path, baseline_body: Optional[str] = None) -> Optional[lis
         raise ProbeFileError(f"{path.name}: not UTF-8") from None
     probes: list[LessonProbe] = []
     seen: set[str] = set()
-    header: Optional[tuple[int, int]] = None
+    header: Optional[tuple[int, int, bool]] = None
 
     def unique_object(pairs):
         # A later field must not silently replace a control, label or budget.
@@ -338,6 +358,8 @@ class ProbeOutcome:
     candidate_passed: Optional[bool] = None  # None for non-gating or inconclusive candidate
     detail: str = ""
     samples: dict = field(default_factory=dict)  # arm -> list of per-sample pass/fail
+    required: bool = False
+    diagnostic: str = ""  # report-only finding for a non-gating probe (e.g. lost behavior)
 
     @property
     def regressed(self) -> bool:
@@ -346,6 +368,11 @@ class ProbeOutcome:
     @property
     def inconclusive(self) -> bool:
         return self.status == "discriminating" and self.candidate_passed is None
+
+    @property
+    def lost_behavior(self) -> bool:
+        """Report-only: a dead probe whose candidate samples all failed (#355)."""
+        return self.status == "dead" and self.candidate_passed is False
 
 
 @dataclass
@@ -365,6 +392,15 @@ class ProbeReport:
         return [o for o in self.outcomes if o.regressed]
 
     @property
+    def uncovered_required(self) -> list[str]:
+        return [o.lesson_id for o in self.outcomes if o.required and o.status != "discriminating"]
+
+    @property
+    def lost_behaviors(self) -> list[ProbeOutcome]:
+        """Dead probes where the candidate lost the behavior; report only, never gates."""
+        return [o for o in self.outcomes if o.lost_behavior]
+
+    @property
     def verdict(self) -> str:
         """invalid | error | regression | inconclusive | pass (first match wins)."""
         if self.error:
@@ -373,7 +409,7 @@ class ProbeReport:
             return "error"
         if self.regressions:
             return "regression"
-        if any(o.inconclusive for o in self.outcomes) or not self.count("discriminating"):
+        if self.uncovered_required or any(o.inconclusive for o in self.outcomes) or not self.count("discriminating"):
             return "inconclusive"
         return "pass"
 
@@ -386,26 +422,34 @@ class ProbeReport:
             return f"invalid probe sidecar: {self.error}"
         parts = [f"verdict {self.verdict}", f"{self.count('discriminating')}/{len(self.outcomes)} probes gate",
                  f"{len(self.regressions)} regression(s)"]
+        if self.uncovered_required:
+            parts.append("required probes not gating: " + ", ".join(self.uncovered_required))
         inc = sum(o.inconclusive for o in self.outcomes)
         if inc:
             parts.append(f"{inc} inconclusive")
         for st in ("unstable", "dead", "broken", "error"):
             if self.count(st):
                 parts.append(f"{self.count(st)} {st}")
+        if self.lost_behaviors:
+            parts.append(f"{len(self.lost_behaviors)} lost behavior(s) on dead probe(s) [report only]")
         parts.append(f"{self.responder_calls}/{self.call_budget} calls")
         return "; ".join(parts)
 
     def to_dict(self) -> dict:
         return {"passed": self.passed, "verdict": self.verdict, "summary": self.summary(), "error": self.error,
                 "responder_calls": self.responder_calls, "call_budget": self.call_budget, "samples": self.samples,
-                "outcomes": [{**asdict(o), "regressed": o.regressed, "inconclusive": o.inconclusive}
+                "uncovered_required": self.uncovered_required,
+                "outcomes": [{**asdict(o), "regressed": o.regressed, "inconclusive": o.inconclusive,
+                              "lost_behavior": o.lost_behavior}
                              for o in self.outcomes],
+                "lost_behaviors": [o.lesson_id for o in self.lost_behaviors],
                 "unguarded": self.unguarded}
 
 
 def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], responder: Responder,
                samples: Optional[int] = None, max_model_calls: Optional[int] = None, *,
-               stop_on: tuple[type[Exception], ...] = ()) -> ProbeReport:
+               stop_on: tuple[type[Exception], ...] = (),
+               diagnose_dead: Optional[bool] = None) -> ProbeReport:
     """Classify each probe by lesion with an A/A reliability veto, then test the candidate.
 
     Every arm (baseline, lesion, candidate) is sampled ``samples`` times with
@@ -413,10 +457,15 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
     (A/A instability) make the probe ``unstable``: it never gates. On a stable
     discriminating probe, the candidate regresses only if *every* sample fails;
     mixed samples are ``inconclusive`` (the gate fails, but not as a regression).
+    With ``diagnose_dead`` a dead probe additionally samples the candidate and
+    reports a lost behavior (``lost_behavior``/``lost_behaviors``) without
+    changing attribution or the verdict.
     The worst-case call count is checked against ``max_model_calls`` before any call.
     """
     samples = samples if samples is not None else getattr(probes, "samples", MIN_SAMPLES)
     budget = max_model_calls if max_model_calls is not None else getattr(probes, "max_model_calls", None)
+    if diagnose_dead is None:
+        diagnose_dead = getattr(probes, "diagnose_dead", False)
     if len(probes) > MAX_PROBES:
         raise ProbeFileError(f"more than {MAX_PROBES} probes")
     if not MIN_SAMPLES <= samples <= MAX_SAMPLES:
@@ -451,7 +500,7 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
         return results, why
 
     for p in probes:
-        o = ProbeOutcome(p.lesson_id, "error")
+        o = ProbeOutcome(p.lesson_id, "error", required=p.required)
         report.outcomes.append(o)
         lesion = p.lesion(baseline)
         if lesion is None:
@@ -494,6 +543,32 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
             o.candidate_passed, o.detail = False, f"candidate lost behavior in {samples}/{samples} samples: {why}"
         else:
             o.detail = f"candidate passed {sum(cand)}/{samples} samples; inconclusive, not a regression"
+    # Optional observations must not move a gate sample later in the call stream.
+    if diagnose_dead:
+        for p, o in zip(probes, report.outcomes):
+            if o.status != "dead":
+                continue
+            if identical:
+                o.candidate_passed = True
+                o.diagnostic = "identical text; baseline reused, candidate not sampled"
+                continue
+            try:
+                cand, why = arm(p, candidate)
+            except stop_on:
+                raise
+            except Exception as e:
+                o.diagnostic = f"candidate diagnostic error: {type(e).__name__}"
+                continue
+            o.samples["candidate"] = cand
+            if all(cand):
+                o.candidate_passed = True
+                o.diagnostic = "candidate kept behavior on dead probe"
+            elif not any(cand):
+                o.candidate_passed = False
+                o.diagnostic = f"candidate lost behavior in {samples}/{samples} diagnostic samples: {why}"
+            else:
+                o.diagnostic = f"candidate passed {sum(cand)}/{samples} diagnostic samples; inconclusive"
+
     report.unguarded = unguarded_lessons(baseline, probes)
     return report
 
@@ -583,13 +658,16 @@ def gate(probes: Optional[list[LessonProbe]], baseline: str, candidate: str, res
     report = run_probes(baseline, candidate, probes, responder, stop_on=(BudgetExhausted,))
     if report.passed:
         msg = f"Lesson probes OK: {report.summary()}"
-    elif report.regressions:
+    elif report.verdict == "regression":
         msg = "Lost behavior guarded by lesson(s): " + ", ".join(o.lesson_id for o in report.regressions)
+    elif report.verdict == "inconclusive" and report.uncovered_required:
+        msg = f"Required lesson coverage missing: {report.summary()}"
     elif report.verdict == "inconclusive":
         msg = f"Lesson probes inconclusive (unstable behavior, not a regression): {report.summary()}"
     else:
         msg = f"Lesson probes cannot vouch for candidate: {report.summary()}"
-    details = "\n".join(f"{o.lesson_id}: {o.status} — {o.detail}" for o in report.outcomes)
+    details = "\n".join(f"{o.lesson_id}: {o.status} — {o.detail}"
+                        + (f" [{o.diagnostic}]" if o.diagnostic else "") for o in report.outcomes)
     return ConstraintResult(report.passed, "lesson_probes", msg, details or None), report
 
 
@@ -635,7 +713,8 @@ def main(argv: Optional[list[str]] = None) -> int:
               f"{probes.samples} samples/arm)")
         report = run_probes(baseline, candidate, probes, responder)
     for o in report.outcomes:
-        print(f"  {o.status:15} {o.lesson_id}: {o.detail}")
+        note = f" [{o.diagnostic}]" if o.diagnostic else ""
+        print(f"  {o.status:15} {o.lesson_id}: {o.detail}{note}")
     print(("PASS " if report.passed else "FAIL ") + report.summary())
     if a.report:
         a.report.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")

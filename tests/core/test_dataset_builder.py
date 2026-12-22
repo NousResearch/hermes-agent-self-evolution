@@ -345,6 +345,38 @@ def test_dedupe_near_duplicates_keeps_first():
     assert diversity_report(rows)["near_duplicate_pairs"] == 1
 
 
+def test_synthetic_groups_survive_deduplication_and_reload(tmp_path):
+    from types import SimpleNamespace
+    from evolution.core.config import EvolutionConfig
+    from evolution.core.dataset_builder import GoldenDatasetLoader, SyntheticDatasetBuilder
+
+    # A duplicate belongs to both families. Dropping it before linking loses the bridge.
+    rows = [("alpha", "left"), ("beta", "left"), ("alpha", "right"), ("gamma", "right"),
+            ("delta", " other "), ("epsilon", "other"), ("zeta", "")]
+    cases = [{"task_input": t, "expected_behavior": "rubric", "group": g} for t, g in rows]
+    builder = SyntheticDatasetBuilder(EvolutionConfig(), lm=object())
+    builder.generator = lambda **kwargs: SimpleNamespace(test_cases=json.dumps(cases))
+    data = builder.generate("fixture")
+    data.save(tmp_path)
+    for ds in (data, GoldenDatasetLoader.load(tmp_path)):
+        assert len(ds.all_examples) == 6
+        assert {e.group for e in ds.all_examples if e.task_input in ("delta", "epsilon")} == {"other"}
+        assert sorted(sorted(e.task_input for e in part) for part in (ds.train, ds.val, ds.holdout)) == [
+            ["alpha", "beta", "gamma"], ["delta", "epsilon"], ["zeta"]]
+
+
+def test_synthetic_invalid_group_is_not_silently_ungrouped():
+    from types import SimpleNamespace
+    from evolution.core.config import EvolutionConfig
+    from evolution.core.dataset_builder import SyntheticDatasetBuilder, SyntheticDatasetError
+
+    builder = SyntheticDatasetBuilder(EvolutionConfig(), lm=object())
+    cases = [{"task_input": "example", "expected_behavior": "rubric", "group": 0}]
+    builder.generator = lambda **kwargs: SimpleNamespace(test_cases=json.dumps(cases))
+    with pytest.raises(SyntheticDatasetError, match="group must be a string"):
+        builder.generate("fixture")
+
+
 def test_synthetic_generate_dedupes_and_parses_singleton(monkeypatch):
     import dspy
     from evolution.core.config import EvolutionConfig
@@ -386,6 +418,74 @@ def test_offline_commands_without_site_packages(command):
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == json.loads(_cli(command, "golden/intel-bot").stdout)
+
+
+def test_cli_audit_previous_exposure_is_directional_and_private(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    EvalDataset(train=[_g("private text", group="secret-family")],
+                val=[_g("development", case_id="private-id")], holdout=[_g("retained")]).save(old)
+    current = EvalDataset(train=[_g("other")], val=[_g("check")], holdout=[_g("retained")])
+    current.save(new)
+    assert _cli("audit", new, "--previous", old).returncode == 0
+    current.holdout.extend([_g("PRIVATE text!"), _g("variant", group="secret-family"),
+                            _g("reworded", case_id="private-id")])
+    current.save(new)
+    assert _cli("audit", new).returncode == 0
+    result = _cli("audit", new, "--previous", old)
+    assert result.returncode == 1 and not result.stderr
+    assert "private" not in result.stdout.lower() and "secret-family" not in result.stdout
+    report = json.loads(result.stdout)
+    assert not report["ok"]
+    assert report["previous_exposure"] == [
+        {"holdout": 2, "previous": "train:1", "kind": "task"},
+        {"holdout": 3, "previous": "train:1", "kind": "group"},
+        {"holdout": 4, "previous": "val:1", "kind": "id"},
+    ]
+
+
+def test_cli_audit_previous_requires_evidence_not_row_positions(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    EvalDataset(train=[_g("past", group="linked:0:")]).save(old)
+    EvalDataset(train=[_g("fresh")], holdout=[_g("independent", group="linked:0:")]).save(new)
+    assert _cli("audit", new, "--previous", old).returncode == 0
+    (old / "val.jsonl").unlink()
+    for invalid in (old, old / "train.jsonl"):
+        result = _cli("audit", new, "--previous", invalid)
+        assert result.returncode == 1 and not json.loads(result.stdout)["ok"]
+    EvalDataset().save(old)
+    assert _cli("audit", new, "--previous", old).returncode == 1
+    EvalDataset(train=[_g("past")]).save(old)
+    EvalDataset(train=[_g("fresh")]).save(new)
+    assert _cli("audit", new, "--previous", old).returncode == 1
+
+
+@pytest.mark.parametrize("missing", ["train", "val", "holdout"])
+def test_history_audit_never_substitutes_a_rebuilt_holdout(tmp_path, missing):
+    old, new = tmp_path / "old", tmp_path / "new"
+    EvalDataset(train=[_g("prior")]).save(old)
+    EvalDataset(holdout=[_g("prior")]).save(new)
+    golden = new / "golden.jsonl"
+    golden.write_text("".join(json.dumps(_g(f"fresh{i}").to_dict()) + "\n" for i in range(12)))
+    assert _cli("audit", new, "--previous", old).returncode == 1
+    (new / f"{missing}.jsonl").unlink()
+    result = _cli("audit", new, "--previous", old)
+    assert result.returncode == 1 and not result.stderr
+    assert f"{missing}.jsonl" in json.loads(result.stdout)["error"]
+    assert _cli("audit", golden, "--previous", old).returncode == 0
+    assert _cli("audit", new).returncode == 0
+    for path in new.glob("*.jsonl"):
+        if path != golden:
+            path.unlink()
+    assert _cli("audit", new, "--previous", old).returncode == 0
+
+
+def test_history_audit_does_not_silently_ignore_first_history(tmp_path):
+    old, other, new = tmp_path / "old", tmp_path / "other", tmp_path / "new"
+    EvalDataset(train=[_g("seen")]).save(old)
+    EvalDataset(train=[_g("unrelated")]).save(other)
+    EvalDataset(holdout=[_g("seen")]).save(new)
+    result = _cli("audit", new, "--previous", old, "--previous", other)
+    assert result.returncode == 1 and "--previous" in json.loads(result.stdout)["error"]
 
 
 def test_cli_audit_ok_and_failure(tmp_path):

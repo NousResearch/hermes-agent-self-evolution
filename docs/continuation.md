@@ -43,6 +43,19 @@ This checks consistency with the recorded digests, not that a request was sent
 or corresponds to the reconstructed actions: a parsed action does not preserve
 the exact assistant text. Historical runs without either digest still report
 with an explicit unbound warning. Do not use them as evidence of request order.
+New Nous runs also record `action_protocol: action-v1`. At capture, each
+receipt links the request digest, response digest, position, finish reason,
+normalized action and format verdict. `report` checks this link against replay.
+`Strict ACTION calls` counts complete stop responses consisting only of `ACTION: `
+and one to four single-space-separated ASCII tokens (letters, digits, `_` or
+`-`, 1–24 characters each). This is a syntax measure, not task success. The
+execution parser stays tolerant; older receipts show `unknown` for this measure.
+
+This detects mismatched records relative to a trusted capture. It does not
+authenticate coordinated rewrites or support regrading lost response text.
+New unparsed actions omit the reply snippet. Actions and digests can still be
+sensitive; keep the artifacts private.
+
 New plans record `provider` alongside the model. For legacy plans without it,
 `report` infers the route only for listed models and the offline `reference` fixture.
 An adjacent receipts file is mandatory for Nous and invalid for other routes;
@@ -52,6 +65,20 @@ rows and receipt files cannot be authenticated by replay.
 A transport failure can leave a partial file or unreported cost; check the
 provider before retrying with a fresh output path. A single dev pair is a
 transport check, not confirmation. Keep model and cache conditions separate.
+
+## Reading clean completions
+
+A **clean win** reaches the goal without a malformed response, a parsed action
+rejected by the environment, or a terminal rule violation. A legal inspection
+still counts as clean. A successful recovery still counts as ordinary success.
+The two rates use the same paired instances; `invalid_actions` counts actions,
+not episodes. For example, two rejected actions followed by success contribute
+one ordinary win, zero clean wins, and two invalid actions.
+
+The report command replays older logs to reconstruct missing rejection counts.
+A supplied count must match replay. Direct summaries of legacy rows without
+replay show unknown clean outcomes, not zero errors. These are descriptive
+metrics only; neither the goal nor the comparison and promotion rules change.
 
 ## Design
 

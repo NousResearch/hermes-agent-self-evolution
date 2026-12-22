@@ -88,8 +88,15 @@ res = regression_gate(ds, base, cand, router, GatePolicy(max_token_increase=0),
 res.accepted, res.reasons, res.checks                         # bool, [str], dict
 ```
 
-Use `text_selector(complete_fn)` to plug in an LLM call you make yourself, or
-`PredictionsSelector.load(path, ds.examples)` to score recorded outputs.
+Use `text_selector(complete_fn)` to plug in an LLM call you make yourself.
+For one catalog, pass `PredictionsSelector.load(path, ds.examples)` to `evaluate`.
+`compare` and `regression_gate` reject it because replaying the same outputs
+twice gives no evidence about how the candidate routes queries. This also
+applies to wrappers that forward a recorded `Decision` unchanged. Its
+`replayed` marker does not affect decision equality or standalone metrics.
+Identical live answers are allowed. Custom selectors that reconstruct decisions
+must ensure that their evidence actually belongs to the catalog being scored;
+the gate cannot establish that from answer values alone.
 For repeated query text, supply one JSONL row per observed ID, for example
 `{"id":"a","output":"NONE"}`. Missing IDs score as unknown. Query-only
 rows are ambiguous for repeated requests and raise an error. Never tune

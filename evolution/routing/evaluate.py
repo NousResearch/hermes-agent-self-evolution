@@ -190,6 +190,13 @@ class PairedComparison:
         return d
 
 
+_SINGLE_REPLAY_ERROR = "a single set of predictions cannot represent both catalogs; use evaluate for replay"
+
+
+class _UnboundReplay(ValueError):
+    """A paired measurement cannot use single-catalog predictions."""
+
+
 def compare(dataset: RoutingDataset, baseline: SkillCatalog, candidate: SkillCatalog,
             selector: Selector) -> PairedComparison:
     """Paired competitive routing: same queries, same selector, whole catalog.
@@ -197,8 +204,14 @@ def compare(dataset: RoutingDataset, baseline: SkillCatalog, candidate: SkillCat
     Every description competes with every other, so a candidate that broadens
     one skill shows up here as ``captured`` traffic and ``victims``.
     """
+    if isinstance(selector, PredictionsSelector):
+        raise _UnboundReplay(_SINGLE_REPLAY_ERROR)
     bd = run(dataset, baseline, selector)
+    if any(d.replayed for d in bd):
+        raise _UnboundReplay(_SINGLE_REPLAY_ERROR)
     cd = run(dataset, candidate, selector)
+    if any(d.replayed for d in cd):
+        raise _UnboundReplay(_SINGLE_REPLAY_ERROR)
     changed = sorted(e.name for e, f in zip(baseline.entries, candidate.entries) if e.description != f.description)
     wins, losses = [], []
     captured: dict = defaultdict(list)
@@ -271,7 +284,10 @@ def regression_gate(dataset: RoutingDataset, baseline: SkillCatalog, candidate: 
     contract = validate_candidate(baseline, candidate, policy.max_description_chars)
     if contract:
         return GateResult(False, contract, {})
-    cmp_ = compare(held, baseline, candidate, selector)
+    try:
+        cmp_ = compare(held, baseline, candidate, selector)
+    except _UnboundReplay as exc:
+        return GateResult(False, [str(exc)], {})
     b, c = cmp_.baseline, cmp_.candidate
     victim_losses = sum(len(v) for v in cmp_.victims.values())
     captured = sum(len(v) for v in cmp_.captured.values())
