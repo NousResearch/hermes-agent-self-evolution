@@ -1163,7 +1163,7 @@ fn reject_symlink_components(path: &Path) -> io::Result<()> {
         let is_leaf = components.peek().is_none();
         match component {
             Component::ParentDir => {
-                refuse_traversal_symlink(&accumulated, false)?;
+                refuse_discarded_traversal_symlink(&accumulated)?;
                 if !accumulated.pop() && !accumulated.has_root() {
                     return Err(traversal_refusal());
                 }
@@ -1175,9 +1175,24 @@ fn reject_symlink_components(path: &Path) -> io::Result<()> {
         if matches!(component, Component::Prefix(_) | Component::RootDir) {
             continue;
         }
-        refuse_traversal_symlink(&accumulated, is_leaf)?;
+        if matches!(component, Component::Normal(_))
+            && matches!(components.peek(), Some(Component::ParentDir))
+        {
+            refuse_discarded_traversal_symlink(&accumulated)?;
+        } else {
+            refuse_traversal_symlink(&accumulated, is_leaf)?;
+        }
     }
     Ok(())
+}
+
+/// Checks a component that `..` will discard without letting its absence hide
+/// a symbolic link in the effective leaf exposed by the pop.
+fn refuse_discarded_traversal_symlink(path: &Path) -> io::Result<()> {
+    match refuse_traversal_symlink(path, false) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 /// Fail with [`io::ErrorKind::InvalidInput`] when `path` is an untrusted
@@ -1614,11 +1629,30 @@ mod tests {
         std::fs::create_dir(temp.path().join("actual")).unwrap();
         std::fs::create_dir(temp.path().join("actual").join("child")).unwrap();
         symlink("actual", temp.path().join("linked")).unwrap();
+        symlink("actual", temp.path().join("parent_link")).unwrap();
 
-        for tail in ["linked/child/..", "linked/missing/.."] {
+        for tail in [
+            "linked/child/..",
+            "linked/missing/..",
+            "parent_link/nonexistent/..",
+        ] {
             let error = super::reject_symlink_components(&temp.path().join(tail)).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{tail}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlink_components_refuses_discarded_symlink_before_dotdot() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("actual")).unwrap();
+        symlink(".", temp.path().join("actual").join("child_link")).unwrap();
+
+        let path = temp.path().join("actual").join("child_link").join("..");
+        let error = super::reject_symlink_components(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[cfg(target_os = "macos")]
