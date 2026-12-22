@@ -8,8 +8,8 @@ Usage:
 Exit codes:
     0  evolved skill passed every constraint and significantly beat the baseline
     1  error (skill not found, bad arguments, provider failure, ...)
-    3  no deployable improvement (no change, constraints failed, or no
-       significant holdout gain) — artifacts are still saved for inspection
+    3  no deployable improvement (no change, constraints failed, no
+       significant holdout gain, or a protected-row veto) — artifacts are still saved for inspection
     4  skipped: not enough evaluation examples to optimize and verify
     5  LM budget exhausted (--max-lm-calls / --max-wall-seconds); the
        baseline and any optimizer candidate are saved, no holdout verdict
@@ -26,7 +26,7 @@ import time
 from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import click
 import dspy
@@ -56,6 +56,7 @@ from evolution.core.models import (
 )
 from evolution.core.stats import paired_permutation_pvalue
 from evolution.skills import lesson_probes as lp
+from evolution.skills import protected_holdout as ph
 from evolution.skills.proposer import SkillEditProposer
 from evolution.skills.skill_module import (
     SkillModule,
@@ -80,6 +81,7 @@ STATUS_EXIT_CODES = {
     "constraints_failed": EXIT_NO_IMPROVEMENT,
     "not_improved": EXIT_NO_IMPROVEMENT,
     "proxy_gain": EXIT_NO_IMPROVEMENT,
+    "protected_veto": EXIT_NO_IMPROVEMENT,
     "too_few_examples": EXIT_SKIPPED,
     "budget_exhausted": EXIT_BUDGET,
 }
@@ -367,11 +369,24 @@ def evolve(
     served_dataset_model: Optional[str] = None,
     served_relevance_model: Optional[str] = None,
     served_reflection_model: Optional[str] = None,
+    protected_categories: Optional[Sequence[str]] = None,
+    protected_pass_threshold: Optional[float] = None,
+    protected_min_units: Optional[int] = None,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
+    The three ``protected_*`` arguments go together. They veto a promotion when a
+    holdout row in a named category passes before the edit and fails after it, or
+    when too few independent units pass before it. They add no model calls.
+
     Raises EvolutionError for fatal, user-facing problems.
     """
+    try:
+        protected = ph.ProtectedRule.build(protected_categories, protected_pass_threshold, protected_min_units)
+    except ValueError as exc:
+        raise EvolutionError(str(exc)) from None
+    protected_report = {}  # stays empty, and out of metrics.json, unless requested
+
     hermes_path = Path(hermes_repo).expanduser() if hermes_repo else _discover_hermes_agent_path()
     config = EvolutionConfig(
         hermes_agent_path=hermes_path,
@@ -552,6 +567,7 @@ def evolve(
             "trial_id": effective_trial, "seed": config.seed,
             "elapsed_seconds": time.monotonic() - run_start, "candidate_preserved": False, **outcome,
             "baseline_score": None, "evolved_score": None, "improvement": None, "p_value": None,
+            **protected_report,
         }
         record_stages(metrics["lm_budget"])
         (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
@@ -596,6 +612,15 @@ def evolve(
             f"examples (got {len(dataset.train)} / {len(dataset.holdout)}).[/yellow]"
         )
         return {"status": "too_few_examples", "skill_path": str(skill_path)}
+
+    if protected is not None:
+        plan = protected.plan(dataset, units)
+        protected_report["protected_holdout"] = plan
+        if plan["verdict"] == ph.INSUFFICIENT:
+            counts = ", ".join(f"{name}: {c['units']}" for name, c in plan["categories"].items())
+            console.print(f"Skipping before optimization: protected categories need {protected.min_units} "
+                          f"independent holdout units each ({counts}).", style="yellow", markup=False)
+            return {"status": "too_few_examples", "skill_path": str(skill_path), **protected_report}
 
     # Even a clean sweep has one equally extreme sign assignment. Count the
     # same independent votes as the final test, not individual turns.
@@ -692,6 +717,7 @@ def evolve(
         "evolved_sha256": _sha256(evolved_body),
         "baseline_size": len(baseline_full),
         "evolved_size": len(evolved_full),
+        **protected_report,
     }
 
     def finish(status: str, **extra) -> dict:
@@ -811,6 +837,12 @@ def evolve(
     else:
         p_value = paired_permutation_pvalue(base_units, new_units, seed=config.seed)
     significant = improvement > 0 and p_value < config.significance_alpha
+    vetoed = False
+    if protected is not None:
+        # Exact scores, before the float conversion below. Statistics stay as computed.
+        audit = protected.evaluate(dataset, units, baseline_scores, evolved_scores)
+        metrics["protected_holdout"] = audit
+        vetoed = audit["verdict"] != ph.PASSED
 
     # Only reporting needs floats. Rounding before unit means or paired
     # subtraction can turn an exact tie into a deciding extra win.
@@ -833,7 +865,7 @@ def evolve(
     table.add_column("Baseline", justify="right")
     table.add_column("Evolved", justify="right")
     table.add_column("Change", justify="right")
-    change_color = "green" if significant and metric != "heuristic" else ("yellow" if improvement > 0 else "red")
+    change_color = "green" if significant and not vetoed and metric != "heuristic" else ("yellow" if improvement > 0 else "red")
     table.add_row(
         "Holdout Score",
         f"{avg_baseline:.3f}",
@@ -851,12 +883,12 @@ def evolve(
     console.print()
     console.print(table)
 
-    if apply and significant and skill_path.read_text(encoding="utf-8") != baseline_full:
+    if apply and significant and not vetoed and skill_path.read_text(encoding="utf-8") != baseline_full:
         finish("source_changed")
         raise EvolutionError("Skill changed during optimization; refusing to overwrite it")
     status = "not_improved"
     if significant:
-        status = "improved" if metric != "heuristic" else "proxy_gain"
+        status = "protected_veto" if vetoed else "improved" if metric != "heuristic" else "proxy_gain"
     result = finish(
         status,
         constraints_passed=True,
@@ -873,7 +905,17 @@ def evolve(
         evolved_scores=evolved_scores,
     )
 
-    if status == "proxy_gain":
+    if protected is not None:
+        for name, c in audit["categories"].items():
+            console.print(f"  Protected {name}: {c['regressed_rows']} of {c['baseline_passing_rows']} passing rows broken; "
+                          f"{c['baseline_passing_units']} passing units (need {protected.min_units})",
+                          style="yellow" if c["regressed_rows"] or not c["covered"] else None, markup=False)
+
+    if status == "protected_veto":
+        why = ("the edit broke protected rows" if audit["verdict"] == ph.REGRESSION
+               else "too few protected units passed before the edit to check for losses")
+        console.print(f"[red]✗ Not promoting: {why}. The skill is unchanged; see protected_holdout in metrics.json.[/red]")
+    elif status == "proxy_gain":
         console.print("[yellow]Keyword overlap increased, not evidence of task quality. "
                       "Confirm with an independent evaluator on fresh cases.[/yellow]")
     elif significant:
@@ -943,6 +985,13 @@ def evolve(
 @click.option("--allow-session-data", is_flag=True, help="Allow sending session content to model providers")
 @click.option("--score-saved-task", is_flag=True, help="Send the saved task to --eval-model for relevance scoring (first 2,000 raw characters, then scrubbed)")
 @click.option("--claude-projects", is_flag=True, help="Include Claude project transcripts with session consent")
+@click.option("--protect-category", "protected_categories", multiple=True,
+              help="Holdout category whose passing rows must keep passing. Repeat for more. "
+                   "Needs --protect-pass-threshold and --protect-min-units")
+@click.option("--protect-pass-threshold", "protected_pass_threshold", default=None, type=float,
+              help="Row score that counts as a pass for protected categories (above 0, at most 1)")
+@click.option("--protect-min-units", "protected_min_units", default=None, type=int,
+              help="Independent holdout units per protected category that must pass before the edit")
 @click.option("--no-lesson-probes", is_flag=True, help="Skip the SKILL.probes.jsonl behavioral gate")
 def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimizer_model, eval_model,
          judge_model, dataset_model, api_base, api_key_env, reflection_api_base, reflection_api_key_env,
@@ -950,7 +999,8 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
          request_timeout, lm_retries, no_response_cache, max_lm_calls, max_wall_seconds,
          hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes, claude_projects,
          score_saved_task, trial_id, served_task_model, served_judge_model, served_dataset_model,
-         served_relevance_model, served_reflection_model):
+         served_relevance_model, served_reflection_model, protected_categories, protected_pass_threshold,
+         protected_min_units):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     try:
         result = evolve(
@@ -989,6 +1039,9 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             max_lm_calls=max_lm_calls,
             max_wall_seconds=max_wall_seconds,
             trial_id=trial_id,
+            protected_categories=protected_categories,
+            protected_pass_threshold=protected_pass_threshold,
+            protected_min_units=protected_min_units,
         )
     except GoldenCaseError as e:
         console.print(f"✗ {e}", style="red", markup=False)
