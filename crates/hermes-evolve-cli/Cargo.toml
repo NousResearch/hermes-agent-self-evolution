@@ -22,6 +22,7 @@ hermes-evolve-optimize.workspace = true
 hermes-evolve-pipeline.workspace = true
 hermes-evolve-report.workspace = true
 hermes-evolve-routing.workspace = true
+hermes-evolve-stats.workspace = true
 hermes-evolve-targets.workspace = true
 hermes-evolve-verification.workspace = true
 serde.workspace = true

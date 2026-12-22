@@ -13,7 +13,11 @@
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
+description = "Exact upstream commit that carried a deleted synthetic placeholder fixture"
+commits = ["bd85072532c96651fd1f75d3ebf4d63415a55ce8"]
+
+[[allowlists]]
 description = "Exact synthetic credential-shaped placeholders used by tests and golden parity fixtures"
 regexes = [
     '^ghp_fakeTokenValue123456$',

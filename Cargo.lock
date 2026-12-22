@@ -336,6 +336,7 @@ dependencies = [
  "hermes-evolve-pipeline",
  "hermes-evolve-report",
  "hermes-evolve-routing",
+ "hermes-evolve-stats",
  "hermes-evolve-targets",
  "hermes-evolve-verification",
  "rusqlite",

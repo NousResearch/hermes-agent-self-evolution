@@ -1,5 +1,6 @@
 //! Subcommand implementations backed by workspace crates.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use hermes_evolve_continuation::cli as continuation_cli;
@@ -36,6 +37,7 @@ use hermes_evolve_routing::evaluate::evaluate as evaluate_routing;
 use hermes_evolve_routing::order;
 use hermes_evolve_routing::selectors::LexicalSelector;
 use hermes_evolve_routing::shortlist;
+use hermes_evolve_stats::pair_gate::{self, PriorRun};
 use hermes_evolve_targets::cli as targets_cli;
 use hermes_evolve_targets::contract::parse_suite;
 use hermes_evolve_verification::cli as verification_cli;
@@ -48,9 +50,10 @@ use serde_json::{Value, json};
 use crate::args::{
     DatasetArgs, DatasetAuditArgs, DatasetCommand, DatasetSplitArgs, ForwardArgs, LessonSmokeArgs,
     LessonSmokeCommand, MonitorArgs, MonitorCommand, MonitorDiffArgs, MonitorDuplicatesArgs,
-    MonitorInspectArgs, MonitorInventoryArgs, MonitorPortableArgs, MonitorSnapshotArgs, ReportArgs,
-    RoutingArgs, RoutingBenchmarkArgs, RoutingCatalogArgs, RoutingCommand, RoutingDatasetArgs,
-    RoutingOrderArgs, RoutingShortlistArgs, SkillArgs, ValidateArgs, VerifyArgs,
+    MonitorInspectArgs, MonitorInventoryArgs, MonitorPortableArgs, MonitorSnapshotArgs,
+    PairGateArgs, ReportArgs, RoutingArgs, RoutingBenchmarkArgs, RoutingCatalogArgs,
+    RoutingCommand, RoutingDatasetArgs, RoutingOrderArgs, RoutingShortlistArgs, SkillArgs,
+    ValidateArgs, VerifyArgs,
 };
 use crate::{Cli, CliError, Command, ExitCode};
 
@@ -77,6 +80,7 @@ pub(crate) fn execute(cli: &Cli, context: &CliContext) -> Result<CommandOutput, 
         Command::Validate(args) => run_validate(args, cli.json),
         Command::Verify(args) => Ok(run_verify(args)),
         Command::LessonSmoke(args) => run_lesson_smoke(args, context),
+        Command::PairGate(args) => run_pair_gate(args),
         Command::Targets(args) => run_targets(args),
         Command::Continuation(args) => run_continuation(args, cli.json),
         Command::Routing(args) => run_routing(args, cli.json),
@@ -710,6 +714,351 @@ fn resolve_lesson_smoke_key(context: &CliContext) -> Option<String> {
     value
         .map(|key| key.trim().to_owned())
         .filter(|key| !key.is_empty())
+}
+
+/// Hard byte cap for a confirmation-plan, evidence, or prior-run document.
+const MAX_PAIR_GATE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard line cap for a confirmation-plan, evidence, or prior-run document.
+const MAX_PAIR_GATE_LINES: usize = 1_000_000;
+/// Hard row cap for one declared prior run.
+const MAX_PRIOR_ROWS: usize = 1_000_000;
+/// Hard cap on the number of declared prior-run paths.
+const MAX_PRIOR_RUNS: usize = 256;
+
+/// One declared prior run, either complete or split across two paths.
+#[derive(Debug)]
+enum PriorDocument {
+    /// A plan and its recorded rows in one document.
+    Combined { plan: Value, rows: Vec<Value> },
+    /// A plan document waiting for an adjacent evidence document.
+    Plan(Value),
+    /// An evidence document that is missing its plan.
+    Rows(Vec<Value>),
+}
+
+/// Freeze or score one paired confirmation plan.
+fn run_pair_gate(args: &PairGateArgs) -> Result<CommandOutput, CliError> {
+    let document = read_pair_gate_value(&args.plan, "plan")?;
+    let history = read_prior_runs(&args.prior)?;
+    let Some(evidence_path) = args.evidence.as_deref() else {
+        if document.get("prior").is_some() {
+            return Err(pair_gate_usage(
+                "declare earlier runs with --prior, not in the request",
+            ));
+        }
+        let gate = pair_gate::plan_with_history(&document, &history)
+            .map_err(|error| pair_gate_usage(&error.to_string()))?;
+        let text = serde_json::to_string_pretty(&gate)?;
+        return Ok(CommandOutput {
+            code: ExitCode::Success,
+            stdout: format!("{text}\n"),
+            stderr: String::new(),
+        });
+    };
+    let evidence = read_pair_gate_value(evidence_path, "evidence")?;
+    let rows = evidence
+        .as_array()
+        .cloned()
+        .ok_or_else(|| pair_gate_usage("evidence must be a JSON array"))?;
+    let commitment = args.commitment.as_deref().unwrap_or_default();
+    if commitment.is_empty()
+        || document.get("commitment").and_then(Value::as_str) != Some(commitment)
+    {
+        return Err(pair_gate_usage("wrong or missing external commitment"));
+    }
+    match pair_gate::decide_with_history(&document, &rows, &history) {
+        Ok(decision) => {
+            let code = if decision.status == pair_gate::Status::Pass {
+                ExitCode::Success
+            } else {
+                ExitCode::NoImprovement
+            };
+            let text = serde_json::to_string_pretty(&decision)?;
+            Ok(CommandOutput {
+                code,
+                stdout: format!("{text}\n"),
+                stderr: String::new(),
+            })
+        }
+        Err(error) => Ok(CommandOutput {
+            code: ExitCode::Error,
+            stdout: String::new(),
+            stderr: format!("error: {}\n", sanitize_report_text(&error.to_string())),
+        }),
+    }
+}
+
+/// Build one usage failure for the pair-gate command.
+fn pair_gate_usage(message: &str) -> CliError {
+    CliError::Usage(format!("error: {}", sanitize_report_text(message)))
+}
+
+/// Render a path, identifier, or error fragment without terminal controls.
+fn sanitize_report_text(text: &str) -> String {
+    let mut out = String::new();
+    for (index, character) in text.chars().enumerate() {
+        if index >= 512 {
+            out.push_str("...");
+            break;
+        }
+        if character.is_control()
+            || matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            let _ = write!(out, "\\u{{{:x}}}", u32::from(character));
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
+/// Render a path for diagnostics with control characters escaped.
+fn display_pair_gate_path(path: &Path) -> String {
+    sanitize_report_text(&path.to_string_lossy())
+}
+
+/// Read one bounded, symlink-safe plan or evidence document.
+fn read_pair_gate_value(path: &Path, kind: &str) -> Result<Value, CliError> {
+    let text = read_pair_gate_text(path, kind)?;
+    serde_json::from_str(&text).map_err(|error| {
+        pair_gate_usage(&format!(
+            "invalid {kind} JSON in {}: {error}",
+            display_pair_gate_path(path)
+        ))
+    })
+}
+
+/// Read one bounded UTF-8 document after refusing symlinked components.
+fn read_pair_gate_text(path: &Path, kind: &str) -> Result<String, CliError> {
+    let display = display_pair_gate_path(path);
+    if fsutil::has_symlink_component(path) {
+        return Err(pair_gate_usage(&format!(
+            "refusing symlink {kind} path: {display}"
+        )));
+    }
+    let text = fsutil::read_bounded_utf8(path, MAX_PAIR_GATE_BYTES)
+        .map_err(|error| pair_gate_usage(&format!("{kind} {display}: {error}")))?;
+    if text.trim().is_empty() {
+        return Err(pair_gate_usage(&format!(
+            "{kind} {display}: empty document"
+        )));
+    }
+    if text.split('\n').count() > MAX_PAIR_GATE_LINES {
+        return Err(pair_gate_usage(&format!(
+            "{kind} {display}: exceeds {MAX_PAIR_GATE_LINES} lines"
+        )));
+    }
+    Ok(text)
+}
+
+/// Load every declared prior run, pairing adjacent plan and evidence paths.
+fn read_prior_runs(paths: &[PathBuf]) -> Result<Vec<PriorRun>, CliError> {
+    if paths.len() > MAX_PRIOR_RUNS {
+        return Err(pair_gate_usage(&format!(
+            "at most {MAX_PRIOR_RUNS} prior paths are supported"
+        )));
+    }
+    let mut documents = Vec::with_capacity(paths.len());
+    for path in paths {
+        documents.push(parse_prior_document(path)?);
+    }
+    let mut history = Vec::new();
+    let mut documents = documents.into_iter();
+    while let Some(document) = documents.next() {
+        match document {
+            PriorDocument::Combined { plan, rows } => history.push((plan, rows)),
+            PriorDocument::Plan(plan) => {
+                let Some(PriorDocument::Rows(rows)) = documents.next() else {
+                    return Err(pair_gate_usage(
+                        "prior plan is missing its evidence document",
+                    ));
+                };
+                history.push((plan, rows));
+            }
+            PriorDocument::Rows(_) => {
+                return Err(pair_gate_usage(
+                    "prior evidence is missing its plan document",
+                ));
+            }
+        }
+    }
+    Ok(history)
+}
+
+/// Parse one prior-run file as JSON, a JSON pair, or JSONL plan-plus-rows.
+fn parse_prior_document(path: &Path) -> Result<PriorDocument, CliError> {
+    let text = read_pair_gate_text(path, "prior")?;
+    let json_error = match serde_json::from_str::<Value>(&text) {
+        Ok(value) => return classify_prior_value(value, path),
+        Err(error) => error,
+    };
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut values = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() {
+            if index + 1 == lines.len() {
+                continue;
+            }
+            return Err(pair_gate_usage(&format!(
+                "prior {}: blank line {}",
+                display_pair_gate_path(path),
+                index + 1
+            )));
+        }
+        match serde_json::from_str::<Value>(line) {
+            Ok(value) => values.push(value),
+            Err(_) => {
+                return Err(pair_gate_usage(&format!(
+                    "invalid prior JSON in {}: {json_error}",
+                    display_pair_gate_path(path)
+                )));
+            }
+        }
+    }
+    classify_prior_lines(values, path)
+}
+
+/// Classify one parsed prior-run document.
+fn classify_prior_value(value: Value, path: &Path) -> Result<PriorDocument, CliError> {
+    let display = display_pair_gate_path(path);
+    match value {
+        Value::Object(mut map) => {
+            if let Some(plan) = map.remove("plan") {
+                if map.len() != 1 {
+                    return Err(pair_gate_usage(&format!(
+                        "prior {display}: a plan document needs exactly one rows or evidence key"
+                    )));
+                }
+                let Some(rows_value) = map.remove("rows").or_else(|| map.remove("evidence")) else {
+                    return Err(pair_gate_usage(&format!(
+                        "prior {display}: a plan document needs rows or evidence"
+                    )));
+                };
+                if !plan_like(&plan) {
+                    return Err(pair_gate_usage(&format!(
+                        "prior {display}: missing or malformed plan"
+                    )));
+                }
+                return Ok(PriorDocument::Combined {
+                    plan,
+                    rows: prior_rows(rows_value, &display)?,
+                });
+            }
+            let value = Value::Object(map);
+            if plan_like(&value) {
+                return Ok(PriorDocument::Plan(value));
+            }
+            if value.get("rows").is_some() || value.get("evidence").is_some() {
+                let Value::Object(mut map) = value else {
+                    return Err(pair_gate_usage(&format!(
+                        "prior {display}: malformed evidence document"
+                    )));
+                };
+                if map.len() != 1 {
+                    return Err(pair_gate_usage(&format!(
+                        "prior {display}: malformed evidence document"
+                    )));
+                }
+                let rows_value = map
+                    .remove("rows")
+                    .or_else(|| map.remove("evidence"))
+                    .unwrap_or(Value::Null);
+                return Ok(PriorDocument::Rows(prior_rows(rows_value, &display)?));
+            }
+            Ok(PriorDocument::Rows(vec![value]))
+        }
+        Value::Array(mut items) => {
+            if items.len() == 2 && plan_like(&items[0]) && items[1].is_array() {
+                let rows = items.remove(1);
+                let plan = items.remove(0);
+                return Ok(PriorDocument::Combined {
+                    plan,
+                    rows: prior_rows(rows, &display)?,
+                });
+            }
+            if items.iter().all(Value::is_object) {
+                return Ok(PriorDocument::Rows(items));
+            }
+            Err(pair_gate_usage(&format!(
+                "prior {display}: expected a plan/evidence pair or evidence rows"
+            )))
+        }
+        _ => Err(pair_gate_usage(&format!(
+            "prior {display}: expected a JSON object or array"
+        ))),
+    }
+}
+
+/// Classify JSONL values as a plan followed by rows, or as evidence rows.
+fn classify_prior_lines(mut values: Vec<Value>, path: &Path) -> Result<PriorDocument, CliError> {
+    let display = display_pair_gate_path(path);
+    if values.is_empty() {
+        return Err(pair_gate_usage(&format!("prior {display}: empty document")));
+    }
+    if values.len() == 1 {
+        let value = values.remove(0);
+        return classify_prior_value(value, path);
+    }
+    let first = values.remove(0);
+    if plan_like(&first) {
+        if !values.iter().all(Value::is_object) {
+            return Err(pair_gate_usage(&format!(
+                "prior {display}: evidence rows must be objects"
+            )));
+        }
+        if values.len() > MAX_PRIOR_ROWS {
+            return Err(pair_gate_usage(&format!(
+                "prior {display}: exceeds {MAX_PRIOR_ROWS} rows"
+            )));
+        }
+        return Ok(PriorDocument::Combined {
+            plan: first,
+            rows: values,
+        });
+    }
+    if !values.iter().all(Value::is_object) || !first.is_object() {
+        return Err(pair_gate_usage(&format!(
+            "prior {display}: expected JSON objects"
+        )));
+    }
+    values.insert(0, first);
+    Ok(PriorDocument::Rows(values))
+}
+
+/// Whether a value carries the required shape of a plan document.
+fn plan_like(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        map.get("cases").is_some_and(Value::is_array)
+            && map.get("commitment").is_some_and(Value::is_string)
+            && map.contains_key("looks")
+            && map.contains_key("baseline")
+    })
+}
+
+/// Validate and return a bounded nonempty evidence-row list.
+fn prior_rows(value: Value, display: &str) -> Result<Vec<Value>, CliError> {
+    let Value::Array(rows) = value else {
+        return Err(pair_gate_usage(&format!(
+            "prior {display}: rows must be a JSON array"
+        )));
+    };
+    if rows.is_empty() {
+        return Err(pair_gate_usage(&format!(
+            "prior {display}: evidence rows are empty"
+        )));
+    }
+    if rows.len() > MAX_PRIOR_ROWS {
+        return Err(pair_gate_usage(&format!(
+            "prior {display}: exceeds {MAX_PRIOR_ROWS} rows"
+        )));
+    }
+    if !rows.iter().all(Value::is_object) {
+        return Err(pair_gate_usage(&format!(
+            "prior {display}: evidence rows must be objects"
+        )));
+    }
+    Ok(rows)
 }
 
 /// Metadata summary for the embedded continuation manifest.

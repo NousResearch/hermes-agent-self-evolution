@@ -447,8 +447,9 @@ mod tests {
         // `linked` stands in for `/tmp` and is accepted only as an ancestor,
         // while the absent child is popped by `..` onto the link itself.
         let temp = tempfile::tempdir().unwrap();
-        fs::create_dir(temp.path().join("actual")).unwrap();
-        let linked = temp.path().join("linked");
+        let temp_root = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir(temp_root.join("actual")).unwrap();
+        let linked = temp_root.join("linked");
         std::os::unix::fs::symlink("actual", &linked).unwrap();
         let pending = linked.join("missing");
         let trailing = pending.join("..");

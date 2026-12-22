@@ -46,6 +46,8 @@ pub enum Command {
     Verify(VerifyArgs),
     /// Run one metered lesson smoke or replay its saved evidence offline.
     LessonSmoke(LessonSmokeArgs),
+    /// Freeze or score a paired performance confirmation plan.
+    PairGate(PairGateArgs),
     /// Forward arguments to the target-suite command surface.
     Targets(ForwardArgs),
     /// Verify the embedded continuation manifest or run `freeze`, `verify`, `run`, or `report`.
@@ -219,6 +221,28 @@ pub struct SkillArgs {
     /// Recognized test command, refused because subprocesses are never spawned.
     #[arg(long = "test-cmd", value_name = "CMD")]
     pub test_cmd: Option<String>,
+}
+
+/// Inputs for `evolve pair-gate`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct PairGateArgs {
+    /// Request document to freeze, or frozen plan to score.
+    #[arg(value_name = "PLAN")]
+    pub plan: PathBuf,
+    /// Evidence rows to score; omit to freeze a plan.
+    #[arg(value_name = "EVIDENCE")]
+    pub evidence: Option<PathBuf>,
+    /// External commitment required when scoring.
+    #[arg(long, value_name = "DIGEST")]
+    pub commitment: Option<String>,
+    /// Earlier run file, or a plan/evidence pair as two values; repeat per run.
+    #[arg(
+        long = "prior",
+        value_name = "PATH",
+        action = clap::ArgAction::Append,
+        num_args = 1..=2
+    )]
+    pub prior: Vec<PathBuf>,
 }
 
 /// Flags for `evolve report`.

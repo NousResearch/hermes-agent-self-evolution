@@ -16,7 +16,25 @@ skill flags and execution safety rules. Rows were checked against
 | `python -m evolution.continuation {freeze,verify,run,report}` | `evolve continuation [args...]` — no arguments verifies and summarizes the embedded manifest; arguments are forwarded to the continuation CLI |
 | `python -m evolution.monitor.library {pick,skills,runs,show}` | `evolve monitor {inventory,duplicates,inspect,snapshot,diff-snapshots,portable}` — bounded library inventory, duplicate findings, one-run inspection, snapshots, diffs, and portable summaries; whole-output run listing and interactive picking remain library calls, and `evolve report --run-dir` remains a one-run summary |
 | `python -m evolution.core.dataset_builder {audit,compare-sampling}` | `evolve dataset {audit,split}` — bounded JSONL audit and deterministic group-aware train/val/holdout writing |
+| `python -m evolution.core.pair_gate request.json [rows.json]` | `evolve pair-gate request.json [rows.json]` — freeze a commitment or score a scheduled prefix, optionally declaring earlier runs with repeatable `--prior` |
 | `python -m evolution.verification <subcommand>` | `evolve verify <subcommand> [args...]` — all 48 subcommands, with the same names as the Python module |
+
+## `evolve pair-gate`
+
+Freezing reads a request and prints the commitment-pinned plan. Scoring reads the
+frozen plan and its evidence rows, requires `--commitment`, and exits `0` on a
+pass, `3` for `continue` or `inconclusive`, and a non-zero error code for invalid
+input.
+
+`--prior PATH` may be repeated to declare earlier runs. One path may hold a
+`plan` object and its `rows` (or `evidence`) array, a `[plan, rows]` array, or a
+JSONL stream whose first line is the plan and whose remaining lines are rows.
+Two adjacent paths may instead hold the plan and evidence documents separately.
+Every declared path is read through the bounded, symlink-refusing document
+reader; a missing, unreadable, non-regular, oversized, blank, or malformed file
+fails the command. A candidate case or cluster already opened by a declared run
+is refused. Omitting `--prior` keeps legacy plans and digests and performs no
+reuse check. See [paired performance confirmation](pair-gate.md).
 
 ## `evolve skill` flags
 

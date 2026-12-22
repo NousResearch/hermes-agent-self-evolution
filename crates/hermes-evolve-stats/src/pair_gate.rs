@@ -5,7 +5,7 @@
 //! JSON encoding of their specification, and every decision fails closed on
 //! missing, unmatched or inequivalent evidence.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 use hermes_evolve_core::digest::sha256_hex;
@@ -28,6 +28,18 @@ pub enum Spending {
     /// Exact boundary crossing probabilities.
     Exact,
 }
+
+/// Digest pair binding one earlier run to its recorded evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceReceipt {
+    /// Commitment of the earlier plan.
+    pub commitment: String,
+    /// Digest of the evidence rows recorded against that plan.
+    pub evidence: String,
+}
+
+/// Earlier plan document and the evidence rows recorded against it.
+pub type PriorRun = (Value, Vec<Value>);
 
 /// Validated request for a confirmation plan.
 #[derive(Clone, Debug)]
@@ -77,6 +89,9 @@ pub struct GatePlan {
     /// Names of the required equivalence checks, when specified.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checks: Option<Vec<String>>,
+    /// Receipts for earlier runs whose cases are already spent, when declared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prior: Option<Vec<EvidenceReceipt>>,
     /// Spending rule, present only for exact spending.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spending: Option<Spending>,
@@ -288,6 +303,190 @@ fn spec_minimum(number: &Number) -> Result<BigRational> {
     Ok(rational)
 }
 
+/// Whether a receipt field is exactly 64 lowercase hexadecimal characters.
+fn is_receipt_digest(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether a receipt is structurally valid.
+fn is_receipt(receipt: &EvidenceReceipt) -> bool {
+    is_receipt_digest(&receipt.commitment) && is_receipt_digest(&receipt.evidence)
+}
+
+/// Parse one evidence receipt with an exact two-key shape.
+fn parse_receipt(value: &Value) -> Option<EvidenceReceipt> {
+    let map = value.as_object()?;
+    if map.len() != 2 || !map.contains_key("commitment") || !map.contains_key("evidence") {
+        return None;
+    }
+    let commitment = map.get("commitment")?.as_str()?;
+    let evidence = map.get("evidence")?.as_str()?;
+    if !is_receipt_digest(commitment) || !is_receipt_digest(evidence) {
+        return None;
+    }
+    Some(EvidenceReceipt {
+        commitment: commitment.to_owned(),
+        evidence: evidence.to_owned(),
+    })
+}
+
+/// Parse a nonempty list of unique evidence receipts.
+fn parse_receipts(value: &Value) -> Result<Vec<EvidenceReceipt>> {
+    let error = || StatsError::Value(PRIOR_RECEIPTS_ERROR.to_owned());
+    let Some(items) = value.as_array() else {
+        return Err(error());
+    };
+    if items.is_empty() {
+        return Err(error());
+    }
+    let mut receipts = Vec::with_capacity(items.len());
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for item in items {
+        let receipt = parse_receipt(item).ok_or_else(error)?;
+        if !seen.insert((receipt.commitment.clone(), receipt.evidence.clone())) {
+            return Err(error());
+        }
+        receipts.push(receipt);
+    }
+    Ok(receipts)
+}
+
+/// Whether a receipt list is nonempty, unique, and structurally valid.
+fn valid_receipts(receipts: &[EvidenceReceipt]) -> bool {
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    !receipts.is_empty()
+        && receipts.iter().all(|receipt| {
+            is_receipt(receipt)
+                && seen.insert((receipt.commitment.as_str(), receipt.evidence.as_str()))
+        })
+}
+
+/// Normalize an opaque case or cluster identifier for exact matching.
+///
+/// Matching is deliberately case-sensitive and never substring-based.
+/// Surrounding Unicode whitespace is removed so a declared identifier cannot
+/// be bypassed with hidden padding.
+fn normalize_identifier(identifier: &str) -> &str {
+    identifier.trim()
+}
+
+/// Whether a JSON identifier equals the expected one after normalization.
+fn identifier_matches(value: Option<&Value>, expected: &str) -> bool {
+    value
+        .and_then(Value::as_str)
+        .is_some_and(|actual| normalize_identifier(actual) == normalize_identifier(expected))
+}
+
+/// Read an evidence identifier, accepting the short and `_id` spellings.
+fn row_identifier<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    primary: &str,
+    alias: &str,
+) -> Option<&'a Value> {
+    object.get(primary).or_else(|| object.get(alias))
+}
+
+/// Render a path, identifier, or error fragment without terminal controls.
+fn sanitize_report_text(text: &str) -> String {
+    let mut out = String::new();
+    for (index, character) in text.chars().enumerate() {
+        if index >= 512 {
+            out.push_str("...");
+            break;
+        }
+        if character.is_control()
+            || matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            let _ = write!(out, "\\u{{{:x}}}", u32::from(character));
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
+/// Error text for a malformed declared receipt list.
+const PRIOR_RECEIPTS_ERROR: &str = "prior must be a nonempty list of unique evidence receipts";
+
+/// Bind earlier (plan, rows) pairs and refuse cases or clusters they opened.
+///
+/// Failed and partial runs count: any recorded row spends its case and cluster.
+/// A declared run must round-trip through [`plan_with_prior`] and every row
+/// must name that plan's commitment, case, and cluster. Refused identifiers are
+/// reported once each in deterministic sorted order.
+///
+/// # Errors
+///
+/// Returns [`StatsError::Value`] when a declared plan is invalid, its evidence
+/// size or row bindings are wrong, an earlier plan's own prior receipts are
+/// omitted, or a candidate reuses an opened case or cluster.
+pub fn receipts(cases: &[(String, String)], history: &[PriorRun]) -> Result<Vec<EvidenceReceipt>> {
+    let mut entries = Vec::with_capacity(history.len());
+    let mut inherited: Vec<EvidenceReceipt> = Vec::new();
+    let mut seen_cases: BTreeSet<String> = BTreeSet::new();
+    let mut seen_clusters: BTreeSet<String> = BTreeSet::new();
+    for (spec, rows) in history {
+        let gate = validated(spec)?;
+        if rows.is_empty() || rows.len() > gate.cases.len() {
+            return Err(StatsError::Value("invalid prior sample size".to_owned()));
+        }
+        for ((case, cluster), row) in gate.cases.iter().zip(rows) {
+            let Some(object) = row.as_object() else {
+                return Err(StatsError::Value(format!(
+                    "prior evidence does not match its plan: {}",
+                    sanitize_report_text(normalize_identifier(case))
+                )));
+            };
+            let commitment_matches =
+                object.get("commitment").and_then(Value::as_str) == Some(gate.commitment.as_str());
+            let case_matches = identifier_matches(row_identifier(object, "case", "case_id"), case);
+            let cluster_matches =
+                identifier_matches(row_identifier(object, "cluster", "cluster_id"), cluster);
+            if !(commitment_matches && case_matches && cluster_matches) {
+                return Err(StatsError::Value(format!(
+                    "prior evidence does not match its plan: {}",
+                    sanitize_report_text(normalize_identifier(case))
+                )));
+            }
+            seen_cases.insert(normalize_identifier(case).to_owned());
+            seen_clusters.insert(normalize_identifier(cluster).to_owned());
+        }
+        entries.push(EvidenceReceipt {
+            commitment: gate.commitment.clone(),
+            evidence: digest(&Value::Array(rows.clone()))?,
+        });
+        if let Some(prior) = &gate.prior {
+            inherited.extend(prior.iter().cloned());
+        }
+    }
+    if inherited
+        .iter()
+        .any(|entry| !entries.iter().any(|declared| declared == entry))
+    {
+        return Err(StatsError::Value(
+            "prior evidence omits runs declared by an earlier plan".to_owned(),
+        ));
+    }
+    let mut reused: BTreeSet<String> = BTreeSet::new();
+    for (case, cluster) in cases {
+        if seen_cases.contains(normalize_identifier(case))
+            || seen_clusters.contains(normalize_identifier(cluster))
+        {
+            reused.insert(sanitize_report_text(normalize_identifier(case)));
+        }
+    }
+    if !reused.is_empty() {
+        let list = reused.into_iter().collect::<Vec<String>>().join(", ");
+        return Err(StatsError::Value(format!(
+            "cases or clusters already seen: {list}"
+        )));
+    }
+    Ok(entries)
+}
+
 /// List (case ID, independent cluster ID) pairs in scheduled acquisition
 /// order, pinned by a commitment digest computed over the canonical plan.
 ///
@@ -298,6 +497,16 @@ fn spec_minimum(number: &Number) -> Result<BigRational> {
 /// the look schedule is invalid, the family or minimum is invalid, the
 /// checks list is malformed, or the spending rule is unknown.
 pub fn plan(input: PlanInput) -> Result<GatePlan> {
+    plan_with_prior(input, None)
+}
+
+/// List a commitment-pinned plan that optionally declares earlier runs.
+///
+/// # Errors
+///
+/// Returns [`StatsError::Value`] for every invalid field described by
+/// [`plan`], or when `prior` is empty, repeated, or structurally invalid.
+pub fn plan_with_prior(input: PlanInput, prior: Option<Vec<EvidenceReceipt>>) -> Result<GatePlan> {
     let labels_error = || StatsError::Value("missing labels or identical revisions".to_owned());
     let labels = [
         &input.baseline,
@@ -361,6 +570,12 @@ pub fn plan(input: PlanInput) -> Result<GatePlan> {
             ));
         }
     }
+    if prior
+        .as_deref()
+        .is_some_and(|entries| !valid_receipts(entries))
+    {
+        return Err(StatsError::Value(PRIOR_RECEIPTS_ERROR.to_owned()));
+    }
     let mut spending = None;
     if input.spending == Spending::Exact {
         if input.looks.last().is_some_and(|look| *look > 1024) {
@@ -380,12 +595,65 @@ pub fn plan(input: PlanInput) -> Result<GatePlan> {
         family: input.family,
         looks: input.looks,
         checks: input.checks,
+        prior,
         spending,
         commitment: String::new(),
     };
     let unsigned = gate.unsigned_value()?;
     let commitment = digest(&unsigned)?;
     Ok(GatePlan { commitment, ..gate })
+}
+
+/// List a plan from a request document with an optional raw `prior` value.
+///
+/// # Errors
+///
+/// Returns [`StatsError::Value`] when the request is not a valid plan or the
+/// supplied prior value is not a nonempty list of unique receipts.
+pub fn plan_with_prior_value(input: PlanInput, prior: Option<&Value>) -> Result<GatePlan> {
+    let receipts = prior.map(parse_receipts).transpose()?;
+    plan_with_prior(input, receipts)
+}
+
+/// List a plan from its JSON request document.
+///
+/// # Errors
+///
+/// Returns [`StatsError::Value`] for missing or invalid request fields.
+pub fn plan_from_value(value: &Value) -> Result<GatePlan> {
+    let (input, prior) = extract_request(value)?;
+    plan_with_prior(input, prior)
+}
+
+/// Build receipts for earlier runs against a request's candidate cases.
+///
+/// # Errors
+///
+/// Returns [`StatsError::Value`] when the request cases or any declared prior
+/// run are invalid, or a candidate case or cluster was already opened.
+pub fn receipts_for_request(request: &Value, history: &[PriorRun]) -> Result<Vec<EvidenceReceipt>> {
+    let (input, _) = extract_request(request)?;
+    receipts(&input.cases, history)
+}
+
+/// List a plan whose committed `prior` receipts describe `history`.
+///
+/// # Errors
+///
+/// Returns [`StatsError::Value`] when the request already carries a `prior`
+/// field, the request is invalid, or any declared run is invalid or reused.
+pub fn plan_with_history(request: &Value, history: &[PriorRun]) -> Result<GatePlan> {
+    let (input, declared) = extract_request(request)?;
+    if declared.is_some() {
+        return Err(StatsError::Value(
+            "declare earlier runs with --prior, not in the request".to_owned(),
+        ));
+    }
+    if history.is_empty() {
+        return plan_with_prior(input, None);
+    }
+    let entries = receipts(&input.cases, history)?;
+    plan_with_prior(input, Some(entries))
 }
 
 /// Maximum exact binomial/convolution sample count accepted before rejecting
@@ -488,12 +756,33 @@ pub fn tail(n: u64, k: u64) -> Result<f64> {
 /// [`plan`], the sample size is invalid, a pair is invalid, checks fail, the
 /// look is unscheduled, or a float is out of the JSON range.
 pub fn decide(spec: &Value, rows: &[Value]) -> Result<Decision> {
-    let input = extract_spec(spec)?;
-    let gate = plan(input)?;
-    let canonical =
-        serde_json::to_value(&gate).map_err(|_| StatsError::Value("plan changed".to_owned()))?;
-    if canonical != *spec {
-        return Err(StatsError::Value("plan changed".to_owned()));
+    decide_with_history(spec, rows, &[])
+}
+
+/// Fail closed and replay exactly the prior runs declared by the plan.
+///
+/// `history` holds the (plan, rows) pairs declared by the plan's `prior`
+/// receipts. Declarations are unique; every one must replay even when the same
+/// receipt appears more than once in `history`.
+///
+/// # Errors
+///
+/// Returns [`StatsError::Value`] for every [`decide`] failure, or when the
+/// declared prior receipts differ from the replayed history.
+pub fn decide_with_history(spec: &Value, rows: &[Value], history: &[PriorRun]) -> Result<Decision> {
+    let gate = validated(spec)?;
+    let declared = gate.prior.clone().unwrap_or_default();
+    let replayed = receipts(&gate.cases, history)?;
+    if replayed.len() != declared.len()
+        || declared.iter().any(|entry| {
+            !replayed
+                .iter()
+                .any(|replayed_entry| replayed_entry == entry)
+        })
+    {
+        return Err(StatsError::Value(
+            "prior evidence differs from plan".to_owned(),
+        ));
     }
     if rows.is_empty() || rows.len() > gate.cases.len() {
         return Err(StatsError::Value("invalid sample size".to_owned()));
@@ -502,19 +791,25 @@ pub fn decide(spec: &Value, rows: &[Value]) -> Result<Decision> {
     let mut paired: Vec<(String, Vec<BigRational>)> = Vec::new();
     for ((case, cluster), row) in gate.cases.iter().zip(rows) {
         let Some(object) = row.as_object() else {
-            return Err(StatsError::Value(format!("invalid pair: {case}")));
+            return Err(StatsError::Value(format!(
+                "invalid pair: {}",
+                sanitize_report_text(normalize_identifier(case))
+            )));
         };
         let baseline = object.get("baseline");
         let candidate = object.get("candidate");
         if object.get("commitment") != Some(&commitment_value)
-            || object.get("case").and_then(Value::as_str) != Some(case.as_str())
-            || object.get("cluster").and_then(Value::as_str) != Some(cluster.as_str())
+            || !identifier_matches(row_identifier(object, "case", "case_id"), case)
+            || !identifier_matches(row_identifier(object, "cluster", "cluster_id"), cluster)
             || object.get("equivalent") != Some(&Value::Bool(true))
             || truthy(object.get("error"))
             || !is_positive_number(baseline)
             || !is_positive_number(candidate)
         {
-            return Err(StatsError::Value(format!("invalid pair: {case}")));
+            return Err(StatsError::Value(format!(
+                "invalid pair: {}",
+                sanitize_report_text(normalize_identifier(case))
+            )));
         }
         if let Some(names) = &gate.checks {
             require_checks(case, names, object.get("checks"))?;
@@ -538,7 +833,10 @@ pub fn decide(spec: &Value, rows: &[Value]) -> Result<Decision> {
                 .and_then(Value::as_number)
                 .and_then(number_to_rational),
         ) else {
-            return Err(StatsError::Value(format!("invalid pair: {case}")));
+            return Err(StatsError::Value(format!(
+                "invalid pair: {}",
+                sanitize_report_text(normalize_identifier(case))
+            )));
         };
         let value = base_exact / cand_exact;
         match paired.iter_mut().find(|(name, _)| name == cluster) {
@@ -548,9 +846,9 @@ pub fn decide(spec: &Value, rows: &[Value]) -> Result<Decision> {
     }
     let n = paired.len() as u64;
     let partial_cluster = rows.len() < gate.cases.len()
-        && paired
-            .iter()
-            .any(|(name, _)| *name == gate.cases[rows.len()].1);
+        && paired.iter().any(|(name, _)| {
+            normalize_identifier(name) == normalize_identifier(&gate.cases[rows.len()].1)
+        });
     if !gate.looks.contains(&n) || partial_cluster {
         return Err(StatsError::Value(
             "unscheduled look or partial cluster".to_owned(),
@@ -593,6 +891,16 @@ pub fn decide(spec: &Value, rows: &[Value]) -> Result<Decision> {
         alpha,
         lower,
     })
+}
+
+/// Alias for [`decide_with_history`] at the prior-run call site.
+///
+/// # Errors
+///
+/// Returns [`StatsError::Value`] under the same conditions as
+/// [`decide_with_history`].
+pub fn decide_with_prior(spec: &Value, rows: &[Value], history: &[PriorRun]) -> Result<Decision> {
+    decide_with_history(spec, rows, history)
 }
 
 type SpendingOutcome = (Status, Option<u64>, Option<f64>, Option<f64>, Number);
@@ -678,6 +986,7 @@ fn lower_number(ratio: &BigRational) -> Result<Number> {
 
 /// Validate the equivalence checks recorded for one evidence pair.
 fn require_checks(case: &str, names: &[String], evidence: Option<&Value>) -> Result<()> {
+    let case = sanitize_report_text(normalize_identifier(case));
     let both_arms = || StatsError::Value(format!("{case}: expected check results for both arms"));
     let Some(map) = evidence.and_then(Value::as_object) else {
         return Err(both_arms());
@@ -709,7 +1018,7 @@ fn require_checks(case: &str, names: &[String], evidence: Option<&Value>) -> Res
 }
 
 /// Extract and validate the fields of a plan document.
-fn extract_spec(spec: &Value) -> Result<PlanInput> {
+fn extract_request(spec: &Value) -> Result<(PlanInput, Option<Vec<EvidenceReceipt>>)> {
     let labels_error = || StatsError::Value("missing labels or identical revisions".to_owned());
     let schedule_error = || StatsError::Value("invalid look schedule".to_owned());
     let family_error =
@@ -717,7 +1026,7 @@ fn extract_spec(spec: &Value) -> Result<PlanInput> {
     let checks_error =
         || StatsError::Value("checks must be a nonempty list of unique names".to_owned());
     let Some(map) = spec.as_object() else {
-        return Err(StatsError::Value("plan changed".to_owned()));
+        return Err(StatsError::Value("plan must be an object".to_owned()));
     };
     for key in map.keys() {
         if !matches!(
@@ -732,6 +1041,7 @@ fn extract_spec(spec: &Value) -> Result<PlanInput> {
                 | "looks"
                 | "spending"
                 | "checks"
+                | "prior"
                 | "commitment"
         ) {
             return Err(StatsError::Value(format!(
@@ -809,16 +1119,357 @@ fn extract_spec(spec: &Value) -> Result<PlanInput> {
             Some(names)
         }
     };
-    Ok(PlanInput {
-        cases,
-        baseline,
-        candidate,
-        environment,
-        metric,
-        minimum,
-        family,
-        looks,
-        spending,
-        checks,
-    })
+    let prior = match map.get("prior") {
+        None => None,
+        Some(value) => Some(parse_receipts(value)?),
+    };
+    Ok((
+        PlanInput {
+            cases,
+            baseline,
+            candidate,
+            environment,
+            metric,
+            minimum,
+            family,
+            looks,
+            spending,
+            checks,
+        },
+        prior,
+    ))
+}
+
+/// Validate a plan document exactly, including its declared prior receipts.
+fn validated(spec: &Value) -> Result<GatePlan> {
+    let (input, prior) = extract_request(spec)?;
+    let gate = plan_with_prior(input, prior)?;
+    let canonical =
+        serde_json::to_value(&gate).map_err(|_| StatsError::Value("plan changed".to_owned()))?;
+    if canonical != *spec {
+        return Err(StatsError::Value("plan changed".to_owned()));
+    }
+    Ok(gate)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::needless_pass_by_value,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::unwrap_used
+)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn cases(name: &str, n: usize) -> Vec<(String, String)> {
+        (0..n)
+            .map(|index| (format!("{name}{index}"), format!("{name}-cluster{index}")))
+            .collect()
+    }
+
+    fn request(items: &[(String, String)]) -> PlanInput {
+        let mut looks = vec![3_u64, items.len() as u64];
+        looks.sort_unstable();
+        looks.dedup();
+        PlanInput {
+            cases: items.to_vec(),
+            baseline: "A".to_owned(),
+            candidate: "B".to_owned(),
+            environment: "host".to_owned(),
+            metric: "ms".to_owned(),
+            minimum: Number::from_f64(1.1).expect("fixture minimum"),
+            family: 1,
+            looks,
+            spending: Spending::Bonferroni,
+            checks: None,
+        }
+    }
+
+    fn freeze(
+        items: &[(String, String)],
+        candidate: &str,
+        prior: Option<Vec<EvidenceReceipt>>,
+    ) -> GatePlan {
+        let mut input = request(items);
+        input.candidate = candidate.to_owned();
+        plan_with_prior(input, prior).expect("fixture plan")
+    }
+
+    fn spec(gate: &GatePlan) -> Value {
+        serde_json::to_value(gate).expect("serialized fixture plan")
+    }
+
+    fn acquire(gate: &GatePlan, value: f64) -> Vec<Value> {
+        gate.cases
+            .iter()
+            .map(|(case, cluster)| {
+                json!({
+                    "case": case,
+                    "cluster": cluster,
+                    "baseline": 10,
+                    "candidate": value,
+                    "equivalent": true,
+                    "commitment": gate.commitment,
+                })
+            })
+            .collect()
+    }
+
+    fn prior(gate: &GatePlan, rows: &[Value]) -> PriorRun {
+        (spec(gate), rows.to_vec())
+    }
+
+    fn error_text(error: StatsError) -> String {
+        error.to_string()
+    }
+
+    #[test]
+    fn seen_cases_cannot_confirm_a_changed_plan() {
+        let old = freeze(&cases("a", 6), "B", None);
+        let rows = acquire(&old, 10.0);
+        let history = vec![prior(&old, &rows)];
+        let receipt = receipts(&cases("b", 6), &history).expect("fresh cases");
+        assert_eq!(
+            receipt,
+            vec![EvidenceReceipt {
+                commitment: old.commitment.clone(),
+                evidence: decide(&spec(&old), &rows)
+                    .expect("fixture decision")
+                    .evidence,
+            }]
+        );
+        let reused = error_text(receipts(&cases("a", 6), &history).expect_err("reused cases"));
+        assert!(reused.contains("already seen"), "{reused}");
+        assert!(reused.contains("a0"), "{reused}");
+        let cluster = error_text(
+            receipts(&[("fresh".to_owned(), "a-cluster0".to_owned())], &history)
+                .expect_err("reused cluster"),
+        );
+        assert!(cluster.contains("already seen"), "{cluster}");
+        assert!(cluster.contains("fresh"), "{cluster}");
+        let moved = error_text(
+            receipts(&[("a0".to_owned(), "fresh".to_owned())], &history).expect_err("reused case"),
+        );
+        assert!(moved.contains("already seen"), "{moved}");
+        assert!(moved.contains("a0"), "{moved}");
+        let changed = freeze(&cases("a", 6), "B2", Some(receipt));
+        let decision = decide_with_history(&spec(&changed), &acquire(&changed, 5.0), &history);
+        assert!(error_text(decision.expect_err("scoring must refuse")).contains("already seen"));
+    }
+
+    #[test]
+    fn scoring_replays_exactly_the_declared_evidence() {
+        let old = freeze(&cases("a", 6), "B", None);
+        let rows = acquire(&old, 10.0);
+        let declared = receipts(&cases("b", 6), &[prior(&old, &rows)]).expect("receipts");
+        let plan = freeze(&cases("b", 6), "B2", Some(declared));
+        assert_eq!(
+            decide_with_history(&spec(&plan), &acquire(&plan, 5.0), &[prior(&old, &rows)])
+                .expect("exact replay")
+                .status,
+            Status::Pass
+        );
+        let mut changed_rows = rows.clone();
+        changed_rows[0]["candidate"] = json!(9);
+        for history in [
+            Vec::new(),
+            vec![prior(&old, &rows[..3])],
+            vec![prior(&old, &changed_rows)],
+            vec![prior(&old, &rows), prior(&old, &rows)],
+        ] {
+            assert!(
+                decide_with_history(&spec(&plan), &acquire(&plan, 5.0), &history).is_err(),
+                "{history:?}"
+            );
+        }
+        let legacy = freeze(&cases("b", 6), "B2", None);
+        assert!(
+            !spec(&legacy)
+                .as_object()
+                .is_some_and(|map| map.contains_key("prior"))
+        );
+        let differs = decide_with_history(
+            &spec(&legacy),
+            &acquire(&legacy, 5.0),
+            &[prior(&old, &rows)],
+        )
+        .expect_err("legacy plan has no declared prior");
+        assert!(error_text(differs).contains("prior evidence differs"));
+    }
+
+    #[test]
+    fn replay_cannot_replace_a_missing_run_with_another_declared_run() {
+        let a = freeze(&cases("a", 6), "B", None);
+        let b = freeze(&cases("b", 6), "B", None);
+        let first = prior(&a, &acquire(&a, 10.0));
+        let second = prior(&b, &acquire(&b, 10.0));
+        let declared =
+            receipts(&cases("c", 6), &[first.clone(), second.clone()]).expect("receipts");
+        let plan = freeze(&cases("c", 6), "B", Some(declared));
+        assert_eq!(
+            decide_with_history(&spec(&plan), &acquire(&plan, 5.0), &[second, first.clone()])
+                .expect("out of order replay")
+                .status,
+            Status::Pass
+        );
+        assert!(
+            decide_with_history(&spec(&plan), &acquire(&plan, 5.0), &[first.clone(), first])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_and_partial_evidence_spends_only_opened_cases() {
+        let old = freeze(&cases("a", 6), "B", None);
+        let mut rows = acquire(&old, 5.0);
+        rows.truncate(2);
+        rows[1]["candidate"] = Value::Null;
+        rows[1]["error"] = json!("timeout");
+        rows[1]["equivalent"] = json!(false);
+        assert!(decide(&spec(&old), &rows).is_err());
+        let all = cases("a", 6);
+        assert!(receipts(&all[2..], &[prior(&old, &rows)]).is_ok());
+        let reused =
+            receipts(&all[1..], &[prior(&old, &rows)]).expect_err("opened case must stay spent");
+        let reused_text = error_text(reused);
+        assert!(reused_text.contains("already seen"));
+        assert!(reused_text.contains("a1"));
+    }
+
+    #[test]
+    fn prior_evidence_must_match_its_plan() {
+        let old = freeze(&cases("a", 6), "B", None);
+        let rows = acquire(&old, 5.0);
+        let mut extra = rows.clone();
+        extra.push(rows[0].clone());
+        let mut cluster = rows.clone();
+        cluster[0]["cluster"] = json!("x");
+        let mut commitment = rows.clone();
+        commitment[0]["commitment"] = json!("x");
+        for bad in [
+            Vec::new(),
+            extra,
+            rows[1..].to_vec(),
+            vec![Value::Null],
+            cluster,
+            commitment,
+        ] {
+            assert!(receipts(&cases("b", 6), &[(spec(&old), bad)]).is_err());
+        }
+        let mut changed = spec(&old);
+        changed["minimum"] = json!(1.2);
+        for bad in [changed, json!({}), Value::Null] {
+            assert!(receipts(&cases("b", 6), &[(bad, rows.clone())]).is_err());
+        }
+    }
+
+    #[test]
+    fn history_of_a_prior_plan_must_also_be_declared() {
+        let first = freeze(&cases("a", 6), "B", None);
+        let one = prior(&first, &acquire(&first, 10.0));
+        let declared = receipts(&cases("b", 6), std::slice::from_ref(&one)).expect("first receipt");
+        let second = freeze(&cases("b", 6), "B2", Some(declared));
+        let two = prior(&second, &acquire(&second, 10.0));
+        let omitted = receipts(&cases("a", 6), std::slice::from_ref(&two))
+            .expect_err("inherited prior must be declared");
+        assert!(error_text(omitted).contains("omits"));
+        let reused = receipts(&cases("a", 6), &[two.clone(), one.clone()])
+            .expect_err("opened cases must stay spent");
+        assert!(error_text(reused).contains("already seen"));
+        let third_declared =
+            receipts(&cases("c", 6), &[two.clone(), one.clone()]).expect("third receipt");
+        let third = freeze(&cases("c", 6), "B3", Some(third_declared));
+        assert_eq!(
+            decide_with_history(&spec(&third), &acquire(&third, 5.0), &[one, two])
+                .expect("full inherited replay")
+                .status,
+            Status::Pass
+        );
+    }
+
+    #[test]
+    fn malformed_receipts_are_refused() {
+        let digest = "0".repeat(64);
+        let bad = [
+            json!(null),
+            json!([]),
+            json!("x"),
+            json!([null]),
+            json!([{}]),
+            json!([{"commitment": "x", "evidence": "y"}]),
+            json!([
+                {"commitment": &digest, "evidence": &digest},
+                {"commitment": &digest, "evidence": &digest}
+            ]),
+        ];
+        for value in bad {
+            let error = plan_with_prior_value(request(&cases("a", 6)), Some(&value))
+                .expect_err("malformed receipts must fail");
+            assert!(error_text(error).contains("prior"));
+        }
+    }
+
+    #[test]
+    fn legacy_commitment_is_unchanged() {
+        let gate = freeze(&cases("a", 6), "B", None);
+        assert_eq!(
+            gate.commitment,
+            "8e5067faf34c8822fd59234888292dc967aa0304194a151a1bb9849d3e4633c9"
+        );
+    }
+
+    #[test]
+    fn identifiers_match_exactly_after_trimming_and_report_safely() {
+        let old = freeze(
+            &[
+                (" a0 ".to_owned(), "g0".to_owned()),
+                ("b1".to_owned(), "g1".to_owned()),
+                ("bad\u{1}".to_owned(), "g2".to_owned()),
+            ],
+            "B",
+            None,
+        );
+        let history = vec![prior(&old, &acquire(&old, 10.0))];
+        let mut aliased_rows = acquire(&old, 10.0);
+        for row in &mut aliased_rows {
+            if let Some(map) = row.as_object_mut() {
+                if let Some(case) = map.remove("case") {
+                    map.insert("case_id".to_owned(), case);
+                }
+                if let Some(cluster) = map.remove("cluster") {
+                    map.insert("cluster_id".to_owned(), cluster);
+                }
+            }
+        }
+        assert!(receipts(&cases("c", 3), &[prior(&old, &aliased_rows)]).is_ok());
+        let disjoint = receipts(
+            &[
+                ("A0".to_owned(), "fresh".to_owned()),
+                (" a00 ".to_owned(), "fresh".to_owned()),
+            ],
+            &history,
+        )
+        .expect("disjoint identifier passes");
+        assert_eq!(disjoint.len(), 1);
+        let refused = error_text(
+            receipts(
+                &[
+                    ("b1".to_owned(), "fresh".to_owned()),
+                    ("a0".to_owned(), "fresh".to_owned()),
+                ],
+                &history,
+            )
+            .expect_err("both identifiers are spent"),
+        );
+        assert!(refused.ends_with("a0, b1"), "{refused}");
+        let control = error_text(
+            receipts(&[("bad\u{1}".to_owned(), "fresh".to_owned())], &history)
+                .expect_err("control identifier is spent"),
+        );
+        assert!(control.contains("\\u{1}"), "{control}");
+        assert!(!control.contains('\u{1}'), "{control}");
+    }
 }
