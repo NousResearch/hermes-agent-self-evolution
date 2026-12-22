@@ -396,12 +396,19 @@ def test_evolve_blocks_lesson_deleting_candidate(tmp_path, monkeypatch, verdict)
         assert all(result[k] is None for k in ("baseline_score", "evolved_score", "improvement", "p_value"))
         assert (run / "evolved_skill.md").read_bytes() == skill.read_bytes()
         assert not (run / "skill.diff").read_bytes() and (run / "candidate.diff").read_bytes()
+        saved = json.loads((run / "metrics.json").read_text())
+        for m in (result, saved):  # no regression claim, exact failure type, returned and persisted
+            assert m["failure_type"] == f"lesson_probe_{verdict}"
+            assert m["constraints_passed"] is None and "constraints" not in m
+        expected = skill.read_text().replace(baseline_body(), variant(drop={"migrations"}))
+        assert (run / "evolved_candidate.md").read_text() == expected
         return
     assert result["status"] == "constraints_failed" and (run / "skill.diff").read_bytes()
+    probe = [c for c in result["constraints"] if c["name"] == "lesson_probes"][0]
+    assert not probe["passed"]
     if verdict == "inconclusive":
         return
-    probe = [c for c in result["constraints"] if c["name"] == "lesson_probes"][0]
-    assert not probe["passed"] and "migrations" in probe["message"]
+    assert "migrations" in probe["message"]
     saved = json.loads((Path(result["output_dir"]) / "lesson_probes.json").read_text())
     assert saved["passed"] is False and saved["responder_calls"] == 72
 
