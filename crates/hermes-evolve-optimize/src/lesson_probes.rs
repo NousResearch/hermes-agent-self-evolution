@@ -15,11 +15,23 @@
 //! the verdict. The `probes × 3 arms × samples` preflight already bounds these
 //! calls.
 //!
+//! Every report records an `identity` digesting everything a repeat must hold
+//! fixed, and `pool_repeats` pools the raw per-arm samples of repeated runs
+//! of the same gate as a report-only instability diagnostic: it never changes a
+//! probe status or a verdict, and refuses evidence whose identity, roster, or
+//! recorded outcomes disagree with what `run_probes` would derive.
+//!
 //! Sidecars are read once with a hard byte cap. Missing sidecars mean no gate;
 //! malformed, oversized, ambiguous, orphaned, or linked sidecars fail closed.
+//! Probe text is decoded into Rust `String`s, which are always valid UTF-8, so
+//! an unpaired UTF-16 surrogate escape is refused when the JSON line is parsed
+//! rather than carried into identity hashing. A valid surrogate pair decodes
+//! to its scalar value and is re-escaped for hashing exactly like the reference
+//! `json.dumps(..., ensure_ascii=True)` encoding.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fs::File;
+use std::fmt::Write as _;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -31,6 +43,7 @@ use regex::Regex;
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::pyjson::Json;
 use crate::sha256::sha256_hex;
 use crate::skill_module::{SkillModule, SkillPredictor, has_symlink_component, same_file_identity};
 use crate::util::{bool_array, count_value, option_bool_value, python_list_repr, python_repr};
@@ -39,6 +52,10 @@ use crate::util::{bool_array, count_value, option_bool_value, python_list_repr, 
 pub const SIDECAR_NAME: &str = "SKILL.probes.jsonl";
 /// Maximum size in bytes of a probe sidecar.
 pub const MAX_SIDECAR_BYTES: usize = 64 * 1024;
+/// Maximum size in bytes of one offline pool report.
+pub const MAX_REPORT_FILE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum aggregate size in bytes of all offline pool reports.
+pub const MAX_POOL_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum number of probes accepted from one sidecar.
 pub const MAX_PROBES: usize = 25;
 /// Maximum characters in a probe text field.
@@ -428,6 +445,78 @@ impl ProbeOutcome {
     }
 }
 
+/// Digests of everything a pooled repeat must hold fixed.
+///
+/// Built by [`run_identity`]; the responder label is added by the caller.
+/// A default identity means no run was recorded (a sidecar-level failure).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunIdentity {
+    /// Digest of the baseline body.
+    pub baseline_sha256: String,
+    /// Digest of the candidate body.
+    pub candidate_sha256: String,
+    /// Digest of the parsed probe specification.
+    pub probes_sha256: String,
+    /// Ordered `(lesson_id, required)` roster of the probe set.
+    pub roster: Vec<(String, bool)>,
+    /// Samples per arm used by the run.
+    pub samples: usize,
+    /// Whether dead-probe diagnostics ran.
+    pub diagnose_dead: bool,
+    /// Whether the candidate equals the baseline.
+    pub identical: bool,
+    /// Responder label supplied by the caller, when bound.
+    pub responder: Option<String>,
+}
+
+impl RunIdentity {
+    /// Report whether no identity was recorded.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Convert into the reference JSON object shape.
+    ///
+    /// An empty identity encodes as an empty object, matching reports produced
+    /// for sidecar-level failures.
+    pub fn to_value(&self) -> Value {
+        if self.is_empty() {
+            return Value::Object(serde_json::Map::new());
+        }
+        let roster: Vec<Value> = self
+            .roster
+            .iter()
+            .map(|(lesson_id, required)| {
+                Value::Array(vec![
+                    Value::String(lesson_id.clone()),
+                    Value::Bool(*required),
+                ])
+            })
+            .collect();
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "baseline_sha256".to_owned(),
+            Value::String(self.baseline_sha256.clone()),
+        );
+        map.insert(
+            "candidate_sha256".to_owned(),
+            Value::String(self.candidate_sha256.clone()),
+        );
+        map.insert(
+            "probes_sha256".to_owned(),
+            Value::String(self.probes_sha256.clone()),
+        );
+        map.insert("roster".to_owned(), Value::Array(roster));
+        map.insert("samples".to_owned(), count_value(self.samples));
+        map.insert("diagnose_dead".to_owned(), Value::Bool(self.diagnose_dead));
+        map.insert("identical".to_owned(), Value::Bool(self.identical));
+        if let Some(responder) = &self.responder {
+            map.insert("responder".to_owned(), Value::String(responder.clone()));
+        }
+        Value::Object(map)
+    }
+}
+
 /// Aggregate result of running a probe set against a candidate.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProbeReport {
@@ -443,6 +532,8 @@ pub struct ProbeReport {
     pub unguarded: Vec<String>,
     /// Sidecar-level failure message, when the run could not start.
     pub error: Option<String>,
+    /// What a pooled repeat must hold fixed.
+    pub identity: RunIdentity,
 }
 
 impl ProbeReport {
@@ -610,6 +701,7 @@ impl ProbeReport {
             "unguarded".to_owned(),
             Value::Array(self.unguarded.iter().cloned().map(Value::String).collect()),
         );
+        map.insert("identity".to_owned(), self.identity.to_value());
         Value::Object(map)
     }
 
@@ -1934,6 +2026,102 @@ fn validate_run_limits(
     Ok(())
 }
 
+/// Digests of everything a repeat must hold fixed.
+///
+/// The digest covers the baseline, the candidate, the parsed probe
+/// specification, the sample count, and the dead-probe diagnostic flag.
+/// Responder identity is added by the caller, never embedded here.
+pub fn run_identity(
+    baseline: &str,
+    candidate: &str,
+    probes: &[LessonProbe],
+    samples: usize,
+    diagnose_dead: bool,
+) -> RunIdentity {
+    fn string_list(values: &[String]) -> Json<'_> {
+        Json::List(
+            values
+                .iter()
+                .map(|value| Json::Str(value.as_str()))
+                .collect(),
+        )
+    }
+    fn optional(value: Option<&String>) -> Json<'_> {
+        match value {
+            Some(text) => Json::Str(text.as_str()),
+            None => Json::Null,
+        }
+    }
+    let spec: Vec<Json> = probes
+        .iter()
+        .map(|probe| {
+            Json::Object(vec![
+                ("anchor", Json::Str(probe.anchor.as_str())),
+                ("choices", string_list(&probe.choices)),
+                ("expect", optional(probe.expect.as_ref())),
+                ("lesson_id", Json::Str(probe.lesson_id.as_str())),
+                ("must_include", string_list(&probe.must_include)),
+                ("must_include_any", string_list(&probe.must_include_any)),
+                ("must_not_include", string_list(&probe.must_not_include)),
+                (
+                    "prior_body_sha256",
+                    optional(probe.prior_body_sha256.as_ref()),
+                ),
+                ("required", Json::Bool(probe.required)),
+                ("scenario", Json::Str(probe.scenario.as_str())),
+            ])
+        })
+        .collect();
+    let spec_text = Json::List(spec).dumps();
+    RunIdentity {
+        baseline_sha256: sha256_hex(baseline.as_bytes()),
+        candidate_sha256: sha256_hex(candidate.as_bytes()),
+        probes_sha256: sha256_hex(spec_text.as_bytes()),
+        roster: probes
+            .iter()
+            .map(|probe| (probe.lesson_id.clone(), probe.required))
+            .collect(),
+        samples,
+        diagnose_dead,
+        identical: candidate == baseline,
+        responder: None,
+    }
+}
+
+/// Bind a repeat identity to a configured task route.
+///
+/// Mirrors the reference binding: the route is the task model, the expected
+/// served model, the sampling settings, and the endpoint base URL, hashed as
+/// their reference JSON list encoding. This is not a verified service receipt.
+pub fn task_responder_id(
+    model: &str,
+    expected_served_model: Option<&str>,
+    temperature: Option<f64>,
+    max_tokens: Option<u32>,
+    api_base: Option<&str>,
+) -> String {
+    let route = Json::List(vec![
+        Json::Str(model),
+        match expected_served_model {
+            Some(value) => Json::Str(value),
+            None => Json::Null,
+        },
+        match temperature {
+            Some(value) => Json::Float(value),
+            None => Json::Null,
+        },
+        match max_tokens {
+            Some(value) => Json::Int(i64::from(value)),
+            None => Json::Null,
+        },
+        match api_base {
+            Some(value) => Json::Str(value),
+            None => Json::Null,
+        },
+    ]);
+    format!("task:{}", sha256_hex(route.dumps().as_bytes()))
+}
+
 /// Run lesion validation over a raw probe slice with optional overrides.
 ///
 /// Every arm is sampled `samples` times with independent calls. Baseline or
@@ -1972,10 +2160,40 @@ pub fn run_probes_with_diagnose_dead(
     max_model_calls: Option<usize>,
     diagnose_dead: Option<bool>,
 ) -> std::result::Result<ProbeReport, ProbeRunError> {
+    run_probes_with_identity(
+        baseline,
+        candidate,
+        probes,
+        responder,
+        samples,
+        max_model_calls,
+        diagnose_dead,
+        None,
+    )
+}
+
+/// Run lesion validation with an explicit responder identity.
+///
+/// `responder_id` is recorded on the report identity so repeated runs can be
+/// pooled; callers pooling reports must supply a stable label.
+pub fn run_probes_with_identity(
+    baseline: &str,
+    candidate: &str,
+    probes: &[LessonProbe],
+    responder: &mut dyn Responder,
+    samples: Option<usize>,
+    max_model_calls: Option<usize>,
+    diagnose_dead: Option<bool>,
+    responder_id: Option<&str>,
+) -> std::result::Result<ProbeReport, ProbeRunError> {
     let samples = samples.unwrap_or(MIN_SAMPLES);
     let diagnose_dead = diagnose_dead.unwrap_or(false);
     validate_run_limits(probes.len(), samples, max_model_calls)?;
     let budget = worst_case_calls(probes.len(), samples);
+    let identity = RunIdentity {
+        responder: responder_id.map(str::to_owned),
+        ..run_identity(baseline, candidate, probes, samples, diagnose_dead)
+    };
     // Callers can supply a probe set loaded without a baseline. Check the whole
     // exact-removal set before the first responder call, not one probe at a time.
     for probe in probes {
@@ -1983,6 +2201,7 @@ pub fn run_probes_with_diagnose_dead(
             return Ok(ProbeReport {
                 call_budget: budget,
                 samples,
+                identity,
                 error: Some(format!(
                     "exact removal for {} is ambiguous or stale",
                     python_repr(&probe.lesson_id)
@@ -2020,6 +2239,7 @@ pub fn run_probes_with_diagnose_dead(
         samples,
         unguarded,
         error: None,
+        identity,
     })
 }
 
@@ -2180,10 +2400,44 @@ pub fn gate(
     candidate: &str,
     responder: &mut dyn Responder,
 ) -> std::result::Result<Option<(ConstraintResult, ProbeReport)>, ProbeRunError> {
+    gate_inner(probes, baseline, candidate, responder, None)
+}
+
+/// Gate a candidate against lesson probes, binding the responder identity.
+///
+/// The label is recorded on the report identity so repeated gate runs can be
+/// pooled; see `pool_repeats`.
+pub fn gate_with_responder_id(
+    probes: Option<&ProbeSet>,
+    baseline: &str,
+    candidate: &str,
+    responder: &mut dyn Responder,
+    responder_id: &str,
+) -> std::result::Result<Option<(ConstraintResult, ProbeReport)>, ProbeRunError> {
+    gate_inner(probes, baseline, candidate, responder, Some(responder_id))
+}
+
+/// Shared gate implementation with an optional responder identity.
+fn gate_inner(
+    probes: Option<&ProbeSet>,
+    baseline: &str,
+    candidate: &str,
+    responder: &mut dyn Responder,
+    responder_id: Option<&str>,
+) -> std::result::Result<Option<(ConstraintResult, ProbeReport)>, ProbeRunError> {
     let Some(probes) = probes else {
         return Ok(None);
     };
-    let report = run_probes(baseline, candidate, probes, responder)?;
+    let report = run_probes_with_identity(
+        baseline,
+        candidate,
+        &probes.probes,
+        responder,
+        Some(probes.samples),
+        Some(probes.max_model_calls),
+        Some(probes.diagnose_dead),
+        responder_id,
+    )?;
     let message = gate_message(&report);
     let details = gate_details(&report);
     let result = ConstraintResult {
@@ -2247,12 +2501,920 @@ fn gate_details(report: &ProbeReport) -> Option<String> {
     Some(lines.join("\n"))
 }
 
+/// Arms a probe run samples, in reference order.
+const ARMS: [&str; 3] = ["baseline", "lesion", "candidate"];
+/// Keys every recorded report identity must carry.
+const IDENTITY_KEYS: [&str; 7] = [
+    "roster",
+    "baseline_sha256",
+    "candidate_sha256",
+    "probes_sha256",
+    "samples",
+    "diagnose_dead",
+    "identical",
+];
+
+/// Saved reports cannot be pooled: different inputs, a legacy shape, or
+/// samples inconsistent with what a run would record.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{message}")]
+pub struct IncompatibleEvidence {
+    /// Refusal message matching the reference wording.
+    pub message: String,
+}
+
+impl IncompatibleEvidence {
+    /// Create a refusal from a message.
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+/// Pooled per-arm sample summary for one probe arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmPool {
+    /// `mixed`, `pass`, `fail`, `skipped`, or `identical_shortcut`.
+    pub state: &'static str,
+    /// Repeats that drew this arm.
+    pub repeats_sampled: usize,
+    /// Passing samples pooled across repeats.
+    pub passed: usize,
+    /// Total samples pooled across repeats.
+    pub drawn: usize,
+    /// Whether a single repeat already saw disagreement.
+    pub mixed_within_a_repeat: bool,
+}
+
+impl ArmPool {
+    /// Convert into the reference JSON object shape.
+    fn to_value(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("state".to_owned(), Value::String(self.state.to_owned()));
+        map.insert(
+            "repeats_sampled".to_owned(),
+            count_value(self.repeats_sampled),
+        );
+        map.insert("passed".to_owned(), count_value(self.passed));
+        map.insert("drawn".to_owned(), count_value(self.drawn));
+        map.insert(
+            "mixed_within_a_repeat".to_owned(),
+            Value::Bool(self.mixed_within_a_repeat),
+        );
+        Value::Object(map)
+    }
+}
+
+/// Pooled instability summary for one probe across all repeats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PooledProbe {
+    /// Identifier of the probe's lesson.
+    pub lesson_id: String,
+    /// Sorted unique statuses recorded across repeats.
+    pub statuses: Vec<String>,
+    /// Whether any repeat recorded a different status.
+    pub status_changed: bool,
+    /// Arms whose pooled samples disagree.
+    pub unstable_arms: Vec<&'static str>,
+    /// Per-arm summaries in reference arm order.
+    pub arms: Vec<(&'static str, ArmPool)>,
+}
+
+/// Report-only pooled instability diagnostic over repeated reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PooledRepeats {
+    /// Number of pooled reports.
+    pub repeats: usize,
+    /// Identity shared by every pooled report.
+    pub identity: RunIdentity,
+    /// Verdicts as recorded by each report.
+    pub verdicts: Vec<String>,
+    /// Lessons with at least one unstable arm.
+    pub unstable: Vec<String>,
+    /// Lessons whose status changed across repeats.
+    pub status_changed: Vec<String>,
+    /// Per-probe pooled summaries in roster order.
+    pub probes: Vec<PooledProbe>,
+}
+
+impl PooledRepeats {
+    /// Convert into the reference JSON document shape.
+    pub fn to_value(&self) -> Value {
+        let probes: Vec<Value> = self
+            .probes
+            .iter()
+            .map(|probe| {
+                let mut arms = serde_json::Map::new();
+                for (name, arm) in &probe.arms {
+                    arms.insert((*name).to_owned(), arm.to_value());
+                }
+                let mut map = serde_json::Map::new();
+                map.insert(
+                    "lesson_id".to_owned(),
+                    Value::String(probe.lesson_id.clone()),
+                );
+                map.insert(
+                    "statuses".to_owned(),
+                    Value::Array(
+                        probe
+                            .statuses
+                            .iter()
+                            .map(|status| Value::String(status.clone()))
+                            .collect(),
+                    ),
+                );
+                map.insert(
+                    "status_changed".to_owned(),
+                    Value::Bool(probe.status_changed),
+                );
+                map.insert(
+                    "unstable_arms".to_owned(),
+                    Value::Array(
+                        probe
+                            .unstable_arms
+                            .iter()
+                            .map(|arm| Value::String((*arm).to_owned()))
+                            .collect(),
+                    ),
+                );
+                map.insert("arms".to_owned(), Value::Object(arms));
+                Value::Object(map)
+            })
+            .collect();
+        let mut map = serde_json::Map::new();
+        map.insert("report_only".to_owned(), Value::Bool(true));
+        map.insert("repeats".to_owned(), count_value(self.repeats));
+        map.insert("identity".to_owned(), self.identity.to_value());
+        map.insert(
+            "verdicts".to_owned(),
+            Value::Array(
+                self.verdicts
+                    .iter()
+                    .map(|verdict| Value::String(verdict.clone()))
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "unstable".to_owned(),
+            Value::Array(self.unstable.iter().cloned().map(Value::String).collect()),
+        );
+        map.insert(
+            "status_changed".to_owned(),
+            Value::Array(
+                self.status_changed
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+        map.insert("probes".to_owned(), Value::Array(probes));
+        Value::Object(map)
+    }
+
+    /// Serialize the pooled diagnostic as pretty-printed JSON.
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(&self.to_value()).unwrap_or_else(|_| "{}".to_owned())
+    }
+}
+
+/// One outcome parsed from a saved report.
+struct SavedOutcome {
+    lesson_id: String,
+    status: String,
+    required: bool,
+    samples: ArmSamples,
+}
+
+/// One report parsed and reconciled against its raw samples.
+struct SavedReport {
+    verdict: String,
+    outcomes: Vec<SavedOutcome>,
+}
+
+/// Reports whether a JSON value is truthy in the reference dynamic language.
+fn python_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|value| value != 0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(object)) => !object.is_empty(),
+    }
+}
+
+/// Renders a JSON value the way the reference `repr` formats it.
+fn python_value_repr(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => "None".to_owned(),
+        Some(Value::Bool(true)) => "True".to_owned(),
+        Some(Value::Bool(false)) => "False".to_owned(),
+        Some(Value::String(text)) => python_repr(text),
+        Some(Value::Number(number)) => number.to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// Parses and validates one recorded identity, or `None` when malformed.
+fn parse_identity(object: &serde_json::Map<String, Value>) -> Option<RunIdentity> {
+    let sha = |name: &str| -> Option<String> {
+        object
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|text| is_sha256_hex(text))
+            .map(str::to_owned)
+    };
+    let samples = usize::try_from(object.get("samples")?.as_u64()?).ok()?;
+    if !(MIN_SAMPLES..=MAX_SAMPLES).contains(&samples) {
+        return None;
+    }
+    let identical = object.get("identical")?.as_bool()?;
+    let diagnose_dead = object.get("diagnose_dead")?.as_bool()?;
+    let baseline = sha("baseline_sha256")?;
+    let candidate = sha("candidate_sha256")?;
+    let probes = sha("probes_sha256")?;
+    if identical != (baseline == candidate) {
+        return None;
+    }
+    let mut roster = Vec::new();
+    for entry in object.get("roster")?.as_array()? {
+        let pair = entry.as_array()?;
+        if pair.len() != 2 {
+            return None;
+        }
+        let lesson_id = pair.first()?.as_str()?.to_owned();
+        let required = pair.get(1)?.as_bool()?;
+        roster.push((lesson_id, required));
+    }
+    Some(RunIdentity {
+        baseline_sha256: baseline,
+        candidate_sha256: candidate,
+        probes_sha256: probes,
+        roster,
+        samples,
+        diagnose_dead,
+        identical,
+        responder: object
+            .get("responder")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+/// Names of the identity fields in which two identities differ.
+fn identity_diff(identity: &RunIdentity, first: &RunIdentity) -> Vec<String> {
+    let mut diff = Vec::new();
+    if identity.baseline_sha256 != first.baseline_sha256 {
+        diff.push("baseline_sha256");
+    }
+    if identity.candidate_sha256 != first.candidate_sha256 {
+        diff.push("candidate_sha256");
+    }
+    if identity.diagnose_dead != first.diagnose_dead {
+        diff.push("diagnose_dead");
+    }
+    if identity.identical != first.identical {
+        diff.push("identical");
+    }
+    if identity.probes_sha256 != first.probes_sha256 {
+        diff.push("probes_sha256");
+    }
+    if identity.responder != first.responder {
+        diff.push("responder");
+    }
+    if identity.roster != first.roster {
+        diff.push("roster");
+    }
+    if identity.samples != first.samples {
+        diff.push("samples");
+    }
+    diff.iter().map(|field| (*field).to_owned()).collect()
+}
+
+/// Status and permitted arms a run would record for these raw samples.
+///
+/// Incomplete diagnostic runs cannot be pooled: a dead probe under
+/// `diagnose_dead` that never sampled the candidate is refused downstream.
+fn expected_status(
+    samples: &ArmSamples,
+    identical: bool,
+    diagnose_dead: bool,
+) -> (&'static str, Vec<&'static str>) {
+    let baseline = samples.get("baseline");
+    let lesion = samples.get("lesion");
+    if baseline.is_none() {
+        return ("error", Vec::new());
+    }
+    if baseline.is_some_and(disagrees) {
+        return ("unstable", vec!["baseline"]);
+    }
+    if !first_passed(baseline) {
+        return ("broken", vec!["baseline"]);
+    }
+    if lesion.is_none() {
+        return ("error", vec!["baseline"]);
+    }
+    if lesion.is_some_and(disagrees) {
+        return ("unstable", vec!["baseline", "lesion"]);
+    }
+    if first_passed(lesion) {
+        return (
+            "dead",
+            if diagnose_dead && !identical {
+                ARMS.to_vec()
+            } else {
+                vec!["baseline", "lesion"]
+            },
+        );
+    }
+    if identical {
+        return ("discriminating", vec!["baseline", "lesion"]);
+    }
+    if samples.get("candidate").is_none() {
+        return ("error", vec!["baseline", "lesion"]);
+    }
+    ("discriminating", ARMS.to_vec())
+}
+
+/// The uniform value of one arm, or `None` when it was never drawn or mixed.
+fn uniform_value(samples: &ArmSamples, arm: &str) -> Option<bool> {
+    let values = samples.get(arm)?;
+    let first = values.first().copied()?;
+    values.iter().all(|value| *value == first).then_some(first)
+}
+
+/// Validates every report identity, returning the shared identity.
+fn pool_identities(reports: &[Value]) -> std::result::Result<RunIdentity, IncompatibleEvidence> {
+    let mut first: Option<RunIdentity> = None;
+    for (index, report) in reports.iter().enumerate() {
+        let number = index + 1;
+        let Some(dict) = report.as_object() else {
+            return Err(IncompatibleEvidence::new(format!(
+                "report {number}: not a JSON object"
+            )));
+        };
+        if python_truthy(dict.get("error")) {
+            let text = match dict.get("error") {
+                Some(Value::String(text)) => text.clone(),
+                Some(other) => other.to_string(),
+                None => String::new(),
+            };
+            return Err(IncompatibleEvidence::new(format!(
+                "report {number}: invalid sidecar run ({text})"
+            )));
+        }
+        let legacy = || {
+            IncompatibleEvidence::new(format!(
+                "report {number}: missing or unknown identity (legacy report?)"
+            ))
+        };
+        let Some(identity_object) = dict.get("identity").and_then(Value::as_object) else {
+            return Err(legacy());
+        };
+        let known_keys = identity_object
+            .keys()
+            .all(|key| IDENTITY_KEYS.contains(&key.as_str()) || key.as_str() == "responder");
+        let required_keys = IDENTITY_KEYS
+            .iter()
+            .all(|key| identity_object.contains_key(*key));
+        if !known_keys || !required_keys {
+            return Err(legacy());
+        }
+        if !matches!(identity_object.get("responder"), Some(Value::String(label)) if !label.trim().is_empty())
+        {
+            return Err(IncompatibleEvidence::new(format!(
+                "report {number}: missing responder identity"
+            )));
+        }
+        let Some(identity) = parse_identity(identity_object) else {
+            return Err(IncompatibleEvidence::new(format!(
+                "report {number}: invalid gate identity"
+            )));
+        };
+        match &first {
+            None => first = Some(identity.clone()),
+            Some(first_identity) => {
+                if identity != *first_identity {
+                    let diff = identity_diff(&identity, first_identity);
+                    return Err(IncompatibleEvidence::new(format!(
+                        "report {number}: identity differs from report 1 in {}",
+                        python_list_repr(&diff)
+                    )));
+                }
+            }
+        }
+        let expected_samples = u64::try_from(identity.samples).unwrap_or(u64::MAX);
+        if dict.get("samples").and_then(Value::as_u64) != Some(expected_samples)
+            || dict
+                .get("outcomes")
+                .is_none_or(|value| value.as_array().is_none())
+        {
+            return Err(IncompatibleEvidence::new(format!(
+                "report {number}: samples/outcomes do not match identity"
+            )));
+        }
+    }
+    first.ok_or_else(|| IncompatibleEvidence::new("no reports to pool"))
+}
+
+/// Lesson identifiers of one report's outcomes, in order.
+fn outcome_ids(report: &Value) -> Vec<Option<String>> {
+    report
+        .get("outcomes")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |outcomes| {
+            outcomes
+                .iter()
+                .map(|outcome| {
+                    outcome
+                        .as_object()
+                        .and_then(|object| object.get("lesson_id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+}
+
+/// Parses and validates the per-arm samples of one saved outcome.
+fn parse_saved_samples(
+    object: &serde_json::Map<String, Value>,
+    samples: usize,
+    where_: &str,
+) -> std::result::Result<ArmSamples, IncompatibleEvidence> {
+    let sample_error = || {
+        IncompatibleEvidence::new(format!(
+            "{where_}: samples must be {samples} booleans per known arm"
+        ))
+    };
+    let Some(sample_object) = object.get("samples").and_then(Value::as_object) else {
+        return Err(sample_error());
+    };
+    let mut arm_samples = ArmSamples::default();
+    for (key, value) in sample_object {
+        let Some(values) = value.as_array() else {
+            return Err(sample_error());
+        };
+        if values.len() != samples || values.iter().any(|value| !value.is_boolean()) {
+            return Err(sample_error());
+        }
+        let flags: Vec<bool> = values.iter().filter_map(Value::as_bool).collect();
+        match key.as_str() {
+            "baseline" => arm_samples.baseline = Some(flags),
+            "lesion" => arm_samples.lesion = Some(flags),
+            "candidate" => arm_samples.candidate = Some(flags),
+            _ => return Err(sample_error()),
+        }
+    }
+    Ok(arm_samples)
+}
+
+/// Reconciles one saved outcome with the raw samples it claims to record.
+///
+/// Returns the parsed outcome plus the canonical row a run would derive.
+fn reconcile_saved_outcome(
+    object: &serde_json::Map<String, Value>,
+    number: usize,
+    position: usize,
+    order: &[String],
+    identity: &RunIdentity,
+) -> std::result::Result<(SavedOutcome, ProbeOutcome), IncompatibleEvidence> {
+    let samples = identity.samples;
+    let where_ = format!("report {number} probe {}", python_repr(&order[position]));
+    let Some(required) = object.get("required").and_then(Value::as_bool) else {
+        return Err(IncompatibleEvidence::new(format!(
+            "report {number}: roster or required flags differ from identity"
+        )));
+    };
+    if identity.roster.get(position) != Some(&(order[position].clone(), required)) {
+        return Err(IncompatibleEvidence::new(format!(
+            "report {number}: roster or required flags differ from identity"
+        )));
+    }
+    let arm_samples = parse_saved_samples(object, samples, &where_)?;
+    let (status, allowed) =
+        expected_status(&arm_samples, identity.identical, identity.diagnose_dead);
+    if status == "error"
+        || object.get("status").and_then(Value::as_str) != Some(status)
+        || arm_samples.arms() != allowed
+    {
+        return Err(IncompatibleEvidence::new(format!(
+            "{where_}: status {} inconsistent with raw samples",
+            python_value_repr(object.get("status"))
+        )));
+    }
+    let reused = identity.identical
+        && (status == "discriminating" || (identity.diagnose_dead && status == "dead"));
+    let mut row = ProbeOutcome::new(order[position].clone());
+    status.clone_into(&mut row.status);
+    row.baseline_passed = uniform_value(&arm_samples, "baseline");
+    row.lesion_passed = uniform_value(&arm_samples, "lesion");
+    row.candidate_passed = if reused {
+        Some(true)
+    } else {
+        uniform_value(&arm_samples, "candidate")
+    };
+    row.required = required;
+    let attribute_checks = [
+        ("baseline_passed", option_bool_value(row.baseline_passed)),
+        ("lesion_passed", option_bool_value(row.lesion_passed)),
+        ("candidate_passed", option_bool_value(row.candidate_passed)),
+        ("regressed", Value::Bool(row.regressed())),
+        ("inconclusive", Value::Bool(row.inconclusive())),
+        ("lost_behavior", Value::Bool(row.lost_behavior())),
+    ];
+    for (attribute, expected_value) in attribute_checks {
+        if object.get(attribute) != Some(&expected_value) {
+            return Err(IncompatibleEvidence::new(format!(
+                "{where_}: {attribute} inconsistent with raw samples"
+            )));
+        }
+    }
+    Ok((
+        SavedOutcome {
+            lesson_id: order[position].clone(),
+            status: status.to_owned(),
+            required,
+            samples: arm_samples,
+        },
+        row,
+    ))
+}
+
+/// Reconciles one saved report against its raw samples and derived verdict.
+fn reconcile_saved_report(
+    report: &Value,
+    number: usize,
+    first_ids: &[Option<String>],
+    order: &[String],
+    identity: &RunIdentity,
+) -> std::result::Result<SavedReport, IncompatibleEvidence> {
+    let ids = outcome_ids(report);
+    if number > 1 && ids != first_ids {
+        return Err(IncompatibleEvidence::new(format!(
+            "report {number}: probe roster or order differs from report 1"
+        )));
+    }
+    let Some(dict) = report.as_object() else {
+        return Err(IncompatibleEvidence::new(format!(
+            "report {number}: not a JSON object"
+        )));
+    };
+    let outcomes = report
+        .get("outcomes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            IncompatibleEvidence::new(format!(
+                "report {number}: samples/outcomes do not match identity"
+            ))
+        })?;
+    if outcomes.len() != identity.roster.len() {
+        return Err(IncompatibleEvidence::new(format!(
+            "report {number}: roster or required flags differ from identity"
+        )));
+    }
+    let samples = identity.samples;
+    let mut parsed: Vec<SavedOutcome> = Vec::with_capacity(order.len());
+    let mut drawn_count = 0_usize;
+    let mut canonical = ProbeReport {
+        samples,
+        call_budget: worst_case_calls(order.len(), samples),
+        ..ProbeReport::default()
+    };
+    for (position, outcome) in outcomes.iter().enumerate() {
+        let Some(object) = outcome.as_object() else {
+            return Err(IncompatibleEvidence::new(format!(
+                "report {number}: probe roster or order differs from report 1"
+            )));
+        };
+        let (saved, row) = reconcile_saved_outcome(object, number, position, order, identity)?;
+        drawn_count =
+            drawn_count.saturating_add(saved.samples.arms().len().saturating_mul(samples));
+        canonical.outcomes.push(row);
+        parsed.push(saved);
+    }
+    canonical.responder_calls = drawn_count;
+    // Reconcile the complete outcome-derived roster with the identity roster.
+    // A prefix check alone is not enough: the comparison is exact per position
+    // and rejects a trailing identity entry that no outcome produced.
+    let derived_roster: Vec<(String, bool)> = parsed
+        .iter()
+        .map(|outcome| (outcome.lesson_id.clone(), outcome.required))
+        .collect();
+    if derived_roster != identity.roster {
+        return Err(IncompatibleEvidence::new(format!(
+            "report {number}: roster or required flags differ from identity"
+        )));
+    }
+    let expected_calls = u64::try_from(drawn_count).unwrap_or(u64::MAX);
+    if dict.get("responder_calls").and_then(Value::as_u64) != Some(expected_calls) {
+        return Err(IncompatibleEvidence::new(format!(
+            "report {number}: responder_calls inconsistent with raw samples"
+        )));
+    }
+    let canonical_value = canonical.to_dict();
+    for key in [
+        "passed",
+        "verdict",
+        "summary",
+        "responder_calls",
+        "lost_behaviors",
+        "uncovered_required",
+        "call_budget",
+    ] {
+        if dict.get(key) != canonical_value.get(key) {
+            return Err(IncompatibleEvidence::new(format!(
+                "report {number}: {key} inconsistent with raw samples"
+            )));
+        }
+    }
+    let verdict = dict
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Ok(SavedReport {
+        verdict,
+        outcomes: parsed,
+    })
+}
+
+/// Pools the per-arm samples of one probe across every saved report.
+fn pool_saved_probe(
+    position: usize,
+    order: &[String],
+    saved: &[SavedReport],
+    identity: &RunIdentity,
+) -> PooledProbe {
+    let outs: Vec<&SavedOutcome> = saved
+        .iter()
+        .map(|report| &report.outcomes[position])
+        .collect();
+    let reached = outs.iter().any(|outcome| {
+        outcome.status == "discriminating" || (identity.diagnose_dead && outcome.status == "dead")
+    });
+    let mut arms: Vec<(&'static str, ArmPool)> = Vec::with_capacity(ARMS.len());
+    for arm in ARMS {
+        let drawn: Vec<&[bool]> = outs
+            .iter()
+            .filter_map(|outcome| outcome.samples.get(arm))
+            .collect();
+        let pooled: Vec<bool> = drawn
+            .iter()
+            .flat_map(|values| values.iter().copied())
+            .collect();
+        let state = if drawn.is_empty() {
+            if arm == "candidate" && identity.identical && reached {
+                "identical_shortcut"
+            } else {
+                "skipped"
+            }
+        } else if disagrees(&pooled) {
+            "mixed"
+        } else if first_passed(Some(&pooled)) {
+            "pass"
+        } else {
+            "fail"
+        };
+        arms.push((
+            arm,
+            ArmPool {
+                state,
+                repeats_sampled: drawn.len(),
+                passed: pooled.iter().filter(|value| **value).count(),
+                drawn: pooled.len(),
+                mixed_within_a_repeat: drawn.iter().any(|values| disagrees(values)),
+            },
+        ));
+    }
+    let mut statuses: Vec<String> = outs.iter().map(|outcome| outcome.status.clone()).collect();
+    statuses.sort();
+    statuses.dedup();
+    let status_changed = statuses.len() > 1;
+    let unstable_arms: Vec<&'static str> = arms
+        .iter()
+        .filter(|(_, arm)| arm.state == "mixed")
+        .map(|(name, _)| *name)
+        .collect();
+    PooledProbe {
+        lesson_id: order[position].clone(),
+        statuses,
+        status_changed,
+        unstable_arms,
+        arms,
+    }
+}
+
+/// Pool raw per-arm samples from repeated runs of the same gate (report only).
+///
+/// A whole-gate rerun can flip between constant labels (for example `dead`,
+/// then kept) without any single run seeing mixed samples. Pooling the raw
+/// outcomes detects that more often than comparing status labels. Each arm is
+/// `mixed`, `pass`, or `fail` over the samples actually drawn; `skipped` when
+/// no repeat reached it, and `identical_shortcut` for a candidate equal to
+/// the baseline (never sampled). It never changes a probe status or a verdict.
+/// Returns [`IncompatibleEvidence`] unless every report carries the same
+/// identity and its samples are exactly what a run records.
+pub fn pool_repeats(reports: &[Value]) -> std::result::Result<PooledRepeats, IncompatibleEvidence> {
+    if reports.is_empty() {
+        return Err(IncompatibleEvidence::new("no reports to pool"));
+    }
+    let identity = pool_identities(reports)?;
+    let first_ids = outcome_ids(&reports[0]);
+    let order: Vec<String> = first_ids
+        .iter()
+        .map(|lesson_id| lesson_id.clone().unwrap_or_default())
+        .collect();
+    if order.is_empty()
+        || order.iter().any(String::is_empty)
+        || first_ids.iter().collect::<HashSet<_>>().len() != first_ids.len()
+    {
+        return Err(IncompatibleEvidence::new(
+            "report 1: outcomes need unique lesson_ids".to_owned(),
+        ));
+    }
+    let mut saved: Vec<SavedReport> = Vec::with_capacity(reports.len());
+    for (index, report) in reports.iter().enumerate() {
+        saved.push(reconcile_saved_report(
+            report,
+            index + 1,
+            &first_ids,
+            &order,
+            &identity,
+        )?);
+    }
+    let probes: Vec<PooledProbe> = (0..order.len())
+        .map(|position| pool_saved_probe(position, &order, &saved, &identity))
+        .collect();
+    let unstable: Vec<String> = probes
+        .iter()
+        .filter(|probe| !probe.unstable_arms.is_empty())
+        .map(|probe| probe.lesson_id.clone())
+        .collect();
+    let status_changed: Vec<String> = probes
+        .iter()
+        .filter(|probe| probe.status_changed)
+        .map(|probe| probe.lesson_id.clone())
+        .collect();
+    Ok(PooledRepeats {
+        repeats: reports.len(),
+        identity,
+        verdicts: saved.iter().map(|report| report.verdict.clone()).collect(),
+        unstable,
+        status_changed,
+        probes,
+    })
+}
+
+/// Reads one offline pool report with a hard byte cap.
+///
+/// The reader asks for at most `limit + 1` bytes so a file exactly at the cap
+/// is accepted while anything larger fails closed before JSON parsing. The
+/// returned error is human-readable and never echoes file contents.
+fn read_pool_report_text(path: &Path, limit: usize) -> std::result::Result<String, String> {
+    let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let limit = u64::try_from(limit).unwrap_or(u64::MAX);
+    let mut reader = file.take(limit.saturating_add(1));
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+        return Err(format!(
+            "{}: report larger than {limit} bytes",
+            path.display()
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{}: report is not UTF-8", path.display()))
+}
+
+/// Runs the offline pool CLI, appending human-readable output to `stdout`.
+///
+/// Returns the exit code: `0` when the reports pool, `2` for usage errors and
+/// refused evidence, `1` for unexpected filesystem failures or a report that
+/// exceeds the bounded read budget.
+pub fn pool_main_with_output(argv: &[String], stdout: &mut String) -> i32 {
+    let mut reports: Vec<PathBuf> = Vec::new();
+    let mut report_path: Option<PathBuf> = None;
+    let mut index = 0_usize;
+    while index < argv.len() {
+        let argument = argv[index].as_str();
+        match argument {
+            "-h" | "--help" => {
+                stdout.push_str("usage: lesson_probes pool REPORT [REPORT ...] [--report PATH]\n");
+                return 0;
+            }
+            "--report" => {
+                index += 1;
+                let Some(value) = argv.get(index) else {
+                    eprintln!("error: argument --report: expected one argument");
+                    return 2;
+                };
+                report_path = Some(PathBuf::from(value));
+            }
+            other if other.starts_with("--") => {
+                eprintln!("error: unrecognized arguments: {other}");
+                return 2;
+            }
+            other => reports.push(PathBuf::from(other)),
+        }
+        index += 1;
+    }
+    if reports.is_empty() {
+        eprintln!("error: the following arguments are required: reports");
+        return 2;
+    }
+    let mut parsed: Vec<Value> = Vec::with_capacity(reports.len());
+    let mut total_bytes = 0_usize;
+    for path in &reports {
+        let remaining = MAX_POOL_TOTAL_BYTES.saturating_sub(total_bytes);
+        let limit = MAX_REPORT_FILE_BYTES.min(remaining);
+        let text = match read_pool_report_text(path, limit) {
+            Ok(text) => text,
+            Err(message) => {
+                eprintln!(
+                    "error: {message} (offline pool limits: {MAX_REPORT_FILE_BYTES} bytes per report, {MAX_POOL_TOTAL_BYTES} bytes total)"
+                );
+                return 1;
+            }
+        };
+        total_bytes = total_bytes.saturating_add(text.len());
+        let value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = writeln!(stdout, "REFUSED {error}");
+                return 2;
+            }
+        };
+        parsed.push(value);
+    }
+    let pooled = match pool_repeats(&parsed) {
+        Ok(pooled) => pooled,
+        Err(error) => {
+            let _ = writeln!(stdout, "REFUSED {}", error.message);
+            return 2;
+        }
+    };
+    for probe in &pooled.probes {
+        let arms = probe
+            .arms
+            .iter()
+            .map(|(name, arm)| format!("{name}={}({}/{})", arm.state, arm.passed, arm.drawn))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = writeln!(
+            stdout,
+            "  {}: {}; {}",
+            probe.lesson_id,
+            probe.statuses.join("/"),
+            arms
+        );
+    }
+    let list_or_none = |values: &[String]| {
+        if values.is_empty() {
+            "none".to_owned()
+        } else {
+            values.join(", ")
+        }
+    };
+    let _ = writeln!(
+        stdout,
+        "{} repeats; unstable: {}; status changed: {} [report only]",
+        pooled.repeats,
+        list_or_none(&pooled.unstable),
+        list_or_none(&pooled.status_changed),
+    );
+    if let Some(path) = report_path
+        && let Err(error) = fs::write(&path, pooled.to_json_pretty())
+    {
+        eprintln!("error: {}: {error}", path.display());
+        return 1;
+    }
+    0
+}
+
+/// Command-line entry point mirroring the reference pool subcommand.
+///
+/// Offline and report-only: pools saved lesson-probe reports from identical
+/// runs. Prints `REFUSED` and exits `2` when the evidence cannot be pooled.
+pub fn pool_main(argv: &[String]) -> i32 {
+    let mut stdout = String::new();
+    let code = pool_main_with_output(argv, &mut stdout);
+    print!("{stdout}");
+    code
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use serde_json::{Value, json};
 
     use super::{
         LessonProbe, ProbeOutcome, ProbeReport, ProbeSet, ResponderError, gate, parse_header,
+        read_pool_report_text,
     };
 
     fn header_with_version(version: &Value) -> Value {
@@ -2351,5 +3513,25 @@ mod tests {
         assert!(summary.contains("2 lost behavior(s) on dead probe(s) [report only]"));
         assert!(!summary.contains("lost-a"));
         assert!(!summary.contains("lost-b"));
+    }
+
+    #[test]
+    fn pool_report_reader_refuses_bytes_over_the_limit() {
+        let directory = tempfile::tempdir();
+        assert!(directory.is_ok(), "temporary directory unavailable");
+        let Ok(directory) = directory else {
+            return;
+        };
+        let path = directory.path().join("report.json");
+        let written = fs::write(&path, "0123456789abcdefg");
+        assert!(written.is_ok(), "write report: {written:?}");
+        let oversized = read_pool_report_text(&path, 16);
+        assert!(oversized.is_err(), "oversized report must fail closed");
+        let Err(message) = oversized else {
+            return;
+        };
+        assert!(message.contains("larger than 16 bytes"), "{message}");
+        let exact = read_pool_report_text(&path, 17);
+        assert!(matches!(exact, Ok(ref text) if text.as_str() == "0123456789abcdefg"));
     }
 }

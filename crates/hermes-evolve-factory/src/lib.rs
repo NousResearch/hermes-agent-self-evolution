@@ -22,6 +22,7 @@ pub mod error;
 pub mod gzip;
 pub mod json;
 pub mod pyrandom;
+pub mod query_cache;
 pub mod routing;
 pub mod search;
 

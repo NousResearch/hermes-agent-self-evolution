@@ -12,7 +12,9 @@
     clippy::assert_is_empty,
     clippy::too_many_lines,
     clippy::similar_names,
-    clippy::unreadable_literal
+    clippy::unreadable_literal,
+    clippy::items_after_statements,
+    clippy::type_complexity
 )]
 
 use std::cell::{Cell, RefCell};
@@ -26,12 +28,14 @@ use hermes_evolve_lm::budget::UsageSnapshot;
 use hermes_evolve_lm::client::{LlmResponse, MockLlm};
 use hermes_evolve_optimize::OptimizeError;
 use hermes_evolve_optimize::lesson_probes::{
-    ArmSamples, LessonProbe, MAX_MODEL_CALLS, MAX_OUTPUT_CHARS, MAX_PROBES, MAX_SIDECAR_BYTES,
-    MIN_SAMPLES, PredictorResponder, ProbeCheckError, ProbeFileError, ProbeOutcome, ProbeReport,
-    ProbeRunError, ProbeSet, Responder, ResponderError, SIDECAR_NAME, checked_worst_case_calls,
-    extractive_responder, extractive_responder_with_k, gate, lesion_text, load_probes, paragraphs,
-    parse_choice, run_probes, run_probes_with, run_probes_with_diagnose_dead, sidecar_for,
-    unguarded_lessons, unguarded_lessons_with_preview, worst_case_calls,
+    ArmPool, ArmSamples, LessonProbe, MAX_MODEL_CALLS, MAX_OUTPUT_CHARS, MAX_PROBES,
+    MAX_SIDECAR_BYTES, MIN_SAMPLES, PredictorResponder, ProbeCheckError, ProbeFileError,
+    ProbeOutcome, ProbeReport, ProbeRunError, ProbeSet, Responder, ResponderError, RunIdentity,
+    SIDECAR_NAME, checked_worst_case_calls, extractive_responder, extractive_responder_with_k,
+    gate, lesion_text, load_probes, paragraphs, parse_choice, pool_main_with_output, pool_repeats,
+    run_identity, run_probes, run_probes_with, run_probes_with_diagnose_dead,
+    run_probes_with_identity, sidecar_for, task_responder_id, unguarded_lessons,
+    unguarded_lessons_with_preview, worst_case_calls,
 };
 use hermes_evolve_optimize::proposer::{
     PROMPT_TEMPLATE, RETRY_TEMPLATE, ReflectionLm, SkillEditProposer, extract_skill,
@@ -2198,6 +2202,7 @@ fn probe_check_and_report_shapes() {
         samples: 2,
         unguarded: vec!["Never do x".to_owned()],
         error: None,
+        identity: RunIdentity::default(),
     };
     assert_eq!(report.verdict(), "regression");
     assert_eq!(report.count("discriminating"), 1);
@@ -2225,6 +2230,7 @@ fn probe_report_summary_orders_status_counts() {
         samples: 2,
         unguarded: Vec::new(),
         error: None,
+        identity: RunIdentity::default(),
     };
     for (id, status) in [
         ("a", "unstable"),
@@ -2706,4 +2712,746 @@ fn diagnose_dead_does_not_raise_the_call_bound() {
     let dir = tempdir().unwrap();
     let error = dead_sidecar(dir.path(), Some(true), 5).unwrap_err();
     assert!(error.message.contains("needs up to 6 model calls"));
+}
+
+// ---- pooled per-arm instability diagnostic (report only) ----
+
+/// Runs the fixture probes with a responder identity, mirroring the reference
+/// fixture runner: two samples per arm and a budget of `probes x 3 x 2` calls.
+fn run_pooled_reports(
+    dir: &Path,
+    dicts: &[Value],
+    candidate: &str,
+    responder: &mut dyn Responder,
+    diagnose_dead: Option<bool>,
+    responder_id: &str,
+) -> Value {
+    let probes = sidecar_probes(dir, dicts);
+    run_probes_with_identity(
+        &baseline_body(),
+        candidate,
+        &probes.probes,
+        responder,
+        Some(2),
+        Some(probes.len() * 3 * 2),
+        diagnose_dead,
+        Some(responder_id),
+    )
+    .unwrap()
+    .to_dict()
+}
+
+/// A deterministic extractive responder.
+fn extractive_responder_fn() -> impl FnMut(&str, &str) -> Result<String, ResponderError> {
+    |skill: &str, scenario: &str| Ok(extractive_responder(skill, scenario))
+}
+
+/// A tiny deterministic random stream standing in for a flaky responder.
+struct Deterministic(u64);
+
+impl Deterministic {
+    fn below(&mut self, bound: u32) -> u32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) % u64::from(bound)) as u32
+    }
+
+    fn chance(&mut self, numerator: u32, denominator: u32) -> bool {
+        self.below(denominator) < numerator
+    }
+}
+
+/// A flaky responder: `k` is uniform over 1..=3 and replies are empty with
+/// probability 0.1, so the same probe can pass and fail across samples.
+fn flaky_responder(seed: u64) -> impl FnMut(&str, &str) -> Result<String, ResponderError> {
+    let mut rng = Deterministic(seed);
+    move |skill: &str, scenario: &str| -> Result<String, ResponderError> {
+        let k = 1 + rng.below(3) as usize;
+        if rng.chance(1, 10) {
+            Ok(String::new())
+        } else {
+            Ok(extractive_responder_with_k(skill, scenario, k))
+        }
+    }
+}
+
+/// The pooled arm summary of one probe.
+fn pooled_arm<'a>(
+    probe: &'a hermes_evolve_optimize::lesson_probes::PooledProbe,
+    name: &str,
+) -> &'a hermes_evolve_optimize::lesson_probes::ArmPool {
+    &probe.arms.iter().find(|(arm, _)| *arm == name).unwrap().1
+}
+
+#[test]
+fn run_identity_digests_every_compared_input() {
+    let dir = tempdir().unwrap();
+    let base = baseline_body();
+    let reworded = variant(&[], &all_ids(), &[]);
+    let probes = sidecar_probes(dir.path(), &probe_dicts(None));
+    let identity = run_identity(&base, &reworded, &probes.probes, 2, false);
+
+    assert_eq!(identity.baseline_sha256, sha256_hex(base.as_bytes()));
+    assert_eq!(identity.candidate_sha256, sha256_hex(reworded.as_bytes()));
+    assert_eq!(
+        identity.roster,
+        all_ids()
+            .iter()
+            .map(|id| ((*id).to_owned(), false))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(identity.samples, 2);
+    assert!(!identity.identical);
+    assert!(RunIdentity::default().is_empty());
+    assert!(!identity.is_empty());
+
+    let identical = run_identity(&base, &base, &probes.probes, 2, false);
+    assert!(identical.identical);
+    assert_eq!(identical.baseline_sha256, identical.candidate_sha256);
+    assert_ne!(identical, identity);
+    let sample_shift = run_identity(&base, &reworded, &probes.probes, 3, false);
+    assert_ne!(sample_shift.samples, identity.samples);
+    let diagnostic = run_identity(&base, &reworded, &probes.probes, 2, true);
+    assert!(diagnostic.diagnose_dead);
+    let fewer = sidecar_probes(dir.path(), &probe_dicts(Some(&[LESSONS[0].id])));
+    let pruned = run_identity(&base, &reworded, &fewer.probes, 2, false);
+    assert_ne!(pruned.probes_sha256, identity.probes_sha256);
+    assert_ne!(pruned.roster.len(), identity.roster.len());
+}
+
+#[test]
+fn run_identity_spec_digest_matches_the_reference_encoding() {
+    let probe = LessonProbe {
+        lesson_id: "l".to_owned(),
+        anchor: "a b".to_owned(),
+        // Python's `json.dumps(..., ensure_ascii=True)` emits this BMP
+        // character and astral scalar as `\u00e9` and `\ud83d\ude00`.
+        scenario: "alpha\u{00e9}\u{1F600}".to_owned(),
+        must_include: vec!["x".to_owned()],
+        must_not_include: Vec::new(),
+        must_include_any: Vec::new(),
+        choices: Vec::new(),
+        expect: None,
+        prior_body_sha256: None,
+        required: true,
+    };
+    let identity = run_identity("B", "C", &[probe], 2, false);
+    let spec = r#"[{"anchor": "a b", "choices": [], "expect": null, "lesson_id": "l", "must_include": ["x"], "must_include_any": [], "must_not_include": [], "prior_body_sha256": null, "required": true, "scenario": "alpha\u00e9\ud83d\ude00"}]"#;
+    assert_eq!(identity.probes_sha256, sha256_hex(spec.as_bytes()));
+    let value = identity.to_value();
+    assert_eq!(value["baseline_sha256"], json!(sha256_hex(b"B")));
+    assert_eq!(value["roster"], json!([["l", true]]));
+    assert_eq!(value["identical"], json!(false));
+    assert!(value.get("responder").is_none());
+}
+
+#[test]
+fn task_responder_id_hashes_the_route_json() {
+    let route = task_responder_id(
+        "model-x",
+        Some("served-y"),
+        Some(0.2),
+        Some(4096),
+        Some("https://example.invalid/v1"),
+    );
+    let expected = format!(
+        "task:{}",
+        sha256_hex(
+            br#"["model-x", "served-y", 0.2, 4096, "https://example.invalid/v1"]"#.as_slice()
+        )
+    );
+    assert_eq!(route, expected);
+    // Integral floats keep a fractional digit, matching the reference repr.
+    let integral = format!(
+        "task:{}",
+        sha256_hex(br#"["m", null, 1.0, null, null]"#.as_slice())
+    );
+    assert_eq!(
+        task_responder_id("m", None, Some(1.0), None, None),
+        integral
+    );
+    assert_ne!(
+        task_responder_id("m", None, Some(1.0), None, None),
+        task_responder_id("m", None, Some(0.0), None, None)
+    );
+    assert_ne!(
+        route,
+        task_responder_id("model-x", Some("served-y"), Some(0.2), Some(4096), None)
+    );
+}
+
+#[test]
+fn deterministic_repeats_flag_nothing_and_keep_verdicts() {
+    let dir = tempdir().unwrap();
+    let candidate = variant(&[], &all_ids()[..4], &all_ids()[4..6]);
+    let reports: Vec<Value> = (0..3)
+        .map(|_| {
+            let mut responder = extractive_responder_fn();
+            run_pooled_reports(
+                dir.path(),
+                &probe_dicts(None),
+                &candidate,
+                &mut responder,
+                None,
+                "fixture:v1",
+            )
+        })
+        .collect();
+    let before = reports.clone();
+    let pooled = pool_repeats(&reports).unwrap();
+    assert_eq!(reports, before);
+    assert_eq!(pooled.repeats, 3);
+    assert!(pooled.unstable.is_empty());
+    assert!(pooled.status_changed.is_empty());
+    assert_eq!(pooled.verdicts, vec!["regression".to_owned(); 3]);
+    for probe in &pooled.probes {
+        assert!(probe.arms.iter().all(|(_, arm)| {
+            (arm.state == "pass" || arm.state == "fail") && arm.repeats_sampled == 3
+        }));
+    }
+    assert_eq!(pooled.to_value()["report_only"], json!(true));
+}
+
+#[test]
+fn identical_shortcut_and_skipped_arms_are_not_instability() {
+    let dir = tempdir().unwrap();
+    let mut dicts = probe_dicts(Some(&[LESSONS[0].id, LESSONS[1].id]));
+    dicts.push(json!({
+        "lesson_id": "broken",
+        "anchor": LESSONS[0].lesson,
+        "scenario": LESSONS[0].scenario,
+        "must_include": ["no such phrase anywhere"],
+    }));
+    let base = baseline_body();
+    let reports: Vec<Value> = (0..2)
+        .map(|_| {
+            let mut responder = extractive_responder_fn();
+            run_pooled_reports(
+                dir.path(),
+                &dicts,
+                &base,
+                &mut responder,
+                None,
+                "fixture:v1",
+            )
+        })
+        .collect();
+    let pooled = pool_repeats(&reports).unwrap();
+    let by_id = |id: &str| {
+        pooled
+            .probes
+            .iter()
+            .find(|probe| probe.lesson_id == id)
+            .unwrap()
+    };
+    let first = by_id(LESSONS[0].id);
+    assert_eq!(pooled_arm(first, "candidate").state, "identical_shortcut");
+    assert_eq!(pooled_arm(first, "candidate").drawn, 0);
+    let broken = by_id("broken");
+    assert_eq!(pooled_arm(broken, "baseline").state, "fail");
+    assert_eq!(pooled_arm(broken, "lesion").state, "skipped");
+    assert_eq!(pooled_arm(broken, "candidate").state, "skipped");
+    assert!(pooled.unstable.is_empty());
+}
+
+#[test]
+fn cross_repeat_flip_is_mixed_even_when_no_single_run_is() {
+    let dir = tempdir().unwrap();
+    let base = baseline_body();
+    let candidate = variant(&[], &all_ids(), &[]);
+    let dicts = probe_dicts(Some(&[LESSONS[0].id]));
+    let probes = sidecar_probes(dir.path(), &dicts);
+    let lesion = probes.probes[0].lesion(&base).unwrap();
+    let run_once = |lesion_passes: bool| -> Value {
+        let mut responder = |skill: &str, scenario: &str| -> Result<String, ResponderError> {
+            if skill == lesion && lesion_passes {
+                Ok(LESSONS[0].keep.to_owned())
+            } else {
+                Ok(extractive_responder(skill, scenario))
+            }
+        };
+        run_pooled_reports(
+            dir.path(),
+            &dicts,
+            &candidate,
+            &mut responder,
+            None,
+            "fixture:v1",
+        )
+    };
+    let pooled = pool_repeats(&[run_once(true), run_once(false)]).unwrap();
+    let probe = &pooled.probes[0];
+    assert_eq!(
+        probe.statuses,
+        vec!["dead".to_owned(), "discriminating".to_owned()]
+    );
+    assert!(probe.status_changed);
+    assert_eq!(probe.unstable_arms, vec!["lesion"]);
+    assert_eq!(
+        pooled_arm(probe, "lesion"),
+        &ArmPool {
+            state: "mixed",
+            repeats_sampled: 2,
+            passed: 2,
+            drawn: 4,
+            mixed_within_a_repeat: false,
+        }
+    );
+    assert_eq!(pooled_arm(probe, "candidate").repeats_sampled, 1);
+}
+
+#[test]
+fn mixed_raw_samples_with_unchanged_label_are_reported() {
+    let dir = tempdir().unwrap();
+    let base = baseline_body();
+    let dicts = probe_dicts(Some(&[LESSONS[0].id]));
+    let run_once = || -> Value {
+        let mut pass = false;
+        let mut responder = move |skill: &str, scenario: &str| -> Result<String, ResponderError> {
+            pass = !pass;
+            if pass {
+                Ok(extractive_responder(skill, scenario))
+            } else {
+                Ok(String::new())
+            }
+        };
+        run_pooled_reports(
+            dir.path(),
+            &dicts,
+            &base,
+            &mut responder,
+            None,
+            "fixture:v1",
+        )
+    };
+    let pooled = pool_repeats(&[run_once(), run_once()]).unwrap();
+    let probe = &pooled.probes[0];
+    assert_eq!(probe.statuses, vec!["unstable".to_owned()]);
+    assert!(!probe.status_changed);
+    assert_eq!(probe.unstable_arms, vec!["baseline"]);
+    assert!(pooled_arm(probe, "baseline").mixed_within_a_repeat);
+    assert_eq!(pooled_arm(probe, "lesion").state, "skipped");
+}
+
+#[test]
+fn public_fixture_pooled_detects_at_least_status_changes() {
+    let dir = tempdir().unwrap();
+    let base = baseline_body();
+    let ids = all_ids();
+    let candidates = [
+        base.clone(),
+        variant(&[], &ids, &[]),
+        variant(&[], &[], &ids),
+    ];
+    for candidate in &candidates {
+        let mut status_only = 0;
+        let mut only_pooled = 0;
+        for group in 0..20_u64 {
+            let mut reports = Vec::new();
+            for repeat in 0..2_u64 {
+                let mut responder = flaky_responder(9000 + 2 * group + repeat);
+                reports.push(run_pooled_reports(
+                    dir.path(),
+                    &probe_dicts(None),
+                    candidate,
+                    &mut responder,
+                    None,
+                    "fixture:v1",
+                ));
+            }
+            let pooled = pool_repeats(&reports).unwrap();
+            for (position, probe) in pooled.probes.iter().enumerate() {
+                let labels: BTreeSet<(String, Option<bool>)> = reports
+                    .iter()
+                    .map(|report| {
+                        let outcome = &report["outcomes"][position];
+                        (
+                            outcome["status"].as_str().unwrap().to_owned(),
+                            outcome["candidate_passed"].as_bool(),
+                        )
+                    })
+                    .collect();
+                let labels_differ = labels.len() > 1;
+                assert!(
+                    !probe.status_changed || labels_differ,
+                    "status change without a label change"
+                );
+                if labels_differ && probe.unstable_arms.is_empty() {
+                    status_only += 1;
+                }
+                if !probe.unstable_arms.is_empty() && !labels_differ {
+                    only_pooled += 1;
+                }
+            }
+        }
+        assert_eq!(status_only, 0, "label changes must pool to mixed samples");
+        assert!(only_pooled > 0, "pooled samples catch more than labels");
+    }
+}
+
+/// Two reworded-candidate runs with the extractive responder.
+fn reworded_pair(dir: &Path) -> Vec<Value> {
+    let candidate = variant(&[], &all_ids(), &[]);
+    (0..2)
+        .map(|_| {
+            let mut responder = extractive_responder_fn();
+            run_pooled_reports(
+                dir,
+                &probe_dicts(None),
+                &candidate,
+                &mut responder,
+                None,
+                "fixture:v1",
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn unbound_responder_is_not_repeat_evidence() {
+    let dir = tempdir().unwrap();
+    let labels = [None, Some(json!("")), Some(json!("  ")), Some(json!(1))];
+    for label in labels {
+        let mut reports = reworded_pair(dir.path());
+        for report in &mut reports {
+            match &label {
+                None => {
+                    report["identity"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("responder");
+                }
+                Some(value) => {
+                    report["identity"]["responder"] = value.clone();
+                }
+            }
+        }
+        let error = pool_repeats(&reports).unwrap_err();
+        assert!(
+            error.message.contains("responder"),
+            "label {label:?}: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn diagnostic_arm_is_a_separate_sample_stream() {
+    let dir = tempdir().unwrap();
+    let candidate = variant(&[], &all_ids()[..1], &[]);
+    let rows: Vec<Value> = (0..2)
+        .map(|_| {
+            let mut responder = extractive_responder_fn();
+            run_pooled_reports(
+                dir.path(),
+                &probe_dicts(None),
+                &candidate,
+                &mut responder,
+                Some(true),
+                "fixture:v1",
+            )
+        })
+        .collect();
+    assert!(pool_repeats(&rows).unwrap().identity.diagnose_dead);
+    let mut rows = rows;
+    rows[1]["identity"]["diagnose_dead"] = json!(false);
+    let error = pool_repeats(&rows).unwrap_err();
+    assert!(error.message.contains("diagnose_dead"), "{}", error.message);
+}
+
+#[test]
+fn identity_roster_must_match_every_outcome() {
+    let dir = tempdir().unwrap();
+    let mut reports = reworded_pair(dir.path());
+    pool_repeats(&reports).unwrap();
+    for report in &mut reports {
+        report["identity"]["roster"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["ghost-lesson", true]));
+    }
+    let error = pool_repeats(&reports).unwrap_err();
+    assert!(error.message.contains("roster"), "{}", error.message);
+}
+
+#[test]
+fn responder_calls_must_match_raw_samples() {
+    let dir = tempdir().unwrap();
+    fn remove(report: &mut Value) {
+        let _ = report.as_object_mut().unwrap().remove("responder_calls");
+    }
+    fn float(report: &mut Value) {
+        report["responder_calls"] = json!(6.0);
+    }
+    fn boolean(report: &mut Value) {
+        report["responder_calls"] = json!(true);
+    }
+    fn string(report: &mut Value) {
+        report["responder_calls"] = json!("6");
+    }
+    fn wrong(report: &mut Value) {
+        let calls = report["responder_calls"].as_u64().unwrap_or(0);
+        report["responder_calls"] = json!(calls + 1);
+    }
+    let cases: [(&str, fn(&mut Value)); 5] = [
+        ("missing", remove),
+        ("float", float),
+        ("boolean", boolean),
+        ("string", string),
+        ("wrong integer", wrong),
+    ];
+    for (name, mutate) in cases {
+        let mut reports = reworded_pair(dir.path());
+        mutate(&mut reports[1]);
+        let error = pool_repeats(&reports).unwrap_err();
+        assert!(
+            error.message.contains("responder_calls"),
+            "{name}: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn pool_rejects_contradictions_even_when_repeated() {
+    let dir = tempdir().unwrap();
+    let base = baseline_body();
+    for change in [
+        "shortcut",
+        "skipped",
+        "diagnostic",
+        "renamed",
+        "required",
+        "verdict",
+    ] {
+        let report = match change {
+            "diagnostic" => {
+                let mut responder =
+                    |skill: &str, scenario: &str| -> Result<String, ResponderError> {
+                        if skill == "other" {
+                            Ok(String::new())
+                        } else {
+                            Ok(extractive_responder(&base, scenario))
+                        }
+                    };
+                let report = run_pooled_reports(
+                    dir.path(),
+                    &probe_dicts(Some(&[LESSONS[0].id])),
+                    "other",
+                    &mut responder,
+                    Some(true),
+                    "fixture:v1",
+                );
+                assert_eq!(report["outcomes"][0]["lost_behavior"], json!(true));
+                report
+            }
+            "skipped" => {
+                let mut responder =
+                    |_skill: &str, _scenario: &str| -> Result<String, ResponderError> {
+                        Ok(String::new())
+                    };
+                run_pooled_reports(
+                    dir.path(),
+                    &probe_dicts(None),
+                    &base,
+                    &mut responder,
+                    None,
+                    "fixture:v1",
+                )
+            }
+            _ => {
+                let mut responder = extractive_responder_fn();
+                run_pooled_reports(
+                    dir.path(),
+                    &probe_dicts(None),
+                    &base,
+                    &mut responder,
+                    None,
+                    "fixture:v1",
+                )
+            }
+        };
+        pool_repeats(&[report.clone(), report.clone()]).unwrap();
+        let mut mutated = report.clone();
+        match change {
+            "renamed" => {
+                let renamed = format!(
+                    "{}-changed",
+                    mutated["outcomes"][0]["lesson_id"].as_str().unwrap()
+                );
+                mutated["outcomes"][0]["lesson_id"] = json!(renamed);
+            }
+            "required" => {
+                let flipped = !mutated["outcomes"][0]["required"].as_bool().unwrap();
+                mutated["outcomes"][0]["required"] = json!(flipped);
+            }
+            "verdict" => {
+                mutated["verdict"] = json!("regression");
+            }
+            _ => {
+                let flipped = !mutated["outcomes"][0]["candidate_passed"]
+                    .as_bool()
+                    .unwrap_or(false);
+                mutated["outcomes"][0]["candidate_passed"] = json!(flipped);
+            }
+        }
+        let error = pool_repeats(&[mutated.clone(), mutated.clone()]).unwrap_err();
+        assert!(!error.message.is_empty(), "{change} must be refused");
+    }
+}
+
+#[test]
+fn escaped_surrogate_in_scenario_follows_the_rust_utf8_invariant() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(SIDECAR_NAME);
+    // Python can carry a lone surrogate in a `str`, so the reference test
+    // constructs one in memory and relies on `json.dumps(..., ensure_ascii=True)`
+    // to hash it without a `UnicodeEncodeError`. A Rust `String` is guaranteed
+    // valid UTF-8 and a lone surrogate is not a Unicode scalar value, so
+    // `serde_json` refuses the escape and the sidecar fails closed before any
+    // identity digest exists.
+    let lone = r#"{"lesson_id":"exit-code","anchor":"Gate the commit","scenario":"alpha\ud800","must_include":["exit code"]}"#;
+    fs::write(&path, format!("{}\n{lone}\n", header(1, 2, Some(6)))).unwrap();
+    let error = load_probes(&path, Some(&dead_baseline())).unwrap_err();
+    assert!(error.message.contains("invalid JSON"), "{}", error.message);
+
+    // A well-formed surrogate pair is valid UTF-8 and decodes to ONE scalar,
+    // U+1F600, exactly as Python's decoder does. The identity encoder then
+    // re-escapes it as the reference ASCII-only `\ud83d\ude00` spelling.
+    let pair = r#"{"lesson_id":"exit-code","anchor":"Gate the commit","scenario":"alpha\u00e9\ud83d\ude00","must_include":["exit code"]}"#;
+    fs::write(&path, format!("{}\n{pair}\n", header(1, 2, Some(6)))).unwrap();
+    let probes = load_probes(&path, Some(&dead_baseline())).unwrap().unwrap();
+    assert_eq!(probes.probes[0].scenario, "alpha\u{00e9}\u{1F600}");
+    let identity = run_identity(&dead_baseline(), EXIT_CANDIDATE, &probes.probes, 2, false);
+    let spec = r#"[{"anchor": "Gate the commit", "choices": [], "expect": null, "lesson_id": "exit-code", "must_include": ["exit code"], "must_include_any": [], "must_not_include": [], "prior_body_sha256": null, "required": false, "scenario": "alpha\u00e9\ud83d\ude00"}]"#;
+    assert_eq!(identity.probes_sha256, sha256_hex(spec.as_bytes()));
+}
+
+#[test]
+fn incompatible_evidence_is_refused() {
+    let dir = tempdir().unwrap();
+    fn mut_legacy(report: &mut Value) {
+        report.as_object_mut().unwrap().remove("identity");
+    }
+    fn mut_candidate(report: &mut Value) {
+        report["identity"]["candidate_sha256"] = json!("0".repeat(64));
+    }
+    fn mut_samples(report: &mut Value) {
+        report["identity"]["samples"] = json!(3);
+    }
+    fn mut_responder(report: &mut Value) {
+        report["identity"]["responder"] = json!("model:other");
+    }
+    fn mut_order(report: &mut Value) {
+        report["outcomes"].as_array_mut().unwrap().reverse();
+    }
+    fn mut_flip(report: &mut Value) {
+        report["outcomes"][0]["samples"]["lesion"][1] = json!(true);
+    }
+    fn mut_length(report: &mut Value) {
+        report["outcomes"][0]["samples"]["baseline"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(true));
+    }
+    fn mut_int(report: &mut Value) {
+        report["outcomes"][0]["samples"]["baseline"][0] = json!(1);
+    }
+    fn mut_candidate_passed(report: &mut Value) {
+        report["outcomes"][0]["candidate_passed"] = json!(null);
+    }
+    fn mut_error(report: &mut Value) {
+        report["error"] = json!("bad sidecar");
+    }
+    let cases: [(&str, fn(&mut Value), &str); 10] = [
+        ("legacy", mut_legacy, "identity"),
+        ("candidate", mut_candidate, "candidate_sha256"),
+        ("samples", mut_samples, "samples"),
+        ("responder", mut_responder, "responder"),
+        ("order", mut_order, "roster or order"),
+        ("flip", mut_flip, "inconsistent"),
+        ("length", mut_length, "booleans"),
+        ("int", mut_int, "booleans"),
+        ("candidate_passed", mut_candidate_passed, "candidate_passed"),
+        ("error", mut_error, "invalid sidecar"),
+    ];
+    for (name, mutate, needle) in cases {
+        let mut reports = reworded_pair(dir.path());
+        mutate(&mut reports[1]);
+        let error = pool_repeats(&reports).unwrap_err();
+        assert!(error.message.contains(needle), "{name}: {}", error.message);
+    }
+}
+
+#[test]
+fn injected_candidate_samples_on_identical_run_are_refused() {
+    let dir = tempdir().unwrap();
+    let base = baseline_body();
+    let mut reports: Vec<Value> = (0..2)
+        .map(|_| {
+            let mut responder = extractive_responder_fn();
+            run_pooled_reports(
+                dir.path(),
+                &probe_dicts(None),
+                &base,
+                &mut responder,
+                None,
+                "fixture:v1",
+            )
+        })
+        .collect();
+    reports[1]["outcomes"][0]["samples"]["candidate"] = json!([true, true]);
+    let error = pool_repeats(&reports).unwrap_err();
+    assert!(error.message.contains("inconsistent"), "{}", error.message);
+    assert!(pool_repeats(&[]).is_err());
+}
+
+#[test]
+fn cli_pool_accepts_matching_and_refuses_mismatched_reports() {
+    let dir = tempdir().unwrap();
+    let base = baseline_body();
+    let reworded = variant(&[], &all_ids(), &[]);
+    let dicts = probe_dicts(None);
+    let mut paths = Vec::new();
+    for (index, candidate) in [reworded.as_str(), reworded.as_str(), base.as_str()]
+        .iter()
+        .enumerate()
+    {
+        let report = {
+            let mut responder = extractive_responder_fn();
+            run_pooled_reports(
+                dir.path(),
+                &dicts,
+                candidate,
+                &mut responder,
+                None,
+                "extractive",
+            )
+        };
+        assert_eq!(report["identity"]["responder"], json!("extractive"));
+        let path = dir.path().join(format!("r{index}.json"));
+        fs::write(&path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let out = dir.path().join("pooled.json");
+    let mut args: Vec<String> = paths[..2].to_vec();
+    args.push("--report".to_owned());
+    args.push(out.to_string_lossy().into_owned());
+    let mut stdout = String::new();
+    assert_eq!(pool_main_with_output(&args, &mut stdout), 0);
+    assert!(stdout.contains("unstable: none"), "{stdout}");
+    assert!(stdout.contains("[report only]"), "{stdout}");
+    let written: Value = serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(written["repeats"], json!(2));
+    assert_eq!(written["report_only"], json!(true));
+    let mismatched: Vec<String> = vec![paths[0].clone(), paths[2].clone()];
+    let mut stdout = String::new();
+    assert_eq!(pool_main_with_output(&mismatched, &mut stdout), 2);
+    assert!(stdout.contains("REFUSED"), "{stdout}");
+    let mut stdout = String::new();
+    let code = pool_main_with_output(&["--help".to_owned()], &mut stdout);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("usage"), "{stdout}");
 }

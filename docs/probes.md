@@ -127,6 +127,65 @@ is not an attributed regression. If a dead probe is marked `required`, its missi
 still blocks acceptance regardless of what the diagnostic observes. Use it when you want visibility into candidate deletions
 that redundancy currently hides, without blocking evolution.
 
+## Pooled instability across repeated runs (offline, report only)
+
+One run vetoes A/A disagreement only *within* an arm. A rerun of the whole gate can change between constant
+labels instead, for example `dead` and then `kept`, without any run seeing mixed samples. Comparing status
+labels across reruns catches this slowly. Pooling the raw per-arm samples catches everything a label change
+catches, with no more calls: in the e86/noise audit, label changes were never ahead on any path and needed
+5–45 reruns for 95% detection, against 1–15 for pooled samples. That audit used a synthetic responder.
+
+Every report now records an `identity`: digests of the baseline, the candidate and the parsed probes, plus
+the ordered lesson roster, `samples`, `diagnose_dead`, `identical`, and, when bound, the responder label.
+`evolve_skill` binds the configured task model, expected served model, sampling settings and endpoint via a
+digest. This is not a verified service receipt. In the Rust pipeline the default predictor responder receives
+that task-route label; a custom responder injected with `with_probe_responder` is arbitrary and is never
+stamped with it, so that report stays unlabelled and cannot be pooled with a task-route run. Direct callers
+pass a stable `responder_id` to the reference `run_probes`, or use `run_probes_with_identity` /
+`gate_with_responder_id` in the Rust port. Unlabelled runs, errors and incomplete diagnostic arms are not
+comparable; pooling refuses them.
+`lesson_probes.pool_repeats(reports)` and `python -m evolution.skills.lesson_probes pool R1.json R2.json …
+[--report P.json]` pool saved `lesson_probes.json` reports. They make no model calls. For each probe and arm
+they report one of these states:
+
+* `mixed`: pooled samples contain both a pass and a fail, so the arm is unstable. `mixed_within_a_repeat`
+  tells whether a single run already saw the disagreement.
+* `pass` or `fail`: every drawn sample agrees. `repeats_sampled` and `passed`/`drawn` give the counts.
+* `skipped`: no repeat reached the arm. Examples are the lesion of a broken probe, or the candidate of an
+  unstable or dead probe.
+* `identical_shortcut`: the candidate equals the baseline, and the probe reached the candidate step. The
+  candidate was never sampled, so no instability is claimed for it.
+
+`statuses` and `status_changed` compare the raw probe status, not the candidate verdict. A change from
+kept to regressed on a discriminating probe keeps that status but mixes its candidate samples. Pooling
+checks the complete ordered lesson roster (exact length and required flag at every position), all arm
+outcomes, the recorded pass and regression flags (`baseline_passed`, `lesion_passed`, `candidate_passed`,
+`regressed`, `inconclusive`, `lost_behavior`), the report `passed`, `verdict`, `summary`, `lost_behaviors`,
+`uncovered_required` and `call_budget`, and `responder_calls` against the number of raw samples actually
+drawn. It checks consistency of trusted files, not authenticity: rewriting all inputs and their identity
+can fabricate an observation. Verdicts are listed as recorded, and `pool_repeats` never changes a status,
+a verdict or a default.
+
+Pooling refuses `IncompatibleEvidence`, and the CLI prints `REFUSED` and exits 2, when:
+
+* a report is missing its identity (a legacy report), or carries no responder label, or carries a sidecar error;
+* the identities differ in any field, including responder;
+* the outcome-derived roster differs from `identity.roster` in length or at any position, or the probe order
+  differs between reports;
+* an arm holds anything other than exactly `samples` booleans;
+* `responder_calls` is missing, is not an integer, or does not equal the total number of raw samples drawn
+  across the reported outcomes;
+* the recorded status, the set of arms or `candidate_passed` disagrees with what `run_probes` would derive
+  from the raw samples. For example, candidate samples injected into an identical-text run are refused.
+
+In the Rust port, the offline pool reader caps each saved report at 32 MiB and all reports together at
+128 MiB. An oversized file is reported on stderr and exits 1 before JSON parsing, so a large adversarial
+file cannot exhaust memory.
+
+The responder is identified only by the label the caller supplies. A model route that drifts under the same
+label cannot be detected from the reports. A custom responder that never receives a stable label remains
+unpoolable, including when it produced otherwise valid outcomes.
+
 ## Fail-closed sidecar rules
 
 * Absent sidecar: no gate. `evolve_skill` prints how many lesson-like passages are unguarded.

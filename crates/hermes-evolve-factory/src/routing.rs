@@ -1383,7 +1383,7 @@ impl Selector for LexicalSelector {
     }
 }
 
-fn sort_rank(ranked: &mut [(String, f64)]) {
+pub(crate) fn sort_rank(ranked: &mut [(String, f64)]) {
     ranked.sort_by(|left, right| match right.1.partial_cmp(&left.1) {
         Some(Ordering::Equal) | None => left.0.cmp(&right.0),
         Some(ordering) => ordering,

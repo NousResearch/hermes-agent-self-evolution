@@ -5,6 +5,16 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: macOS runner image for the Rust (macos-latest) job
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-26
+          - macos-26-intel
 
 # Least privilege at the workflow level: every job inherits read-only contents
 # unless it explicitly needs more.
@@ -25,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,6 +64,40 @@ jobs:
       - name: Build release binary
         if: matrix.os == 'ubuntu-latest'
         run: cargo build --release --locked --bin evolve
+
+  # The arm64 macos-latest pool is chronically oversubscribed, so runs time out
+  # or get cancelled. The macOS leg therefore runs on an explicit image chosen
+  # by, in order: the workflow_dispatch macos_runner input, the MACOS_RUNNER
+  # repository variable, or macos-15-intel. The display name stays Rust (macos-latest)
+  # so required checks in branch protection keep matching.
+  rust-macos:
+    name: Rust (macos-latest)
+    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-15-intel' }}
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+
+      - name: Restore cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Scope the cache by OS and architecture so arm64 and Intel runner
+          # images never share build artifacts.
+          shared-key: ${{ runner.os }}-${{ runner.arch }}
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace --locked
 
   security:
     name: Security

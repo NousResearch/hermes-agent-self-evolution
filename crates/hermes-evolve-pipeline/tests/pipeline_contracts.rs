@@ -32,8 +32,11 @@ use hermes_evolve_ingest::external_importers::{
 use hermes_evolve_lm::LmError;
 use hermes_evolve_lm::budget::CallBudget;
 use hermes_evolve_lm::roles::{EvolutionSpec, FactoryOptions, ModelFactory, Role, RoleSpec};
-use hermes_evolve_optimize::lesson_probes::{ResponderError, SIDECAR_NAME, load_probes};
-use hermes_evolve_optimize::skill_module::SkillPredictor;
+use hermes_evolve_optimize::lesson_probes::{
+    ResponderError, SIDECAR_NAME, load_probes, pool_repeats, run_probes_with_identity,
+    task_responder_id,
+};
+use hermes_evolve_optimize::skill_module::{SkillPredictor, split_frontmatter};
 use hermes_evolve_pipeline::dataset::{
     DatasetProvider, DatasetRequest, GoldenDatasetProvider, HoldoutUnit, RawDatasetProvider,
     SessionDatasetProvider, SyntheticDatasetProvider, exact_unit_means,
@@ -1282,6 +1285,81 @@ fn lesson_probe_regression_fails_constraints_and_writes_report() {
     assert_eq!(report["responder_calls"], json!(6));
     assert_ne!(fs::read_to_string(run_dir.join("skill.diff")).unwrap(), "");
     assert_eq!(calls, [] as [(String, String); 0]);
+}
+
+#[test]
+fn custom_probe_responder_is_not_bound_to_the_task_route() {
+    // The helper injects its responder with `with_probe_responder`.
+    let (temp, result, calls) = evolve_with_blocked_lesson(BlockedLesson::Regression);
+    assert_eq!(calls, [] as [(String, String); 0]);
+    let run_dir = result.output_dir.unwrap();
+    let custom_report: Value =
+        serde_json::from_str(&fs::read_to_string(run_dir.join("lesson_probes.json")).unwrap())
+            .unwrap();
+    let mut custom_identity = custom_report["identity"].as_object().unwrap().clone();
+    assert!(
+        custom_identity.remove("responder").is_none(),
+        "custom responder must not be stamped with a task-route identity"
+    );
+
+    let baseline_full = fs::read_to_string(run_dir.join("baseline_skill.md")).unwrap();
+    let candidate_full = fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap();
+    let (_, baseline_body) = split_frontmatter(&baseline_full);
+    let (_, candidate_body) = split_frontmatter(&candidate_full);
+    let sidecar = temp
+        .path()
+        .join("skills")
+        .join("operations")
+        .join(SIDECAR_NAME);
+    let probes = load_probes(&sidecar, Some(&baseline_body))
+        .unwrap()
+        .unwrap();
+    let mut responder =
+        |skill_text: &str, _scenario: &str| -> std::result::Result<String, ResponderError> {
+            if skill_text.contains("Always take a backup") {
+                Ok("Keep a backup before migrations.".to_owned())
+            } else {
+                Ok("Proceed without extra steps.".to_owned())
+            }
+        };
+    let task_id = task_responder_id(
+        "task-model",
+        Some("served-model"),
+        Some(0.0),
+        Some(1024),
+        Some("http://127.0.0.1:8080/v1"),
+    );
+    let task_report = run_probes_with_identity(
+        &baseline_body,
+        &candidate_body,
+        &probes.probes,
+        &mut responder,
+        Some(probes.samples),
+        Some(probes.max_model_calls),
+        Some(probes.diagnose_dead),
+        Some(task_id.as_str()),
+    )
+    .unwrap()
+    .to_dict();
+    let mut task_identity = task_report["identity"].as_object().unwrap().clone();
+    assert_eq!(
+        task_identity.remove("responder"),
+        Some(Value::String(task_id))
+    );
+    assert_eq!(
+        Value::Object(custom_identity),
+        Value::Object(task_identity),
+        "custom and task-route runs must share every identity field except responder"
+    );
+    for reports in [
+        [custom_report.clone(), task_report.clone()],
+        [task_report, custom_report.clone()],
+    ] {
+        let error = pool_repeats(&reports).unwrap_err();
+        assert!(error.message.contains("responder"), "{}", error.message);
+    }
+    let error = pool_repeats(&[custom_report.clone(), custom_report]).unwrap_err();
+    assert!(error.message.contains("responder"), "{}", error.message);
 }
 
 #[test]

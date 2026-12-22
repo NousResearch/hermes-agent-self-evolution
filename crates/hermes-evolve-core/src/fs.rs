@@ -367,6 +367,32 @@ fn is_untrusted_symlink(path: &Path, is_leaf: bool) -> bool {
 /// at one of them, or that traverses any other link, still reports a symbolic
 /// link.
 fn has_symlink_component(path: &Path) -> bool {
+    walk_symlink_components(path, false)
+}
+
+/// Reports whether `path` or any existing ancestor is an untrusted symbolic
+/// link while `path` names the parent directory of a longer target.
+///
+/// This is the parent-directory form of [`has_symlink_component`]: the final
+/// component of `path` is itself a strict ancestor of the real target, so a
+/// file directly beneath `/tmp`, `/var`, or `/etc` keeps its trusted
+/// root-owned macOS operating-system link as the immediate parent. Every
+/// other link stays refused, so a user-created symlink parent still fails
+/// closed, and the target leaf keeps being checked separately by
+/// [`has_symlink_component`].
+fn has_symlink_component_for_parent(path: &Path) -> bool {
+    walk_symlink_components(path, true)
+}
+
+/// Walk `path` component by component, reporting any untrusted symbolic link.
+///
+/// When `leaf_is_ancestor` is false, the final component is the leaf of the
+/// walked path and every symlink in it is refused. When it is true, the path
+/// names a parent directory of a longer target, so its final component is
+/// trusted exactly like any other strict ancestor: only the root-owned macOS
+/// operating-system links pass there, while every other final component,
+/// including every user-created symlink, is still refused.
+fn walk_symlink_components(path: &Path, leaf_is_ancestor: bool) -> bool {
     let anchored = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -379,6 +405,7 @@ fn has_symlink_component(path: &Path) -> bool {
     let mut components = anchored.components().peekable();
     while let Some(component) = components.next() {
         let is_leaf = components.peek().is_none();
+        let is_target_leaf = is_leaf && !leaf_is_ancestor;
         match component {
             Component::ParentDir => {
                 if is_untrusted_symlink(&current, false) {
@@ -394,7 +421,7 @@ fn has_symlink_component(path: &Path) -> bool {
             Component::CurDir => {}
             component => current.push(component.as_os_str()),
         }
-        if is_untrusted_symlink(&current, is_leaf) {
+        if is_untrusted_symlink(&current, is_target_leaf) {
             return true;
         }
     }
@@ -404,6 +431,19 @@ fn has_symlink_component(path: &Path) -> bool {
 /// Refuse `path` when any existing component is a symbolic link.
 fn ensure_no_symlink_components(path: &Path) -> Result<()> {
     if has_symlink_component(path) {
+        return Err(refuse_symlink(path));
+    }
+    Ok(())
+}
+
+/// Refuse a parent `path` when any existing component is an untrusted
+/// symbolic link.
+///
+/// The final component of `path` is the parent directory of a longer target,
+/// so the trusted macOS operating-system links are accepted for it exactly
+/// like for any other ancestor.
+fn ensure_no_symlink_components_for_parent(path: &Path) -> Result<()> {
+    if has_symlink_component_for_parent(path) {
         return Err(refuse_symlink(path));
     }
     Ok(())
@@ -667,10 +707,12 @@ fn finish_atomic_write(
 /// Verify the parent directory still resolves to the same real directory.
 ///
 /// The parent is a strict ancestor of the target, so the trusted macOS
-/// operating-system links are accepted here; their lstat identity is as
-/// stable as a real directory's, so the identity check is unaffected.
+/// operating-system links are accepted here, including when one of them is
+/// the immediate parent of a file written directly beneath `/tmp`, `/var`,
+/// or `/etc`; their lstat identity is as stable as a real directory's, so
+/// the identity check is unaffected.
 fn verify_parent(parent: &Path, expected: &Metadata) -> Result<()> {
-    ensure_no_symlink_components(parent)?;
+    ensure_no_symlink_components_for_parent(parent)?;
     let current = std::fs::symlink_metadata(parent)?;
     let file_type = current.file_type();
     if file_type.is_symlink() {
@@ -753,11 +795,13 @@ mod tests {
     #[cfg(unix)]
     use std::path::PathBuf;
 
-    #[cfg(unix)]
-    use super::has_symlink_component;
+    #[cfg(target_os = "macos")]
+    use super::verify_parent;
     use super::write_atomic;
     #[cfg(unix)]
     use super::{MAX_API_KEY_FILE_BYTES, read_api_key_file};
+    #[cfg(unix)]
+    use super::{has_symlink_component, has_symlink_component_for_parent};
     use super::{is_trusted_macos_os_ancestor_target, is_trusted_os_symlink};
     use crate::EvolutionError;
 
@@ -820,6 +864,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn trusted_table_accepts_os_links_as_parents_but_never_as_leaves() {
+        // Simulates the macOS walk decisions for a file written directly
+        // beneath a trusted root-owned operating-system link: the link is the
+        // immediate parent and is accepted as a strict ancestor, while the
+        // same link as the target leaf, a symlinked leaf beneath it, and a
+        // symlinked directory beneath it all stay refused.
+        for (prefix, destination) in [
+            ("/var", "private/var"),
+            ("/tmp", "private/tmp"),
+            ("/etc", "private/etc"),
+        ] {
+            assert!(is_trusted_macos_os_ancestor_target(
+                Path::new(prefix),
+                Path::new(destination),
+                false
+            ));
+            assert!(!is_trusted_macos_os_ancestor_target(
+                Path::new(prefix),
+                Path::new(destination),
+                true
+            ));
+        }
+        for (path, is_leaf) in [("/tmp/evil-link", true), ("/tmp/dir-link", false)] {
+            assert!(!is_trusted_macos_os_ancestor_target(
+                Path::new(path),
+                Path::new("private/tmp"),
+                is_leaf
+            ));
+        }
+        // The leaf decision returns before any disk access, so a symlinked
+        // leaf directly beneath /tmp stays untrusted on every platform.
+        assert!(!is_trusted_os_symlink(Path::new("/tmp/evil-link"), true));
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn trusted_os_symlink_is_disabled_outside_macos() {
@@ -833,6 +912,21 @@ mod tests {
     fn trusted_os_symlink_accepts_root_owned_os_prefixes_on_macos() {
         for prefix in ["/var", "/tmp", "/etc"] {
             assert!(is_trusted_os_symlink(Path::new(prefix), false));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parent_checks_accept_a_trusted_os_link_as_the_immediate_parent() {
+        // The exact confinement-bug scenario: a file directly beneath /tmp,
+        // /var, or /etc has the trusted link as its immediate parent, so the
+        // parent walk and parent verification must accept it while the target
+        // walk keeps refusing the link as a leaf.
+        for prefix in ["/var", "/tmp", "/etc"] {
+            let metadata = fs::symlink_metadata(prefix).unwrap();
+            assert!(!has_symlink_component_for_parent(Path::new(prefix)));
+            assert!(has_symlink_component(Path::new(prefix)));
+            assert!(verify_parent(Path::new(prefix), &metadata).is_ok());
         }
     }
 
@@ -853,6 +947,24 @@ mod tests {
             &temp.path().join("linked").join("file.txt")
         ));
         assert!(has_symlink_component(&temp.path().join("linked")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn has_symlink_component_for_parent_accepts_real_dirs_and_refuses_user_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let actual = temp.path().join("actual");
+        fs::create_dir(&actual).unwrap();
+        let linked = temp.path().join("linked");
+        std::os::unix::fs::symlink("actual", &linked).unwrap();
+
+        // Real parent directories stay accepted, including the system
+        // temporary directory the tempdir lives in, while a user-created
+        // symlink parent is still strictly refused.
+        assert!(!has_symlink_component_for_parent(temp.path()));
+        assert!(!has_symlink_component_for_parent(&actual));
+        assert!(has_symlink_component_for_parent(&linked));
+        assert!(has_symlink_component(&linked.join("file.json")));
     }
 
     #[cfg(unix)]

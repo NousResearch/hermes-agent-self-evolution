@@ -18,6 +18,7 @@ use num_traits::{One, ToPrimitive, Zero};
 use serde_json::Value;
 
 use crate::json::{DumpOptions, PyJson, digest_pyjson, dump_python, round_f64, true_divide};
+use crate::query_cache::{QueryCache, QueryView, supports};
 use crate::routing::validate_candidate;
 use crate::routing::{
     Decision, LexicalSelector, RoutingDataset, RoutingExample, STOP_WORDS, Selector, SkillCatalog,
@@ -554,6 +555,8 @@ pub struct CatalogGrader<'a, S: Selector + ?Sized> {
     by_id: HashMap<String, &'a RoutingExample>,
     selector: &'a S,
     memo: HashMap<Vec<u64>, Option<SkillCatalog>>,
+    query_cache: Option<&'a QueryCache<'a>>,
+    views: HashMap<Vec<u64>, QueryView>,
 }
 
 impl<'a, S: Selector + ?Sized> CatalogGrader<'a, S> {
@@ -576,25 +579,77 @@ impl<'a, S: Selector + ?Sized> CatalogGrader<'a, S> {
             by_id,
             selector,
             memo: HashMap::new(),
+            query_cache: None,
+            views: HashMap::new(),
         })
     }
 
     /// Grade one policy against one train example ID.
+    ///
+    /// With a query cache attached, only the routing decision comes from the
+    /// cache; the loss is always scored against this example's own label.
     pub fn grade(&mut self, policy: &[u64], task: &str) -> Result<Option<Loss>> {
-        if !self.memo.contains_key(policy) {
-            let built = build(self.catalog, self.slots, policy);
-            self.memo.insert(policy.to_vec(), built);
+        let Self {
+            catalog,
+            slots,
+            by_id,
+            selector,
+            memo,
+            query_cache,
+            views,
+        } = self;
+        if !memo.contains_key(policy) {
+            let built = build(catalog, slots, policy);
+            memo.insert(policy.to_vec(), built);
         }
-        let Some(candidate) = self.memo.get(policy).and_then(|entry| entry.as_ref()) else {
+        let Some(candidate) = memo.get(policy).and_then(|entry| entry.as_ref()) else {
             return Ok(None);
         };
-        let example = *self
-            .by_id
+        let example = *by_id
             .get(task)
             .ok_or_else(|| FactoryError::Value(format!("missing task {task}")))?;
-        let decision = self.selector.select(&example.query, candidate);
+        let decision = match query_cache {
+            None => selector.select(&example.query, candidate),
+            Some(cache) => {
+                if !views.contains_key(policy) {
+                    let view = cache.view(candidate)?;
+                    views.insert(policy.to_vec(), view);
+                }
+                let Some(view) = views.get_mut(policy) else {
+                    return Err(FactoryError::Value(
+                        "missing query cache view for policy".to_owned(),
+                    ));
+                };
+                cache.decide(view, &example.query)?
+            }
+        };
         let loss = i128::from(!is_correct(example, &decision));
         Ok(Some(Loss::Int(loss)))
+    }
+}
+
+impl<'a> CatalogGrader<'a, LexicalSelector> {
+    /// Construct a grader whose routing decisions come from a shared cache.
+    ///
+    /// The cache must belong to the same base catalog and selector; losses
+    /// still score against each example's own label.
+    pub fn with_query_cache(
+        catalog: &'a SkillCatalog,
+        slots: &'a [EditSlot],
+        dataset: &'a RoutingDataset,
+        selector: &'a LexicalSelector,
+        query_cache: &'a QueryCache<'a>,
+    ) -> Result<Self> {
+        if !std::ptr::eq(query_cache.catalog(), catalog)
+            || !std::ptr::eq(query_cache.selector(), selector)
+        {
+            return Err(FactoryError::Value(
+                "query cache belongs to another catalog or selector".to_owned(),
+            ));
+        }
+        let mut grader = CatalogGrader::new(catalog, slots, dataset, selector)?;
+        grader.query_cache = Some(query_cache);
+        Ok(grader)
     }
 }
 
@@ -606,6 +661,17 @@ pub fn make_grader<'a, S: Selector + ?Sized>(
     selector: &'a S,
 ) -> Result<CatalogGrader<'a, S>> {
     CatalogGrader::new(catalog, slots, dataset, selector)
+}
+
+/// Build a memoized grader whose decisions come from a shared query cache.
+pub fn make_cached_grader<'a>(
+    catalog: &'a SkillCatalog,
+    slots: &'a [EditSlot],
+    dataset: &'a RoutingDataset,
+    selector: &'a LexicalSelector,
+    query_cache: &'a QueryCache<'a>,
+) -> Result<CatalogGrader<'a, LexicalSelector>> {
+    CatalogGrader::with_query_cache(catalog, slots, dataset, selector, query_cache)
 }
 
 /// Crossover outcome counters describing one search history.
@@ -955,6 +1021,21 @@ fn fmean(values: impl Iterator<Item = u64>) -> f64 {
     }
 }
 
+/// Optional development-time behaviours of one `develop` call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DevelopOptions {
+    /// Share one incremental decision cache across this call's search graders.
+    ///
+    /// The report is unchanged, field for field; replay keeps the public
+    /// grader and unsupported selectors fall back to it.
+    pub query_cache: bool,
+    /// Replay every search seed with a fresh public grader.
+    ///
+    /// The default replays only the first seed of each method. A successful
+    /// full run adds `replayed_seeds` to the report.
+    pub replay_all: bool,
+}
+
 /// Run development up to the frozen winner; never receives the test split.
 pub fn develop<S: BuildHasher>(
     catalog: &SkillCatalog,
@@ -963,6 +1044,27 @@ pub fn develop<S: BuildHasher>(
     seeds: &[i64],
     policies: u64,
     handwritten: Option<&HashMap<String, String, S>>,
+) -> Result<DevelopResult> {
+    develop_with_options(
+        catalog,
+        train,
+        dev,
+        seeds,
+        policies,
+        handwritten,
+        DevelopOptions::default(),
+    )
+}
+
+/// Run development with explicit cache and replay options.
+pub fn develop_with_options<S: BuildHasher>(
+    catalog: &SkillCatalog,
+    train: &RoutingDataset,
+    dev: &RoutingDataset,
+    seeds: &[i64],
+    policies: u64,
+    handwritten: Option<&HashMap<String, String, S>>,
+    options: DevelopOptions,
 ) -> Result<DevelopResult> {
     validate_seeds(seeds)?;
     let train_n = train.examples.len();
@@ -1012,12 +1114,24 @@ pub fn develop<S: BuildHasher>(
     let task_count = u64::try_from(tasks.len()).unwrap_or(u64::MAX);
     let budget = policies.saturating_mul(task_count);
 
+    // Search graders may share the call-local decision cache; replay never does.
+    let query_cache = match options
+        .query_cache
+        .then(|| supports(&selector).then(|| QueryCache::new(catalog, &selector)))
+        .flatten()
+    {
+        Some(built) => Some(built?),
+        None => None,
+    };
     let mut runs: HashMap<&'static str, Vec<RunRow>> = HashMap::new();
     let mut run_json_entries: Vec<(&'static str, PyJson)> = Vec::new();
     for method in METHODS {
         let mut rows = Vec::new();
         for &seed in seeds {
-            let mut grader = make_grader(catalog, &slots, train, &selector)?;
+            let mut grader = match &query_cache {
+                Some(cache) => make_cached_grader(catalog, &slots, train, &selector, cache)?,
+                None => make_grader(catalog, &slots, train, &selector)?,
+            };
             let config = SearchConfig {
                 radices: radices.clone(),
                 baseline: baseline.clone(),
@@ -1031,7 +1145,7 @@ pub fn develop<S: BuildHasher>(
                 |policy: &[u64], task: &String| grader.grade(policy, task.as_str()),
                 &config,
             )?;
-            if seed == seeds[0] {
+            if options.replay_all || seed == seeds[0] {
                 let mut replay_grader = make_grader(catalog, &slots, train, &selector)?;
                 replay_result(
                     &result,
@@ -1087,6 +1201,9 @@ pub fn develop<S: BuildHasher>(
         let json_rows = PyJson::Array(rows.iter().map(RunRow::to_pyjson).collect());
         run_json_entries.push((method, json_rows));
         runs.insert(method, rows);
+    }
+    if let Some(cache) = &query_cache {
+        cache.close();
     }
 
     let mut dev_by: HashMap<String, Vec<i64>> = HashMap::new();
@@ -1287,7 +1404,7 @@ pub fn develop<S: BuildHasher>(
     let frozen_descriptions = changed_descriptions(catalog, &frozen_catalog);
     let frozen_digest = digest_pyjson(&descriptions_pyjson(&frozen_descriptions))?;
 
-    let report = PyJson::object(vec![
+    let mut report_entries: Vec<(&str, PyJson)> = vec![
         ("train_n", PyJson::Int(train_i128)),
         ("dev_n", PyJson::Int(dev_i128)),
         (
@@ -1356,8 +1473,19 @@ pub fn develop<S: BuildHasher>(
             descriptions_pyjson(&frozen_descriptions),
         ),
         ("frozen_digest", PyJson::String(frozen_digest)),
-    ])
-    .to_value()?;
+    ];
+    if options.replay_all {
+        report_entries.push((
+            "replayed_seeds",
+            PyJson::Array(
+                seeds
+                    .iter()
+                    .map(|seed| PyJson::Int(i128::from(*seed)))
+                    .collect(),
+            ),
+        ));
+    }
+    let report = PyJson::object(report_entries).to_value()?;
     Ok(DevelopResult {
         report,
         frozen_catalog,
@@ -1371,6 +1499,23 @@ pub fn run_benchmark(
     dataset_path: &Path,
     seeds: &[i64],
     policies: u64,
+) -> Result<Value> {
+    run_benchmark_with_options(
+        skills_dir,
+        dataset_path,
+        seeds,
+        policies,
+        DevelopOptions::default(),
+    )
+}
+
+/// Run the full development-only benchmark with explicit options.
+pub fn run_benchmark_with_options(
+    skills_dir: &Path,
+    dataset_path: &Path,
+    seeds: &[i64],
+    policies: u64,
+    options: DevelopOptions,
 ) -> Result<Value> {
     let catalog = SkillCatalog::from_skills_dir(skills_dir)?;
     let entries: Vec<SkillEntry> = catalog
@@ -1398,13 +1543,14 @@ pub fn run_benchmark(
     }
     let train = dataset.split("train");
     let dev = dataset.split("dev");
-    let development = develop(
+    let development = develop_with_options(
         &catalog,
         &train,
         &dev,
         seeds,
         policies,
         None::<&HashMap<String, String>>,
+        options,
     )?;
     PyJson::object(vec![
         (
@@ -1435,6 +1581,8 @@ struct CliArgs {
     seeds: i64,
     first_seed: i64,
     policies: i64,
+    replay_all: bool,
+    query_cache: bool,
     output: Option<PathBuf>,
 }
 
@@ -1451,12 +1599,24 @@ fn parse_cli(argv: &[String]) -> CliParse {
     let mut seeds: i64 = 24;
     let mut first_seed: i64 = 0;
     let mut policies: i64 = 60;
+    let mut replay_all = false;
+    let mut query_cache = false;
     let mut output: Option<PathBuf> = None;
     let mut index = 0_usize;
     while index < argv.len() {
         let argument = &argv[index];
         if argument == "-h" || argument == "--help" {
             return CliParse::Help;
+        }
+        if argument == "--replay-all" {
+            replay_all = true;
+            index += 1;
+            continue;
+        }
+        if argument == "--query-cache" {
+            query_cache = true;
+            index += 1;
+            continue;
         }
         let (flag, inline) = match argument.split_once('=') {
             Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
@@ -1519,6 +1679,8 @@ fn parse_cli(argv: &[String]) -> CliParse {
         seeds,
         first_seed,
         policies,
+        replay_all,
+        query_cache,
         output,
     })
 }
@@ -1530,7 +1692,7 @@ pub fn main(argv: &[String]) -> i32 {
     let parsed = match parse_cli(argv) {
         CliParse::Help => {
             println!(
-                "usage: hermes-evolve-factory catalog --skills-dir PATH [--dataset PATH] [--seeds N] [--first-seed N] [--policies N] [--output PATH]"
+                "usage: hermes-evolve-factory catalog --skills-dir PATH [--dataset PATH] [--seeds N] [--first-seed N] [--policies N] [--replay-all] [--query-cache] [--output PATH]"
             );
             return 0;
         }
@@ -1556,11 +1718,16 @@ pub fn main(argv: &[String]) -> i32 {
     for offset in 0..parsed.seeds {
         seed_values.push(parsed.first_seed.saturating_add(offset));
     }
-    let report = match run_benchmark(
+    let options = DevelopOptions {
+        query_cache: parsed.query_cache,
+        replay_all: parsed.replay_all,
+    };
+    let report = match run_benchmark_with_options(
         &parsed.skills_dir,
         &dataset,
         &seed_values,
         u64::try_from(parsed.policies).unwrap_or(u64::MAX),
+        options,
     ) {
         Ok(report) => report,
         Err(error) => {

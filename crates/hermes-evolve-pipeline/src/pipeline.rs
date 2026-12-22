@@ -19,7 +19,8 @@ use hermes_evolve_lm::budget::CallBudget;
 use hermes_evolve_lm::roles::{Endpoint, EvolutionSpec, FactoryOptions, ModelFactory, Role};
 use hermes_evolve_optimize::lesson_probes::{
     PredictorResponder, ProbeReport, ProbeRunError, ProbeSet, Responder, gate as lesson_gate,
-    load_probes, sidecar_for,
+    gate_with_responder_id as lesson_gate_with_responder, load_probes, sidecar_for,
+    task_responder_id,
 };
 use hermes_evolve_optimize::proposer::SkillEditProposer;
 use hermes_evolve_optimize::skill_module::{
@@ -1648,17 +1649,25 @@ fn collect_constraints(
     }
     if prepared.probes.is_some() && all_pass {
         stages.start("lesson_probes", prepared.factory.budget());
+        // Only the default predictor responder stands in for the configured
+        // task route. An injected responder is arbitrary, so it stays
+        // unlabelled and its report is refused by offline pooling.
+        let responder_id = probe_responder
+            .is_none()
+            .then(|| probe_responder_id(&prepared.factory));
         match run_probe_gate(
             prepared.probes.as_ref(),
             &prepared.baseline_body,
             evolved_body,
             predictor,
             probe_responder,
+            responder_id.as_deref(),
         )? {
             ProbeGateOutcome::BudgetExhausted => {
                 return Ok(ConstraintOutcome::ProbeBudgetExhausted);
             }
-            ProbeGateOutcome::Done(Some((result, report))) => {
+            ProbeGateOutcome::Done(Some(boxed)) => {
+                let (result, report) = *boxed;
                 run.write_lesson_probes(&report.to_json_pretty())?;
                 let verdict = report.verdict();
                 if matches!(verdict, "error" | "invalid") {
@@ -1674,28 +1683,69 @@ fn collect_constraints(
 
 /// Outcome of the lesson-probe gate call.
 enum ProbeGateOutcome {
-    Done(Option<(ConstraintResult, ProbeReport)>),
+    Done(Option<Box<(ConstraintResult, ProbeReport)>>),
     BudgetExhausted,
 }
 
+/// Bind offline probe repeats to the configured task route.
+///
+/// The route is the task model, the expected served model, the sampling
+/// settings, and the resolved endpoint base URL, hashed through the shared
+/// responder identity helper. It labels evidence for pooling only when the
+/// predictor-backed default responder runs; an injected custom responder is
+/// never stamped with it. It is not a verified service receipt.
+fn probe_responder_id(factory: &ModelFactory) -> String {
+    let spec = factory.roles().get(&Role::Task);
+    let model = spec.map_or_else(String::new, |spec| spec.model.clone());
+    let expected_served_model = spec.and_then(|spec| spec.expected_served_model.clone());
+    let temperature = spec.and_then(|spec| spec.temperature);
+    let max_tokens = spec.and_then(|spec| spec.max_tokens);
+    let endpoint = spec
+        .and_then(|spec| spec.endpoint.as_ref())
+        .or_else(|| factory.options().endpoint());
+    let api_base = endpoint.map(|endpoint| endpoint.api_base().to_owned());
+    task_responder_id(
+        &model,
+        expected_served_model.as_deref(),
+        temperature,
+        max_tokens,
+        api_base.as_deref(),
+    )
+}
+
 /// Run lesion-validated probes with an injected or predictor-backed responder.
+///
+/// `responder_id` labels only the predictor-backed default responder. A
+/// custom responder is never stamped with the configured task-route identity:
+/// the report stays unlabelled, exactly like a reference `run_probes` call
+/// without `responder_id`, so offline pooling refuses it.
 fn run_probe_gate(
     probes: Option<&ProbeSet>,
     baseline: &str,
     candidate: &str,
     predictor: &dyn SkillPredictor,
     custom: Option<&mut dyn Responder>,
+    responder_id: Option<&str>,
 ) -> Result<ProbeGateOutcome> {
     let Some(probes) = probes else {
         return Ok(ProbeGateOutcome::Done(None));
     };
     let mut default_responder = PredictorResponder::new(predictor);
-    let responder: &mut dyn Responder = match custom {
-        Some(responder) => responder,
-        None => &mut default_responder,
+    let outcome = match custom {
+        Some(responder) => lesson_gate(Some(probes), baseline, candidate, responder),
+        None => match responder_id {
+            Some(responder_id) => lesson_gate_with_responder(
+                Some(probes),
+                baseline,
+                candidate,
+                &mut default_responder,
+                responder_id,
+            ),
+            None => lesson_gate(Some(probes), baseline, candidate, &mut default_responder),
+        },
     };
-    match lesson_gate(Some(probes), baseline, candidate, responder) {
-        Ok(result) => Ok(ProbeGateOutcome::Done(result)),
+    match outcome {
+        Ok(result) => Ok(ProbeGateOutcome::Done(result.map(Box::new))),
         Err(ProbeRunError::BudgetExhausted(_)) => Ok(ProbeGateOutcome::BudgetExhausted),
         Err(error) => Err(PipelineError::InvalidLessonProbes(error.to_string())),
     }

@@ -34,7 +34,7 @@ use hermes_evolve_factory::routing::{
     calibrate_lexical_with, check_integrity, check_integrity_with, decide_all, is_correct,
     normalize, stem, tokenize,
 };
-use hermes_evolve_factory::{HistoryRow, Loss};
+use hermes_evolve_factory::{HistoryRow, Loss, Result};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -1483,4 +1483,441 @@ fn run_benchmark_and_cli_roundtrip() {
         missing_error,
         hermes_evolve_factory::FactoryError::Io(_)
     ));
+}
+
+// ---- opt-in query cache and full replay ----
+
+use hermes_evolve_factory::catalog::{
+    DevelopOptions, develop_with_options, make_cached_grader, run_benchmark_with_options,
+};
+use hermes_evolve_factory::query_cache::QueryCache;
+use hermes_evolve_factory::{SearchConfig, replay_result, search};
+
+/// Every policy of the discovered slots, gene by gene.
+fn all_policies(slots: &[EditSlot]) -> Vec<Vec<u64>> {
+    let mut policies = vec![Vec::new()];
+    for slot in slots {
+        let mut next = Vec::new();
+        for policy in &policies {
+            for gene in 0..=(slot.options.len() as u64) {
+                let mut extended = policy.clone();
+                extended.push(gene);
+                next.push(extended);
+            }
+        }
+        policies = next;
+    }
+    policies
+}
+
+/// The toy catalog, train split, default selector, and discovered slots.
+fn toy_slots() -> (SkillCatalog, RoutingDataset, LexicalSelector, Vec<EditSlot>) {
+    let catalog = toy_catalog();
+    let dataset = toy_dataset();
+    let train = dataset.split("train");
+    let selector = LexicalSelector::default();
+    let slots = discover(&catalog, &train, &selector).unwrap();
+    (catalog, train, selector, slots)
+}
+
+/// Grades every (policy, task) pair and returns the loss vector.
+fn grade_all(
+    catalog: &SkillCatalog,
+    slots: &[EditSlot],
+    dataset: &RoutingDataset,
+    selector: &LexicalSelector,
+) -> Vec<Option<Loss>> {
+    let mut grader = make_grader(catalog, slots, dataset, selector).unwrap();
+    let policies = all_policies(slots);
+    let tasks: Vec<String> = dataset.examples.iter().map(|e| e.id.clone()).collect();
+    policies
+        .iter()
+        .flat_map(|policy| {
+            tasks
+                .iter()
+                .map(|task| grader.grade(policy, task).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn query_cache_matches_public_grader_and_is_call_local() {
+    let (catalog, train, selector, slots) = toy_slots();
+    let want = grade_all(&catalog, &slots, &train, &selector);
+    let cache = QueryCache::new(&catalog, &selector).unwrap();
+    let got = {
+        let mut cached = make_cached_grader(&catalog, &slots, &train, &selector, &cache).unwrap();
+        let policies = all_policies(&slots);
+        let tasks: Vec<String> = train.examples.iter().map(|e| e.id.clone()).collect();
+        policies
+            .iter()
+            .flat_map(|policy| {
+                tasks
+                    .iter()
+                    .map(|task| cached.grade(policy, task).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(got, want);
+    let warm = {
+        let mut cached = make_cached_grader(&catalog, &slots, &train, &selector, &cache).unwrap();
+        let policies = all_policies(&slots);
+        let tasks: Vec<String> = train.examples.iter().map(|e| e.id.clone()).collect();
+        policies
+            .iter()
+            .flat_map(|policy| {
+                tasks
+                    .iter()
+                    .map(|task| cached.grade(policy, task).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(warm, want);
+    assert!(cache.misses() > 0);
+    assert!(cache.hits() > 0);
+    // Closing releases the memos: the same decision becomes a miss again.
+    let before_misses = cache.misses();
+    cache.close();
+    let mut cached = make_cached_grader(&catalog, &slots, &train, &selector, &cache).unwrap();
+    let first_task = &train.examples[0].id;
+    cached.grade(&all_policies(&slots)[1], first_task).unwrap();
+    assert_eq!(cache.misses(), before_misses + 1);
+}
+
+#[test]
+fn query_cache_never_carries_labels_across_examples() {
+    let (catalog, train, selector, slots) = toy_slots();
+    let names: Vec<String> = {
+        let mut names: Vec<String> = catalog.names().into_iter().collect();
+        names.sort();
+        names
+    };
+    let mut examples = train.examples.clone();
+    for (index, entry) in train.examples.iter().enumerate() {
+        let expected = if index % 2 == 0 {
+            names
+                .iter()
+                .find(|name| entry.expected.as_deref() != Some(name.as_str()))
+                .cloned()
+        } else {
+            None
+        };
+        examples.push(RoutingExample {
+            id: format!("{}-rq", entry.id),
+            query: format!("{} please", entry.query),
+            expected,
+            kind: if index % 2 == 0 {
+                "positive".to_owned()
+            } else {
+                "no_skill".to_owned()
+            },
+            decoy: None,
+            ..entry.clone()
+        });
+    }
+    let data = RoutingDataset { examples };
+    let cache = QueryCache::new(&catalog, &selector).unwrap();
+    let want = grade_all(&catalog, &slots, &data, &selector);
+    let got = {
+        let mut cached = make_cached_grader(&catalog, &slots, &data, &selector, &cache).unwrap();
+        let policies = all_policies(&slots);
+        let tasks: Vec<String> = data.examples.iter().map(|e| e.id.clone()).collect();
+        policies
+            .iter()
+            .flat_map(|policy| {
+                tasks
+                    .iter()
+                    .map(|task| cached.grade(policy, task).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(got, want);
+    let cold_hits = cache.hits();
+
+    let flipped: Vec<RoutingExample> = data
+        .examples
+        .iter()
+        .map(|entry| RoutingExample {
+            expected: if entry.expected.is_some() {
+                None
+            } else {
+                Some(names[0].clone())
+            },
+            kind: if entry.expected.is_some() {
+                "no_skill".to_owned()
+            } else {
+                "positive".to_owned()
+            },
+            decoy: None,
+            ..entry.clone()
+        })
+        .collect();
+    let flipped = RoutingDataset { examples: flipped };
+    let want2 = grade_all(&catalog, &slots, &flipped, &selector);
+    assert_ne!(want2, want);
+    let got2 = {
+        let mut cached = make_cached_grader(&catalog, &slots, &flipped, &selector, &cache).unwrap();
+        let policies = all_policies(&slots);
+        let tasks: Vec<String> = flipped.examples.iter().map(|e| e.id.clone()).collect();
+        policies
+            .iter()
+            .flat_map(|policy| {
+                tasks
+                    .iter()
+                    .map(|task| cached.grade(policy, task).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(got2, want2);
+    // Every decision was reused from the memo; no label was carried over.
+    let decisions = want2.iter().filter(|loss| loss.is_some()).count();
+    assert_eq!(cache.hits() - cold_hits, decisions);
+}
+
+#[test]
+fn query_cache_selector_guards_and_fallback() {
+    let (catalog, train, selector, slots) = toy_slots();
+    let cache = QueryCache::new(&catalog, &selector).unwrap();
+    let mut cached = make_cached_grader(&catalog, &slots, &train, &selector, &cache).unwrap();
+    let policy = all_policies(&slots)[1].clone();
+    let task = train.examples[0].id.clone();
+    cached.grade(&policy, &task).unwrap();
+    let mut shifted = selector.clone();
+    shifted.threshold = 99.0;
+    let error = make_cached_grader(&catalog, &slots, &train, &shifted, &cache)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "query cache belongs to another catalog or selector"
+    );
+    for unsupported in [
+        LexicalSelector::new(
+            vec![
+                "name".to_owned(),
+                "description".to_owned(),
+                "body".to_owned(),
+            ],
+            0.0,
+            0.0,
+        ),
+        {
+            let mut other = LexicalSelector::default();
+            other.k1 = 1.5;
+            other
+        },
+    ] {
+        assert!(!hermes_evolve_factory::query_cache::supports(&unsupported));
+        assert_eq!(
+            QueryCache::new(&catalog, &unsupported)
+                .err()
+                .unwrap()
+                .to_string(),
+            "query cache supports only the default LexicalSelector"
+        );
+    }
+    let mut reordered = toy_catalog().entries.clone();
+    reordered.reverse();
+    let other_catalog = SkillCatalog::new(reordered).unwrap();
+    let error = cache.view(&other_catalog).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "candidate does not share the cached base catalog names"
+    );
+}
+
+#[test]
+fn query_cache_honours_shifted_thresholds() {
+    let (catalog, train, _selector, slots) = toy_slots();
+    let mut shifted = LexicalSelector::default();
+    shifted.threshold = 1.5;
+    shifted.margin = 0.1;
+    let want = grade_all(&catalog, &slots, &train, &shifted);
+    let cache = QueryCache::new(&catalog, &shifted).unwrap();
+    let got = {
+        let mut cached = make_cached_grader(&catalog, &slots, &train, &shifted, &cache).unwrap();
+        let policies = all_policies(&slots);
+        let tasks: Vec<String> = train.examples.iter().map(|e| e.id.clone()).collect();
+        policies
+            .iter()
+            .flat_map(|policy| {
+                tasks
+                    .iter()
+                    .map(|task| cached.grade(policy, task).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(got, want);
+}
+
+#[test]
+fn query_cache_develop_report_is_unchanged_and_call_local() {
+    let catalog = toy_catalog();
+    let dataset = toy_dataset();
+    let train = dataset.split("train");
+    let dev = dataset.split("dev");
+    let hand = handwritten_maps();
+    let options = DevelopOptions {
+        query_cache: true,
+        replay_all: false,
+    };
+    let base = develop(&catalog, &train, &dev, &[0, 1, 2], 6, Some(&hand)).unwrap();
+    let first =
+        develop_with_options(&catalog, &train, &dev, &[0, 1, 2], 6, Some(&hand), options).unwrap();
+    let second =
+        develop_with_options(&catalog, &train, &dev, &[0, 1, 2], 6, Some(&hand), options).unwrap();
+    assert_eq!(first.report, base.report);
+    assert_eq!(second.report, base.report);
+}
+
+#[test]
+fn full_replay_checks_each_seed_and_adds_replayed_seeds() {
+    let catalog = toy_catalog();
+    let dataset = toy_dataset();
+    let train = dataset.split("train");
+    let dev = dataset.split("dev");
+    let hand = handwritten_maps();
+    let seeds = [7_i64, 4, 29];
+    let mut base = develop(&catalog, &train, &dev, &seeds, 6, Some(&hand))
+        .unwrap()
+        .report;
+    assert!(base.get("replayed_seeds").is_none());
+    let options = DevelopOptions {
+        query_cache: true,
+        replay_all: true,
+    };
+    let mut report = develop_with_options(&catalog, &train, &dev, &seeds, 6, Some(&hand), options)
+        .unwrap()
+        .report;
+    assert_eq!(
+        report.as_object_mut().unwrap().remove("replayed_seeds"),
+        Some(json!([7, 4, 29]))
+    );
+    assert_eq!(report, base);
+    base.as_object_mut().unwrap().remove("runs");
+    assert_ne!(report, base);
+}
+
+#[test]
+fn replay_verifies_any_seed_with_a_fresh_public_grader() {
+    let (catalog, train, selector, slots) = toy_slots();
+    let mut clean = make_grader(&catalog, &slots, &train, &selector).unwrap();
+    let mut flipped_once = false;
+    let tasks: Vec<String> = train.examples.iter().map(|e| e.id.clone()).collect();
+    let config = SearchConfig {
+        radices: slots
+            .iter()
+            .map(|slot| 1 + slot.options.len() as u64)
+            .collect(),
+        baseline: vec![0; slots.len()],
+        tasks: tasks.clone(),
+        budget: 60,
+        seed: 12,
+        method: "hill".to_owned(),
+        radius: Some(8),
+    };
+    let mut faulty = |policy: &[u64], task: &String| -> Result<Option<Loss>> {
+        let loss = clean.grade(policy, task.as_str())?;
+        if !flipped_once {
+            flipped_once = true;
+            return Ok(loss.map(|loss| match loss {
+                Loss::Int(value) => Loss::Int(1 - value),
+                other @ Loss::Float(_) => other,
+            }));
+        }
+        Ok(loss)
+    };
+    let recorded = search(&mut faulty, &config).unwrap();
+    assert!(flipped_once);
+    let mut replay = make_grader(&catalog, &slots, &train, &selector).unwrap();
+    let error = replay_result(
+        &recorded,
+        |policy: &[u64], task: &String| replay.grade(policy, task.as_str()),
+        &config,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "replay mismatch");
+}
+
+#[test]
+fn query_cache_and_replay_all_cli_roundtrip() {
+    let temporary = tempdir().unwrap();
+    let skills = temporary.path().join("skills");
+    for (name, description) in HANDWRITTEN_ENTRIES {
+        write_skill(
+            &skills,
+            &format!("{name}/SKILL.md"),
+            &quoted_skill(name, description),
+        );
+    }
+    let dataset = RoutingDataset {
+        examples: vec![
+            example(
+                "t1",
+                "send email messages search inbox",
+                Some("maps"),
+                "train",
+                "positive",
+            ),
+            example("d1", "travel plans by car", Some("maps"), "dev", "positive"),
+            example(
+                "x1",
+                "route planning across town",
+                Some("maps"),
+                "test",
+                "positive",
+            ),
+        ],
+    };
+    let data_path = temporary.path().join("dataset.jsonl");
+    dataset.save(&data_path).unwrap();
+    let plain = run_benchmark(&skills, &data_path, &[0, 1], 2).unwrap();
+    let cached = run_benchmark_with_options(
+        &skills,
+        &data_path,
+        &[0, 1],
+        2,
+        DevelopOptions {
+            query_cache: true,
+            replay_all: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(cached, plain);
+    let output = temporary.path().join("report.json");
+    let code = main(&[
+        "--skills-dir".to_owned(),
+        skills.to_string_lossy().into_owned(),
+        "--dataset".to_owned(),
+        data_path.to_string_lossy().into_owned(),
+        "--seeds".to_owned(),
+        "3".to_owned(),
+        "--first-seed".to_owned(),
+        "10".to_owned(),
+        "--policies".to_owned(),
+        "2".to_owned(),
+        "--query-cache".to_owned(),
+        "--replay-all".to_owned(),
+        "--output".to_owned(),
+        output.to_string_lossy().into_owned(),
+    ]);
+    assert_eq!(code, 0);
+    let mut parsed: Value = serde_json::from_str(&fs::read_to_string(&output).unwrap()).unwrap();
+    assert_eq!(parsed["development"]["replayed_seeds"], json!([10, 11, 12]));
+    parsed["development"]
+        .as_object_mut()
+        .unwrap()
+        .remove("replayed_seeds");
+    let mut comparable = run_benchmark(&skills, &data_path, &[10, 11, 12], 2).unwrap();
+    comparable["development"]
+        .as_object_mut()
+        .unwrap()
+        .remove("replayed_seeds");
+    assert_eq!(parsed["development"], comparable["development"]);
 }

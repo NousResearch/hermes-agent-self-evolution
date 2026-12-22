@@ -9,6 +9,8 @@ pub mod error;
 pub mod lesson_probes;
 /// Constraint-aware instruction propositions for skill evolution.
 pub mod proposer;
+/// Reference-compatible JSON encoding for identity digests.
+pub mod pyjson;
 /// Self-contained SHA-256 for exact probe-removal digests.
 pub mod sha256;
 /// Skill document loading, discovery, and module wrapping.

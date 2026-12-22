@@ -10,6 +10,24 @@ python -m evolution.factory.catalog --skills-dir ../hermes/skills \
   --routing-root ../r-routing --seeds 24 --policies 60 --output development.json
 ```
 
+By default the benchmark independently replays **only the first supplied seed**
+for each method. Add `--replay-all` to verify every method and seed before
+selection. This reruns each search with a fresh uncached public grader even
+when `--query-cache` is enabled. A mismatch aborts before writing the report.
+A successful full run adds `development.replayed_seeds` to the JSON. Other
+fields, including the search budgets and commitments, are unchanged. Allow
+roughly another search worth of CPU time. This checks reproducibility on the
+same inputs, not the correctness of the shared grading rule.
+
+`--query-cache` (off by default) gives the search graders of one run a shared
+incremental BM25 decision cache (`evolution.factory.query_cache`). It stores
+routing decisions only: each loss is still scored against the example's own
+label. The cache lives for one `develop` call. Replay keeps the public
+grader, and any selector other than the default lexical router uses the public
+path. The report is the same, field for field. On the public catalog (one CPU,
+3 alternating reps) median benchmark CPU was 1.14–1.19x lower (paired reps
+1.12–1.21x), with grade logs identical at 24x60, 8x120 and 48x20 seeds x policies.
+
 The saved JSON includes `development.runs[method][i].crossover` for each seed.
 It counts scored crossover children and reports `refuted` attempts separately:
 a contract violation stops grading and is not a task failure vector. A `count_wins`
