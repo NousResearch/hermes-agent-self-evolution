@@ -454,9 +454,10 @@ def _sha(text: str) -> str:
 def run_identity(baseline: str, candidate: str, probes: list[LessonProbe], samples: int,
                  diagnose_dead: bool) -> dict:
     """Digests of everything a repeat must hold fixed. Responder identity is added by the caller."""
-    spec = json.dumps([asdict(p) for p in probes], sort_keys=True, ensure_ascii=False)
+    spec = json.dumps([asdict(p) for p in probes], sort_keys=True)
     return {"baseline_sha256": _sha(baseline), "candidate_sha256": _sha(candidate),
-            "probes_sha256": _sha(spec), "samples": samples, "diagnose_dead": bool(diagnose_dead),
+            "probes_sha256": _sha(spec), "roster": [[p.lesson_id, p.required] for p in probes],
+            "samples": samples, "diagnose_dead": bool(diagnose_dead),
             "identical": candidate == baseline}
 
 
@@ -593,7 +594,7 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
 # ── Offline pooled instability diagnostic (report only) ─────────────────────
 
 ARMS = ("baseline", "lesion", "candidate")
-_IDENTITY_KEYS = {"baseline_sha256", "candidate_sha256", "probes_sha256", "samples", "diagnose_dead", "identical"}
+_IDENTITY_KEYS = {"roster", "baseline_sha256", "candidate_sha256", "probes_sha256", "samples", "diagnose_dead", "identical"}
 
 
 class IncompatibleEvidence(ValueError):
@@ -667,6 +668,10 @@ def pool_repeats(reports: list) -> dict:
     for i, d in enumerate(dicts, 1):
         if [o.get("lesson_id") if isinstance(o, dict) else None for o in d["outcomes"]] != order:
             raise IncompatibleEvidence(f"report {i}: probe roster or order differs from report 1")
+        roster = [[o["lesson_id"], o.get("required")] for o in d["outcomes"]]
+        if any(type(flag) is not bool for _, flag in roster) or roster != first["roster"]:
+            raise IncompatibleEvidence(f"report {i}: roster or required flags differ from identity")
+        expected = ProbeReport(samples=n, call_budget=worst_case_calls(len(order), n))
         for o in d["outcomes"]:
             s, where = o.get("samples"), f"report {i} probe {o['lesson_id']!r}"
             if not isinstance(s, dict) or not set(s) <= set(ARMS) or any(
@@ -676,13 +681,26 @@ def pool_repeats(reports: list) -> dict:
             status, allowed = _expected(s, identical, dd)
             if status == "error" or o.get("status") != status or set(s) != allowed:
                 raise IncompatibleEvidence(f"{where}: status {o.get('status')!r} inconsistent with raw samples")
-            if status == "discriminating" and "candidate" in s:
-                want = True if all(s["candidate"]) else False if not any(s["candidate"]) else None
-                if o.get("candidate_passed") is not want:
-                    raise IncompatibleEvidence(f"{where}: candidate_passed inconsistent with raw samples")
+            def value(arm):
+                draws = s.get(arm, [])
+                return draws[0] if len(set(draws)) == 1 else None
+
+            reused = identical and (status == "discriminating" or (dd and status == "dead"))
+            row = ProbeOutcome(o["lesson_id"], status, value("baseline"), value("lesion"),
+                               True if reused else value("candidate"), required=o["required"])
+            for attr in ("baseline_passed", "lesion_passed", "candidate_passed", "regressed",
+                          "inconclusive", "lost_behavior"):
+                if attr not in o or o[attr] is not getattr(row, attr):
+                    raise IncompatibleEvidence(f"{where}: {attr} inconsistent with raw samples")
+            expected.outcomes.append(row)
         drawn_count = sum(len(v) for o in d["outcomes"] for v in o["samples"].values())
         if type(d.get("responder_calls")) is not int or d["responder_calls"] != drawn_count:
             raise IncompatibleEvidence(f"report {i}: responder_calls inconsistent with raw samples")
+        expected.responder_calls = drawn_count
+        canonical = expected.to_dict()
+        for key in ("passed", "verdict", "summary", "lost_behaviors", "uncovered_required", "call_budget"):
+            if type(d.get(key)) is not type(canonical[key]) or d[key] != canonical[key]:
+                raise IncompatibleEvidence(f"report {i}: {key} inconsistent with raw samples")
     probes = []
     for j, lid in enumerate(order):
         outs = [d["outcomes"][j] for d in dicts]

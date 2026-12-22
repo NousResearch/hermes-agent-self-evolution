@@ -136,6 +136,37 @@ def test_diagnostic_arm_is_a_separate_sample_stream():
         pool_repeats(rows)
 
 
+@pytest.mark.parametrize("change", ["shortcut", "skipped", "diagnostic", "renamed", "required", "verdict"])
+def test_pool_rejects_contradictions_even_when_repeated(change):
+    def respond(text, prompt):
+        return lp.extractive_responder(BASE, prompt) if change == "diagnostic" and text != "other" else ""
+
+    if change == "diagnostic":
+        r = _run("other", respond, probes=PROBES[:1], diagnose_dead=True)
+        assert r["outcomes"][0]["lost_behavior"]
+    elif change == "skipped":
+        r = _run(BASE, respond)
+    else:
+        r = _run(BASE, lp.extractive_responder)
+    pool_repeats([r, r])
+    row = r["outcomes"][0]
+    if change == "renamed":
+        row["lesson_id"] += "-changed"
+    elif change == "required":
+        row["required"] = not row["required"]
+    elif change == "verdict":
+        r["verdict"] = "regression"
+    else:
+        row["candidate_passed"] = not row["candidate_passed"]
+    with pytest.raises(IncompatibleEvidence):
+        pool_repeats([r, r])
+
+
+def test_escaped_surrogate_in_scenario_does_not_break_identity():
+    p = lp._parse_probe(dict(probe_dicts()[0], scenario="alpha\ud800"), "fixture")
+    assert _run(BASE, lp.extractive_responder, probes=[p])["identity"]["probes_sha256"]
+
+
 def _mut_legacy(r):
     r.pop("identity")
 

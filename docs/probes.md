@@ -152,7 +152,11 @@ they report one of these states:
 * `identical_shortcut`: the candidate equals the baseline, and the probe reached the candidate step. The
   candidate was never sampled, so no instability is claimed for it.
 
-`statuses` and `status_changed` report the label changes separately. Verdicts are listed as recorded, and
+`statuses` and `status_changed` compare the raw probe status, not the candidate verdict. A change from
+kept to regressed on a discriminating probe keeps that status but mixes its candidate samples. Pooling
+checks the ordered lesson IDs, required flags, all arm outcomes and derived verdicts. It checks consistency
+of trusted files, not authenticity: rewriting all inputs and their identity can fabricate an observation.
+Verdicts are listed as recorded, and
 `pool_repeats` never changes a status, a verdict or a default.
 
 Pooling refuses `IncompatibleEvidence`, and the CLI prints `REFUSED` and exits 2, when:
