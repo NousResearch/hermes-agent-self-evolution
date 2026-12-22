@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{ReportError, Result};
 use crate::fsutil::{
-    atomic_write, expand_tilde, is_symlink, normalize_lexical, read_capped, resolve_path,
+    atomic_write, expand_tilde, is_symlink, normalize_lexical, path_text, read_capped, resolve_path,
 };
 use crate::library::types::{Inventory, MovedEntry, SkillEntry, Snapshot, SnapshotDiff};
 use crate::limits::{MAX_SNAPSHOT_BYTES, SNAPSHOT_SCHEMA};
@@ -139,9 +139,9 @@ fn key_skills(snapshot: &Snapshot) -> BTreeMap<(String, String), &SkillEntry> {
     keyed
 }
 
-/// Join a `(root, rel_path)` key with a forward slash.
+/// Rebuild a `(root, rel_path)` key as a native path string.
 fn join_key(key: &(String, String)) -> String {
-    format!("{}/{}", key.0, key.1)
+    path_text(&Path::new(&key.0).join(&key.1))
 }
 
 /// Format a string with the reference single-quote representation.

@@ -51,6 +51,16 @@ fn write_skill(root: &Path, rel: &str, name: &str, body: &str) -> PathBuf {
     )
 }
 
+/// Build the native `root/<parts>/SKILL.md` path text used in report documents.
+fn skill_file_text(root: &Path, parts: &[&str]) -> String {
+    let mut path = root.to_path_buf();
+    for part in parts {
+        path.push(part);
+    }
+    path.push("SKILL.md");
+    path.display().to_string()
+}
+
 /// Build a minimal in-memory skill entry for duplicate-report limit tests.
 fn bare_skill(path: &str, digest: &str, body: &str) -> SkillEntry {
     SkillEntry {
@@ -371,21 +381,21 @@ fn resolution_report_prefers_directory_matches_in_root_order() {
         .collect();
     assert_eq!(
         report["github"].resolves_to,
-        first_root.join("a/github/SKILL.md").display().to_string()
+        skill_file_text(&first_root, &["a", "github"])
     );
     assert_eq!(report["github"].via, "directory");
     assert_eq!(
         report["github"].shadowed,
-        vec![second_root.join("b/github/SKILL.md").display().to_string()]
+        vec![skill_file_text(&second_root, &["b", "github"])]
     );
     assert_eq!(
         report["deploy"].resolves_to,
-        second_root.join("d/deploy/SKILL.md").display().to_string()
+        skill_file_text(&second_root, &["d", "deploy"])
     );
     assert_eq!(report["deploy"].via, "directory");
     assert_eq!(
         report["deploy"].shadowed,
-        vec![first_root.join("c/helper/SKILL.md").display().to_string()]
+        vec![skill_file_text(&first_root, &["c", "helper"])]
     );
     assert!(!report.contains_key("other"));
     assert!(!report.contains_key("helper"));
@@ -1023,30 +1033,15 @@ fn snapshots_roundtrip_and_diff_by_root_and_relative_path() {
     write_skill(&root, "b/x", "dup", "changed");
     let second = snapshot_view(&inventory(&search_roots, Some(&datasets)));
     let diff = compare_snapshot(&second, &first).unwrap();
-    assert_eq!(
-        diff.added,
-        vec![root.join("a/moved/SKILL.md").display().to_string()]
-    );
-    assert_eq!(
-        diff.removed,
-        vec![root.join("a/x/SKILL.md").display().to_string()]
-    );
-    assert_eq!(
-        diff.changed,
-        vec![root.join("b/x/SKILL.md").display().to_string()]
-    );
+    assert_eq!(diff.added, vec![skill_file_text(&root, &["a", "moved"])]);
+    assert_eq!(diff.removed, vec![skill_file_text(&root, &["a", "x"])]);
+    assert_eq!(diff.changed, vec![skill_file_text(&root, &["b", "x"])]);
     assert_eq!(diff.moved.len(), 1);
-    assert_eq!(
-        diff.moved[0].from,
-        root.join("a/x/SKILL.md").display().to_string()
-    );
-    assert_eq!(
-        diff.moved[0].to,
-        root.join("a/moved/SKILL.md").display().to_string()
-    );
+    assert_eq!(diff.moved[0].from, skill_file_text(&root, &["a", "x"]));
+    assert_eq!(diff.moved[0].to, skill_file_text(&root, &["a", "moved"]));
     assert_eq!(
         diff.dataset_readiness_lost,
-        vec![root.join("b/x/SKILL.md").display().to_string()]
+        vec![skill_file_text(&root, &["b", "x"])]
     );
 }
 
@@ -1081,6 +1076,59 @@ fn snapshot_write_refuses_skill_roots_and_symlinks() {
         assert!(error.to_string().contains("symlinked snapshot path"));
         assert!(!directory.path().join("elsewhere.json").exists());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_write_refuses_dangling_symlink_roots_with_parent_steps() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("s");
+    write_skill(&root, "a", "a", "b");
+    let snapshot = snapshot_view(&inventory(std::slice::from_ref(&root), None));
+    let dangling = directory.path().join("dangling");
+    symlink(directory.path().join("missing/leaf"), &dangling).unwrap();
+    let escaped = directory.path().join("missing/skills/snap.json");
+    let roots = [dangling.join("..").join("skills")];
+    let error = write_snapshot(&escaped, &snapshot, &roots).unwrap_err();
+    assert!(error.to_string().contains("inside skill root"));
+    assert!(!escaped.exists());
+    assert!(!directory.path().join("missing").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_write_fails_closed_on_symlink_loops_and_hop_limit_chains() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("s");
+    write_skill(&root, "a", "a", "b");
+    let snapshot = snapshot_view(&inventory(std::slice::from_ref(&root), None));
+    let looped = directory.path().join("loop");
+    fs::create_dir_all(&looped).unwrap();
+    symlink("b", looped.join("a")).unwrap();
+    symlink("a", looped.join("b")).unwrap();
+    let loop_target = directory.path().join("out/loop.json");
+    let loop_roots = [looped.join("a/../skills")];
+    let error = write_snapshot(&loop_target, &snapshot, &loop_roots).unwrap_err();
+    assert!(
+        error.to_string().contains("too many symlink hops"),
+        "unexpected error: {error}"
+    );
+    assert!(!loop_target.exists());
+    let chained = directory.path().join("chain");
+    fs::create_dir_all(&chained).unwrap();
+    symlink("missing/leaf", chained.join("l40")).unwrap();
+    for index in (0..40).rev() {
+        symlink(format!("l{}", index + 1), chained.join(format!("l{index}"))).unwrap();
+    }
+    let chain_target = directory.path().join("out/chain.json");
+    let chain_roots = [chained.join("l0/../skills")];
+    let error = write_snapshot(&chain_target, &snapshot, &chain_roots).unwrap_err();
+    assert!(
+        error.to_string().contains("too many symlink hops"),
+        "unexpected error: {error}"
+    );
+    assert!(!chain_target.exists());
+    assert!(!chained.join("missing").exists());
 }
 
 #[test]

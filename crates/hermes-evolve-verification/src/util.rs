@@ -1,6 +1,7 @@
 //! Bounded filesystem helpers, Python-compatible numeric utilities, and input traits.
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -362,17 +363,82 @@ fn refuse_symlink(path: &Path) -> VerificationError {
     VerificationError::Value(format!("symbolic link refused: {}", path.display()))
 }
 
-/// Resolve a path to an absolute path, following existing symlinks.
+/// Maximum symlink expansions performed while resolving a single path.
+///
+/// Exceeding this budget fails closed so symlink loops terminate with an
+/// error instead of leaving an unexpanded link in the result.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Resolve a path to an absolute path, following symlinks component by
+/// component.
+///
+/// Components are walked left to right through a bounded queue: every
+/// appended component is checked with `symlink_metadata` and expanded as soon
+/// as it is appended, even when the link target does not exist, so a later
+/// `..` pops the expanded target's parent instead of the link's own location.
+/// A relative target replaces just the link component, an absolute target
+/// also resets the resolved prefix. A component that is still a symlink once
+/// `MAX_SYMLINK_HOPS` link reads have been performed fails closed instead of
+/// being left unexpanded, so no unexpanded link survives for a later `..` to
+/// pop, and symlink loops terminate with an error rather than a silently
+/// truncated path. Every `..` therefore pops an already expanded prefix,
+/// leaving no `..` components in the finished path: the longest existing
+/// ancestor is canonicalized and the missing suffix is re-appended, matching
+/// non-strict path resolution.
+/// Canonicalizing that shared ancestor also keeps the suffix comparable to
+/// roots resolved through the same ancestor, including Windows paths whose
+/// canonical form expands short names or adds a verbatim prefix.
 pub fn resolve_path(path: &Path) -> Result<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()?.join(path)
     };
-    if let Ok(canonical) = absolute.canonicalize() {
+    let mut queue: VecDeque<OsString> = absolute
+        .components()
+        .map(|component| component.as_os_str().to_os_string())
+        .collect();
+    let mut resolved = PathBuf::new();
+    let mut hops = 0usize;
+    while let Some(component) = queue.pop_front() {
+        if component == ".." {
+            resolved.pop();
+            continue;
+        }
+        if component == "." {
+            continue;
+        }
+        resolved.push(component);
+        let metadata = match fs::symlink_metadata(&resolved) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.file_type().is_symlink() {
+            continue;
+        }
+        if hops >= MAX_SYMLINK_HOPS {
+            return Err(VerificationError::Value(format!(
+                "too many symlink hops resolving {} at {}",
+                path.display(),
+                resolved.display()
+            )));
+        }
+        let target = fs::read_link(&resolved)?;
+        hops += 1;
+        if target.is_absolute() {
+            resolved.clear();
+        } else {
+            resolved.pop();
+        }
+        for part in target.components().rev() {
+            queue.push_front(part.as_os_str().to_os_string());
+        }
+    }
+    if let Ok(canonical) = resolved.canonicalize() {
         return Ok(canonical);
     }
-    let mut existing = absolute.as_path();
+    let mut existing = resolved.as_path();
     let mut suffix: Vec<OsString> = Vec::new();
     while let Some(name) = existing.file_name() {
         suffix.push(name.to_os_string());
@@ -381,14 +447,14 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf> {
         };
         existing = parent;
         if let Ok(canonical) = existing.canonicalize() {
-            let mut resolved = canonical;
+            let mut output = canonical;
             for segment in suffix.iter().rev() {
-                resolved.push(segment);
+                output.push(segment);
             }
-            return Ok(normalize_lexical(&resolved));
+            return Ok(normalize_lexical(&output));
         }
     }
-    Ok(normalize_lexical(&absolute))
+    Ok(normalize_lexical(&resolved))
 }
 
 /// Return an absolute path without resolving symlinks.

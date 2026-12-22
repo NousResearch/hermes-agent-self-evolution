@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde_json::{Map, Value, json};
 
@@ -26,11 +26,35 @@ fn path_to_posix(path: &Path) -> String {
     let parts: Vec<String> = path
         .components()
         .filter_map(|component| match component {
-            std::path::Component::Normal(value) => Some(value.to_string_lossy().into_owned()),
+            Component::Normal(value) => Some(value.to_string_lossy().into_owned()),
             _ => None,
         })
         .collect();
     parts.join("/")
+}
+
+/// Strip drive and root components so an absolute path can be mirrored below a
+/// cache prefix the way CPython's `PYTHONPYCACHEPREFIX` layout does.
+///
+/// UNC prefixes keep their server and share components, matching CPython's
+/// rule of stripping only the drive letter and leading separators.
+fn root_relative(path: &Path) -> PathBuf {
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                if let Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) =
+                    prefix.kind()
+                {
+                    relative.push(server);
+                    relative.push(share);
+                }
+            }
+            Component::RootDir => {}
+            other => relative.push(other.as_os_str()),
+        }
+    }
+    relative
 }
 
 fn normalize_posix(name: &str) -> String {
@@ -172,7 +196,7 @@ fn redirected_entries(root: &Path, name: &str, prefix: &Path) -> Result<Vec<Stri
     let Some(file_name) = source.file_name().and_then(|value| value.to_str()) else {
         return Ok(Vec::new());
     };
-    let relative_parent = parent.strip_prefix(Path::new("/")).unwrap_or(parent);
+    let relative_parent = root_relative(parent);
     let directory = prefix.join(relative_parent);
     let entries = match fs::read_dir(&directory) {
         Ok(entries) => entries,
