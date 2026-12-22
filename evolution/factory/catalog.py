@@ -192,6 +192,34 @@ def make_grader(catalog, slots, dataset, selector):
     return grade
 
 
+def _crossover_audit(history):
+    """Describe binary train outcomes after search; never use refutations as task scores."""
+    counts = dict(scored=0, refuted=0, nested=0, nested_wins=0, count_wins=0,
+                  preserving_wins=0, shared_pass_losses=0)
+    failures = {}
+    for row in history:
+        cross = row['op'] == 'cross'
+        if row['status'] != 'scored':
+            counts['refuted'] += int(cross)
+            continue
+        child = {i for i, loss in enumerate(row['losses']) if loss}
+        failures[tuple(row['genes'])] = child
+        if not cross:
+            continue
+        a, b = (failures[tuple(parent)] for parent in row['parents'])
+        baseline = failures[tuple(history[0]['genes'])]
+        left, right = baseline - a, baseline - b
+        nested = left <= right or right <= left
+        wins = len(child) < min(len(a), len(b))
+        counts['scored'] += 1
+        counts['nested'] += int(nested)
+        counts['nested_wins'] += int(nested and wins)
+        counts['count_wins'] += int(wins)
+        counts['preserving_wins'] += int(child < a and child < b)
+        counts['shared_pass_losses'] += int(bool(child - (a | b)))
+    return counts
+
+
 def _sign_p(wins, losses):
     n = wins + losses
     if not n:
@@ -264,7 +292,7 @@ def develop(catalog, train, dev, *, seeds, policies, handwritten=None):
                              scored=sum(h['status'] == 'scored' for h in res['history']),
                              attempts=len(res['history']), niches=res['niches'], edits=sum(g != 0 for g in win),
                              train_hits=t, dev_hits=d, train=round(t / nt, 4), dev=round(d / nd, 4),
-                             commitment=res['commitment']))
+                             commitment=res['commitment'], crossover=_crossover_audit(res['history'])))
         runs[method] = rows
     dev_by = {m: [r['dev_hits'] for r in runs[m]] for m in METHODS}
     summary = {m: dict(train_mean=round(sum(r['train_hits'] for r in runs[m]) / (nt * len(runs[m])), 4),

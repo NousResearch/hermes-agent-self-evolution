@@ -117,10 +117,25 @@ def test_search_rejects_holdout_in_train_and_duplicate_dev_votes():
                        seeds=[0], policies=2, handwritten={})
 
 
+def test_crossover_audit_distinguishes_net_gains_from_preservation():
+    def row(genes, losses, parents=()):
+        return dict(genes=[genes], parents=[[p] for p in parents], losses=losses,
+                    status='refuted' if None in losses else 'scored', op='cross' if parents else 'sample')
+
+    rows = [row(0, [1, 1, 1, 1, 0]), row(1, [0, 1, 1, 1, 0]), row(2, [1, 0, 1, 1, 0]),
+            row(3, [0, 0, 1, 1, 0], (1, 2)),  # preserves every parental pass
+            row(4, [1, 0, 0, 1, 0], (1, 2)),  # net gain, drops parent 1's first pass
+            row(5, [0, 0, 0, 0, 1], (1, 3)),  # even a nested pair can win, losing a shared pass
+            row(6, [None] * 5, (1, 2))]
+    assert cs._crossover_audit(rows) == dict(scored=3, refuted=1, nested=1, nested_wins=1,
+                                           count_wins=3, preserving_wins=1, shared_pass_losses=1)
+
+
 def test_develop_never_sees_test_and_ties_keep_original():
     cat, ds = toy()
     rep, frozen, _ = cs.develop(cat, ds.split('train'), ds.split('dev'), seeds=[0, 1], policies=4,
                                  handwritten={'maps': 'Drive routes and travel time.'})
+    assert all(r['crossover']['scored'] == 0 for r in rep['runs']['hill'])
     assert rep['frozen'] in rep['arms']
     best = max(a['dev'] for a in rep['arms'].values())
     assert rep['arms'][rep['frozen']]['dev'] == best

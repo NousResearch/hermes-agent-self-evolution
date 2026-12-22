@@ -10,6 +10,19 @@ python -m evolution.factory.catalog --skills-dir ../hermes/skills \
   --routing-root ../r-routing --seeds 24 --policies 60 --output development.json
 ```
 
+The saved JSON includes `development.runs[method][i].crossover` for each seed.
+It counts scored crossover children and reports `refuted` attempts separately:
+a contract violation stops grading and is not a task failure vector. A `count_wins`
+child passes more training tasks than either parent. A `preserving_wins` child
+also retains every pass of each parent. `shared_pass_losses` counts children
+losing at least one task both parents passed, whether or not the child won on
+count. These fields overlap. `nested` means one parent's improvements relative
+to the original catalog are a subset of the other's (including equality);
+`nested_wins` counts net wins among those pairs. The audit uses only completed
+training grades. It neither prunes pairs nor changes search, commitments or
+holdout access. Counts describe scored children, not independent trials or
+savings obtainable by changing the proposal distribution.
+
 BM25 abstention is calibrated on the original catalog on dev. Only train
 confusions supply edits: replace a word with a query term or remove a false
 match. Limit every method to eight edited slots and the original estimated
