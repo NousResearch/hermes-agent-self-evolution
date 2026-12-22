@@ -347,3 +347,173 @@ def test_query_cache_real_benchmark_parity_and_cli(tmp_path):
     assert cs.main(['--skills-dir', str(SKILLS), '--routing-root', str(ROUTING), '--dataset', str(DATA),
                     '--seeds', '3', '--policies', '6', '--query-cache', '--output', str(out)]) == 0
     assert json.loads(out.read_text()) == json.loads(json.dumps(a, ensure_ascii=False))
+
+
+# ---- opt-in grade reuse across seeds and methods (evolution.factory.grade_reuse) ----
+
+from evolution.factory import grade_reuse as grm  # noqa: E402
+
+HAND = {'maps': 'Drive routes and travel time.'}
+
+
+@pytest.mark.parametrize('query_cache', [False, True])
+def test_grade_reuse_same_ordered_losses_with_less_work(monkeypatch, query_cache):
+    cat, ds = toy()
+    real_mg, real_search, real_gr, real_replay = cs.make_grader, cs.search, grm.GradeReuse, cs.replay
+    computed, logs, made = [], [], []
+
+    replaying = []
+
+    def replay(*a, **k):
+        replaying.append(1)
+        try:
+            return real_replay(*a, **k)
+        finally:
+            replaying.pop()
+
+    def mg(*a, query_cache=None):
+        g = real_mg(*a, query_cache=query_cache)
+        return lambda p, t: (None if replaying else computed.append((p, t))) or g(p, t)
+
+    def logged(grade, **cfg):
+        log = []
+        logs.append(log)
+
+        def g(p, t):
+            loss = grade(p, t)
+            log.append((p, t, loss))
+            return loss
+        return real_search(g, **cfg)
+
+    class Spy(real_gr):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            made.append(self)
+
+    monkeypatch.setattr(cs, 'make_grader', mg)
+    monkeypatch.setattr(cs, 'search', logged)
+    monkeypatch.setattr(cs, 'replay', replay)
+    monkeypatch.setattr(grm, 'GradeReuse', Spy)
+
+    def run(**flags):
+        computed.clear()
+        logs.clear()
+        out = cs.develop(cat, ds.split('train'), ds.split('dev'), seeds=[0, 1, 2], policies=6, handwritten=HAND,
+                         query_cache=query_cache, **flags)[0]
+        return out, list(logs), list(computed)
+
+    base, want, work = run()
+    assert not made and len(work) > len(set(work))  # the duplicate work is real, and off by default
+    for _ in range(2):
+        got, seen, reduced = run(reuse_grades=True)
+        assert got == base and seen == want
+        assert len(reduced) == len(set(reduced)) and set(reduced) == set(work)
+    assert len(made) == 2 and made[0] is not made[1]  # nothing crosses develop calls
+    assert all(not m._rows for m in made)
+
+
+def test_grade_reuse_replay_never_reads_reused_losses(monkeypatch):
+    """A poisoned stored loss must be caught by the independent replay grader."""
+    cat, ds = toy()
+    real_wrap = grm.GradeReuse.wrap
+
+    def poisoned(self, grade):
+        g = real_wrap(self, grade)
+        return lambda p, t: 1 - g(p, t) if g(p, t) is not None and any(p) else g(p, t)
+
+    kw = dict(seeds=[0], policies=6, handwritten=HAND, reuse_grades=True)
+    cs.develop(cat, ds.split('train'), ds.split('dev'), **kw)
+    monkeypatch.setattr(grm.GradeReuse, 'wrap', poisoned)
+    with pytest.raises(ValueError, match='replay mismatch'):
+        cs.develop(cat, ds.split('train'), ds.split('dev'), **kw)
+
+
+@pytest.mark.parametrize('change', ['label', 'query', 'order', 'slot', 'catalog', 'threshold', 'margin', 'decide'])
+def test_grade_reuse_refuses_any_changed_context(change):
+    cat, train, sel, slots = _toy_slots()
+    reuse = grm.GradeReuse(cat, slots, train, sel)
+    grade = reuse.wrap(cs.make_grader(cat, slots, train, sel))
+    grade((0,) * len(slots), train.examples[0].id)
+    reuse.check()
+    if change == 'label':
+        train.examples[0].expected = 'mail'
+    elif change == 'query':
+        train.examples[0].query += ' now'
+    elif change == 'order':
+        train.examples.reverse()
+    elif change == 'slot':
+        slots[0]['options'].reverse()
+    elif change == 'catalog':
+        object.__setattr__(cat, 'entries', cat.with_descriptions(HAND).entries)
+    elif change == 'decide':
+        sel.decide = lambda ranked: None
+    else:
+        setattr(sel, change, 0.5)
+    with pytest.raises(ValueError, match='context changed'):
+        reuse.check()
+    with pytest.raises(ValueError, match='context changed'):
+        reuse.wrap(grade)
+
+
+def test_grade_reuse_aborts_develop_when_the_last_search_changes_state(monkeypatch):
+    cat, ds = toy()
+    real = cs.search
+
+    def mutate(grade, **cfg):
+        out = real(grade, **cfg)
+        if cfg['method'] == cs.METHODS[-1] and cfg['seed'] == 1:
+            ds_train.examples[0].expected = 'mail'
+        return out
+
+    ds_train = ds.split('train')
+    monkeypatch.setattr(cs, 'search', mutate)
+    with pytest.raises(ValueError, match='context changed'):
+        cs.develop(cat, ds_train, ds.split('dev'), seeds=[0, 1], policies=4, handwritten=HAND, reuse_grades=True)
+
+
+def test_grade_reuse_refuses_nondeterministic_selectors():
+    cat, train, sel, slots = _toy_slots()
+
+    class Custom(LexicalSelector):
+        pass
+
+    patched = LexicalSelector()
+    patched.decide = lambda ranked: None
+    for other in (Custom(), patched, LexicalSelector(k1=1.5), lambda q, c: None):
+        assert not grm.supports(other)
+        with pytest.raises(ValueError, match='default LexicalSelector'):
+            grm.GradeReuse(cat, slots, train, other)
+
+
+def test_grade_reuse_stores_violations_but_not_exceptions_and_is_bounded():
+    cat, train, sel, slots = _toy_slots()
+    reuse = grm.GradeReuse(cat, slots, train, sel, max_candidates=1)
+    calls = []
+
+    def grade(policy, task):
+        calls.append((policy, task))
+        if len(calls) == 1:
+            raise TimeoutError
+        return None
+
+    g = reuse.wrap(grade)
+    with pytest.raises(TimeoutError):
+        g((0,), 't1')
+    assert g((0,), 't1') is None and g((0,), 't1') is None  # retried after the error, then reused
+    assert g((1,), 't1') is None and g((1,), 't1') is None  # full: still graded each time
+    assert calls == [((0,), 't1')] * 2 + [((1,), 't1')] * 2
+    assert len(reuse._rows) == 1 and reuse.hits == 1
+    for bad in (0, True, 1.5):
+        with pytest.raises(ValueError, match='positive integer'):
+            grm.GradeReuse(cat, slots, train, sel, max_candidates=bad)
+
+
+@real
+def test_grade_reuse_cli_report_is_byte_identical(tmp_path):
+    outs = []
+    for flags in ([], ['--reuse-grades'], ['--reuse-grades', '--query-cache']):
+        out = tmp_path / f'{len(outs)}.json'
+        assert cs.main(['--skills-dir', str(SKILLS), '--routing-root', str(ROUTING), '--dataset', str(DATA),
+                        '--seeds', '3', '--policies', '6', '--output', str(out), *flags]) == 0
+        outs.append(out.read_bytes())
+    assert outs[0] == outs[1] == outs[2]

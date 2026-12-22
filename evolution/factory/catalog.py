@@ -264,11 +264,14 @@ def _descs(base, cand):
             if e.description != f.description}
 
 
-def develop(catalog, train, dev, *, seeds, policies, handwritten=None, query_cache=False, replay_all=False):
+def develop(catalog, train, dev, *, seeds, policies, handwritten=None, query_cache=False, replay_all=False,
+            reuse_grades=False):
     """Everything up to the frozen winner. Never receives the test split.
 
     ``query_cache=True`` shares one incremental decision cache across the
     search graders of this call only (see ``evolution.factory.query_cache``).
+    ``reuse_grades=True`` also lets later seeds and methods read losses already
+    computed for the same candidate (see ``evolution.factory.grade_reuse``).
     Replay always uses a fresh public grader. The report is unchanged.
     """
     seeds = tuple(seeds)
@@ -301,14 +304,23 @@ def develop(catalog, train, dev, *, seeds, policies, handwritten=None, query_cac
         from evolution.factory import query_cache as qcm
         if qcm.supports(selector):
             qc = qcm.QueryCache(catalog, selector)
+    reuse = None
+    if reuse_grades:
+        from evolution.factory import grade_reuse as gr
+        if gr.supports(selector):
+            reuse = gr.GradeReuse(catalog, slots, train, selector)
     try:
         for method in METHODS:
             rows = []
             for seed in seeds:
-                # Search graders may share the call-local cache; replay never does.
+                # Search graders may share call-local work; replay never does.
                 grade = make_grader(catalog, slots, train, selector, query_cache=qc)
+                if reuse is not None:
+                    grade = reuse.wrap(grade)
                 cfg = dict(radices=radices, baseline=baseline, tasks=tasks, budget=budget, seed=seed, method=method, radius=MAX_EDITS)
                 res = search(grade, **cfg)
+                if reuse is not None:
+                    reuse.check()
                 if replay_all or seed == seeds[0]:
                     replay(res, make_grader(catalog, slots, train, selector), **cfg)
                 win = tuple(res['winner'])
@@ -323,6 +335,8 @@ def develop(catalog, train, dev, *, seeds, policies, handwritten=None, query_cac
     finally:
         if qc is not None:
             qc.close()
+        if reuse is not None:
+            reuse.close()
     dev_by = {m: [r['dev_hits'] for r in runs[m]] for m in METHODS}
     summary = {m: dict(train_mean=round(sum(r['train_hits'] for r in runs[m]) / (nt * len(runs[m])), 4),
                        dev_mean=round(sum(dev_by[m]) / (nd * len(dev_by[m])), 4),
@@ -368,7 +382,8 @@ def develop(catalog, train, dev, *, seeds, policies, handwritten=None, query_cac
     return report, arms[frozen], selector
 
 
-def run_benchmark(skills_dir, dataset_path, *, seeds, policies, query_cache=False, replay_all=False):
+def run_benchmark(skills_dir, dataset_path, *, seeds, policies, query_cache=False, replay_all=False,
+                  reuse_grades=False):
     routing, *_ = _r()
     catalog = routing.SkillCatalog.from_skills_dir(Path(skills_dir))
     catalog = routing.SkillCatalog(tuple(replace(e, body='') for e in catalog.entries))
@@ -377,7 +392,8 @@ def run_benchmark(skills_dir, dataset_path, *, seeds, policies, query_cache=Fals
     if not rep.ok:
         raise ValueError('dataset integrity failed: ' + '; '.join(rep.errors[:5]))
     dev_report, _, _ = develop(catalog, dataset.split('train'), dataset.split('dev'),
-                               seeds=seeds, policies=policies, query_cache=query_cache, replay_all=replay_all)
+                               seeds=seeds, policies=policies, query_cache=query_cache, replay_all=replay_all,
+                               reuse_grades=reuse_grades)
     out = dict(catalog=dict(skills=len(catalog.entries), digest=catalog.digest(), tokens=catalog.token_cost),
                dataset_digest=dataset.digest(), protocol='development only', development=dev_report)
     return out
@@ -397,6 +413,8 @@ def main(argv=None):
                     help='verify every search seed with a fresh uncached grader (default: first seed per method)')
     ap.add_argument('--query-cache', action='store_true',
                     help='share an incremental decision cache across search graders (same report, faster)')
+    ap.add_argument('--reuse-grades', action='store_true',
+                    help='reuse losses of candidates repeated across seeds and methods (same report, faster)')
     args = ap.parse_args(argv)
     if args.seeds < 1 or args.policies < 1:
         ap.error('--seeds and --policies must be >= 1')
@@ -405,7 +423,8 @@ def main(argv=None):
         routing, *_ = _r()
         data = args.dataset or Path(routing.__file__).with_name('data') / 'hermes_public_v1.jsonl'
         report = run_benchmark(args.skills_dir, data, seeds=list(range(args.first_seed, args.first_seed + args.seeds)),
-                               policies=args.policies, query_cache=args.query_cache, replay_all=args.replay_all)
+                               policies=args.policies, query_cache=args.query_cache, replay_all=args.replay_all,
+                               reuse_grades=args.reuse_grades)
     except (ImportError, OSError, ValueError) as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2
