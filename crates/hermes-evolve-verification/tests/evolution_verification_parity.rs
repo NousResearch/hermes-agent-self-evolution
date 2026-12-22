@@ -876,7 +876,7 @@ fn repair_edits_scopes_files_and_distinguishes_bytecode_paths() -> TestResult {
         repair_edits::collect(&work, &base),
         json!({
             "eligible": false,
-            "count": 4,
+            "count": 5,
             "rejected": {
                 "deleted": 2,
                 "new": 1,
