@@ -31,6 +31,7 @@ use hermes_evolve_continuation::tasks::{self, Group, Spec};
 use hermes_evolve_continuation::transport::{
     BuiltinTransport, HttpRequest, HttpResponse, HttpTransport, MAX_REQUEST_BYTES,
 };
+#[cfg(unix)]
 use hermes_evolve_continuation::util::write_fresh_atomic;
 use hermes_evolve_continuation::visibility;
 use hermes_evolve_core::digest::sha256_str;
