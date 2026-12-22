@@ -163,7 +163,8 @@ def decide(spec, rows, history=()):
     _validated(spec)
     declared = spec.get('prior', [])
     replayed = receipts(spec['cases'], history)
-    if len(replayed) != len(declared) or any(entry not in declared for entry in replayed):
+    # Declarations are unique. Require every one, even when replay repeats a receipt.
+    if len(replayed) != len(declared) or any(entry not in replayed for entry in declared):
         raise ValueError('prior evidence differs from plan')
     rows = list(rows)
     cases = spec['cases']

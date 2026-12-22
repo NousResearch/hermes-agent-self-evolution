@@ -56,6 +56,15 @@ def test_scoring_replays_exactly_the_declared_evidence():
         decide(legacy, acquire(legacy), [(old, rows)])
 
 
+def test_replay_cannot_replace_a_missing_run_with_another_declared_run():
+    a, b = freeze(cases('a')), freeze(cases('b'))
+    first, second = (a, acquire(a)), (b, acquire(b))
+    spec = freeze(cases('c'), prior=receipts(cases('c'), [first, second]))
+    assert decide(spec, acquire(spec), [second, first])['status'] == 'pass'
+    with pytest.raises(ValueError, match='prior evidence differs'):
+        decide(spec, acquire(spec), [first, first])
+
+
 def test_failed_and_partial_evidence_spends_only_opened_cases():
     old = freeze(cases('a'))
     rows = acquire(old)[:2]
