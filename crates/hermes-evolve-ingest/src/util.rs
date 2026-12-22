@@ -68,22 +68,64 @@ pub(crate) fn read_bounded_string(path: &Path, max_bytes: usize) -> Result<Strin
 ///
 /// Missing prefixes fail with [`io::ErrorKind::NotFound`] so callers can decide
 /// whether absence is acceptable. Symbolic links fail closed with
-/// [`io::ErrorKind::InvalidInput`].
+/// [`io::ErrorKind::InvalidInput`]. Relative paths are anchored against the
+/// process working directory, and components are walked one at a time over
+/// clean lexical prefixes, so `.` and a trailing separator never reach the
+/// filesystem; a `..` component pops the walked prefix and re-probes the
+/// physical prefix it resolves through, and a trailing `..` re-checks the
+/// popped prefix as the effective leaf, so `/var/`, `/var/.`, and
+/// `/var/folders/..` refuse the root-owned link as a leaf. The root-owned
+/// macOS operating-system links `/var`, `/tmp`, and `/etc` are the sole
+/// exception, and only while checked as a strict prefix of a longer path; the
+/// final component itself is always refused, matching the shared trust
+/// contract in [`hermes_evolve_core::fs::is_trusted_os_symlink`].
 pub(crate) fn reject_symlink_components(path: &Path) -> io::Result<()> {
+    let anchored = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
     let mut accumulated = PathBuf::new();
-    for component in path.components() {
-        accumulated.push(component.as_os_str());
-        if !matches!(component, Component::Prefix(_) | Component::RootDir) {
-            let metadata = fs::symlink_metadata(&accumulated)?;
-            if metadata.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("refusing symlink: {}", accumulated.display()),
-                ));
+    let mut components = anchored.components().peekable();
+    while let Some(component) = components.next() {
+        let is_leaf = components.peek().is_none();
+        match component {
+            Component::ParentDir => {
+                refuse_untrusted_symlink(&accumulated, false)?;
+                if !accumulated.pop() && !accumulated.has_root() {
+                    return Err(refusing_symlink(path));
+                }
+                refuse_untrusted_symlink(&accumulated, false)?;
             }
+            Component::CurDir => {}
+            component => accumulated.push(component.as_os_str()),
         }
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        refuse_untrusted_symlink(&accumulated, is_leaf)?;
     }
     Ok(())
+}
+
+/// Fail with [`io::ErrorKind::InvalidInput`] when `path` is an untrusted
+/// symbolic link, propagating lookup failures for missing prefixes.
+fn refuse_untrusted_symlink(path: &Path, is_leaf: bool) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink()
+        && !hermes_evolve_core::fs::is_trusted_os_symlink(path, is_leaf)
+    {
+        return Err(refusing_symlink(path));
+    }
+    Ok(())
+}
+
+/// Build the error reported when a path traverses an untrusted symlink.
+fn refusing_symlink(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("refusing symlink: {}", path.display()),
+    )
 }
 
 /// Reads a regular UTF-8 file without following symbolic links.
@@ -313,4 +355,62 @@ pub(crate) fn python_str_value(value: &Value) -> String {
 /// Reports whether a character counts as a word character for ID boundaries.
 pub(crate) fn is_word_or_hyphen(character: char) -> bool {
     character == '-' || character == '_' || character.is_alphanumeric()
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::fs;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn reject_symlink_components_refuses_trailing_separator_and_dot_leaves() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("actual")).unwrap();
+        fs::write(temp.path().join("actual").join("file.txt"), "ok").unwrap();
+        std::os::unix::fs::symlink("actual", temp.path().join("linked")).unwrap();
+
+        let clean = super::reject_symlink_components(&temp.path().join("actual").join("file.txt"));
+        assert!(clean.is_ok());
+        for leaf in ["linked/", "linked/."] {
+            let error = super::reject_symlink_components(&temp.path().join(leaf)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{leaf}");
+        }
+    }
+
+    #[test]
+    fn reject_symlink_components_refuses_terminal_dotdot_effective_leaf() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("actual")).unwrap();
+        fs::create_dir(temp.path().join("actual").join("child")).unwrap();
+        std::os::unix::fs::symlink("actual", temp.path().join("linked")).unwrap();
+
+        for tail in ["linked/child/..", "linked/missing/.."] {
+            let error = super::reject_symlink_components(&temp.path().join(tail)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{tail}");
+        }
+    }
+
+    #[test]
+    fn reject_symlink_components_reports_missing_prefixes_as_not_found() {
+        let temp = tempfile::tempdir().unwrap();
+        let error = super::reject_symlink_components(&temp.path().join("missing").join("file.txt"))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reject_symlink_components_refuses_trusted_os_prefixes_as_effective_leaves() {
+        for leaf in [
+            "/var/",
+            "/var/.",
+            "/var/folders/..",
+            "/tmp/foo/..",
+            "/etc/foo/..",
+        ] {
+            let error = super::reject_symlink_components(std::path::Path::new(leaf)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{leaf}");
+        }
+    }
 }

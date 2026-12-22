@@ -1063,31 +1063,139 @@ fn read_regular_skill_bounded(path: &Path) -> Result<String> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error).into())
 }
 
-/// Rejects a path that traverses a symbolic link in any ancestor component.
+/// Trusted macOS operating-system symlinks: the literal prefix and the exact
+/// Apple destinations accepted for it.
 ///
-/// Every prefix of `path` is inspected without following its final component,
-/// so a symlinked directory in the middle of the path cannot redirect a skill
-/// lookup to a tree outside the caller's control.
-fn reject_symlink_components(path: &Path) -> io::Result<()> {
-    let mut accumulated = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir | Component::Prefix(_) => accumulated.push(component.as_os_str()),
-            Component::Normal(_) | Component::CurDir | Component::ParentDir => {
-                accumulated.push(component.as_os_str());
-                if std::fs::symlink_metadata(&accumulated)?
-                    .file_type()
-                    .is_symlink()
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "skill path must not traverse a symbolic link",
-                    ));
-                }
-            }
+/// macOS exposes `/var`, `/tmp`, and `/etc` as root-owned symlinks into
+/// `/private`, so every system temporary directory under `/var/folders` and
+/// every `/tmp` path traverses one of them. This is a local mirror of the
+/// canonical helper in `hermes-evolve-core`, kept because this crate does not
+/// depend on it; both tables must stay identical.
+#[cfg(any(target_os = "macos", test))]
+const TRUSTED_MACOS_OS_SYMLINKS: [(&str, [&str; 2]); 3] = [
+    ("/var", ["private/var", "/private/var"]),
+    ("/tmp", ["private/tmp", "/private/tmp"]),
+    ("/etc", ["private/etc", "/private/etc"]),
+];
+
+/// Reports whether `(path, target)` names a trusted macOS OS ancestor symlink.
+///
+/// Pure predicate over [`TRUSTED_MACOS_OS_SYMLINKS`]: it accepts only a
+/// non-leaf `path` that is literally `/var`, `/tmp`, or `/etc` whose `target`
+/// is the exact Apple destination recorded for that prefix. Leaf paths,
+/// longer or shorter prefixes, and every other destination are rejected, so
+/// the table is testable on any platform and fails closed everywhere.
+#[cfg(any(target_os = "macos", test))]
+fn is_trusted_macos_os_ancestor_target(path: &Path, target: &Path, is_leaf: bool) -> bool {
+    if is_leaf {
+        return false;
+    }
+    let (Some(path_text), Some(target_text)) =
+        (path.as_os_str().to_str(), target.as_os_str().to_str())
+    else {
+        return false;
+    };
+    TRUSTED_MACOS_OS_SYMLINKS
+        .iter()
+        .any(|(prefix, destinations)| *prefix == path_text && destinations.contains(&target_text))
+}
+
+/// Reports whether `path` is a macOS operating-system symlink trusted as a
+/// strict ancestor of a longer path.
+///
+/// The trust contract holds only when every condition is verified on disk:
+/// `is_leaf` is false (the leaf target itself is never trusted), `path` is
+/// literally `/var`, `/tmp`, or `/etc`, the link is owned by root (`uid` 0),
+/// and `read_link` returns the exact Apple destination for that prefix.
+/// Every other platform, owner, prefix, or destination fails closed, so
+/// user-planted symlinks keep being refused.
+#[cfg(target_os = "macos")]
+fn is_trusted_os_symlink(path: &Path, is_leaf: bool) -> bool {
+    if is_leaf {
+        return false;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.file_type().is_symlink() {
+        return false;
+    }
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != 0 {
+            return false;
         }
     }
+    let Ok(target) = std::fs::read_link(path) else {
+        return false;
+    };
+    is_trusted_macos_os_ancestor_target(path, &target, is_leaf)
+}
+
+/// Non-macOS targets have no trusted operating-system symlinks.
+#[cfg(not(target_os = "macos"))]
+fn is_trusted_os_symlink(_path: &Path, _is_leaf: bool) -> bool {
+    false
+}
+
+/// Rejects a path that traverses a symbolic link in any ancestor component.
+///
+/// Every clean lexical prefix of the anchored path is inspected without
+/// following its final component, so a symlinked directory in the middle of
+/// the path cannot redirect a skill lookup to a tree outside the caller's
+/// control. `.` and a trailing separator never reach the filesystem, a `..`
+/// component pops the walked prefix and re-probes the physical prefix it
+/// resolves through, and a trailing `..` re-checks the popped prefix as the
+/// effective leaf, so `/var/`, `/var/.`, and `/var/folders/..` refuse the
+/// root-owned link as a leaf. The root-owned macOS operating-system links
+/// `/var`, `/tmp`, and `/etc` are the sole exception, and only while checked
+/// as a strict prefix of a longer path; the final component itself is always
+/// refused.
+fn reject_symlink_components(path: &Path) -> io::Result<()> {
+    let anchored = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut accumulated = PathBuf::new();
+    let mut components = anchored.components().peekable();
+    while let Some(component) = components.next() {
+        let is_leaf = components.peek().is_none();
+        match component {
+            Component::ParentDir => {
+                refuse_traversal_symlink(&accumulated, false)?;
+                if !accumulated.pop() && !accumulated.has_root() {
+                    return Err(traversal_refusal());
+                }
+                refuse_traversal_symlink(&accumulated, false)?;
+            }
+            Component::CurDir => {}
+            component => accumulated.push(component.as_os_str()),
+        }
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        refuse_traversal_symlink(&accumulated, is_leaf)?;
+    }
     Ok(())
+}
+
+/// Fail with [`io::ErrorKind::InvalidInput`] when `path` is an untrusted
+/// symbolic link, propagating lookup failures for missing prefixes.
+fn refuse_traversal_symlink(path: &Path, is_leaf: bool) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() && !is_trusted_os_symlink(path, is_leaf) {
+        return Err(traversal_refusal());
+    }
+    Ok(())
+}
+
+/// Build the error reported when a skill path traverses a symbolic link.
+fn traversal_refusal() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "skill path must not traverse a symbolic link",
+    )
 }
 
 /// Resolves `path` to a regular non-symlink `SKILL.md` file within the byte
@@ -1425,11 +1533,108 @@ fn number_is_zero(number: &serde_json::Number) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use std::path::Path;
+
     use super::{
         MAX_DEPTH, parse_frontmatter, parse_frontmatter_strict, reject_yaml_aliases_and_merges,
         split_lines,
     };
     use serde_json::json;
+
+    #[test]
+    fn trusted_macos_table_matches_the_shared_contract() {
+        for (prefix, target) in [
+            ("/var", "private/var"),
+            ("/var", "/private/var"),
+            ("/tmp", "private/tmp"),
+            ("/tmp", "/private/tmp"),
+            ("/etc", "private/etc"),
+            ("/etc", "/private/etc"),
+        ] {
+            assert!(super::is_trusted_macos_os_ancestor_target(
+                Path::new(prefix),
+                Path::new(target),
+                false
+            ));
+        }
+        for (prefix, target) in [
+            ("/var", "private/var"),
+            ("/tmp", "private/tmp"),
+            ("/etc", "private/etc"),
+        ] {
+            assert!(!super::is_trusted_macos_os_ancestor_target(
+                Path::new(prefix),
+                Path::new(target),
+                true
+            ));
+        }
+        for (prefix, target) in [
+            ("/var", "/evil"),
+            ("/var/foo", "private/var"),
+            ("/tmp/evil", "private/tmp"),
+            ("/var", "private/tmp"),
+            ("/home", "private/var"),
+            ("/var/", "private/var"),
+        ] {
+            assert!(!super::is_trusted_macos_os_ancestor_target(
+                Path::new(prefix),
+                Path::new(target),
+                false
+            ));
+        }
+        for prefix in ["/var", "/tmp", "/etc"] {
+            assert!(!super::is_trusted_os_symlink(Path::new(prefix), true));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlink_components_refuses_trailing_separator_and_dot_leaves() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("actual")).unwrap();
+        std::fs::write(temp.path().join("actual").join("SKILL.md"), "ok").unwrap();
+        symlink("actual", temp.path().join("linked")).unwrap();
+
+        let clean = super::reject_symlink_components(&temp.path().join("actual").join("SKILL.md"));
+        assert!(clean.is_ok());
+        for leaf in ["linked/", "linked/."] {
+            let error = super::reject_symlink_components(&temp.path().join(leaf)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{leaf}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlink_components_refuses_terminal_dotdot_effective_leaf() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("actual")).unwrap();
+        std::fs::create_dir(temp.path().join("actual").join("child")).unwrap();
+        symlink("actual", temp.path().join("linked")).unwrap();
+
+        for tail in ["linked/child/..", "linked/missing/.."] {
+            let error = super::reject_symlink_components(&temp.path().join(tail)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{tail}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reject_symlink_components_refuses_trusted_os_prefixes_as_effective_leaves() {
+        for leaf in [
+            "/var/",
+            "/var/.",
+            "/var/folders/..",
+            "/tmp/foo/..",
+            "/etc/foo/..",
+        ] {
+            let error = super::reject_symlink_components(Path::new(leaf)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{leaf}");
+        }
+    }
 
     #[test]
     fn split_lines_matches_reference_boundaries() {

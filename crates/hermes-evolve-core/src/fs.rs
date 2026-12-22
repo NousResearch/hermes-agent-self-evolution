@@ -6,7 +6,9 @@
 //! owner-only default mode with existing-mode preservation on Unix, identity
 //! re-verification around the temporary file and parent directory, an atomic
 //! rename, best-effort parent-directory sync after rename, and temporary-file
-//! cleanup on failure.
+//! cleanup on failure. The only links ever traversed are the root-owned macOS
+//! operating-system symlinks `/var`, `/tmp`, and `/etc`, and only as strict
+//! ancestors of a longer path, never as the leaf target itself.
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read as _, Write as _};
@@ -268,6 +270,88 @@ fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
+/// Trusted macOS operating-system symlinks: the literal prefix and the exact
+/// Apple destinations accepted for it.
+///
+/// macOS exposes `/var`, `/tmp`, and `/etc` as root-owned symlinks into
+/// `/private`, so every system temporary directory under `/var/folders` and
+/// every `/tmp` path traverses one of them.
+const TRUSTED_MACOS_OS_SYMLINKS: [(&str, [&str; 2]); 3] = [
+    ("/var", ["private/var", "/private/var"]),
+    ("/tmp", ["private/tmp", "/private/tmp"]),
+    ("/etc", ["private/etc", "/private/etc"]),
+];
+
+/// Report whether `(path, target)` names a trusted macOS OS ancestor symlink.
+///
+/// This pure predicate over `TRUSTED_MACOS_OS_SYMLINKS` accepts only a
+/// non-leaf `path` that is literally `/var`, `/tmp`, or `/etc` whose `target`
+/// is the exact Apple destination recorded for that prefix. Leaf paths, other
+/// or longer prefixes, and every other destination are rejected, so the table is
+/// testable on any platform and fails closed everywhere.
+pub fn is_trusted_macos_os_ancestor_target(path: &Path, target: &Path, is_leaf: bool) -> bool {
+    if is_leaf {
+        return false;
+    }
+    let (Some(path_text), Some(target_text)) =
+        (path.as_os_str().to_str(), target.as_os_str().to_str())
+    else {
+        return false;
+    };
+    TRUSTED_MACOS_OS_SYMLINKS
+        .iter()
+        .any(|(prefix, destinations)| *prefix == path_text && destinations.contains(&target_text))
+}
+
+/// Report whether `path` is a macOS operating-system symlink trusted as a
+/// strict ancestor of a longer path.
+///
+/// The trust contract holds only when every condition is verified on disk:
+/// `is_leaf` is false (the leaf target itself is never trusted), `path` is
+/// literally `/var`, `/tmp`, or `/etc`, the link is owned by root (`uid` 0),
+/// and [`std::fs::read_link`] returns the exact Apple destination for that
+/// prefix. Every other platform, owner, prefix, or destination fails closed,
+/// so user-planted symlinks keep being refused. `O_NOFOLLOW` and `(dev, ino)`
+/// identity checks only ever examine the final component, so trusting these
+/// root-owned ancestors composes with them without weakening either.
+#[cfg(target_os = "macos")]
+pub fn is_trusted_os_symlink(path: &Path, is_leaf: bool) -> bool {
+    if is_leaf {
+        return false;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.file_type().is_symlink() {
+        return false;
+    }
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != 0 {
+            return false;
+        }
+    }
+    let Ok(target) = std::fs::read_link(path) else {
+        return false;
+    };
+    is_trusted_macos_os_ancestor_target(path, &target, is_leaf)
+}
+
+/// Non-macOS targets have no trusted operating-system symlinks.
+#[cfg(not(target_os = "macos"))]
+pub fn is_trusted_os_symlink(_path: &Path, _is_leaf: bool) -> bool {
+    false
+}
+
+/// Report whether `path` is a symbolic link no caller may traverse.
+///
+/// The only links accepted are the trusted macOS operating-system ancestors
+/// reported by [`is_trusted_os_symlink`]; every other link, including every
+/// link checked as the leaf of a path, is untrusted.
+fn is_untrusted_symlink(path: &Path, is_leaf: bool) -> bool {
+    is_symlink(path) && !is_trusted_os_symlink(path, is_leaf)
+}
+
 /// Reports whether `path` or any existing ancestor is a symbolic link.
 ///
 /// Relative paths are anchored against the process working directory, and
@@ -277,7 +361,11 @@ fn is_symlink(path: &Path) -> bool {
 /// therefore refused too. Missing components are ignored, so the check also
 /// covers output paths that do not exist yet. An unreadable working directory
 /// and a `..` walk that loses its anchor both report a symbolic link, so every
-/// caller fails closed instead of walking an unanchored path.
+/// caller fails closed instead of walking an unanchored path. The root-owned
+/// macOS operating-system links `/var`, `/tmp`, and `/etc` are the sole
+/// exception, and only while checked as a strict ancestor: a path that ends
+/// at one of them, or that traverses any other link, still reports a symbolic
+/// link.
 fn has_symlink_component(path: &Path) -> bool {
     let anchored = if path.is_absolute() {
         path.to_path_buf()
@@ -288,23 +376,25 @@ fn has_symlink_component(path: &Path) -> bool {
         current.join(path)
     };
     let mut current = PathBuf::new();
-    for component in anchored.components() {
+    let mut components = anchored.components().peekable();
+    while let Some(component) = components.next() {
+        let is_leaf = components.peek().is_none();
         match component {
             Component::ParentDir => {
-                if is_symlink(&current) {
+                if is_untrusted_symlink(&current, false) {
                     return true;
                 }
                 if !current.pop() && !current.has_root() {
                     return true;
                 }
-                if is_symlink(&current) {
+                if is_untrusted_symlink(&current, false) {
                     return true;
                 }
             }
             Component::CurDir => {}
             component => current.push(component.as_os_str()),
         }
-        if is_symlink(&current) {
+        if is_untrusted_symlink(&current, is_leaf) {
             return true;
         }
     }
@@ -575,13 +665,22 @@ fn finish_atomic_write(
 }
 
 /// Verify the parent directory still resolves to the same real directory.
+///
+/// The parent is a strict ancestor of the target, so the trusted macOS
+/// operating-system links are accepted here; their lstat identity is as
+/// stable as a real directory's, so the identity check is unaffected.
 fn verify_parent(parent: &Path, expected: &Metadata) -> Result<()> {
     ensure_no_symlink_components(parent)?;
     let current = std::fs::symlink_metadata(parent)?;
-    if current.file_type().is_symlink() {
-        return Err(refuse_symlink(parent));
+    let file_type = current.file_type();
+    if file_type.is_symlink() {
+        if !is_trusted_os_symlink(parent, false) {
+            return Err(refuse_symlink(parent));
+        }
+    } else if !file_type.is_dir() {
+        return Err(WriteAtomicError::ParentChanged(parent.to_path_buf()));
     }
-    if !current.file_type().is_dir() || !same_file_identity(expected, &current) {
+    if !same_file_identity(expected, &current) {
         return Err(WriteAtomicError::ParentChanged(parent.to_path_buf()));
     }
     Ok(())
@@ -620,11 +719,19 @@ fn validate_target_path(path: &Path) -> Result<()> {
 }
 
 /// Reject symbolic links and non-directories for an existing parent path.
+///
+/// The path is always the parent of a target, never a target itself, so a
+/// trusted macOS operating-system link resolves to a real directory and is
+/// accepted; every other link is refused.
 fn verify_directory_metadata(path: &Path, metadata: &Metadata) -> Result<()> {
-    if metadata.file_type().is_symlink() {
-        return Err(refuse_symlink(path));
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        if !is_trusted_os_symlink(path, false) {
+            return Err(refuse_symlink(path));
+        }
+        return Ok(());
     }
-    if !metadata.file_type().is_dir() {
+    if !file_type.is_dir() {
         return Err(WriteAtomicError::NonDirectoryParent(path.to_path_buf()));
     }
     Ok(())
@@ -643,11 +750,136 @@ mod tests {
     use std::fs;
     use std::io;
     use std::path::Path;
+    #[cfg(unix)]
+    use std::path::PathBuf;
 
+    #[cfg(unix)]
+    use super::has_symlink_component;
     use super::write_atomic;
     #[cfg(unix)]
     use super::{MAX_API_KEY_FILE_BYTES, read_api_key_file};
+    use super::{is_trusted_macos_os_ancestor_target, is_trusted_os_symlink};
     use crate::EvolutionError;
+
+    #[test]
+    fn trusted_macos_table_accepts_only_exact_ancestor_pairs() {
+        for (prefix, target) in [
+            ("/var", "private/var"),
+            ("/var", "/private/var"),
+            ("/tmp", "private/tmp"),
+            ("/tmp", "/private/tmp"),
+            ("/etc", "private/etc"),
+            ("/etc", "/private/etc"),
+        ] {
+            assert!(is_trusted_macos_os_ancestor_target(
+                Path::new(prefix),
+                Path::new(target),
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn trusted_macos_table_rejects_leaves_and_every_other_pair() {
+        for (prefix, target) in [
+            ("/var", "private/var"),
+            ("/tmp", "private/tmp"),
+            ("/etc", "private/etc"),
+        ] {
+            assert!(!is_trusted_macos_os_ancestor_target(
+                Path::new(prefix),
+                Path::new(target),
+                true
+            ));
+        }
+        for (prefix, target) in [
+            ("/var", "/evil"),
+            ("/var", "var"),
+            ("/var", "private/tmp"),
+            ("/var", "private/var/.."),
+            ("/var", "private/var/"),
+            ("/var/foo", "private/var"),
+            ("/tmp/evil", "private/tmp"),
+            ("/etc", "private/var"),
+            ("/home", "private/var"),
+            ("var", "private/var"),
+            ("/var/", "private/var"),
+        ] {
+            assert!(!is_trusted_macos_os_ancestor_target(
+                Path::new(prefix),
+                Path::new(target),
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn trusted_os_symlink_never_accepts_a_leaf() {
+        for prefix in ["/var", "/tmp", "/etc"] {
+            assert!(!is_trusted_os_symlink(Path::new(prefix), true));
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn trusted_os_symlink_is_disabled_outside_macos() {
+        for prefix in ["/var", "/tmp", "/etc"] {
+            assert!(!is_trusted_os_symlink(Path::new(prefix), false));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn trusted_os_symlink_accepts_root_owned_os_prefixes_on_macos() {
+        for prefix in ["/var", "/tmp", "/etc"] {
+            assert!(is_trusted_os_symlink(Path::new(prefix), false));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn has_symlink_component_refuses_user_ancestor_and_leaf_links() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("actual")).unwrap();
+        std::os::unix::fs::symlink("actual", temp.path().join("linked")).unwrap();
+
+        // A clean path through the system temporary directory stays walkable
+        // (on macOS it lives under the trusted root-owned /var link), while
+        // user links are still refused as ancestors and as the leaf.
+        assert!(!has_symlink_component(
+            &temp.path().join("actual").join("file.txt")
+        ));
+        assert!(has_symlink_component(
+            &temp.path().join("linked").join("file.txt")
+        ));
+        assert!(has_symlink_component(&temp.path().join("linked")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn has_symlink_component_refuses_dotdot_escape_through_user_link() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("real")).unwrap();
+        std::os::unix::fs::symlink("real", temp.path().join("alias")).unwrap();
+
+        let current = std::env::current_dir().unwrap();
+        let mut relative = PathBuf::new();
+        for _ in current.ancestors().skip(1) {
+            relative.push("..");
+        }
+        let suffix = temp
+            .path()
+            .strip_prefix("/")
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+            .unwrap();
+        relative.push(suffix);
+
+        let clean = relative.join("real").join("fresh");
+        assert!(!has_symlink_component(&clean));
+
+        let escaped = relative.join("alias").join("..").join("escaped");
+        assert!(has_symlink_component(&escaped));
+    }
 
     #[cfg(unix)]
     fn write_api_key(path: &Path, contents: &[u8], mode: u32) {

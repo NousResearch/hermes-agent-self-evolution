@@ -20,6 +20,12 @@ fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
+/// Report whether `path` is a symbolic link that is not a trusted macOS
+/// operating-system ancestor.
+fn is_untrusted_symlink(path: &Path, is_leaf: bool) -> bool {
+    is_symlink(path) && !hermes_evolve_core::fs::is_trusted_os_symlink(path, is_leaf)
+}
+
 /// Reports whether `path` or any existing ancestor is a symbolic link.
 ///
 /// Relative paths are anchored against the process working directory, and
@@ -29,7 +35,10 @@ fn is_symlink(path: &Path) -> bool {
 /// therefore refused too. Missing components are ignored, so the check also
 /// covers output paths that do not exist yet. An unreadable working directory
 /// and a `..` walk that loses its anchor both report a symbolic link, so every
-/// caller fails closed instead of walking an unanchored path.
+/// caller fails closed instead of walking an unanchored path. The root-owned
+/// macOS operating-system links `/var`, `/tmp`, and `/etc` are the sole
+/// exception, and only while checked as a strict ancestor; the shared
+/// trust contract lives in [`hermes_evolve_core::fs::is_trusted_os_symlink`].
 pub(crate) fn has_symlink_component(path: &Path) -> bool {
     let anchored = if path.is_absolute() {
         path.to_path_buf()
@@ -40,23 +49,25 @@ pub(crate) fn has_symlink_component(path: &Path) -> bool {
         current.join(path)
     };
     let mut current = PathBuf::new();
-    for component in anchored.components() {
+    let mut components = anchored.components().peekable();
+    while let Some(component) = components.next() {
+        let is_leaf = components.peek().is_none();
         match component {
             Component::ParentDir => {
-                if is_symlink(&current) {
+                if is_untrusted_symlink(&current, false) {
                     return true;
                 }
                 if !current.pop() && !current.has_root() {
                     return true;
                 }
-                if is_symlink(&current) {
+                if is_untrusted_symlink(&current, false) {
                     return true;
                 }
             }
             Component::CurDir => {}
             component => current.push(component.as_os_str()),
         }
-        if is_symlink(&current) {
+        if is_untrusted_symlink(&current, is_leaf) {
             return true;
         }
     }
@@ -246,7 +257,9 @@ pub fn write_fresh_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         _ => Path::new("."),
     };
     let parent_metadata = std::fs::symlink_metadata(parent)?;
-    if !parent_metadata.file_type().is_dir() {
+    if !parent_metadata.file_type().is_dir()
+        && !hermes_evolve_core::fs::is_trusted_os_symlink(parent, false)
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("{}: refusing non-directory parent", parent.display()),
@@ -358,10 +371,26 @@ fn write_fresh_and_link(
 }
 
 /// Verify the parent directory still resolves to the same real directory.
+///
+/// The parent is a strict ancestor of the target, so the trusted macOS
+/// operating-system links are accepted here; their lstat identity is as
+/// stable as a real directory's, so the identity check is unaffected.
 fn verify_parent(parent: &Path, expected: &std::fs::Metadata) -> Result<()> {
     ensure_no_symlink_components(parent)?;
     let current = std::fs::symlink_metadata(parent)?;
-    if !current.file_type().is_dir() || !same_metadata(expected, &current) {
+    let file_type = current.file_type();
+    if !(file_type.is_dir()
+        || (file_type.is_symlink() && hermes_evolve_core::fs::is_trusted_os_symlink(parent, false)))
+    {
+        return Err(ContinuationError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{}: directory changed during atomic write",
+                parent.display()
+            ),
+        )));
+    }
+    if !same_metadata(expected, &current) {
         return Err(ContinuationError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
@@ -539,6 +568,33 @@ mod tests {
             super::core_write_error(WriteAtomicError::MissingFileName(path.clone())),
             &format!("{}: target path has no file name", path.display()),
         );
+    }
+
+    #[test]
+    fn symlink_components_refuse_user_links_as_ancestor_and_leaf() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        std::fs::create_dir(temp.path().join("actual"))?;
+        std::os::unix::fs::symlink("actual", temp.path().join("linked"))?;
+
+        // On macOS the temporary directory itself lives under the trusted
+        // root-owned /var link, so the clean case also regression-tests that
+        // system temporary paths stay walkable.
+        match super::ensure_no_symlink_components(&temp.path().join("actual").join("file.txt")) {
+            Ok(()) => {}
+            Err(error) => panic!("clean path must be walkable: {error}"),
+        }
+        for refused in [
+            temp.path().join("linked").join("file.txt"),
+            temp.path().join("linked"),
+        ] {
+            match super::ensure_no_symlink_components(&refused) {
+                Ok(()) => panic!("user symlink must be refused: {}", refused.display()),
+                Err(error) => {
+                    assert!(error.to_string().contains("refusing symlink"));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -10,6 +10,12 @@ fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
+/// Report whether `path` is a symbolic link that is not a trusted macOS
+/// operating-system ancestor.
+fn is_untrusted_symlink(path: &Path, is_leaf: bool) -> bool {
+    is_symlink(path) && !hermes_evolve_core::fs::is_trusted_os_symlink(path, is_leaf)
+}
+
 /// Reports whether `path` or any existing ancestor is a symbolic link.
 ///
 /// Relative paths are anchored against the process working directory, and
@@ -19,7 +25,10 @@ fn is_symlink(path: &Path) -> bool {
 /// therefore refused too. Missing components are ignored, so the check also
 /// covers output paths that do not exist yet. An unreadable working directory
 /// and a `..` walk that loses its anchor both report a symbolic link, so every
-/// caller fails closed instead of walking an unanchored path.
+/// caller fails closed instead of walking an unanchored path. The root-owned
+/// macOS operating-system links `/var`, `/tmp`, and `/etc` are the sole
+/// exception, and only while checked as a strict ancestor; the shared trust
+/// contract lives in [`hermes_evolve_core::fs::is_trusted_os_symlink`].
 pub(crate) fn has_symlink_component(path: &Path) -> bool {
     let anchored = if path.is_absolute() {
         path.to_path_buf()
@@ -30,23 +39,25 @@ pub(crate) fn has_symlink_component(path: &Path) -> bool {
         current.join(path)
     };
     let mut current = PathBuf::new();
-    for component in anchored.components() {
+    let mut components = anchored.components().peekable();
+    while let Some(component) = components.next() {
+        let is_leaf = components.peek().is_none();
         match component {
             Component::ParentDir => {
-                if is_symlink(&current) {
+                if is_untrusted_symlink(&current, false) {
                     return true;
                 }
                 if !current.pop() && !current.has_root() {
                     return true;
                 }
-                if is_symlink(&current) {
+                if is_untrusted_symlink(&current, false) {
                     return true;
                 }
             }
             Component::CurDir => {}
             component => current.push(component.as_os_str()),
         }
-        if is_symlink(&current) {
+        if is_untrusted_symlink(&current, is_leaf) {
             return true;
         }
     }

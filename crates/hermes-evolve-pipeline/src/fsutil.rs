@@ -61,6 +61,12 @@ fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
+/// Report whether `path` is a symbolic link that is not a trusted macOS
+/// operating-system ancestor.
+fn is_untrusted_symlink(path: &Path, is_leaf: bool) -> bool {
+    is_symlink(path) && !hermes_evolve_core::fs::is_trusted_os_symlink(path, is_leaf)
+}
+
 /// Reports whether `path` or any existing ancestor is a symbolic link.
 ///
 /// Relative paths are anchored against the process working directory, and
@@ -70,7 +76,10 @@ fn is_symlink(path: &Path) -> bool {
 /// therefore refused too. Missing components are ignored, so the check also
 /// covers output paths that do not exist yet. An unreadable working directory
 /// and a `..` walk that loses its anchor both report a symbolic link, so every
-/// caller fails closed instead of walking an unanchored path.
+/// caller fails closed instead of walking an unanchored path. The root-owned
+/// macOS operating-system links `/var`, `/tmp`, and `/etc` are the sole
+/// exception, and only while checked as a strict ancestor; the shared trust
+/// contract lives in [`hermes_evolve_core::fs::is_trusted_os_symlink`].
 pub fn has_symlink_component(path: &Path) -> bool {
     let anchored = if path.is_absolute() {
         path.to_path_buf()
@@ -81,23 +90,25 @@ pub fn has_symlink_component(path: &Path) -> bool {
         current.join(path)
     };
     let mut current = PathBuf::new();
-    for component in anchored.components() {
+    let mut components = anchored.components().peekable();
+    while let Some(component) = components.next() {
+        let is_leaf = components.peek().is_none();
         match component {
             Component::ParentDir => {
-                if is_symlink(&current) {
+                if is_untrusted_symlink(&current, false) {
                     return true;
                 }
                 if !current.pop() && !current.has_root() {
                     return true;
                 }
-                if is_symlink(&current) {
+                if is_untrusted_symlink(&current, false) {
                     return true;
                 }
             }
             Component::CurDir => {}
             component => current.push(component.as_os_str()),
         }
-        if is_symlink(&current) {
+        if is_untrusted_symlink(&current, is_leaf) {
             return true;
         }
     }
@@ -204,29 +215,37 @@ pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
 
 /// Create `path` and its parents, refusing symbolic links at every component.
 ///
-/// Existing components must be real directories. Newly created directories use
-/// mode `0o700` on Unix.
+/// Existing components must be real directories — the root-owned macOS
+/// operating-system links `/var`, `/tmp`, and `/etc` are accepted as strict
+/// ancestors because they resolve to real directories. Newly created
+/// directories use mode `0o700` on Unix.
 pub fn create_dir_all_checked(path: &Path) -> Result<()> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
     ensure_no_symlink_components(path)?;
     let mut current = PathBuf::new();
-    for component in path.components() {
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        let is_leaf = components.peek().is_none();
         current.push(component.as_os_str());
         if matches!(component, Component::Prefix(_) | Component::RootDir) {
             continue;
         }
-        ensure_directory_component(&current)?;
+        ensure_directory_component(&current, is_leaf)?;
     }
     ensure_no_symlink_components(path)?;
     Ok(())
 }
 
 /// Verify one directory component, creating it privately when absent.
-fn ensure_directory_component(path: &Path) -> Result<()> {
+///
+/// The final component of the created path is a leaf and is never trusted as
+/// a symlink; earlier components follow the shared macOS ancestor trust
+/// contract.
+fn ensure_directory_component(path: &Path, is_leaf: bool) -> Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) => verify_directory_metadata(path, &metadata),
+        Ok(metadata) => verify_directory_metadata(path, &metadata, is_leaf),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             ensure_no_symlink_components(path)?;
             match private_dir_builder().create(path) {
@@ -235,18 +254,25 @@ fn ensure_directory_component(path: &Path) -> Result<()> {
                 Err(error) => return Err(PipelineError::Io(error)),
             }
             let metadata = std::fs::symlink_metadata(path)?;
-            verify_directory_metadata(path, &metadata)
+            verify_directory_metadata(path, &metadata, is_leaf)
         }
         Err(error) => Err(PipelineError::Io(error)),
     }
 }
 
 /// Reject symbolic links and non-directories for an existing component.
-fn verify_directory_metadata(path: &Path, metadata: &Metadata) -> Result<()> {
-    if metadata.file_type().is_symlink() {
-        return Err(refuse_symlink(path));
+///
+/// A trusted macOS operating-system link is accepted as a non-leaf component
+/// because it resolves to a real directory; every other link is refused.
+fn verify_directory_metadata(path: &Path, metadata: &Metadata, is_leaf: bool) -> Result<()> {
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        if !hermes_evolve_core::fs::is_trusted_os_symlink(path, is_leaf) {
+            return Err(refuse_symlink(path));
+        }
+        return Ok(());
     }
-    if !metadata.file_type().is_dir() {
+    if !file_type.is_dir() {
         return Err(PipelineError::Value(format!(
             "{}: not a directory",
             path.display()

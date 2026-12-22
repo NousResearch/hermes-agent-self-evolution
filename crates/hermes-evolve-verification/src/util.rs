@@ -130,7 +130,7 @@ pub fn write_bytes(path: &Path, bytes: &[u8], exclusive: bool) -> Result<()> {
     create_dir_all_checked(parent)?;
     ensure_no_symlink_components(parent)?;
     let parent_metadata = fs::symlink_metadata(parent)?;
-    verify_directory(parent, &parent_metadata)?;
+    verify_directory(parent, &parent_metadata, false)?;
     validate_target_path(path, exclusive)?;
     let base_name = path.file_name().map_or_else(
         || "output".to_owned(),
@@ -218,41 +218,117 @@ fn finish_atomic_write(
     Ok(())
 }
 
+/// Report whether `path` is a symbolic link, including dangling links.
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
+/// Report whether `path` is a symbolic link that is not a trusted macOS
+/// operating-system ancestor.
+fn is_untrusted_symlink(path: &Path, is_leaf: bool) -> bool {
+    is_symlink(path) && !hermes_evolve_core::fs::is_trusted_os_symlink(path, is_leaf)
+}
+
 /// Refuse a path when any existing component is a symbolic link.
+///
+/// Relative paths are anchored against the process working directory, and
+/// components are walked one at a time over clean lexical prefixes, so `.` and
+/// a trailing separator never reach the filesystem. A `..` component pops the
+/// walked prefix and re-probes the physical prefix it resolves through, and a
+/// trailing `..` re-checks the popped prefix as the effective leaf, so
+/// `/var/`, `/var/.`, and `/var/folders/..` refuse the root-owned link as a
+/// leaf. The root-owned macOS operating-system links `/var`, `/tmp`, and
+/// `/etc` are accepted as strict ancestors of a longer path; the leaf target
+/// and every other link are refused, matching the shared trust contract in
+/// [`hermes_evolve_core::fs::is_trusted_os_symlink`].
 fn ensure_no_symlink_components(path: &Path) -> Result<()> {
-    for ancestor in path
-        .ancestors()
-        .filter(|ancestor| !ancestor.as_os_str().is_empty())
-    {
-        if fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-            return Err(refuse_symlink(ancestor));
+    let anchored = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let Ok(current) = std::env::current_dir() else {
+            return Err(refuse_symlink(path));
+        };
+        current.join(path)
+    };
+    let mut current = PathBuf::new();
+    let mut components = anchored.components().peekable();
+    while let Some(component) = components.next() {
+        let is_leaf = components.peek().is_none();
+        match component {
+            Component::ParentDir => {
+                if is_untrusted_symlink(&current, false) {
+                    return Err(refuse_symlink(&current));
+                }
+                if !current.pop() && !current.has_root() {
+                    return Err(refuse_symlink(path));
+                }
+                if is_untrusted_symlink(&current, false) {
+                    return Err(refuse_symlink(&current));
+                }
+            }
+            Component::CurDir => {}
+            component => current.push(component.as_os_str()),
+        }
+        if is_untrusted_symlink(&current, is_leaf) {
+            return Err(refuse_symlink(&current));
         }
     }
     Ok(())
 }
 
 /// Create `path` and its parents, refusing symlinks at every component.
+///
+/// Components are walked exactly like [`ensure_no_symlink_components`]: `.`
+/// and a trailing separator never reach the filesystem, a `..` component pops
+/// the walked prefix and re-probes the physical prefix it resolves through,
+/// and a trailing `..` re-checks the popped prefix as the effective leaf.
+/// Existing components must be real directories — the root-owned macOS
+/// operating-system links are accepted as strict ancestors — so a path like
+/// `/var/folders/..` or `symlink/child/..` can never accept a symbolic link
+/// as its effective leaf or create a directory through one.
 fn create_dir_all_checked(path: &Path) -> Result<()> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
     ensure_no_symlink_components(path)?;
+    let anchored = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let current = std::env::current_dir()?;
+        current.join(path)
+    };
     let mut current = PathBuf::new();
-    for component in path.components() {
-        current.push(component.as_os_str());
+    let mut components = anchored.components().peekable();
+    while let Some(component) = components.next() {
+        let is_leaf = components.peek().is_none();
+        match component {
+            Component::ParentDir => {
+                if is_untrusted_symlink(&current, false) {
+                    return Err(refuse_symlink(&current));
+                }
+                if !current.pop() && !current.has_root() {
+                    return Err(refuse_symlink(path));
+                }
+                if is_untrusted_symlink(&current, false) {
+                    return Err(refuse_symlink(&current));
+                }
+            }
+            Component::CurDir => {}
+            component => current.push(component.as_os_str()),
+        }
         if matches!(component, Component::Prefix(_) | Component::RootDir) {
             continue;
         }
-        ensure_directory_component(&current)?;
+        ensure_directory_component(&current, is_leaf)?;
     }
     ensure_no_symlink_components(path)?;
     Ok(())
 }
 
 /// Verify one directory component, creating it privately when absent.
-fn ensure_directory_component(path: &Path) -> Result<()> {
+fn ensure_directory_component(path: &Path, is_leaf: bool) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) => verify_directory(path, &metadata),
+        Ok(metadata) => verify_directory(path, &metadata, is_leaf),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             ensure_no_symlink_components(path)?;
             match private_dir_builder().create(path) {
@@ -261,7 +337,7 @@ fn ensure_directory_component(path: &Path) -> Result<()> {
                 Err(error) => return Err(VerificationError::Io(error)),
             }
             let metadata = fs::symlink_metadata(path)?;
-            verify_directory(path, &metadata)
+            verify_directory(path, &metadata, is_leaf)
         }
         Err(error) => Err(VerificationError::Io(error)),
     }
@@ -283,11 +359,18 @@ fn private_dir_builder() -> fs::DirBuilder {
 }
 
 /// Reject symbolic links and non-directories for an existing component.
-fn verify_directory(path: &Path, metadata: &fs::Metadata) -> Result<()> {
-    if metadata.file_type().is_symlink() {
-        return Err(refuse_symlink(path));
+///
+/// A trusted macOS operating-system link is accepted as a non-leaf component
+/// because it resolves to a real directory; every other link is refused.
+fn verify_directory(path: &Path, metadata: &fs::Metadata, is_leaf: bool) -> Result<()> {
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        if !hermes_evolve_core::fs::is_trusted_os_symlink(path, is_leaf) {
+            return Err(refuse_symlink(path));
+        }
+        return Ok(());
     }
-    if !metadata.file_type().is_dir() {
+    if !file_type.is_dir() {
         return Err(VerificationError::Value(format!(
             "{}: not a directory",
             path.display()
@@ -297,10 +380,13 @@ fn verify_directory(path: &Path, metadata: &fs::Metadata) -> Result<()> {
 }
 
 /// Verify the parent directory still resolves to the same real directory.
+///
+/// The parent is a strict ancestor of the target, so the trusted macOS
+/// operating-system links are accepted here.
 fn verify_parent(path: &Path, expected: &fs::Metadata) -> Result<()> {
     ensure_no_symlink_components(path)?;
     let current = fs::symlink_metadata(path)?;
-    verify_directory(path, &current)?;
+    verify_directory(path, &current, false)?;
     if !same_file_identity(expected, &current) {
         return Err(VerificationError::Value(format!(
             "{}: directory changed during atomic write",
@@ -706,7 +792,7 @@ mod tests {
 
     use crate::error::Result;
 
-    use super::same_file_identity;
+    use super::{create_dir_all_checked, ensure_no_symlink_components, same_file_identity};
 
     #[test]
     fn file_identity_compares_device_and_inode() -> Result<()> {
@@ -720,6 +806,102 @@ mod tests {
         let second_meta = fs::metadata(&second)?;
         assert!(same_file_identity(&first_meta, &same_meta));
         assert!(!same_file_identity(&first_meta, &second_meta));
+        Ok(())
+    }
+
+    #[test]
+    fn symlink_components_refuse_trailing_separator_and_dot_leaves() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::create_dir(temp.path().join("actual"))?;
+        std::os::unix::fs::symlink("actual", temp.path().join("linked"))?;
+
+        assert!(ensure_no_symlink_components(&temp.path().join("actual").join("file.txt")).is_ok());
+        for leaf in ["linked/", "linked/."] {
+            let path = temp.path().join(leaf);
+            assert!(
+                ensure_no_symlink_components(&path).is_err(),
+                "trailing {leaf} must refuse the linked leaf"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn symlink_components_refuse_terminal_dotdot_effective_leaf() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::create_dir(temp.path().join("actual"))?;
+        fs::create_dir(temp.path().join("actual").join("child"))?;
+        std::os::unix::fs::symlink("actual", temp.path().join("linked"))?;
+
+        for tail in ["linked/child/..", "linked/missing/.."] {
+            let path = temp.path().join(tail);
+            assert!(
+                ensure_no_symlink_components(&path).is_err(),
+                "{tail} must refuse the linked effective leaf"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn symlink_components_refuse_trusted_os_prefixes_as_effective_leaves() -> Result<()> {
+        for leaf in [
+            "/var/",
+            "/var/.",
+            "/var/folders/..",
+            "/tmp/foo/..",
+            "/etc/foo/..",
+        ] {
+            assert!(
+                ensure_no_symlink_components(std::path::Path::new(leaf)).is_err(),
+                "{leaf} must refuse the root-owned link as its effective leaf"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn create_dir_all_checked_creates_clean_directories() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("nested").join("deeper");
+        create_dir_all_checked(&target)?;
+        assert!(fs::symlink_metadata(&target)?.file_type().is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn create_dir_all_checked_refuses_linked_leaves_and_terminal_dotdot() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::create_dir(temp.path().join("actual"))?;
+        fs::create_dir(temp.path().join("actual").join("child"))?;
+        std::os::unix::fs::symlink("actual", temp.path().join("linked"))?;
+
+        for tail in [
+            "linked/",
+            "linked/.",
+            "linked/child/..",
+            "linked/missing/..",
+        ] {
+            let path = temp.path().join(tail);
+            assert!(
+                create_dir_all_checked(&path).is_err(),
+                "{tail} must refuse the linked effective leaf"
+            );
+        }
+        assert!(!temp.path().join("actual").join("missing").exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn create_dir_all_checked_refuses_trusted_os_prefixes_as_effective_leaves() -> Result<()> {
+        for leaf in ["/var/", "/var/.", "/var/folders/.."] {
+            assert!(
+                create_dir_all_checked(std::path::Path::new(leaf)).is_err(),
+                "{leaf} must refuse the root-owned link as its effective leaf"
+            );
+        }
         Ok(())
     }
 }
