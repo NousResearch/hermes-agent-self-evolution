@@ -179,6 +179,10 @@ label cannot be detected from the reports.
   unknown keys (typos), unsupported regex fields, duplicate ids, no probes, more than 25 probes, a file over 64 KiB,
   a symlink or non-regular file, a missing or ambiguous paragraph anchor, or an invalid exact removal.
 * The sidecar is read once, before optimization, so later edits during the run cannot change the gate.
+* Before automatic writeback, each loaded anchor must still match exactly one paragraph of the candidate.
+  A passing rewrite can change the wording. In that case, a missing or ambiguous anchor blocks `--apply`
+  (`apply_blocked`, exit 3). Review `invalid_probe_anchors` in `metrics.json` and update the skill and probes
+  together. The candidate, diff and scores remain available. Runs without `--apply` still report the gain.
 * Opt-in is explicit. A sidecar without a valid header is rejected. The header must contain exactly
   integer `version: 1` (not `true` or `1.0`), an integer `samples` from 2 to 5 (A/A needs at least two), and an integer `max_model_calls` from
   1 to 375; it may additionally set the boolean `diagnose_dead` (default `false`). Unknown keys are still rejected.
