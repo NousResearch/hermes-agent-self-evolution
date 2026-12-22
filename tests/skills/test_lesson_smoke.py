@@ -223,6 +223,50 @@ def test_replayed_cap_must_cover_the_reservation_not_just_the_charge(tmp_path, m
     assert lesson_smoke.main(["verify", str(out)]) == 0
 
 
+def test_failed_receipt_is_bound_by_digest_route_and_limit(tmp_path, monkeypatch):
+    sent = []
+    _wire(monkeypatch, sent, tail=[b'data: {"error":{"message":"boom"}}'])
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out)) == 3
+    receipts = out.with_suffix(".receipts.jsonl")
+    originals = {p: p.read_text() for p in (out, receipts)}
+    receipt, row = json.loads(originals[receipts]), json.loads(originals[out])
+    assert receipt["stream_failed"] is True and row["receipt_sha256"] == nous._receipt_hash(receipt)
+    assert lesson_smoke.main(["verify", str(out)]) == 4
+    tampers = [
+        (receipts, dict(provider="wrong")), (receipts, dict(num_predict=1)), (receipts, dict(stream_failed=False)),
+        (receipts, dict(models=["anthropic/claude-opus-5.6"])), (receipts, dict(prompt=1)),
+        (receipts, dict(finish=["length"])), (receipts, dict(cache={"cached_tokens": 1})),
+        (out, dict(receipt_sha256=None)), (out, dict(receipt_sha256="0" * 64)), (out, dict(max_tokens=1)),
+        (out, dict(provider="openrouter")),
+    ]
+    for path, change in tampers:
+        path.write_text(json.dumps(dict(json.loads(originals[path]), **change)) + "\n")
+        assert lesson_smoke.main(["verify", str(out)]) == 2, (path.name, change)
+        path.write_text(originals[path])
+    # Consistently rehashing a wrong route or flag still fails on the route/limit/flag checks.
+    for change in (dict(provider="wrong"), dict(num_predict=1), dict(stream_failed=False)):
+        edited = dict(receipt, **change)
+        receipts.write_text(json.dumps(edited) + "\n")
+        out.write_text(json.dumps(dict(row, receipt_sha256=nous._receipt_hash(edited))))
+        assert lesson_smoke.main(["verify", str(out)]) == 2, change
+    for path, text in originals.items():
+        path.write_text(text)
+    assert lesson_smoke.main(["verify", str(out)]) == 4
+
+
+def test_failed_receipt_keeps_the_actual_mismatch_as_billing_evidence(tmp_path, monkeypatch, capsys):
+    sent = []
+    _wire(monkeypatch, sent, model="anthropic/claude-opus-5.6")
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out)) == 3
+    capsys.readouterr()
+    assert lesson_smoke.main(["verify", str(out)]) == 4
+    result = json.loads(capsys.readouterr().out)
+    assert result["returned"] == "anthropic/claude-opus-5.6" and result["scorable"] is False
+    assert result["cost"] == 0.0004 and result["stream_failed"] is False
+
+
 def test_existing_outputs_are_never_overwritten(tmp_path, monkeypatch):
     sent = []
     _wire(monkeypatch, sent)

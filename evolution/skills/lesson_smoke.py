@@ -142,8 +142,10 @@ def run(a, parser):
         parser.error(f"cannot create smoke files; no request sent: {exc}")
 
     def fail(reason, receipt):
-        row = dict(status="failed", reason=reason, model=a.model, lesson_id=a.lesson_id,
-                   request_sha256=plan["expected_request_sha256"], **_billing(receipt))
+        # Bind the failure to the exact receipt line and route so replay can't accept an edited one.
+        row = dict(status="failed", reason=reason, model=a.model, lesson_id=a.lesson_id, provider="nous",
+                   max_tokens=a.max_tokens, request_sha256=plan["expected_request_sha256"],
+                   receipt_sha256=nous._receipt_hash(receipt) if receipt else None, **_billing(receipt))
         with out.open("x") as f:
             json.dump(row, f, sort_keys=True)
         print(f"smoke failed, no retry: {reason}; billing kept: {json.dumps(_billing(receipt))}", file=sys.stderr)
@@ -213,11 +215,31 @@ def verify(out):
         if row.get(key) != value:
             raise ValueError(f"result {key} differs from plan")
     if row.get("status") == "failed":
-        # Billing-only: the charge is kept, the reply is never scored.
-        billing = _billing(records[0] if records else None)
+        # Billing-only: the charge is kept, the reply is never scored. The receipt must be the exact
+        # line the run bound, on the planned route and limit; what the provider actually returned
+        # (another model, an over-cap or conflicting charge) is kept as evidence, not rejected.
+        receipt = records[0] if records else None
+        if row.get("provider") != "nous" or type(row.get("max_tokens")) is not int \
+                or row["max_tokens"] != plan["max_tokens"]:
+            raise ValueError("failure row route or limit differs from plan")
+        if row.get("receipt_sha256") != (nous._receipt_hash(receipt) if receipt else None):
+            raise ValueError("failure row is not bound to this receipt")
+        if receipt is not None:
+            if (receipt.get("provider") != "nous" or type(receipt.get("num_predict")) is not int
+                    or receipt["num_predict"] != plan["max_tokens"]):
+                raise ValueError("failure receipt route or limit differs from plan")
+            if "stream_failed" in receipt and receipt["stream_failed"] is not True:
+                raise ValueError("failure receipt stream flag is malformed")
+            models = receipt.get("models")
+            if not isinstance(models, list) or not all(isinstance(m, str) for m in models):
+                raise ValueError("failure receipt models are malformed")
+        billing = _billing(receipt)
         if {k: row.get(k) for k in billing} != billing:
             raise ValueError("failure row billing differs from receipt")
-        return dict(status="failed", scorable=False, **billing)
+        return dict(status="failed", scorable=False, reason=row.get("reason"),
+                    receipt_sha256=row["receipt_sha256"],
+                    stream_failed=bool(receipt and receipt.get("stream_failed")),
+                    reported_costs=receipt.get("reported_costs") if receipt else None, **billing)
     if row.get("status") != "ok" or len(records) != 1:
         raise ValueError("missing or incomplete result")
     if type(row.get("max_tokens")) is not int or row["max_tokens"] != plan["max_tokens"]:
