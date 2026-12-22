@@ -5,6 +5,8 @@ import re
 import json
 import math
 import os
+import sys
+import threading
 import time
 
 from evolution.verification.economics import summarize
@@ -35,6 +37,11 @@ def _capture(answer, finish, request_hash, position):
 
 
 MODELS = ("anthropic/claude-opus-5.5", "openai/gpt-6.3-astra")
+# Exact Portal IDs approved for the one-request lesson smoke only
+# (evolution.skills.lesson_smoke). Continuation and routing keep MODELS.
+LESSON_SMOKE_MODELS = ("qwen/qwen4-35b-a3b", "deepseek/deepseek-v4.1-flash-1214",
+                       "openai/gpt-6.3-astra", "anthropic/claude-opus-5.5")
+_SCOPES = (MODELS, LESSON_SMOKE_MODELS)
 
 
 def _receipt_hash(receipt):
@@ -47,16 +54,26 @@ def request_body(model, limit, messages):
                            reasoning_effort="medium", stream=True, stream_options={"include_usage": True}))
 
 
+class _Fields(dict):
+    """One JSON object without its repeated keys, which are named in ``duplicate``."""
+    duplicate = frozenset()
+
+
 def _stream_event(data):
-    """Discard ambiguous keys but let the caller persist independent usage before failing."""
+    """Discard ambiguous keys but let the caller persist independent usage before failing.
+
+    Returns the event and whether any object in it, at any depth, repeated a key. Each object also
+    names its own repeated keys, so a caller can tell ``usage.cost`` from an unrelated ``cost``.
+    """
     duplicate = False
 
     def unique_fields(pairs):
         nonlocal duplicate
-        fields, seen = {}, set()
+        fields, seen = _Fields(), set()
         for key, value in pairs:
             if key in seen:
                 duplicate = True
+                fields.duplicate |= {key}
                 fields.pop(key, None)
             else:
                 seen.add(key)
@@ -69,11 +86,204 @@ def _stream_event(data):
     return event, duplicate
 
 
+def _smoke_authorization(model, limit, authorize):
+    """The smoke scope dispatches only one pinned public fixture body whose worst case fits the cap."""
+    from evolution.skills import lesson_smoke  # lazy: lesson_smoke imports this module
+
+    if not isinstance(authorize, dict) or set(authorize) != {"request_sha256", "max_usd"}:
+        raise ValueError("the lesson smoke scope needs authorize=dict(request_sha256=..., max_usd=...)")
+    for probe in lesson_smoke.PROBES.values():
+        body = request_body(model, limit, lesson_smoke.messages(probe))
+        if hashlib.sha256(body.encode()).hexdigest() == authorize["request_sha256"]:
+            error = lesson_smoke.cap_error(authorize["max_usd"], lesson_smoke.worst_case_usd(model, body, limit))
+            if error:
+                raise ValueError("lesson smoke scope: " + error)
+            return authorize["request_sha256"]
+    raise ValueError("the lesson smoke scope only sends a pinned public lesson probe")
+
+
+# Closed grammars for the lesson smoke. Anything else in these fields is refused without being
+# stored or quoted, because a malformed field can carry reply text into the receipt.
+SMOKE_FINISHES = ("stop", "length")
+SMOKE_CACHE_KEYS = ("cached_tokens", "cache_write_tokens")
+_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}")
+# Once the reply is over (a finish or a violation) only billing can still arrive. These bound the
+# wait for [DONE]; a 4096-token reply needs about 8k lines.
+_BILLING_LINES, _BILLING_SECONDS = 16384, 60
+
+
+def is_model_id(value):
+    return isinstance(value, str) and _MODEL_ID.fullmatch(value) is not None
+
+
+def is_count(value):
+    return type(value) is int and value >= 0
+
+
+def is_charge(value):
+    # Bounded by the largest float so a huge JSON integer cannot overflow later cost arithmetic.
+    return type(value) in (int, float) and 0 <= value <= sys.float_info.max
+
+
+class _SmokeStream:
+    """Strict reader for the lesson smoke scope only; the continuation parser is unchanged.
+
+    ``data: [DONE]`` is the terminal sentinel of the OpenAI-style SSE stream (SSE itself has none).
+    It ends the reply: nothing after it is read, so nothing after it is accepted, refused or
+    billed here. A server that sends a charge after [DONE] can only be reconciled at the Portal.
+
+    Before [DONE], every nonempty ``choices`` list holds exactly one index-0 choice, whose
+    ``finish_reason`` is absent, null, "stop" or "length"; no choice may follow the finish, while
+    usage-only trailers may. The first violation is kept and raised by ``read``, but usage is still
+    collected up to [DONE], EOF or the billing bounds, so a trailing or contradictory charge is
+    recorded. ``None`` in ``costs`` means a charge was reported in an unusable form. A key repeated
+    anywhere in an event is a violation, but it makes the charge unusable only when it is the root
+    ``usage`` or ``usage.cost`` itself; a repeated ``metadata.cost`` says nothing about the charge.
+    """
+
+    def __init__(self, models, text, finishes, usage, costs):
+        self.models, self.text, self.finishes, self.usage, self.costs = models, text, finishes, usage, costs
+        self.violation = None
+        self.partial = False
+
+    def _refuse(self, message):
+        if self.violation is None:
+            self.violation = ValueError(message + "; check billing before retrying")
+
+    def read(self, response):
+        """Fill the shared evidence; return whether the last usage update was partial, or raise."""
+        lines, deadline, done = 0, None, False
+        try:
+            for line in response:
+                if line.startswith(b"event:") and line[6:].strip() == b"error":
+                    self._refuse("Nous stream reported an error")
+                elif line.startswith(b"data:"):
+                    data = line[5:].strip()
+                    if data == b"[DONE]":
+                        done = True
+                        break
+                    self._event(data)
+                if self.finishes or self.violation is not None:
+                    lines += 1
+                    deadline = deadline or time.monotonic() + _BILLING_SECONDS
+                    if lines > _BILLING_LINES or time.monotonic() > deadline:
+                        self._refuse("Nous stream kept going without [DONE]")
+                        break
+        except Exception as exc:
+            if self.violation is None:
+                raise
+            raise self.violation from exc  # the transport also failed while collecting billing
+        if done and not self.finishes:
+            self._refuse("Nous stream reached [DONE] without a finish")
+        elif not done:
+            self._refuse("Nous stream ended without [DONE]")
+        if self.violation is not None:
+            raise self.violation
+        return self.partial
+
+    def _event(self, data):
+        try:
+            event, duplicate = _stream_event(data)
+        except (ValueError, RecursionError):
+            return self._refuse("malformed Nous stream event")
+        reported = event.get("usage")
+        if "usage" in event.duplicate or (isinstance(reported, _Fields) and "cost" in reported.duplicate):
+            self._charge(None)  # contradictory within one event: never pick one
+        self._usage(reported)
+        if duplicate:
+            self._refuse("duplicate Nous stream field")
+        if event.get("error") is not None:
+            self._refuse("Nous stream reported an error")
+        if self.violation is None:
+            self._reply(event)
+
+    def _charge(self, cost):
+        if cost not in self.costs:
+            self.costs.append(cost)
+
+    def _usage(self, reported):
+        if reported is None:
+            return
+        if not isinstance(reported, dict):
+            self._charge(None)
+            return self._refuse("invalid Nous usage")
+        seen = set()
+        for key in ("prompt_tokens", "completion_tokens", "cost"):
+            value = reported.get(key)
+            if value is None:
+                continue
+            seen.add(key)
+            if not (is_charge if key == "cost" else is_count)(value):
+                self._refuse("invalid Nous " + key)
+                if key == "cost":
+                    self._charge(None)
+                continue
+            self.usage[key] = value
+            if key == "cost":
+                self._charge(value)
+        details = reported.get("prompt_tokens_details")
+        if details is not None and not isinstance(details, dict):
+            self._refuse("invalid Nous cache details")
+            details = None
+        # Other detail keys (audio and so on) are not metered here and are not stored.
+        cache = {k: details[k] for k in SMOKE_CACHE_KEYS if details and details.get(k) is not None}
+        previous = self.usage.get("prompt_tokens_details", {})
+        self.partial = (not self.usage.keys() - {"prompt_tokens_details"} <= seen
+                        or not previous.keys() <= cache.keys())
+        if not all(map(is_count, cache.values())):
+            self._refuse("invalid Nous cache details")
+        valid = {k: v for k, v in cache.items() if is_count(v)}
+        if previous or valid:
+            self.usage["prompt_tokens_details"] = previous | valid
+
+    def _reply(self, event):
+        model = event.get("model")
+        if model is not None:
+            if not is_model_id(model):
+                return self._refuse("invalid Nous model")
+            self.models.add(model)
+        choices = event.get("choices", [])
+        if not isinstance(choices, list):
+            return self._refuse("invalid Nous choices")
+        if not choices:
+            return  # usage-only (or empty) chunk: legal before and after the finish
+        if self.finishes:
+            return self._refuse("Nous stream sent a choice after its finish")
+        if len(choices) != 1 or not isinstance(choices[0], dict):
+            return self._refuse("expected exactly one choice per Nous smoke chunk")
+        choice = choices[0]
+        delta, finish = choice.get("delta", {}), choice.get("finish_reason")
+        if type(choice.get("index")) is not int or choice["index"] != 0 or not isinstance(delta, dict):
+            return self._refuse("expected one index-0 Nous choice")
+        # Checked before the text is kept: false, "", 0, objects and unknown strings are not "open".
+        if finish is not None and not (isinstance(finish, str) and finish in SMOKE_FINISHES):
+            return self._refuse("unsupported Nous finish_reason")
+        content = delta.get("content")
+        if content is not None and not isinstance(content, str):
+            return self._refuse("invalid Nous content")
+        if content is not None:
+            self.text.append(content)
+        if finish is not None:
+            self.finishes.append(finish)
+
+
 class Nous:
-    def __init__(self, model, limit, receipts):
+    def __init__(self, model, limit, receipts, scope=MODELS, authorize=None):
         validate_num_predict(limit)
-        if model not in MODELS:
+        # Only the two named scopes exist; a caller cannot pass its own list.
+        if not any(scope is s for s in _SCOPES) or model not in scope:
             raise ValueError("choose a supported Nous model")
+        # The continuation scope is unchanged. The smoke scope is enforced here, not only at its CLI:
+        # one request, for the authorized public fixture body, under a cap covering its worst case,
+        # and a reply must end with [DONE].
+        if scope is LESSON_SMOKE_MODELS:
+            self._authorized, self._remaining = _smoke_authorization(model, limit, authorize), 1
+        elif authorize is not None:
+            raise ValueError("authorize applies only to the lesson smoke scope")
+        else:
+            self._authorized = self._remaining = None
+        self.require_done = scope is LESSON_SMOKE_MODELS
+        self._claim_lock = threading.Lock()
         self.key = os.environ.get("NOUS_API_KEY", "").strip()
         if not self.key:
             raise ValueError("set NOUS_API_KEY for --provider nous")
@@ -82,8 +292,23 @@ class Nous:
     def body(self, messages):
         return request_body(self.name, self.num_predict, messages)
 
+    def _claim(self, request_hash):
+        """Atomically spend the smoke scope's single allowance before any transport exists.
+
+        The digest check and the spend happen under one lock, so concurrent calls on one authorized
+        client cannot both pass; an unrelated body is refused without consuming the allowance.
+        """
+        with self._claim_lock:
+            if request_hash != self._authorized:
+                raise ValueError("request body differs from the authorized lesson smoke; nothing sent")
+            if self._remaining != 1:
+                raise RuntimeError("the lesson smoke scope authorizes exactly one request")
+            self._remaining = 0  # spent before dispatch, so a failed attempt cannot be retried
+
     def __call__(self, messages):
         body = self.body(messages)
+        if self._remaining is not None:
+            self._claim(hashlib.sha256(body.encode()).hexdigest())
         start = time.monotonic()
         conn = http.client.HTTPSConnection("inference-api.nousresearch.com", timeout=140)
         try:
@@ -104,6 +329,9 @@ class Nous:
         partial = event_error = False
         complete = False
         try:
+            if getattr(self, "require_done", False):
+                partial = _SmokeStream(models, text, finishes, usage, costs).read(response)
+                response = ()  # fully read; the inherited parser below is for the other scopes
             for line in response:
                 if line.startswith(b"event:") and line[6:].strip() == b"error":
                     event_error = True
@@ -167,7 +395,7 @@ class Nous:
             complete = True
         finally:
             # A later parse or transport failure must not erase already reported spend.
-            if usage:
+            if usage or costs:
                 receipt = dict(provider="nous", models=sorted(models), prompt=usage.get("prompt_tokens"),
                                output=usage.get("completion_tokens"), cost=usage.get("cost"),
                                cache=usage.get("prompt_tokens_details") or {}, finish=finishes,
