@@ -308,7 +308,14 @@ impl MockServer {
         let thread = std::thread::spawn(move || {
             while !stopping.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => serve_connection(&mut stream, &recorded, &behavior),
+                    Ok((mut stream, _)) => {
+                        // Windows and BSD/macOS inherit O_NONBLOCK/FIONBIO on
+                        // accepted sockets from a nonblocking listener.
+                        stream
+                            .set_nonblocking(false)
+                            .expect("blocking loopback stream");
+                        serve_connection(&mut stream, &recorded, &behavior);
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(2));
                     }
@@ -364,7 +371,11 @@ impl Drop for MockServer {
             let _ = TcpStream::connect(address);
         }
         if let Some(thread) = self.thread.take() {
-            thread.join().expect("join loopback server");
+            if std::thread::panicking() {
+                let _ = thread.join();
+            } else {
+                thread.join().expect("join loopback server");
+            }
         }
     }
 }
@@ -377,10 +388,23 @@ fn read_request(stream: &mut TcpStream) -> String {
     let mut buffer = [0_u8; 8192];
     let mut expected = None;
     loop {
-        let count = stream.read(&mut buffer).expect("read loopback request");
-        if count == 0 {
-            break;
-        }
+        let count = match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if bytes.is_empty()
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+            {
+                break;
+            }
+            Err(error) => panic!("read loopback request: {error}"),
+        };
         bytes.extend_from_slice(&buffer[..count]);
         if expected.is_none()
             && let Some(body_start) = header_end(&bytes)
