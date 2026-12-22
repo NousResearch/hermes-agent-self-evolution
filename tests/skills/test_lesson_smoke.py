@@ -191,6 +191,10 @@ def test_verify_rejects_tampered_plan_row_or_receipt(tmp_path, monkeypatch):
         (plan_path, dict(worst_case_usd=0.0)), (plan_path, dict(fallback="openrouter")),
         (out, dict(returned="anthropic/claude-opus-5.6")), (out, dict(cost=0.0)), (out, dict(probe_passed=False)),
         (out, dict(output="ANSWER: commit")),
+        # The replayed cap must be the same usable reservation the fresh CLI requires.
+        (plan_path, dict(max_usd=0.00002)), (plan_path, dict(max_usd=True)), (plan_path, dict(max_usd=float("nan"))),
+        (plan_path, dict(max_usd="0.25")), (plan_path, dict(max_usd=0)), (plan_path, dict(max_usd=-1.0)),
+        (out, dict(max_tokens=1)), (out, dict(max_tokens=512.0)), (out, dict(max_tokens=None)),
     ]
     for path, change in tampers:
         path.write_text(json.dumps(dict(json.loads(originals[path]), **change)))
@@ -199,6 +203,23 @@ def test_verify_rejects_tampered_plan_row_or_receipt(tmp_path, monkeypatch):
     receipts.write_text(originals[receipts] * 2)
     assert lesson_smoke.main(["verify", str(out)]) == 2
     receipts.write_text(originals[receipts])
+    assert lesson_smoke.main(["verify", str(out)]) == 0
+
+
+def test_replayed_cap_must_cover_the_reservation_not_just_the_charge(tmp_path, monkeypatch):
+    sent = []
+    _wire(monkeypatch, sent, cost=0.00001)
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out)) == 0
+    plan_path = out.with_suffix(".plan.json")
+    plan = json.loads(plan_path.read_text())
+    assert plan["max_usd"] == 0.25 and 0.00001 < 0.00002 < plan["worst_case_usd"]
+    with pytest.raises(SystemExit) as exc:  # the fresh CLI refuses this cap before dispatch
+        lesson_smoke.main(_args(tmp_path / "fresh.json", **{"--max-usd": "0.00002"}))
+    assert exc.value.code == 2 and len(sent) == 1
+    plan_path.write_text(json.dumps(dict(plan, max_usd=0.00002)))  # charge fits, reservation does not
+    assert lesson_smoke.main(["verify", str(out)]) == 2
+    plan_path.write_text(json.dumps(plan))
     assert lesson_smoke.main(["verify", str(out)]) == 0
 
 

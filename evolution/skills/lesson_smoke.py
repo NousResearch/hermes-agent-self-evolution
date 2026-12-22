@@ -74,6 +74,17 @@ def worst_case_usd(model, body, max_tokens):
     return ((len(body.encode("utf-8")) + TEMPLATE_TOKENS) * price_in + max_tokens * price_out) / 1e6
 
 
+def cap_error(max_usd, worst):
+    """Shared by ``run`` (before any file or client) and ``verify`` (replay): None if the cap is usable."""
+    if type(max_usd) not in (int, float) or not math.isfinite(max_usd) or max_usd <= 0:
+        return "--max-usd must be a positive finite charge cap"
+    if type(worst) is not float or not math.isfinite(worst) or worst < 0:
+        return "worst-case charge is not a finite reservation"
+    if worst > max_usd:
+        return f"worst-case charge ${worst:.6f} exceeds --max-usd {max_usd}"
+    return None
+
+
 def _plan(model, max_tokens, max_usd, lesson_id):
     probe = PROBES[lesson_id]
     body = nous.request_body(model, max_tokens, messages(probe))
@@ -107,11 +118,11 @@ def run(a, parser):
         validate_num_predict(a.max_tokens)
     except ValueError as exc:
         parser.error(str(exc))
-    if not (math.isfinite(a.max_usd) and a.max_usd > 0):
-        parser.error("--max-usd must be a positive finite charge cap")
+    if cap_error(a.max_usd, 0.0):
+        parser.error(cap_error(a.max_usd, 0.0))
     plan = _plan(a.model, a.max_tokens, a.max_usd, a.lesson_id)
-    if plan["worst_case_usd"] > a.max_usd:
-        parser.error(f"worst-case charge ${plan['worst_case_usd']:.6f} exceeds --max-usd {a.max_usd}")
+    if cap_error(a.max_usd, plan["worst_case_usd"]):
+        parser.error(cap_error(a.max_usd, plan["worst_case_usd"]))
     out, plan_path, receipts = _paths(a.out)
     if any(p.exists() for p in (out, plan_path, receipts)):
         parser.error(f"refusing to reuse existing smoke outputs for {out}")
@@ -190,6 +201,8 @@ def verify(out):
             or plan.get("gate_eligible") is not False):
         raise ValueError("plan is not a supported N=1 lesson smoke")
     validate_num_predict(plan["max_tokens"])
+    if cap_error(plan.get("max_usd"), plan.get("worst_case_usd")):
+        raise ValueError("plan charge cap is not a usable reservation: " + cap_error(plan.get("max_usd"), plan.get("worst_case_usd")))
     if plan != _plan(plan["model"], plan["max_tokens"], plan["max_usd"], plan["lesson_id"]):
         raise ValueError("plan does not match the pinned public probe, prices or request")
     records = [nous.load_record(line) for line in receipts.read_text().splitlines()]
@@ -207,6 +220,8 @@ def verify(out):
         return dict(status="failed", scorable=False, **billing)
     if row.get("status") != "ok" or len(records) != 1:
         raise ValueError("missing or incomplete result")
+    if type(row.get("max_tokens")) is not int or row["max_tokens"] != plan["max_tokens"]:
+        raise ValueError("result max_tokens differs from plan")
     receipt = records[0]
     if row.get("returned") != plan["model"] or receipt.get("models") != [plan["model"]]:
         raise ValueError("returned model differs from plan")
