@@ -998,8 +998,18 @@ fn write_lesson_sidecar(skill: &Path) {
     fs::write(sidecar, format!("{header}\n{probe}\n")).unwrap();
 }
 
-#[test]
-fn lesson_probe_regression_fails_constraints_and_writes_report() {
+/// Run the lesson-deleting candidate through the probe gate.
+///
+/// `unavailable` replaces every probe measurement with a `ValueError`, matching
+/// an execution failure rather than a measurable regression. The temporary
+/// tree is returned so callers can inspect the run artifacts.
+fn evolve_with_lesson_probe(
+    unavailable: bool,
+) -> (
+    tempfile::TempDir,
+    hermes_evolve_pipeline::EvolveResult,
+    Vec<(String, String)>,
+) {
     let temp = tempdir().unwrap();
     let root = temp.path();
     let skill = write_skill(root, "operations", LESSON_BASELINE_BODY);
@@ -1013,6 +1023,9 @@ fn lesson_probe_regression_fails_constraints_and_writes_report() {
     let mut optimizer = StaticOptimizer::new(LESSON_CANDIDATE_BODY);
     let mut responder =
         |skill_text: &str, _scenario: &str| -> std::result::Result<String, ResponderError> {
+            if unavailable {
+                return Err(ResponderError::with_message("ValueError", "no measurement"));
+            }
             if skill_text.contains("Always take a backup") {
                 Ok("Keep a backup before migrations.".to_owned())
             } else {
@@ -1026,6 +1039,13 @@ fn lesson_probe_regression_fails_constraints_and_writes_report() {
             .with_probe_responder(&mut responder),
     )
     .unwrap();
+    let calls = predictor.calls();
+    (temp, result, calls)
+}
+
+#[test]
+fn lesson_probe_regression_fails_constraints_and_writes_report() {
+    let (_temp, result, calls) = evolve_with_lesson_probe(false);
     assert_eq!(result.status, RunStatus::ConstraintsFailed);
     let constraints = result.metrics["constraints"].as_array().unwrap();
     let probe_entry = constraints
@@ -1047,7 +1067,37 @@ fn lesson_probe_regression_fails_constraints_and_writes_report() {
     assert_eq!(report["passed"], Value::Bool(false));
     assert_eq!(report["verdict"], json!("regression"));
     assert_eq!(report["responder_calls"], json!(6));
-    assert_eq!(predictor.calls(), [] as [(String, String); 0]);
+    assert_eq!(calls, [] as [(String, String); 0]);
+}
+
+#[test]
+fn lesson_probe_unavailable_returns_evaluation_failed_without_a_regression() {
+    let (temp, result, _calls) = evolve_with_lesson_probe(true);
+    assert_eq!(result.status, RunStatus::EvaluationFailed);
+    assert_eq!(result.exit_code(), EXIT_ERROR);
+    assert_eq!(result.metrics["failure_stage"], json!("lesson_probes"));
+    assert_eq!(result.metrics["failure_type"], json!("lesson_probe_error"));
+    assert_eq!(result.metrics["constraints_passed"], Value::Null);
+    assert_eq!(result.metrics["candidate_preserved"], Value::Bool(true));
+    for key in ["baseline_score", "evolved_score", "improvement", "p_value"] {
+        assert_eq!(result.metrics[key], Value::Null);
+    }
+    assert!(result.metric("constraints").is_none());
+    let run_dir = result.output_dir.unwrap();
+    let report: Value =
+        serde_json::from_str(&fs::read_to_string(run_dir.join("lesson_probes.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["verdict"], json!("error"));
+    let baseline = fs::read_to_string(temp.path().join("skills/operations/SKILL.md")).unwrap();
+    assert_eq!(
+        fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap(),
+        baseline
+    );
+    assert_eq!(fs::read_to_string(run_dir.join("skill.diff")).unwrap(), "");
+    let candidate = fs::read_to_string(run_dir.join("evolved_candidate.md")).unwrap();
+    assert!(candidate.contains("record what changed"));
+    let candidate_diff = fs::read_to_string(run_dir.join("candidate.diff")).unwrap();
+    assert!(candidate_diff.contains("Always take a backup"));
 }
 
 #[test]
@@ -1735,8 +1785,11 @@ fn lesson_probe_budget_exhaustion_preserves_candidate() {
         fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap(),
         original
     );
+    assert_eq!(fs::read_to_string(run_dir.join("skill.diff")).unwrap(), "");
     let candidate = fs::read_to_string(run_dir.join("evolved_candidate.md")).unwrap();
     assert!(candidate.contains("record every change"));
+    let candidate_diff = fs::read_to_string(run_dir.join("candidate.diff")).unwrap();
+    assert!(candidate_diff.contains("record every change"));
     assert!(!run_dir.join("lesson_probes.json").exists());
 }
 
@@ -1769,6 +1822,8 @@ fn holdout_budget_exhaustion_preserves_candidate() {
     assert_eq!(result.metrics["lm_budget"]["total_calls"], json!(1));
     let run_dir = result.output_dir.unwrap();
     assert!(run_dir.join("evolved_candidate.md").is_file());
+    assert_eq!(fs::read_to_string(run_dir.join("skill.diff")).unwrap(), "");
+    assert!(run_dir.join("candidate.diff").is_file());
     assert_eq!(
         fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap(),
         skill_doc("addition", BASELINE_BODY)
@@ -1806,6 +1861,55 @@ fn blank_holdout_output_fails_without_verdict() {
     assert_eq!(metrics["failure_type"], json!("EvolutionError"));
     assert_eq!(metrics["baseline_score"], Value::Null);
     assert_eq!(metrics["improvement"], Value::Null);
+}
+
+#[test]
+fn holdout_parse_failure_keeps_only_the_baseline_in_review_outputs() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let original = fs::read(&skill).unwrap();
+    let holdout = heuristic_rows(3..11);
+    let mut predictor = ScriptedPredictor::new().with_fallback("   ");
+    for row in &holdout {
+        predictor = predictor.with_response(BASELINE_BODY, row.task_input.as_str(), GOOD_OUTPUT);
+    }
+    let mut options = base_options(&skill, root);
+    options.metric = MetricKind::Judge;
+    options.apply = true;
+    let provider = StaticDatasetProvider::new(heuristic_split(holdout));
+    let judge = Arc::new(ScriptedJudge::new().with_fallback(judge_result(1.0, "ok")));
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_judge(judge)
+            .with_timestamp(TIMESTAMP),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            PipelineError::IncompleteHoldout { type_name }
+                if type_name.as_str() == "EvolutionError"
+        ),
+        "unexpected error: {error:?}"
+    );
+    let metrics = read_metrics(&root.join("out"), "addition", TIMESTAMP);
+    assert_eq!(metrics["status"], json!("evaluation_failed"));
+    assert_eq!(metrics["failure_stage"], json!("holdout"));
+    assert_eq!(metrics["candidate_preserved"], Value::Bool(true));
+    let run_dir = root.join("out").join("addition").join(TIMESTAMP);
+    assert_eq!(
+        fs::read(run_dir.join("evolved_skill.md")).unwrap(),
+        original
+    );
+    assert_eq!(fs::read_to_string(run_dir.join("skill.diff")).unwrap(), "");
+    let candidate = fs::read_to_string(run_dir.join("evolved_candidate.md")).unwrap();
+    assert!(candidate.contains("state the final answer"));
+    let candidate_diff = fs::read_to_string(run_dir.join("candidate.diff")).unwrap();
+    assert!(candidate_diff.contains("state the final answer"));
+    assert_eq!(fs::read(skill).unwrap(), original);
 }
 
 #[test]

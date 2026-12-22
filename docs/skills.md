@@ -59,6 +59,10 @@ Use `--eval-model` for the task and `--optimizer-model` for reflection. Use mode
 5. Writes `baseline_skill.md`, `evolved_skill.md`, `skill.diff`, `metrics.json`
    and the optimizer logs to `output/<skill>/<timestamp>/`. `--apply`
    can overwrite the source `SKILL.md`, and only for an improved run.
+   If evaluation fails or runs out of budget after a proposal exists,
+   `evolved_skill.md` contains the baseline and `skill.diff` is empty.
+   Inspect `evolved_candidate.md` and `candidate.diff` for the unverified
+   proposal. Always check `metrics.json` for the verdict before using an edit.
    `elapsed_seconds` measures from dataset construction through the run's
    verdict or stop, excluding initial setup and any later `--apply` write.
    `optimization_seconds` measures optimizer setup and compilation only, when
@@ -76,7 +80,7 @@ Use a dedicated factory per concurrent run to keep the breakdown attributable.
 | Exit code | Meaning |
 |-----------|---------|
 | 0 | Successful dry run, or improved: passed every constraint and significantly beat the baseline |
-| 1 | Error (skill not found, bad arguments, provider failure) |
+| 1 | Error (skill not found, bad arguments, provider failure, or lesson probe measurement failure) |
 | 2 | Command-line usage error |
 | 3 | No deployable improvement: unchanged, failed constraints, or gain not significant |
 | 4 | Skipped: need ≥2 train and ≥1 holdout row; `--apply` also needs ≥5 independent holdout votes at α=0.05 |

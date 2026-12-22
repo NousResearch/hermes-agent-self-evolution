@@ -1047,6 +1047,9 @@ fn verify_and_finish(
         ConstraintOutcome::ProbeBudgetExhausted => {
             return state.budget_stop("lesson_probes", context.evolved_full);
         }
+        ConstraintOutcome::ProbeUnavailable(verdict) => {
+            return state.lesson_probe_failed(context.evolved_full, verdict);
+        }
         ConstraintOutcome::Ready(results) => results,
     };
     if has_recorded_evaluation_failures(prepared, context.metric) {
@@ -1073,7 +1076,9 @@ fn verify_and_finish(
         Err(ScoreFailure::BudgetExhausted) => {
             return state.budget_stop("holdout", context.evolved_full);
         }
-        Err(ScoreFailure::Failed(type_name)) => return state.holdout_failed(&type_name),
+        Err(ScoreFailure::Failed(type_name)) => {
+            return state.holdout_failed(context.evolved_full, &type_name);
+        }
     };
     if has_recorded_evaluation_failures(prepared, context.metric) {
         return state.optimization_failed(context.evolved_full);
@@ -1311,10 +1316,28 @@ impl RunState<'_> {
         })
     }
 
+    /// Preserve an unverified proposal without exposing it as the review output.
+    ///
+    /// The stopped run keeps the baseline in `evolved_skill.md` and an empty
+    /// `skill.diff`; the proposal is retained in `evolved_candidate.md` and
+    /// `candidate.diff`.
+    fn preserve_candidate(&self, evolved_full: &str) -> Result<()> {
+        let diff = unified_diff(
+            &self.prepared.baseline_full,
+            evolved_full,
+            "baseline/SKILL.md",
+            "evolved/SKILL.md",
+        );
+        self.run.write_candidate(evolved_full)?;
+        self.run.write_candidate_diff(&diff)?;
+        self.run.write_evolved(&self.prepared.baseline_full)?;
+        self.run.write_diff("")?;
+        Ok(())
+    }
+
     /// Stop on budget exhaustion, preserving the candidate for inspection.
     fn budget_stop(&self, stage: &str, evolved_full: &str) -> Result<EvolveResult> {
-        self.run.write_candidate(evolved_full)?;
-        self.run.write_evolved(&self.prepared.baseline_full)?;
+        self.preserve_candidate(evolved_full)?;
         let mut extra = value_map([
             ("budget_stage", Value::String(stage.to_owned())),
             ("candidate_preserved", Value::Bool(true)),
@@ -1325,24 +1348,44 @@ impl RunState<'_> {
 
     /// Stop after recorded model failures, preserving the candidate artifact.
     fn optimization_failed(&self, evolved_full: &str) -> Result<EvolveResult> {
-        self.run.write_candidate(evolved_full)?;
-        self.run.write_evolved(&self.prepared.baseline_full)?;
-        let mut extra = value_map([("failure_stage", Value::String("optimization".to_owned()))]);
+        self.preserve_candidate(evolved_full)?;
+        let mut extra = value_map([
+            ("failure_stage", Value::String("optimization".to_owned())),
+            ("candidate_preserved", Value::Bool(true)),
+        ]);
         insert_null_scores(&mut extra);
         self.finish(RunStatus::EvaluationFailed, extra)
     }
 
     /// Record a failed holdout evaluation and return the fatal error.
-    fn holdout_failed(&self, type_name: &str) -> Result<EvolveResult> {
+    fn holdout_failed(&self, evolved_full: &str, type_name: &str) -> Result<EvolveResult> {
+        self.preserve_candidate(evolved_full)?;
         let mut extra = value_map([
             ("failure_stage", Value::String("holdout".to_owned())),
             ("failure_type", Value::String(type_name.to_owned())),
+            ("candidate_preserved", Value::Bool(true)),
         ]);
         insert_null_scores(&mut extra);
         self.finish(RunStatus::EvaluationFailed, extra)?;
         Err(PipelineError::IncompleteHoldout {
             type_name: type_name.to_owned(),
         })
+    }
+
+    /// Record an unavailable lesson-probe measurement without claiming a regression.
+    fn lesson_probe_failed(&self, evolved_full: &str, verdict: &str) -> Result<EvolveResult> {
+        self.preserve_candidate(evolved_full)?;
+        let mut extra = value_map([
+            ("failure_stage", Value::String("lesson_probes".to_owned())),
+            (
+                "failure_type",
+                Value::String(format!("lesson_probe_{verdict}")),
+            ),
+            ("constraints_passed", Value::Null),
+            ("candidate_preserved", Value::Bool(true)),
+        ]);
+        insert_null_scores(&mut extra);
+        self.finish(RunStatus::EvaluationFailed, extra)
     }
 
     /// Return an early result when the factory recorded exhaustion or failures.
@@ -1540,6 +1583,7 @@ fn base_metrics(
 enum ConstraintOutcome {
     Ready(Vec<ConstraintResult>),
     ProbeBudgetExhausted,
+    ProbeUnavailable(&'static str),
 }
 
 /// Run every constraint gate in reference order.
@@ -1587,6 +1631,10 @@ fn collect_constraints(
             }
             ProbeGateOutcome::Done(Some((result, report))) => {
                 run.write_lesson_probes(&report.to_json_pretty())?;
+                let verdict = report.verdict();
+                if matches!(verdict, "error" | "invalid") {
+                    return Ok(ConstraintOutcome::ProbeUnavailable(verdict));
+                }
                 results.push(result);
             }
             ProbeGateOutcome::Done(None) => {}

@@ -16,6 +16,8 @@ pub const EVOLVED_SKILL: &str = "evolved_skill.md";
 pub const EVOLVED_CANDIDATE: &str = "evolved_candidate.md";
 /// File name of the unified skill diff.
 pub const SKILL_DIFF: &str = "skill.diff";
+/// File name of the preserved unverified candidate diff.
+pub const CANDIDATE_DIFF: &str = "candidate.diff";
 /// File name of the run metrics document.
 pub const METRICS_JSON: &str = "metrics.json";
 /// File name of the lesson-probe report.
@@ -81,6 +83,11 @@ impl RunDirectory {
     /// Atomically write the unified skill diff artifact.
     pub fn write_diff(&self, text: &str) -> Result<()> {
         self.write_named(SKILL_DIFF, text)
+    }
+
+    /// Atomically write the preserved unverified candidate diff artifact.
+    pub fn write_candidate_diff(&self, text: &str) -> Result<()> {
+        self.write_named(CANDIDATE_DIFF, text)
     }
 
     /// Atomically write the lesson-probe report artifact.
