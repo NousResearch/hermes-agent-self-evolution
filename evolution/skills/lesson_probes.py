@@ -677,8 +677,10 @@ def pool_repeats(reports: list) -> dict:
         for arm in ARMS:
             drawn = [o["samples"][arm] for o in outs if arm in o["samples"]]
             pooled = [x for v in drawn for x in v]
+            # The shortcut only applies where run_probes reached the candidate step.
+            reached = any(o["status"] == "discriminating" or (dd and o["status"] == "dead") for o in outs)
             if not drawn:
-                state = "identical_shortcut" if arm == "candidate" and identical else "skipped"
+                state = "identical_shortcut" if arm == "candidate" and identical and reached else "skipped"
             else:
                 state = "mixed" if len(set(pooled)) > 1 else "pass" if pooled[0] else "fail"
             arms[arm] = {"state": state, "repeats_sampled": len(drawn), "passed": sum(pooled),
