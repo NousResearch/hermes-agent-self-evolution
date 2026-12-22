@@ -37,10 +37,12 @@ pub enum PipelineError {
     #[error("{0}")]
     Stats(String),
     /// Holdout evaluation stopped without a verdict.
-    #[error("Incomplete holdout ({type_name}); no verdict")]
+    #[error("Incomplete holdout ({type_name}): {location}; no verdict")]
     IncompleteHoldout {
         /// Exception-style category reported in metrics.
         type_name: String,
+        /// Arm, one-based case and phase, or a pre-case description.
+        location: String,
     },
     /// The source skill changed while optimization ran.
     #[error("Skill changed during optimization; refusing to overwrite it")]

@@ -57,6 +57,12 @@ pub enum LmError {
     /// A transport or client operation failed.
     #[error("{0}")]
     Client(String),
+    /// A request could not finish before its timeout.
+    ///
+    /// Kept separate from [`LmError::Client`] so callers can attribute a
+    /// timeout without inspecting a message that may quote the request.
+    #[error("{0}")]
+    Timeout(String),
     /// A scripted replay queue had no remaining outcome.
     #[error("scripted response queue is exhausted")]
     MockExhausted,
@@ -89,10 +95,17 @@ impl LmError {
             Self::IncompleteGeneration | Self::IncompleteResponse => "IncompleteGeneration",
             Self::ModelIdentity { .. } | Self::ModelIdentityCheckFailed => "ModelIdentityError",
             Self::InvalidValue(_) => "ValueError",
-            Self::HttpStatus { .. } | Self::Client(_) => "RuntimeError",
+            Self::HttpStatus { .. } | Self::Client(_) | Self::Timeout(_) => "RuntimeError",
             Self::PolicyRefused { .. } => "SSRFPolicyError",
             Self::MockExhausted => "MockExhausted",
         }
+    }
+
+    /// Report whether a request timeout caused this error.
+    ///
+    /// Attribution uses the variant alone; a message may quote the request.
+    pub const fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
     }
 }
 

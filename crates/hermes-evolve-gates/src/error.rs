@@ -5,7 +5,8 @@ use hermes_evolve_core::EvolutionError;
 /// A rejected input, exhausted budget, or runtime failure.
 ///
 /// [`GatesError::Value`] mirrors the reference `ValueError` texts verbatim,
-/// [`GatesError::Runtime`] mirrors the reference `RuntimeError` texts, and
+/// [`GatesError::Runtime`] and [`GatesError::Timeout`] mirror the reference
+/// `RuntimeError` texts with timeout attribution kept in the variant, and
 /// [`GatesError::BudgetExhausted`] reports a spent model call budget.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GatesError {
@@ -15,6 +16,12 @@ pub enum GatesError {
     /// A runtime operation failed.
     #[error("{0}")]
     Runtime(String),
+    /// A runtime operation could not finish before its timeout.
+    ///
+    /// Kept separate from [`GatesError::Runtime`] so callers can attribute a
+    /// timeout without inspecting the message.
+    #[error("{0}")]
+    Timeout(String),
     /// A model call budget was spent before the operation completed.
     #[error("{0}")]
     BudgetExhausted(String),
@@ -28,9 +35,14 @@ impl GatesError {
             Self::Runtime(message) if message == "AdapterParseError: [omitted]" => {
                 "AdapterParseError"
             }
-            Self::Runtime(_) => "RuntimeError",
+            Self::Runtime(_) | Self::Timeout(_) => "RuntimeError",
             Self::BudgetExhausted(_) => "BudgetExhausted",
         }
+    }
+
+    /// Report whether a timeout caused this error, using only its variant.
+    pub const fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
     }
 }
 

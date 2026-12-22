@@ -1103,11 +1103,11 @@ fn verify_and_finish(
         predictor,
     ) {
         Ok(scored) => scored,
-        Err(ScoreFailure::BudgetExhausted) => {
-            return state.budget_stop("holdout", context.evolved_full);
+        Err(failure) if failure.is_budget() => {
+            return state.holdout_budget_stop(context.evolved_full, &failure);
         }
-        Err(ScoreFailure::Failed(type_name)) => {
-            return state.holdout_failed(context.evolved_full, &type_name);
+        Err(failure) => {
+            return state.holdout_failed(context.evolved_full, &failure);
         }
     };
     if has_recorded_evaluation_failures(prepared, context.metric) {
@@ -1387,18 +1387,39 @@ impl RunState<'_> {
         self.finish(RunStatus::EvaluationFailed, extra)
     }
 
+    /// Record where a budget-stopped holdout stopped and preserve the candidate.
+    fn holdout_budget_stop(
+        &self,
+        evolved_full: &str,
+        failure: &ScoreFailure,
+    ) -> Result<EvolveResult> {
+        self.preserve_candidate(evolved_full)?;
+        let mut extra = value_map([
+            ("budget_stage", Value::String("holdout".to_owned())),
+            ("holdout_failure", failure.failure_value()),
+            ("candidate_preserved", Value::Bool(true)),
+        ]);
+        insert_null_scores(&mut extra);
+        self.finish(RunStatus::BudgetExhausted, extra)
+    }
+
     /// Record a failed holdout evaluation and return the fatal error.
-    fn holdout_failed(&self, evolved_full: &str, type_name: &str) -> Result<EvolveResult> {
+    fn holdout_failed(&self, evolved_full: &str, failure: &ScoreFailure) -> Result<EvolveResult> {
         self.preserve_candidate(evolved_full)?;
         let mut extra = value_map([
             ("failure_stage", Value::String("holdout".to_owned())),
-            ("failure_type", Value::String(type_name.to_owned())),
+            (
+                "failure_type",
+                Value::String(failure.type_name().to_owned()),
+            ),
+            ("holdout_failure", failure.failure_value()),
             ("candidate_preserved", Value::Bool(true)),
         ]);
         insert_null_scores(&mut extra);
         self.finish(RunStatus::EvaluationFailed, extra)?;
         Err(PipelineError::IncompleteHoldout {
-            type_name: type_name.to_owned(),
+            type_name: failure.type_name().to_owned(),
+            location: failure.describe_location(),
         })
     }
 

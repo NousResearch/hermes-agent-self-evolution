@@ -50,7 +50,7 @@ Use `--eval-model` for the task and `--optimizer-model` for reflection. Use mode
    `near_duplicate_pairs_by_split` in completed run metrics counts pairs, not individual tasks.
    A zero count does not rule out paraphrases. Keep a fresh holdout for each independent claim;
    reusing it to select among runs invalidates the nominal significance.
-   An incomplete holdout gives no verdict. For non-streaming Chat Completions,
+   An incomplete holdout gives no verdict and [records where it stopped](#incomplete-holdouts). For non-streaming Chat Completions,
    the skill pipeline requires an explicit `finish_reason: "stop"` on the
    returned message, even if its text parses. A heuristic run cannot `--apply`.
    Significant keyword gains record `proxy_gain` and exit 3, not `improved`:
@@ -92,6 +92,29 @@ source line numbers. The optimizer ignores case and punctuation around words
 when identifying repeats. If different answers share one visible task, include
 the missing evidence or remove the ambiguity; changing case IDs alone cannot
 distinguish the inputs.
+
+### Incomplete holdouts
+
+The first failed or refused holdout call ends scoring. `metrics.json` then adds
+`holdout_failure`:
+
+| Field | Meaning |
+| --- | --- |
+| `arm` | `baseline` or `evolved` skill |
+| `case` | One-based position in the loaded holdout split, not a source line number |
+| `arm_position` | `1` if this arm ran first on the case, `2` if the other arm had already finished it |
+| `phase` | `response` (running the skill) or `grading` (scoring its answer) |
+| `timed_out` | Whether a timeout caused the error. `failure_type` alone cannot say: a read timeout and a refused connection can share one transport category |
+
+A budget stop records the same location with `timed_out: false`, including when
+`--max-wall-seconds` ran out. Calls that recovered on retry are not listed.
+The record holds no exception message, task text or case ID, and the raised
+error does not chain the provider's exception. For provider detail, reproduce
+the case directly.
+
+This locates one failure. It does not compare failure rates between arms: later
+cases never ran. Do not drop the case and score the rest, since an edit
+that makes responses slower can cause its own timeouts.
 
 ### Observed token usage
 

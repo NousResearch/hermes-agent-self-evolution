@@ -74,12 +74,23 @@ pub(crate) fn read_bounded_string(path: &Path, max_bytes: usize) -> Result<Strin
 /// filesystem; a `..` component pops the walked prefix and re-probes the
 /// physical prefix it resolves through, and a trailing `..` re-checks the
 /// popped prefix as the effective leaf, so `/var/`, `/var/.`, and
-/// `/var/folders/..` refuse the root-owned link as a leaf. The root-owned
-/// macOS operating-system links `/var`, `/tmp`, and `/etc` are the sole
-/// exception, and only while checked as a strict prefix of a longer path; the
-/// final component itself is always refused, matching the shared trust
-/// contract in [`hermes_evolve_core::fs::is_trusted_os_symlink`].
+/// `/var/folders/..` refuse the root-owned link as a leaf. A missing prefix is
+/// deferred until the walk finishes so a later `..` can still re-probe the
+/// effective leaf: `/tmp/foo/..` refuses the trusted `/tmp` link as a leaf on
+/// macOS even though `/tmp/foo` does not exist. The root-owned macOS
+/// operating-system links `/var`, `/tmp`, and `/etc` are the sole exception,
+/// and only while checked as a strict prefix of a longer path; the final
+/// component itself is always refused, matching the shared trust contract in
+/// [`hermes_evolve_core::fs::is_trusted_os_symlink`].
 pub(crate) fn reject_symlink_components(path: &Path) -> io::Result<()> {
+    reject_symlink_components_with(path, hermes_evolve_core::fs::is_trusted_os_symlink)
+}
+
+/// Walk `path` using an explicit trust predicate for operating-system links.
+fn reject_symlink_components_with(
+    path: &Path,
+    is_trusted: impl Fn(&Path, bool) -> bool,
+) -> io::Result<()> {
     let anchored = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -87,15 +98,16 @@ pub(crate) fn reject_symlink_components(path: &Path) -> io::Result<()> {
     };
     let mut accumulated = PathBuf::new();
     let mut components = anchored.components().peekable();
+    let mut missing: Option<io::Error> = None;
     while let Some(component) = components.next() {
         let is_leaf = components.peek().is_none();
         match component {
             Component::ParentDir => {
-                refuse_untrusted_symlink(&accumulated, false)?;
+                defer_missing_prefix(&accumulated, false, &is_trusted, &mut missing)?;
                 if !accumulated.pop() && !accumulated.has_root() {
                     return Err(refusing_symlink(path));
                 }
-                refuse_untrusted_symlink(&accumulated, false)?;
+                defer_missing_prefix(&accumulated, false, &is_trusted, &mut missing)?;
             }
             Component::CurDir => {}
             component => accumulated.push(component.as_os_str()),
@@ -103,18 +115,48 @@ pub(crate) fn reject_symlink_components(path: &Path) -> io::Result<()> {
         if matches!(component, Component::Prefix(_) | Component::RootDir) {
             continue;
         }
-        refuse_untrusted_symlink(&accumulated, is_leaf)?;
+        defer_missing_prefix(&accumulated, is_leaf, &is_trusted, &mut missing)?;
     }
-    Ok(())
+    match missing {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Fail with [`io::ErrorKind::InvalidInput`] for an untrusted symbolic link,
+/// deferring a missing prefix until the complete walk is known.
+///
+/// A prefix can be missing yet later popped by `..` onto an existing ancestor;
+/// refusing the effective symlink leaf must take precedence over the absent
+/// intermediate component, while a genuinely absent path still reports
+/// [`io::ErrorKind::NotFound`] at the end of the walk.
+fn defer_missing_prefix(
+    path: &Path,
+    is_leaf: bool,
+    is_trusted: &impl Fn(&Path, bool) -> bool,
+    missing: &mut Option<io::Error>,
+) -> io::Result<()> {
+    match refuse_untrusted_symlink_with(path, is_leaf, is_trusted) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if missing.is_none() {
+                *missing = Some(error);
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Fail with [`io::ErrorKind::InvalidInput`] when `path` is an untrusted
 /// symbolic link, propagating lookup failures for missing prefixes.
-fn refuse_untrusted_symlink(path: &Path, is_leaf: bool) -> io::Result<()> {
+fn refuse_untrusted_symlink_with(
+    path: &Path,
+    is_leaf: bool,
+    is_trusted: &impl Fn(&Path, bool) -> bool,
+) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink()
-        && !hermes_evolve_core::fs::is_trusted_os_symlink(path, is_leaf)
-    {
+    if metadata.file_type().is_symlink() && !is_trusted(path, is_leaf) {
         return Err(refusing_symlink(path));
     }
     Ok(())
@@ -396,6 +438,25 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let error = super::reject_symlink_components(&temp.path().join("missing").join("file.txt"))
             .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn reject_symlink_components_defers_a_missing_child_before_dotdot_leaf() {
+        // Simulate the trusted operating-system link shape on any platform:
+        // `linked` stands in for `/tmp` and is accepted only as an ancestor,
+        // while the absent child is popped by `..` onto the link itself.
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("actual")).unwrap();
+        let linked = temp.path().join("linked");
+        std::os::unix::fs::symlink("actual", &linked).unwrap();
+        let pending = linked.join("missing");
+        let trailing = pending.join("..");
+        let trusted = |path: &std::path::Path, is_leaf: bool| path == linked.as_path() && !is_leaf;
+
+        let error = super::reject_symlink_components_with(&trailing, trusted).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let error = super::reject_symlink_components_with(&pending, trusted).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::NotFound);
     }
 

@@ -463,6 +463,21 @@ impl SkillPredictor for HoldoutFailurePredictor {
     }
 }
 
+/// Predictor that fails the first holdout call with a scripted error class.
+struct HoldoutErrorPredictor {
+    error: LmError,
+}
+
+impl SkillPredictor for HoldoutErrorPredictor {
+    fn predict(
+        &self,
+        _skill_text: &str,
+        _task_input: &str,
+    ) -> std::result::Result<String, LmError> {
+        Err(self.error.clone())
+    }
+}
+
 #[test]
 fn dry_run_validates_without_dataset_or_optimizer_calls() {
     let temp = tempdir().unwrap();
@@ -758,6 +773,10 @@ fn golden_exact_run_improves_and_writes_artifacts() {
     assert_eq!(run_dir.file_name().unwrap().to_str(), Some(TIMESTAMP));
     let metrics = &result.metrics;
     assert_eq!(metrics["status"], Value::String("improved".to_owned()));
+    assert!(
+        metrics.get("holdout_failure").is_none(),
+        "a complete holdout records no failure"
+    );
     assert_eq!(metrics["baseline_score"], json!(0.0));
     assert_eq!(metrics["evolved_score"], json!(1.0));
     assert_eq!(metrics["improvement"], json!(1.0));
@@ -2177,6 +2196,15 @@ fn holdout_budget_exhaustion_preserves_candidate() {
     assert_eq!(result.metrics["candidate_preserved"], Value::Bool(true));
     assert_eq!(result.metrics["improvement"], Value::Null);
     assert_eq!(result.metrics["lm_budget"]["total_calls"], json!(1));
+    let failure = result.metrics["holdout_failure"].as_object().unwrap();
+    assert!(
+        matches!(failure["arm"].as_str(), Some("baseline" | "evolved")),
+        "{failure:?}"
+    );
+    assert_eq!(failure["case"], json!(1));
+    assert_eq!(failure["arm_position"], json!(2));
+    assert_eq!(failure["phase"], json!("response"));
+    assert_eq!(failure["timed_out"], json!(false));
     let run_dir = result.output_dir.unwrap();
     assert!(run_dir.join("evolved_candidate.md").is_file());
     assert_eq!(fs::read_to_string(run_dir.join("skill.diff")).unwrap(), "");
@@ -2203,13 +2231,14 @@ fn blank_holdout_output_fails_without_verdict() {
     .unwrap_err();
     assert!(matches!(
         &error,
-        PipelineError::IncompleteHoldout { type_name }
+        PipelineError::IncompleteHoldout { type_name, location }
             if type_name.as_str() == "EvolutionError"
+                && location.contains("arm, case 1, response")
     ));
     assert!(
         error
             .to_string()
-            .contains("Incomplete holdout (EvolutionError)")
+            .contains("Incomplete holdout (EvolutionError):")
     );
     assert_eq!(error.exit_code(), EXIT_ERROR);
     let metrics = read_metrics(&root.join("out"), "addition", TIMESTAMP);
@@ -2218,6 +2247,109 @@ fn blank_holdout_output_fails_without_verdict() {
     assert_eq!(metrics["failure_type"], json!("EvolutionError"));
     assert_eq!(metrics["baseline_score"], Value::Null);
     assert_eq!(metrics["improvement"], Value::Null);
+    let failure = metrics["holdout_failure"].as_object().unwrap();
+    assert!(
+        matches!(failure["arm"].as_str(), Some("baseline" | "evolved")),
+        "{failure:?}"
+    );
+    assert_eq!(failure["case"], json!(1));
+    assert_eq!(failure["arm_position"], json!(1));
+    assert_eq!(failure["phase"], json!("response"));
+    assert_eq!(failure["timed_out"], json!(false));
+}
+
+#[test]
+fn holdout_error_reports_timeout_without_provider_text() {
+    const SECRET: &str = "private-marker-7731";
+    for (scripted, timed_out) in [
+        (LmError::Timeout(format!("{SECRET} response text")), true),
+        (LmError::Client(format!("{SECRET} response text")), false),
+    ] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let skill = write_skill(root, "addition", BASELINE_BODY);
+        let options = base_options(&skill, root);
+        let predictor = HoldoutErrorPredictor { error: scripted };
+        let provider = StaticDatasetProvider::new(heuristic_split(heuristic_rows(3..11)));
+        let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+        let error = evolve(
+            &options,
+            PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+                .with_timestamp(TIMESTAMP),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                PipelineError::IncompleteHoldout { type_name, location }
+                    if type_name.as_str() == "RuntimeError"
+                        && location.contains("arm, case 1, response")
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert!(std::error::Error::source(&error).is_none());
+        assert!(!error.to_string().contains(SECRET));
+        let metrics = read_metrics(&root.join("out"), "addition", TIMESTAMP);
+        assert_eq!(metrics["failure_type"], json!("RuntimeError"));
+        let failure = metrics["holdout_failure"].as_object().unwrap();
+        assert!(
+            matches!(failure["arm"].as_str(), Some("baseline" | "evolved")),
+            "{failure:?}"
+        );
+        assert_eq!(failure["case"], json!(1));
+        assert_eq!(failure["arm_position"], json!(1));
+        assert_eq!(failure["phase"], json!("response"));
+        assert_eq!(failure["timed_out"], json!(timed_out));
+        assert!(!metrics.to_string().contains(SECRET));
+    }
+}
+
+#[test]
+fn holdout_grading_failure_names_case_and_phase() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let mut options = base_options(&skill, root);
+    options.metric = MetricKind::Judge;
+    let predictor = ScriptedPredictor::new().with_fallback(GOOD_OUTPUT);
+    let provider = StaticDatasetProvider::new(heuristic_split(heuristic_rows(3..11)));
+    let judge = Arc::new(
+        ScriptedJudge::new()
+            .with_task_result("heuristic5", judge_result(2.0, "out of range"))
+            .with_fallback(judge_result(1.0, "ok")),
+    );
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_judge(judge)
+            .with_timestamp(TIMESTAMP),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            PipelineError::IncompleteHoldout { type_name, location }
+                if type_name.as_str() == "ValueError"
+                    && location.contains("arm, case 3, grading")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert!(std::error::Error::source(&error).is_none());
+    let metrics = read_metrics(&root.join("out"), "addition", TIMESTAMP);
+    assert_eq!(metrics["failure_type"], json!("ValueError"));
+    let failure = metrics["holdout_failure"].as_object().unwrap();
+    assert!(
+        matches!(failure["arm"].as_str(), Some("baseline" | "evolved")),
+        "{failure:?}"
+    );
+    assert_eq!(failure["case"], json!(3));
+    assert_eq!(failure["arm_position"], json!(1));
+    assert_eq!(failure["phase"], json!("grading"));
+    assert_eq!(failure["timed_out"], json!(false));
+    for key in ["baseline_score", "evolved_score", "improvement", "p_value"] {
+        assert_eq!(metrics[key], Value::Null, "{key}");
+    }
 }
 
 #[test]
@@ -2247,8 +2379,9 @@ fn holdout_parse_failure_keeps_only_the_baseline_in_review_outputs() {
     assert!(
         matches!(
             &error,
-            PipelineError::IncompleteHoldout { type_name }
+            PipelineError::IncompleteHoldout { type_name, location }
                 if type_name.as_str() == "EvolutionError"
+                    && location.contains("evolved arm, case 1, response")
         ),
         "unexpected error: {error:?}"
     );
@@ -2256,6 +2389,12 @@ fn holdout_parse_failure_keeps_only_the_baseline_in_review_outputs() {
     assert_eq!(metrics["status"], json!("evaluation_failed"));
     assert_eq!(metrics["failure_stage"], json!("holdout"));
     assert_eq!(metrics["candidate_preserved"], Value::Bool(true));
+    let failure = metrics["holdout_failure"].as_object().unwrap();
+    assert_eq!(failure["arm"], json!("evolved"));
+    assert_eq!(failure["case"], json!(1));
+    assert!(matches!(failure["arm_position"].as_u64(), Some(1 | 2)));
+    assert_eq!(failure["phase"], json!("response"));
+    assert_eq!(failure["timed_out"], json!(false));
     let run_dir = root.join("out").join("addition").join(TIMESTAMP);
     assert_eq!(
         fs::read(run_dir.join("evolved_skill.md")).unwrap(),

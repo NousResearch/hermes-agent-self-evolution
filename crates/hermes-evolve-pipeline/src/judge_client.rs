@@ -86,6 +86,7 @@ impl<C: LlmClient> RubricJudge for ClientJudge<C> {
 fn map_lm_error(error: &LmError) -> GatesError {
     match error {
         LmError::BudgetExhausted { .. } => GatesError::BudgetExhausted(error.to_string()),
+        LmError::Timeout(_) => GatesError::Timeout(error.kind().to_owned()),
         _ => GatesError::Runtime(error.kind().to_owned()),
     }
 }

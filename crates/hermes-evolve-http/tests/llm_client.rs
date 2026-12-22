@@ -495,6 +495,6 @@ fn http_client_times_out() {
 
     let error = client.complete(&request()).expect_err("request timeout");
 
-    assert!(matches!(&error, LmError::Client(_)));
+    assert!(matches!(&error, LmError::Timeout(_)));
     server.finish();
 }

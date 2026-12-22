@@ -141,12 +141,10 @@ the ordered lesson roster, `samples`, `diagnose_dead`, `identical`, and, when bo
 digest. This is not a verified service receipt. In the Rust pipeline the default predictor responder receives
 that task-route label; a custom responder injected with `with_probe_responder` is arbitrary and is never
 stamped with it, so that report stays unlabelled and cannot be pooled with a task-route run. Direct callers
-pass a stable `responder_id` to the reference `run_probes`, or use `run_probes_with_identity` /
-`gate_with_responder_id` in the Rust port. Unlabelled runs, errors and incomplete diagnostic arms are not
-comparable; pooling refuses them.
-`lesson_probes.pool_repeats(reports)` and `python -m evolution.skills.lesson_probes pool R1.json R2.json …
-[--report P.json]` pool saved `lesson_probes.json` reports. They make no model calls. For each probe and arm
-they report one of these states:
+pass a stable `responder_id` to `run_probes_with_identity`, or use `gate_with_responder_id` in the Rust port.
+Unlabelled runs, errors and incomplete diagnostic arms are not comparable; pooling refuses them.
+`lesson_probes::pool_repeats(reports)` and `lesson_probes::pool_main` pool saved `lesson_probes.json`
+reports. They make no inference calls. For each probe and arm they report one of these states:
 
 * `mixed`: pooled samples contain both a pass and a fail, so the arm is unstable. `mixed_within_a_repeat`
   tells whether a single run already saw the disagreement.
@@ -166,10 +164,24 @@ drawn. It checks consistency of trusted files, not authenticity: rewriting all i
 can fabricate an observation. Verdicts are listed as recorded, and `pool_repeats` never changes a status,
 a verdict or a default.
 
+Every execution also records a random `run_id`, which stays with the saved report. Pooling requires a
+different one in each report and lists them as `run_ids`, in the same order as `verdicts`. Three cases need care:
+
+* **Copied reports** are refused, even if renamed or edited elsewhere. Equal results alone are not a
+  duplicate: a stable responder gives equal results on every real repeat.
+* **Replayed answers** are not a new run. When a responder replays saved answers, pass the original id with
+  `run_probes_with_run_id` or `run_probes_with_identity_and_run_id`. Without it the replay gets a new id and
+  pooling cannot detect the reuse.
+* **Reports saved before `run_id` existed** are refused, even alone. Rerun the gate to pool them; do not add ids
+  by hand. The gate itself, its verdicts and the saved files are unaffected.
+
+A `run_id` separates executions. It does not show that their samples are statistically independent.
+
 Pooling refuses `IncompatibleEvidence`, and the CLI prints `REFUSED` and exits 2, when:
 
 * a report is missing its identity (a legacy report), or carries no responder label, or carries a sidecar error;
 * the identities differ in any field, including responder;
+* a report has no valid `run_id`, or two reports share one;
 * the outcome-derived roster differs from `identity.roster` in length or at any position, or the probe order
   differs between reports;
 * an arm holds anything other than exactly `samples` booleans;

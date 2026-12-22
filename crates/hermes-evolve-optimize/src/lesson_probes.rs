@@ -16,10 +16,12 @@
 //! calls.
 //!
 //! Every report records an `identity` digesting everything a repeat must hold
-//! fixed, and `pool_repeats` pools the raw per-arm samples of repeated runs
-//! of the same gate as a report-only instability diagnostic: it never changes a
-//! probe status or a verdict, and refuses evidence whose identity, roster, or
-//! recorded outcomes disagree with what `run_probes` would derive.
+//! fixed, and a random `run_id` identifying the execution that drew the
+//! samples. `pool_repeats` pools the raw per-arm samples of repeated runs of
+//! the same gate as a report-only instability diagnostic: it never changes a
+//! probe status or a verdict, and refuses evidence whose identity, roster,
+//! run identifier, or recorded outcomes disagree with what `run_probes` would
+//! derive.
 //!
 //! Sidecars are read once with a hard byte cap. Missing sidecars mean no gate;
 //! malformed, oversized, ambiguous, orphaned, or linked sidecars fail closed.
@@ -29,12 +31,15 @@
 //! to its scalar value and is re-escaped for hashing exactly like the reference
 //! `json.dumps(..., ensure_ascii=True)` encoding.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
+use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hermes_evolve_lm::LmError;
 use hermes_evolve_text::constraints::{ConstraintResult, char_count};
@@ -72,6 +77,36 @@ pub const MAX_SAMPLES: usize = 5;
 pub const MAX_MODEL_CALLS: usize = MAX_PROBES * 3 * MAX_SAMPLES;
 /// Maximum enumerated choices in a probe.
 pub const MAX_CHOICES: usize = 10;
+/// Number of lowercase hexadecimal characters in a run identifier.
+const RUN_ID_CHARS: usize = 32;
+
+/// Counter mixed into generated run identifiers.
+static RUN_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a fresh 128-bit lowercase hexadecimal run identifier.
+///
+/// Each process instance seeds `RandomState` from operating-system entropy,
+/// so two independently seeded hashers over the process and sequence inputs
+/// give a unique identifier for every execution without an extra dependency.
+fn fresh_run_id() -> String {
+    let sequence = RUN_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let process = u64::from(std::process::id());
+    let mut first = RandomState::new().build_hasher();
+    first.write_u64(sequence);
+    first.write_u64(process);
+    let mut second = RandomState::new().build_hasher();
+    second.write_u64(sequence.rotate_left(32));
+    second.write_u64(process);
+    format!("{:016x}{:016x}", first.finish(), second.finish())
+}
+
+/// Report whether `value` is exactly 32 lowercase hexadecimal characters.
+fn valid_run_id(value: &str) -> bool {
+    value.len() == RUN_ID_CHARS
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 
 /// Keys accepted on a probe record.
 const PROBE_KEYS: [&str; 11] = [
@@ -534,6 +569,11 @@ pub struct ProbeReport {
     pub error: Option<String>,
     /// What a pooled repeat must hold fixed.
     pub identity: RunIdentity,
+    /// Identifier of the execution that drew the samples.
+    ///
+    /// Pooling requires a distinct identifier per report: equal outcomes are
+    /// normal for real repeats, so nothing else can tell a repeat from a copy.
+    pub run_id: Option<String>,
 }
 
 impl ProbeReport {
@@ -702,6 +742,12 @@ impl ProbeReport {
             Value::Array(self.unguarded.iter().cloned().map(Value::String).collect()),
         );
         map.insert("identity".to_owned(), self.identity.to_value());
+        map.insert(
+            "run_id".to_owned(),
+            self.run_id
+                .as_deref()
+                .map_or(Value::Null, |run_id| Value::String(run_id.to_owned())),
+        );
         Value::Object(map)
     }
 
@@ -2175,7 +2221,8 @@ pub fn run_probes_with_diagnose_dead(
 /// Run lesion validation with an explicit responder identity.
 ///
 /// `responder_id` is recorded on the report identity so repeated runs can be
-/// pooled; callers pooling reports must supply a stable label.
+/// pooled; callers pooling reports must supply a stable label. Each execution
+/// receives a fresh run identifier.
 pub fn run_probes_with_identity(
     baseline: &str,
     candidate: &str,
@@ -2186,6 +2233,46 @@ pub fn run_probes_with_identity(
     diagnose_dead: Option<bool>,
     responder_id: Option<&str>,
 ) -> std::result::Result<ProbeReport, ProbeRunError> {
+    run_probes_with_identity_and_run_id(
+        baseline,
+        candidate,
+        probes,
+        responder,
+        samples,
+        max_model_calls,
+        diagnose_dead,
+        responder_id,
+        None,
+    )
+}
+
+/// Run lesion validation with an explicit responder identity and run identifier.
+///
+/// A supplied `run_id` must be exactly 32 lowercase hexadecimal characters and
+/// is validated before the first responder call. Replaying saved answers is not
+/// a new repeat, so a replay must pass the original report's identifier; without
+/// one it receives a fresh identifier and pooling cannot detect the reuse.
+#[allow(clippy::too_many_arguments)]
+pub fn run_probes_with_identity_and_run_id(
+    baseline: &str,
+    candidate: &str,
+    probes: &[LessonProbe],
+    responder: &mut dyn Responder,
+    samples: Option<usize>,
+    max_model_calls: Option<usize>,
+    diagnose_dead: Option<bool>,
+    responder_id: Option<&str>,
+    run_id: Option<&str>,
+) -> std::result::Result<ProbeReport, ProbeRunError> {
+    let run_id = match run_id {
+        Some(value) if !valid_run_id(value) => {
+            return Err(ProbeRunError::Preflight(ProbeFileError::new(
+                "run_id must be 32 lowercase hex characters",
+            )));
+        }
+        Some(value) => value.to_owned(),
+        None => fresh_run_id(),
+    };
     let samples = samples.unwrap_or(MIN_SAMPLES);
     let diagnose_dead = diagnose_dead.unwrap_or(false);
     validate_run_limits(probes.len(), samples, max_model_calls)?;
@@ -2202,6 +2289,7 @@ pub fn run_probes_with_identity(
                 call_budget: budget,
                 samples,
                 identity,
+                run_id: Some(run_id),
                 error: Some(format!(
                     "exact removal for {} is ambiguous or stale",
                     python_repr(&probe.lesson_id)
@@ -2240,6 +2328,7 @@ pub fn run_probes_with_identity(
         unguarded,
         error: None,
         identity,
+        run_id: Some(run_id),
     })
 }
 
@@ -2250,7 +2339,21 @@ pub fn run_probes(
     probes: &ProbeSet,
     responder: &mut dyn Responder,
 ) -> std::result::Result<ProbeReport, ProbeRunError> {
-    run_probes_with_diagnose_dead(
+    run_probes_with_run_id(baseline, candidate, probes, responder, None)
+}
+
+/// Run lesion validation over a loaded probe set with an explicit run identifier.
+///
+/// Pass the original identifier when replaying saved answers so pooling can tell
+/// a rescoring from a new repeat. `None` draws a fresh identifier.
+pub fn run_probes_with_run_id(
+    baseline: &str,
+    candidate: &str,
+    probes: &ProbeSet,
+    responder: &mut dyn Responder,
+    run_id: Option<&str>,
+) -> std::result::Result<ProbeReport, ProbeRunError> {
+    run_probes_with_identity_and_run_id(
         baseline,
         candidate,
         &probes.probes,
@@ -2258,6 +2361,8 @@ pub fn run_probes(
         Some(probes.samples),
         Some(probes.max_model_calls),
         Some(probes.diagnose_dead),
+        None,
+        run_id,
     )
 }
 
@@ -2588,6 +2693,8 @@ pub struct PooledRepeats {
     pub repeats: usize,
     /// Identity shared by every pooled report.
     pub identity: RunIdentity,
+    /// Distinct run identifiers, in report order.
+    pub run_ids: Vec<String>,
     /// Verdicts as recorded by each report.
     pub verdicts: Vec<String>,
     /// Lessons with at least one unstable arm.
@@ -2646,6 +2753,10 @@ impl PooledRepeats {
         map.insert("report_only".to_owned(), Value::Bool(true));
         map.insert("repeats".to_owned(), count_value(self.repeats));
         map.insert("identity".to_owned(), self.identity.to_value());
+        map.insert(
+            "run_ids".to_owned(),
+            Value::Array(self.run_ids.iter().cloned().map(Value::String).collect()),
+        );
         map.insert(
             "verdicts".to_owned(),
             Value::Array(
@@ -2845,9 +2956,15 @@ fn uniform_value(samples: &ArmSamples, arm: &str) -> Option<bool> {
     values.iter().all(|value| *value == first).then_some(first)
 }
 
-/// Validates every report identity, returning the shared identity.
-fn pool_identities(reports: &[Value]) -> std::result::Result<RunIdentity, IncompatibleEvidence> {
+/// Validates every report identity and run identifier.
+///
+/// Returns the shared identity plus the distinct run identifiers in report order.
+fn pool_identities(
+    reports: &[Value],
+) -> std::result::Result<(RunIdentity, Vec<String>), IncompatibleEvidence> {
     let mut first: Option<RunIdentity> = None;
+    let mut run_ids = Vec::with_capacity(reports.len());
+    let mut seen_runs: BTreeMap<String, usize> = BTreeMap::new();
     for (index, report) in reports.iter().enumerate() {
         let number = index + 1;
         let Some(dict) = report.as_object() else {
@@ -2906,6 +3023,23 @@ fn pool_identities(reports: &[Value]) -> std::result::Result<RunIdentity, Incomp
             }
         }
         let expected_samples = u64::try_from(identity.samples).unwrap_or(u64::MAX);
+        let Some(run_id) = dict.get("run_id").and_then(Value::as_str) else {
+            return Err(IncompatibleEvidence::new(format!(
+                "report {number}: missing or invalid run_id (saved before run ids?); cannot tell a repeat from a copy"
+            )));
+        };
+        if !valid_run_id(run_id) {
+            return Err(IncompatibleEvidence::new(format!(
+                "report {number}: missing or invalid run_id (saved before run ids?); cannot tell a repeat from a copy"
+            )));
+        }
+        if let Some(previous) = seen_runs.get(run_id) {
+            return Err(IncompatibleEvidence::new(format!(
+                "report {number}: same run_id as report {previous}; one run is not two repeats"
+            )));
+        }
+        seen_runs.insert(run_id.to_owned(), number);
+        run_ids.push(run_id.to_owned());
         if dict.get("samples").and_then(Value::as_u64) != Some(expected_samples)
             || dict
                 .get("outcomes")
@@ -2916,7 +3050,8 @@ fn pool_identities(reports: &[Value]) -> std::result::Result<RunIdentity, Incomp
             )));
         }
     }
-    first.ok_or_else(|| IncompatibleEvidence::new("no reports to pool"))
+    let identity = first.ok_or_else(|| IncompatibleEvidence::new("no reports to pool"))?;
+    Ok((identity, run_ids))
 }
 
 /// Lesson identifiers of one report's outcomes, in order.
@@ -3216,12 +3351,14 @@ fn pool_saved_probe(
 /// no repeat reached it, and `identical_shortcut` for a candidate equal to
 /// the baseline (never sampled). It never changes a probe status or a verdict.
 /// Returns [`IncompatibleEvidence`] unless every report carries the same
-/// identity and its samples are exactly what a run records.
+/// identity, a run identifier no other report has, and exactly the samples a
+/// run records. Reports saved before run identifiers are refused: equal results
+/// are normal for real repeats, so nothing in them can tell a repeat from a copy.
 pub fn pool_repeats(reports: &[Value]) -> std::result::Result<PooledRepeats, IncompatibleEvidence> {
     if reports.is_empty() {
         return Err(IncompatibleEvidence::new("no reports to pool"));
     }
-    let identity = pool_identities(reports)?;
+    let (identity, run_ids) = pool_identities(reports)?;
     let first_ids = outcome_ids(&reports[0]);
     let order: Vec<String> = first_ids
         .iter()
@@ -3261,6 +3398,7 @@ pub fn pool_repeats(reports: &[Value]) -> std::result::Result<PooledRepeats, Inc
     Ok(PooledRepeats {
         repeats: reports.len(),
         identity,
+        run_ids,
         verdicts: saved.iter().map(|report| report.verdict.clone()).collect(),
         unstable,
         status_changed,

@@ -34,8 +34,9 @@ use hermes_evolve_optimize::lesson_probes::{
     SIDECAR_NAME, checked_worst_case_calls, extractive_responder, extractive_responder_with_k,
     gate, lesion_text, load_probes, paragraphs, parse_choice, pool_main_with_output, pool_repeats,
     run_identity, run_probes, run_probes_with, run_probes_with_diagnose_dead,
-    run_probes_with_identity, sidecar_for, task_responder_id, unguarded_lessons,
-    unguarded_lessons_with_preview, worst_case_calls,
+    run_probes_with_identity, run_probes_with_identity_and_run_id, run_probes_with_run_id,
+    sidecar_for, task_responder_id, unguarded_lessons, unguarded_lessons_with_preview,
+    worst_case_calls,
 };
 use hermes_evolve_optimize::proposer::{
     PROMPT_TEMPLATE, RETRY_TEMPLATE, ReflectionLm, SkillEditProposer, extract_skill,
@@ -2203,6 +2204,7 @@ fn probe_check_and_report_shapes() {
         unguarded: vec!["Never do x".to_owned()],
         error: None,
         identity: RunIdentity::default(),
+        run_id: None,
     };
     assert_eq!(report.verdict(), "regression");
     assert_eq!(report.count("discriminating"), 1);
@@ -2231,6 +2233,7 @@ fn probe_report_summary_orders_status_counts() {
         unguarded: Vec::new(),
         error: None,
         identity: RunIdentity::default(),
+        run_id: None,
     };
     for (id, status) in [
         ("a", "unstable"),
@@ -2883,6 +2886,219 @@ fn task_responder_id_hashes_the_route_json() {
 }
 
 #[test]
+fn each_run_has_its_own_id_that_survives_saving() {
+    let dir = tempdir().unwrap();
+    let base = baseline_body();
+    let reports: Vec<Value> = (0..2)
+        .map(|_| {
+            let mut responder = extractive_responder_fn();
+            run_pooled_reports(
+                dir.path(),
+                &probe_dicts(Some(&[LESSONS[0].id])),
+                &base,
+                &mut responder,
+                None,
+                "fixture:v1",
+            )
+        })
+        .collect();
+    let saved: Vec<Value> = reports
+        .iter()
+        .map(|report| serde_json::from_str(&report.to_string()).unwrap())
+        .collect();
+    let ids: Vec<String> = reports
+        .iter()
+        .map(|report| report["run_id"].as_str().unwrap().to_owned())
+        .collect();
+    let saved_ids: Vec<String> = saved
+        .iter()
+        .map(|report| report["run_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, saved_ids);
+    assert_ne!(ids[0], ids[1]);
+    // Equal results from two executions are two repeats; only the id tells
+    // them from a copy.
+    let mut left = saved[0].clone();
+    left["run_id"] = Value::Null;
+    let mut right = saved[1].clone();
+    right["run_id"] = Value::Null;
+    assert_eq!(left, right);
+    let pooled = pool_repeats(&saved).unwrap();
+    assert_eq!(pooled.repeats, 2);
+    assert_eq!(pooled.run_ids, ids);
+}
+
+#[test]
+fn one_run_counted_twice_is_refused() {
+    let dir = tempdir().unwrap();
+    let candidate = variant(&[], &all_ids(), &[]);
+    let run = || {
+        let mut responder = extractive_responder_fn();
+        run_pooled_reports(
+            dir.path(),
+            &probe_dicts(None),
+            &candidate,
+            &mut responder,
+            None,
+            "fixture:v1",
+        )
+    };
+    let first = run();
+    let other = run();
+    let reloaded: Value = serde_json::from_str(&first.to_string()).unwrap();
+    let mut edited = first.clone();
+    edited["unguarded"] = json!(["changed"]);
+    for second in [first.clone(), reloaded, edited] {
+        let error = pool_repeats(&[first.clone(), other.clone(), second]).unwrap_err();
+        assert!(
+            error.message.contains("report 3: same run_id as report 1"),
+            "{}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn rescored_saved_answers_keep_the_original_run_id() {
+    let dir = tempdir().unwrap();
+    let base = baseline_body();
+    let candidate = variant(&[], &all_ids(), &[]);
+    let probes = sidecar_probes(dir.path(), &probe_dicts(None));
+    let mut answers: Vec<String> = Vec::new();
+    let mut live = |skill: &str, prompt: &str| -> Result<String, ResponderError> {
+        let answer = extractive_responder(skill, prompt);
+        answers.push(answer.clone());
+        Ok(answer)
+    };
+    let original = run_probes_with_identity(
+        &base,
+        &candidate,
+        &probes.probes,
+        &mut live,
+        Some(2),
+        Some(probes.len() * 3 * 2),
+        None,
+        Some("fixture:v1"),
+    )
+    .unwrap();
+    drop(live);
+    let original_id = original.run_id.clone().unwrap();
+    let mut recorded = answers.into_iter();
+    let mut replay = |_: &str, _: &str| -> Result<String, ResponderError> {
+        Ok(recorded.next().unwrap_or_default())
+    };
+    let rescored = run_probes_with_identity_and_run_id(
+        &base,
+        &candidate,
+        &probes.probes,
+        &mut replay,
+        Some(2),
+        Some(probes.len() * 3 * 2),
+        None,
+        Some("fixture:v1"),
+        Some(original_id.as_str()),
+    )
+    .unwrap();
+    assert_eq!(rescored.to_dict(), original.to_dict());
+    let error = pool_repeats(&[original.to_dict(), rescored.to_dict()]).unwrap_err();
+    assert!(error.message.contains("same run_id"), "{}", error.message);
+}
+
+#[test]
+fn malformed_run_id_is_refused_before_any_call_and_when_pooling() {
+    let dir = tempdir().unwrap();
+    let base = baseline_body();
+    let probes = sidecar_probes(dir.path(), &probe_dicts(Some(&[LESSONS[0].id])));
+    let invalid = vec![
+        String::new(),
+        "panel:1".to_owned(),
+        "A".repeat(32),
+        "a".repeat(31),
+        format!("{}\n", "a".repeat(32)),
+    ];
+    for value in invalid {
+        let calls = Cell::new(0);
+        let mut responder = |_: &str, _: &str| -> Result<String, ResponderError> {
+            calls.set(calls.get() + 1);
+            Ok(String::new())
+        };
+        let error =
+            run_probes_with_run_id(&base, &base, &probes, &mut responder, Some(value.as_str()))
+                .unwrap_err();
+        assert!(error.to_string().contains("run_id"), "{value:?}: {error}");
+        assert_eq!(calls.get(), 0, "{value:?}");
+
+        let mut reports = reworded_pair(dir.path());
+        reports[1]["run_id"] = json!(value.clone());
+        let error = pool_repeats(&reports).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("report 2: missing or invalid run_id"),
+            "{value:?}: {}",
+            error.message
+        );
+    }
+    let mut reports = reworded_pair(dir.path());
+    reports[1]["run_id"] = json!(7);
+    let error = pool_repeats(&reports).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("report 2: missing or invalid run_id"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn reports_saved_before_run_ids_are_refused_not_assumed_distinct() {
+    let dir = tempdir().unwrap();
+    for legacy in [vec![0_usize], vec![1], vec![0, 1]] {
+        let mut reports = reworded_pair(dir.path());
+        for index in &legacy {
+            reports[*index].as_object_mut().unwrap().remove("run_id");
+        }
+        let first = legacy.iter().map(|index| index + 1).min().unwrap_or(1);
+        let error = pool_repeats(&reports).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains(&format!("report {first}: missing or invalid run_id")),
+            "{legacy:?}: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn cli_pool_refuses_a_copied_report_and_writes_nothing() {
+    let dir = tempdir().unwrap();
+    let reports = reworded_pair(dir.path());
+    let first = dir.path().join("r1.json");
+    let copied = dir.path().join("r2.json");
+    let output = dir.path().join("pooled.json");
+    fs::write(&first, reports[0].to_string()).unwrap();
+    fs::copy(&first, &copied).unwrap();
+    let mut stdout = String::new();
+    let code = pool_main_with_output(
+        &[
+            first.to_string_lossy().into_owned(),
+            copied.to_string_lossy().into_owned(),
+            "--report".to_owned(),
+            output.to_string_lossy().into_owned(),
+        ],
+        &mut stdout,
+    );
+    assert_eq!(code, 2);
+    assert!(
+        stdout.contains("REFUSED report 2: same run_id as report 1"),
+        "{stdout}"
+    );
+    assert!(!output.exists());
+}
+
+#[test]
 fn deterministic_repeats_flag_nothing_and_keep_verdicts() {
     let dir = tempdir().unwrap();
     let candidate = variant(&[], &all_ids()[..4], &all_ids()[4..6]);
@@ -3273,8 +3489,11 @@ fn pool_rejects_contradictions_even_when_repeated() {
                 )
             }
         };
-        pool_repeats(&[report.clone(), report.clone()]).unwrap();
-        let mut mutated = report.clone();
+        let mut twin = report.clone();
+        twin["run_id"] = json!("0".repeat(32));
+        pool_repeats(&[report.clone(), twin.clone()]).unwrap();
+        let mut mutated = report;
+        let mut mutated_twin = twin;
         match change {
             "renamed" => {
                 let renamed = format!(
@@ -3289,6 +3508,7 @@ fn pool_rejects_contradictions_even_when_repeated() {
             }
             "verdict" => {
                 mutated["verdict"] = json!("regression");
+                mutated_twin["verdict"] = json!("regression");
             }
             _ => {
                 let flipped = !mutated["outcomes"][0]["candidate_passed"]
@@ -3297,7 +3517,7 @@ fn pool_rejects_contradictions_even_when_repeated() {
                 mutated["outcomes"][0]["candidate_passed"] = json!(flipped);
             }
         }
-        let error = pool_repeats(&[mutated.clone(), mutated.clone()]).unwrap_err();
+        let error = pool_repeats(&[mutated, mutated_twin]).unwrap_err();
         assert!(!error.message.is_empty(), "{change} must be refused");
     }
 }

@@ -142,7 +142,7 @@ impl HttpLlmClient {
             .read_to_vec()
             .map_err(|error| match error {
                 ureq::Error::BodyExceedsLimit(_) => AttemptError::ResponseTooLarge,
-                error if is_retryable_body_read(&error) => AttemptError::RetryableTransport,
+                error if is_retryable_body_read(&error) => AttemptError::Timeout,
                 _ => AttemptError::Transport,
             })?;
         parse_response(&bytes).map_err(|()| AttemptError::InvalidResponse)
@@ -190,10 +190,13 @@ impl HttpLlmClient {
                 "request to {} failed because of a transport error",
                 self.host
             )),
-            AttemptError::Deadline => LmError::Client(format!(
+            AttemptError::Deadline => LmError::Timeout(format!(
                 "request to {} exceeded its total timeout",
                 self.host
             )),
+            AttemptError::Timeout => {
+                LmError::Timeout(format!("request to {} timed out", self.host))
+            }
         }
     }
 }
@@ -285,6 +288,7 @@ struct CompletionUsage {
 enum AttemptError {
     RetryableTransport,
     Transport,
+    Timeout,
     Status(u16),
     ResponseTooLarge,
     InvalidResponse,
@@ -350,10 +354,13 @@ fn is_policy_refusal(error: &ureq::Error) -> bool {
 /// Map one transport failure to its attempt category.
 ///
 /// Policy refusals are classified before the retryable-transport check so an
-/// SSRF refusal can never be replayed.
+/// SSRF refusal can never be replayed. Timeouts keep their own category so
+/// callers can attribute them by class after retries are exhausted.
 fn classify_transport(error: &ureq::Error) -> AttemptError {
     if is_policy_refusal(error) {
         AttemptError::PolicyRefused
+    } else if matches!(error, ureq::Error::Timeout(_)) {
+        AttemptError::Timeout
     } else if is_retryable_transport(error) {
         AttemptError::RetryableTransport
     } else {
@@ -368,7 +375,9 @@ fn classify_transport(error: &ureq::Error) -> AttemptError {
 fn is_retryable_attempt(error: AttemptError) -> bool {
     matches!(
         error,
-        AttemptError::RetryableTransport | AttemptError::Status(408 | 429 | 500..=599)
+        AttemptError::RetryableTransport
+            | AttemptError::Timeout
+            | AttemptError::Status(408 | 429 | 500..=599)
     )
 }
 
