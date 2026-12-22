@@ -227,6 +227,57 @@ def test_query_cache_develop_matches_public_grader_and_is_call_local(monkeypatch
     assert {id(c) for c in calls[:16] if c is not None} == {id(made[0])}
 
 
+def test_full_replay_checks_each_seed_without_search_cache(monkeypatch):
+    cat, ds = toy()
+    seeds = [7, 4, 29]
+    calls = []
+    real = cs.make_grader
+
+    def spy(*args, query_cache=None):
+        calls.append(query_cache is not None)
+        return real(*args, query_cache=query_cache)
+
+    def run(**flags):
+        return cs.develop(cat, ds.split('train'), ds.split('dev'), seeds=seeds, policies=6,
+                          handwritten={'maps': 'Drive routes and travel time.'}, query_cache=True, **flags)[0]
+
+    default = run()
+    monkeypatch.setattr(cs, 'make_grader', spy)
+    report = run(replay_all=True)
+    assert calls == [True, False] * (len(seeds) * len(cs.METHODS))
+    assert report.pop('replayed_seeds') == seeds
+    assert report == default
+
+
+@real
+def test_full_replay_cli_rejects_late_seed_loss(tmp_path, monkeypatch):
+    search = cs.search
+    flipped = []
+
+    def faulty(grade, **cfg):
+        if cfg['method'] != cs.METHODS[-1] or cfg['seed'] != 12:
+            return search(grade, **cfg)
+        def once(policy, task):
+            loss = grade(policy, task)
+            if not flipped:
+                flipped.append(task)
+                return 1 - loss
+            return loss
+        return search(once, **cfg)
+
+    monkeypatch.setattr(cs, 'search', faulty)
+    args = ['--skills-dir', str(SKILLS), '--routing-root', str(ROUTING), '--dataset', str(DATA),
+            '--seeds', '3', '--first-seed', '10', '--policies', '6', '--query-cache']
+    assert cs.main(args) == 0 and len(flipped) == 1
+    flipped.clear()
+    out = tmp_path / 'rejected.json'
+    assert cs.main([*args, '--replay-all', '--output', str(out)]) == 2
+    assert len(flipped) == 1 and not out.exists()
+    monkeypatch.setattr(cs, 'search', search)
+    assert cs.main([*args, '--replay-all', '--output', str(out)]) == 0
+    assert json.loads(out.read_text())['development']['replayed_seeds'] == [10, 11, 12]
+
+
 def test_query_cache_never_carries_labels_across_examples():
     cat, train, sel, slots = _toy_slots()
     names = sorted(cat.names)
