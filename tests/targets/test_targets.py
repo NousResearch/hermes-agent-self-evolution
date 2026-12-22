@@ -386,3 +386,117 @@ def test_relabeling_one_request_as_independent_sessions_cannot_win(first):
     )
     with pytest.raises(ContractError, match='conflicting groups'):
         gate(suite, splits, LexicalPolicy(), suite.target.text + ' needle')
+
+
+def _scripted_suite():
+    return parse_suite({
+        "target": {"kind": "tool_description", "name": "SEARCH", "label": "a", "text": "Baseline card."},
+        "labels": {"a": "Baseline card.", "b": "Other card.", "c": "Unused card."},
+        "alternatives": {"hand": "Handwritten card."},
+        "examples": [{"id": "0", "request": "seed a", "gold": "a"},
+                     {"id": "1", "request": "seed b", "gold": "b"}],
+    })
+
+
+class _ByArmPolicy:
+    name = "by_arm"
+
+    def __init__(self, baseline_text, alt_text, evolved_text, hits):
+        self._arms = {baseline_text: "base", alt_text: "alt", evolved_text: "ev"}
+        self._hits = hits
+
+    def decide(self, cards, request):
+        arm = self._arms[cards["a"]]
+        return "a" if request in self._hits[arm] else "b"
+
+
+def test_exact_rational_val_tie_goes_to_baseline_without_touching_test():
+    from evolution.targets.contract import DecisionExample
+
+    suite = _scripted_suite()
+    evolved = "Baseline card. Revised."
+    # Five 3-turn groups (15 requests): baseline scores 3 * (1/3) = 1/5, evolved scores 1 * (3/3) = 1/5.
+    val = [DecisionExample(f"v{g}_{t}", f"val {g} {t}", "a", f"vg{g}")
+           for g in range(5) for t in range(3)]
+    test = [DecisionExample(f"t{g}", f"test {g}", "a", f"tg{g}") for g in range(6)]
+    train = [DecisionExample("tr", "train row", "b", "trg")]
+    policy = _ByArmPolicy(
+        suite.target.text, suite.alternatives["hand"], evolved,
+        {
+            "base": {f"val {g} 0" for g in range(3)},
+            "alt": set(),
+            "ev": {f"val 0 {t}" for t in range(3)} | {e.request for e in test},
+        },
+    )
+    rep = gate(suite, Splits(train, val, test), policy, evolved)
+    assert rep.decision == "no_improvement" and rep.exit_code == NO_IMPROVEMENT
+    assert rep.selected_on_val == "baseline"
+    assert not rep.test
+
+
+@pytest.mark.parametrize("tie_target", ["alt", "majority", "group_majority"])
+def test_exact_rational_test_ties_cannot_promote_candidate(tie_target):
+    from evolution.targets.contract import DecisionExample
+
+    suite = _scripted_suite()
+    evolved = "Baseline card. Revised."
+    val = [DecisionExample("v0", "val win", "a", "vg0")]
+    # Thirteen 3-turn groups (39 requests): evolved scores 6 * (3/3) = 6/13,
+    # tied comparator scores 9 * (2/3) = 6/13 (exact rational tie 18/39 == 18/39).
+    test = [
+        DecisionExample(
+            f"t{g}_{t}", f"test {g} {t}",
+            "a" if (tie_target == "alt" or (g < 9 and t < 2)) else "b",
+            f"tg{g}",
+        )
+        for g in range(13) for t in range(3)
+    ]
+    if tie_target == "group_majority":
+        # Row majority is 'c' (8 vs 2, scoring 0 on test), while group-weighted majority is 'a' (2 vs 1).
+        train = ([DecisionExample(f"tra{i}", f"train a {i}", "a", f"tra{i}") for i in range(2)]
+                 + [DecisionExample(f"trc{i}", f"train c {i}", "c", "trc_one") for i in range(8)])
+    elif tie_target == "majority":
+        train = [DecisionExample("tra0", "train a 0", "a", "tra0")]
+    else:
+        train = [DecisionExample("trb0", "train b 0", "b", "trb0")]
+
+    ev_hits = {"val win"}
+    for g in range(13):
+        for t in range(3):
+            ex = test[g * 3 + t]
+            want_correct = g < 6
+            if (ex.gold == "a") == want_correct:
+                ev_hits.add(ex.request)
+    base_hits = {ex.request for ex in test if ex.gold == "b"}  # 0/39 correct on test
+    alt_hits = {f"test {g} {t}" for g in range(9) for t in range(2)} if tie_target == "alt" else base_hits
+    policy = _ByArmPolicy(
+        suite.target.text, suite.alternatives["hand"], evolved,
+        {"base": base_hits, "alt": alt_hits, "ev": ev_hits},
+    )
+    rep = gate(suite, Splits(train, val, test), policy, evolved)
+    assert rep.p_vs_baseline < 0.05
+    assert rep.decision == "no_improvement" and rep.exit_code == NO_IMPROVEMENT
+    assert json.loads(json.dumps(rep.to_dict()))["decision"] == "no_improvement"
+
+
+def test_paired_permutation_preserves_equal_fractional_group_steps():
+    from evolution.targets.contract import DecisionExample
+
+    suite = _scripted_suite()
+    evolved = "Baseline card. Revised."
+    train = [DecisionExample("tr", "train b", "b", "trg")]
+    val = [DecisionExample("v0", "val win", "a", "vg0")]
+    # Six 3-turn conversations: five gains (2/3 -> 3/3, +1/3) and one loss (1/3 -> 0/3, -1/3).
+    # All six nonzero differences have equal magnitude 1/3, so exact p = (1 + 6) / 64 = 7/64 > 0.05.
+    test = [DecisionExample(f"t{g}_{t}", f"test {g} {t}", "a", f"tg{g}")
+            for g in range(6) for t in range(3)]
+    base_hits = {f"test {g} {t}" for g in range(5) for t in range(2)} | {"test 5 0"}
+    ev_hits = {"val win"} | {f"test {g} {t}" for g in range(5) for t in range(3)}
+    policy = _ByArmPolicy(
+        suite.target.text, suite.alternatives["hand"], evolved,
+        {"base": base_hits, "alt": set(), "ev": ev_hits},
+    )
+    rep = gate(suite, Splits(train, val, test), policy, evolved)
+    assert rep.p_vs_baseline == 7 / 64
+    assert rep.decision == "no_improvement" and rep.exit_code == NO_IMPROVEMENT
+    assert any("not significant" in r for r in rep.reasons)
