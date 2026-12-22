@@ -29,6 +29,21 @@ Both arms must pass exactly the named checks with literal JSON `true`, in additi
 
 For example, retrying a reported SDK error and retrying a proxy-wrapped error are different behaviors. If both are required, pin both. If wrapping is exploratory, record it separately outside the required set. Never move a failed check to exploratory status after seeing results. For unequal quality report successes, failures and total spend separately; do not drop pairs or infer an efficiency win.
 
+## Refuse cases an earlier run already opened
+
+A commitment protects one plan. On its own it says nothing about a **new** plan, such as a revised candidate, that reuses cases whose results you have already seen. To check this, declare each earlier run when freezing **and** scoring:
+
+```sh
+python -m evolution.core.pair_gate request.json --prior old-plan.json old-rows.json > plan.json
+python -m evolution.core.pair_gate plan.json rows.json --commitment "$PIN" --prior old-plan.json old-rows.json
+```
+
+Repeat `--prior` for every earlier run. Freezing adds a `prior` list to the committed plan, holding each run's commitment and evidence digest (the same `evidence` value a scored report prints). Scoring replays those files and refuses missing, extra or edited ones. Both steps refuse any planned case ID or cluster ID that appears in the earlier rows. Every recorded row counts, including failed pairs and partial runs; scheduled cases that were never opened stay available. If an earlier plan declared its own prior runs, supply those too.
+
+Record a missing measurement as `null`: `NaN` cannot be digested. Candidates queued together before any result was seen are covered by `family` and are not prior runs of each other.
+
+Without `--prior`, plans, digests and scoring are unchanged, and **reuse is not detected**. The check cannot find an undeclared run, a row left out of the evidence before it was declared, or the same workload under new case and cluster IDs. Keep IDs stable and publish every commitment so omissions can be audited.
+
 ## Guarantee and limits
 
 Within each cluster take the median paired ratio A/B. Count strict wins over the minimum, with ties as non-wins. Compare ratios and medians exactly using each parsed number’s shortest round-trip decimal representation. Only the displayed ratios are rounded to floats. For example, 0.53 and 1.87 have median 1.2 and do not beat a 1.2 minimum. JSON parsing cannot recover digits already lost to floating-point conversion. Under independent identically sampled clusters with probability of a win at most 1/2, the upper tail of Binomial(n,1/2) bounds the false-pass probability. Spend 0.05/(comparisons × looks) per test. The union bound across all planned tests requires no independence between looks or candidates. Invert the same tail for a simultaneous lower confidence bound on the population median: the kth smallest ratio is a lower bound when P(Binomial(n,1/2) ≥ n−k+1) ≤ the spent alpha. This does **not** estimate the mean, control tail regressions, or cure correlated sampling, measurement drift, holdout leakage, or post-hoc threshold changes. With fixed curated workloads, report descriptive results only.
