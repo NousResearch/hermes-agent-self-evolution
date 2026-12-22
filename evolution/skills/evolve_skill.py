@@ -608,14 +608,14 @@ def evolve(
     # ── 6. Extract evolved skill text ───────────────────────────────────
     evolved_body = optimized_module.skill_text.strip()
     evolved_full = reassemble_skill(skill["frontmatter"], evolved_body)
-    (run_dir / "evolved_skill.md").write_text(evolved_full, encoding="utf-8")
+    candidate = run_dir / "evolved_candidate.md"
+    candidate.write_text(evolved_full, encoding="utf-8")
     diff = "".join(difflib.unified_diff(
         baseline_full.splitlines(keepends=True),
         evolved_full.splitlines(keepends=True),
         fromfile="baseline/SKILL.md",
         tofile="evolved/SKILL.md",
     ))
-    (run_dir / "skill.diff").write_text(diff, encoding="utf-8")
 
     metrics = {
         "skill_name": skill["name"],
@@ -641,6 +641,17 @@ def evolve(
     }
 
     def finish(status: str, **extra) -> dict:
+        # An incomplete evaluation has no reviewable change. Preserve the
+        # proposal separately, including when the holdout parser raises.
+        output = run_dir / "evolved_skill.md"
+        stopped = status in {"budget_exhausted", "evaluation_failed"}
+        if stopped:
+            metrics["candidate_preserved"] = True
+            output.write_text(baseline_full, encoding="utf-8")
+            (run_dir / "candidate.diff").write_text(diff, encoding="utf-8")
+        else:
+            candidate.replace(output)
+        (run_dir / "skill.diff").write_text("" if stopped else diff, encoding="utf-8")
         metrics.update(extra)
         metrics["lm_budget"] = factory.budget.snapshot()
         metrics["elapsed_seconds"] = time.monotonic() - run_start
@@ -653,11 +664,9 @@ def evolve(
     def budget_stop(stage: str) -> dict:
         # Scores would rest on refused calls (GEPA scores failed rollouts as
         # misses), so report N/A — never 0.0 — and keep the candidate for reuse.
-        (run_dir / "evolved_candidate.md").write_text(evolved_full, encoding="utf-8")
-        (run_dir / "evolved_skill.md").write_text(baseline_full, encoding="utf-8")
         console.print(f"[yellow]⚠ LM budget exhausted during {stage} ({factory.budget.exhausted_reason}); "
                       "no holdout verdict. Candidate kept as evolved_candidate.md[/yellow]")
-        return finish("budget_exhausted", budget_stage=stage, candidate_preserved=True,
+        return finish("budget_exhausted", budget_stage=stage,
                       baseline_score=None, evolved_score=None, improvement=None, p_value=None)
 
     if factory.budget.exhausted:
@@ -665,8 +674,6 @@ def evolve(
 
     if factory.budget.failures or (judge is not None and judge.failed):
         console.print("[red]Incomplete optimization: model or judge failure. No holdout verdict.[/red]")
-        (run_dir / "evolved_candidate.md").write_text(evolved_full, encoding="utf-8")
-        (run_dir / "evolved_skill.md").write_text(baseline_full, encoding="utf-8")
         return finish("evaluation_failed", failure_stage="optimization", baseline_score=None,
                       evolved_score=None, improvement=None, p_value=None)
 

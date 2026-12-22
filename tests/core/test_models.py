@@ -666,6 +666,25 @@ def test_cli_budget_exhaustion_preserves_artifacts_and_reports_na(tmp_path):
         assert (run_dir / "evolved_skill.md").read_text() == skill.read_text()
 
 
+def test_holdout_parse_failure_keeps_only_the_baseline_in_review_outputs(tmp_path):
+    from evolution.core.dataset_builder import GoldenDatasetLoader
+
+    def answer(body):
+        held = GoldenDatasetLoader.load(tmp_path / "golden.jsonl").holdout
+        if any(row.task_input in json.dumps(body["messages"]) for row in held):
+            return "no fields here"
+        return _pipeline_responder(body)
+
+    with OpenAIFixture(answer) as fx:
+        result, metrics, skill = _run_cli(tmp_path, fx, "--apply", "--no-response-cache")
+    assert result.exit_code == evolve_skill.EXIT_ERROR and metrics["failure_stage"] == "holdout"
+    run = tmp_path / "out" / "arith" / metrics["timestamp"]
+    assert (run / "evolved_skill.md").read_bytes() == skill.read_bytes()
+    assert (run / "skill.diff").read_bytes() == b""
+    assert metrics["candidate_preserved"] and HINT in (run / "evolved_candidate.md").read_text()
+    assert HINT in (run / "candidate.diff").read_text()
+
+
 def test_cli_dead_endpoint_fails_closed_without_a_verdict(tmp_path):
     with OpenAIFixture(lambda body: "") as fx:
         fx.script = [("status", 500)] * 10_000
