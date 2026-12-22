@@ -1,6 +1,6 @@
 //! Opt-in surface coverage for routing replays.
 //!
-//! A raw catalog ([`SkillCatalog::from_skills_dir`]) offers every `SKILL.md` to
+//! A raw catalog ([`crate::catalog::SkillCatalog::from_skills_dir`]) offers every `SKILL.md` to
 //! the selector. A deployed Hermes session only shows some of them: platform,
 //! environment, and session gates hide skills from the index or list, and some
 //! cannot load at all. This module reads an externally captured roster of what
@@ -26,7 +26,7 @@ use crate::util::{parse_unique_json, read_bounded_text};
 pub const SCHEMA: &str = "hermes-skill-surface/1";
 /// Maximum size of one captured surface roster.
 const MAX_ROSTER_BYTES: usize = 8 * 1024 * 1024;
-/// Every availability status reported by [`status`].
+/// Every availability status reported by [`Roster::status`].
 pub const STATUSES: &[&str] = &[
     "eligible",
     "not_indexed",

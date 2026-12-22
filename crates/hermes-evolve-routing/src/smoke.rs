@@ -1,6 +1,6 @@
 //! One metered remote routing request: an N=1 smoke, never a collection grid.
 //!
-//! The prompt is the exact [`selection_prompt`] for one pinned public test
+//! The prompt is the exact [`crate::selectors::selection_prompt`] for one pinned public test
 //! request, the same bytes the order study's `original` arm sends. Every route
 //! field is required; anything missing or unsupported fails before a file or a
 //! request exists. There are no retries. The serialized body digest is written
@@ -9,7 +9,7 @@
 //! to the planned request.
 //!
 //! The remote HTTPS transport is supplied by the caller through
-//! [`SmokeTransport`], so this crate links no TLS stack and tests can inject a
+//! [`crate::smoke::SmokeTransport`], so this crate links no TLS stack and tests can inject a
 //! deterministic fixture.
 
 use std::collections::BTreeMap;

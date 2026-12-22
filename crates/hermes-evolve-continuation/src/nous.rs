@@ -10,9 +10,9 @@
 //! TLS implementation, and [`crate::transport::BuiltinTransport`] is strictly a
 //! loopback-only HTTP transport for the local Ollama client (`http://127.0.0.1`,
 //! `http://localhost`, or `http://[::1]`). Callers using the remote route must
-//! supply an HTTPS [`HttpTransport`] implementation through
-//! [`Nous::with_transport`] or [`Nous::from_env_with_transport`]. The built-in
-//! constructors [`Nous::new`] and [`Nous::with_key`] validate their inputs and
+//! supply an HTTPS [`crate::transport::HttpTransport`] implementation through
+//! [`crate::nous::Nous::with_transport`] or [`crate::nous::Nous::from_env_with_transport`]. The built-in
+//! constructors [`crate::nous::Nous::new`] and [`crate::nous::Nous::with_key`] validate their inputs and
 //! then return an explicit [`ContinuationError`] stating that an HTTPS
 //! `Transport` implementation must be supplied by the caller.
 //!

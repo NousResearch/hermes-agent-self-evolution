@@ -1,0 +1,53 @@
+name: Scorecard
+
+on:
+  schedule:
+    # Weekly, Mondays 06:00 UTC.
+    - cron: "0 6 * * 1"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scorecard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analysis:
+    name: Scorecard analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      security-events: write # Required to upload SARIF results to code scanning.
+      contents: read
+    steps:
+      # Same actions/checkout pin as tests.yml (the v7.0.1 tag commit).
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Scorecard analysis
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_format: sarif
+          results_file: scorecard-results.sarif
+          # Public result publication stays off until an owner opts in via a
+          # release/governance change.
+          publish_results: false
+
+      - name: Upload Scorecard SARIF artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scorecard-results.sarif
+          path: scorecard-results.sarif
+          retention-days: 5
+          if-no-files-found: error
+
+      - name: Upload SARIF to code scanning
+        uses: github/codeql-action/upload-sarif@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        with:
+          sarif_file: scorecard-results.sarif

@@ -1,0 +1,33 @@
+# Gitleaks configuration for this repository.
+#
+# Policy:
+#   - the full upstream default rule set applies;
+#   - the allowlist below covers only exact, verified synthetic placeholder
+#     literals that are deliberately part of the test suite and the golden
+#     parity fixtures under tests/parity/ (they are not secrets and must stay
+#     non-realistic);
+#   - no broad ignores: no path patterns, no disabled rules, no wildcard
+#     regexes. Extend the allowlist only with exact literals verified against
+#     the tests and fixtures.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Exact synthetic credential-shaped placeholders used by tests and golden parity fixtures"
+regexes = [
+    '^ghp_fakeTokenValue123456$',
+    '^GHP_fakeTokenValue123456$',
+    '^GhP_fakeTokenValue123456$',
+    '^gho_fakeTokenValue123456$',
+    '^ghu_fakeTokenValue123456$',
+    '^ghs_fakeTokenValue123456$',
+    '^ghr_fakeTokenValue123456$',
+    '^sk_live_fake_12345$',
+    '^sk_fake_12345$',
+    '^github_pat_fake_1234567890$',
+    '^glpat_fake_1234567890abcdef$',
+    '^AIzaSyA_fake_1234567890$',
+    '^xoxb_fake_12345678901234$',
+    '^AKIAIOSFODNN7EXAMPLE$',
+]

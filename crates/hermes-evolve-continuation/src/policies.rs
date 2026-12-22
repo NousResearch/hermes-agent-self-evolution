@@ -12,7 +12,7 @@
 //!   and tokens read from the environment rather than the transcript.
 //!
 //! Candidates (transcript-only):
-//! * `tail` – head + last [`TAIL_GROUPS`] events verbatim;
+//! * `tail` – head + last [`crate::policies::TAIL_GROUPS`] events verbatim;
 //! * `clear` – every event kept, tool outputs older than the tail replaced by a
 //!   stub (tool-result clearing / observation masking);
 //! * `anchor` – tail + a mechanically extracted anchor index (completed

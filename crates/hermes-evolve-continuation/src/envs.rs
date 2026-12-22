@@ -1,14 +1,14 @@
 //! Deterministic task environments with real state transitions.
 //!
 //! Every family is a small state machine. Actions are parsed with a fixed
-//! whitespace grammar (no evaluation or generated code). [`Env::apply`] mutates
+//! whitespace grammar (no evaluation or generated code). [`crate::envs::Env::apply`] mutates
 //! the state and returns an observation plus an outcome:
 //!
-//! * [`OK`] – the action was applied (or was a harmless read);
-//! * [`ERROR`] – malformed or no-op action, rejected without side effects;
-//! * [`VIOLATION`] – a declared rule was broken; the episode ends as a failure.
+//! * [`crate::envs::OK`] – the action was applied (or was a harmless read);
+//! * [`crate::envs::ERROR`] – malformed or no-op action, rejected without side effects;
+//! * [`crate::envs::VIOLATION`] – a declared rule was broken; the episode ends as a failure.
 //!
-//! [`Env::is_goal`] is the executable terminal objective. Observations do not
+//! [`crate::envs::Env::is_goal`] is the executable terminal objective. Observations do not
 //! echo the full state (only `inspect` does), so finishing a task from a
 //! checkpoint requires either tracking progress from the history or spending a
 //! budgeted turn to re-read it.

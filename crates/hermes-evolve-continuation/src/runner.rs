@@ -1,6 +1,6 @@
 //! Episode runner, call budget, replay verification, and route clients.
 //!
-//! An episode starts from the checkpoint built by [`build_checkpoint`],
+//! An episode starts from the checkpoint built by [`crate::tasks::build_checkpoint`],
 //! applies one context policy, then lets the model act for at most
 //! `spec.budget` actions (one model call per action). The terminal objective
 //! is the environment's [`Env::is_goal`](crate::envs::Env::is_goal) after real

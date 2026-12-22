@@ -1148,7 +1148,7 @@ fn resolve_skill_file(path: &Path) -> io::Result<PathBuf> {
 /// Reads a skill document from a `SKILL.md` path or its containing directory.
 ///
 /// The path must resolve to a regular non-symlink `SKILL.md` file within
-/// [`MAX_SKILL_FILE_BYTES`].
+/// `MAX_SKILL_FILE_BYTES`.
 ///
 /// # Errors
 ///

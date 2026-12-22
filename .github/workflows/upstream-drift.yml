@@ -1,0 +1,131 @@
+name: Upstream drift
+
+# Read-only daily drift report against the upstream repository recorded in
+# SYNC_STATE (SYNC_STATE.toml takes precedence once it exists). This workflow
+# never writes issues, comments, or any repository state: opening issues would
+# require the issues: write permission, which stays opt-in through the
+# owner-actions register (TODO(owner):upstream-drift-issues) and is
+# deliberately not granted here. Drift is reported, not escalated.
+
+on:
+  schedule:
+    # Daily, off the top of the hour to avoid peak scheduling load.
+    - cron: '31 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-drift
+  cancel-in-progress: false
+
+jobs:
+  drift:
+    name: Report upstream drift
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # Same actions/checkout pin as tests.yml (the v7.0.1 tag commit).
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the pinned merge-base with upstream main
+        run: |
+          set -euo pipefail
+
+          # --- Locate the sync state file --------------------------------
+          state_file=""
+          for candidate in SYNC_STATE.toml SYNC_STATE; do
+              if [ -f "${candidate}" ]; then
+                  state_file="${candidate}"
+                  break
+              fi
+          done
+          if [ -z "${state_file}" ]; then
+              echo "::error::neither SYNC_STATE.toml nor SYNC_STATE is present"
+              exit 1
+          fi
+
+          # --- Parse the upstream repository and pinned merge-base -------
+          # The state file is whitespace separated:
+          #   <name> <owner/repo> <40-hex-commit> [base=<owner/repo>:<branch>]
+          parsed="$(awk 'NF >= 3 { print $2, $3, $4; exit }' "${state_file}")"
+          upstream_repo="$(printf '%s\n' "${parsed}" | awk '{ print $1 }')"
+          pinned_commit="$(printf '%s\n' "${parsed}" | awk '{ print $2 }')"
+          base_field="$(printf '%s\n' "${parsed}" | awk '{ print $3 }')"
+          if [ -z "${upstream_repo}" ] || [ -z "${pinned_commit}" ]; then
+              echo "::error::${state_file} does not record a valid upstream sync state"
+              exit 1
+          fi
+          upstream_branch="${base_field#*:}"
+          if [ -z "${upstream_branch}" ] || [ "${upstream_branch}" = "${base_field}" ]; then
+              upstream_branch="main"
+          fi
+          if ! [[ "${upstream_repo}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::${state_file} does not record a valid upstream owner/repo slug"
+              exit 1
+          fi
+          if ! [[ "${pinned_commit}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::${state_file} does not record a valid 40-hex merge-base commit"
+              exit 1
+          fi
+          if ! [[ "${upstream_branch}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "::error::${state_file} does not record a valid upstream branch name"
+              exit 1
+          fi
+
+          # --- Fetch upstream (read-only; nothing is pushed) ------------
+          work_dir="$(mktemp -d)"
+          cleanup() { rm -rf "${work_dir}"; }
+          trap cleanup EXIT
+          git clone --bare --filter=blob:none --no-tags --single-branch --branch "${upstream_branch}" \
+              "https://github.com/${upstream_repo}.git" "${work_dir}/upstream.git"
+          upstream_head="$(git --git-dir="${work_dir}/upstream.git" rev-parse "refs/heads/${upstream_branch}")"
+
+          summary="${GITHUB_STEP_SUMMARY}"
+          {
+              echo "## Upstream drift report"
+              echo
+              echo "- Upstream repository: \`${upstream_repo}\` (branch \`${upstream_branch}\`)"
+              echo "- Pinned merge-base: \`${pinned_commit}\`"
+              echo "- Upstream \`${upstream_branch}\` HEAD: \`${upstream_head}\`"
+          } >> "${summary}"
+
+          if ! git --git-dir="${work_dir}/upstream.git" cat-file -e "${pinned_commit}^{commit}" 2>/dev/null; then
+              {
+                  echo
+                  echo "The pinned merge-base is no longer present in the upstream repository; the sync state is stale or upstream rewrote history. Re-run the upstream sync flow and update the state file."
+              } >> "${summary}"
+              echo "::error::pinned merge-base ${pinned_commit} is not present in ${upstream_repo}"
+              exit 1
+          fi
+
+          # --- Compute and report drift -----------------------------------
+          commit_count="$(git --git-dir="${work_dir}/upstream.git" rev-list --count "${pinned_commit}..${upstream_head}")"
+          changed_paths="$(git --git-dir="${work_dir}/upstream.git" diff --name-only "${pinned_commit}" "${upstream_head}")"
+          changed_count="$(printf '%s\n' "${changed_paths}" | grep -c . || true)"
+
+          echo "Upstream ${upstream_branch} is ${commit_count} commits ahead of the pinned merge-base (${changed_count} changed paths)."
+
+          {
+              echo "- Commits ahead of the pin: **${commit_count}**"
+              echo "- Changed paths: **${changed_count}**"
+              echo
+              if [ "${commit_count}" -eq 0 ]; then
+                  echo "The port is up to date with the pinned upstream merge-base."
+              else
+                  echo "### Changed paths since the pin"
+                  echo
+                  echo '```'
+                  printf '%s\n' "${changed_paths}" | awk "NR <= 300"
+                  if [ "${changed_count}" -gt 300 ]; then
+                      echo "... and $((changed_count - 300)) more"
+                  fi
+                  echo '```'
+              fi
+              echo
+              echo "This workflow is read-only: it never opens issues and never mutates the repository. Escalating drift to issues is an owner-gated opt-in (TODO(owner):upstream-drift-issues in docs/OWNER_ACTIONS.md)."
+          } >> "${summary}"

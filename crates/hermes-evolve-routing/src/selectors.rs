@@ -1,4 +1,4 @@
-//! Selectors map `(query, catalog)` pairs to a [`Decision`].
+//! Selectors map `(query, catalog)` pairs to a [`crate::selectors::Decision`].
 //!
 //! A decision is one of three distinct outcomes:
 //! * a skill in the catalog: `selected` is set;

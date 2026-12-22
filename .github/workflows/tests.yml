@@ -4,63 +4,155 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
+# Least privilege at the workflow level: every job inherits read-only contents
+# unless it explicitly needs more.
 permissions:
   contents: read
 
 concurrency:
   group: tests-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded pull-request runs, but never cancel a push run that is
+  # already recording results for main.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
-      - name: Format
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+
+      - name: Restore cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Clippy
+
+      - name: Run Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Test
-        run: |
-          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          export HOME="$RUNNER_TEMP/home"
-          mkdir -p "$HOME"
-          cargo test --workspace --locked
+
+      - name: Run workspace test suite
+        run: cargo test --workspace --locked
+
+      - name: Check documentation
+        if: matrix.os == 'ubuntu-latest'
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
+      - name: Build release binary
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo build --release --locked --bin evolve
 
   security:
+    name: Security
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.100.1 --profile minimal
-      - name: Install audit tools
-        run: cargo install --locked cargo-audit@0.23.0 cargo-deny@0.22.3
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      # Prebuilt release binaries instead of a slow from-source compile.
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3
+
       - name: Audit advisories
-        # Unmaintained advisories are warnings, so RUSTSEC-2024-0449 does not fail the gate.
+        # Unmaintained advisories are warnings, so RUSTSEC-2024-0449 does not
+        # fail the gate; vulnerabilities and yanked crates still do.
         run: cargo audit
-      - name: Check policy
+
+      - name: Check dependency policy
         run: cargo deny check
 
+  secrets:
+    name: Secrets
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Digest-pinned gitleaks image: the Alpine image carries its own git and
+      # gitleaks, so nothing is downloaded or executed from the runner.
+      - name: Scan working tree for secrets
+        run: |
+          docker run --rm \
+            --volume "${PWD}:/repo" \
+            --workdir /repo \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            dir . --config .gitleaks.toml --no-banner --redact --exit-code 1
+
+      - name: Scan commit history for secrets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          zero="0000000000000000000000000000000000000000"
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE}" ] && [ -n "${PR_HEAD}" ]; then
+              range="${PR_BASE}..${PR_HEAD}"
+          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "${zero}" ] && [ -n "${PUSH_SHA}" ]; then
+              range="${PUSH_BEFORE}..${PUSH_SHA}"
+          else
+              range="HEAD"
+          fi
+          docker run --rm \
+            --volume "${PWD}:/repo" \
+            --workdir /repo \
+            --env GIT_CONFIG_COUNT=1 \
+            --env GIT_CONFIG_KEY_0=safe.directory \
+            --env GIT_CONFIG_VALUE_0=/repo \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git . --log-opts="${range}" --config .gitleaks.toml --no-banner --redact --exit-code 1
+
   cpython-reference:
+    name: CPython reference
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Restore cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
       - name: Verify CPython
         run: python3 --version
+
       - name: Reference-parity tests
         run: cargo test -p hermes-evolve-code --features cpython-reference --locked

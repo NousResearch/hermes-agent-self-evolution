@@ -110,3 +110,6 @@ workspace = true
 
 [dependencies]
 hermes-evolve-cli.workspace = true
+
+[profile.release]
+overflow-checks = true
