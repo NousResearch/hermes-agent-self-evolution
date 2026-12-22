@@ -517,8 +517,8 @@ struct PaperStats {
     cand: Vec<f64>,
     task_losses: u64,
     primary_tasks: u64,
-    control_total: f64,
-    candidate_total: f64,
+    control_hits: u64,
+    candidate_hits: u64,
 }
 
 fn grade_tasks(
@@ -579,8 +579,8 @@ fn summarize_papers(per_paper: &BTreeMap<String, ArmScores>) -> Result<PaperStat
         cand: Vec::with_capacity(per_paper.len()),
         task_losses: 0,
         primary_tasks: 0,
-        control_total: 0.0,
-        candidate_total: 0.0,
+        control_hits: 0,
+        candidate_hits: 0,
     };
     for row in per_paper.values() {
         if row.control.len() != row.candidate.len() {
@@ -590,16 +590,28 @@ fn summarize_papers(per_paper: &BTreeMap<String, ArmScores>) -> Result<PaperStat
         }
         stats.base.push(mean(&row.control)?);
         stats.cand.push(mean(&row.candidate)?);
-        stats.control_total += row.control.iter().sum::<f64>();
-        stats.candidate_total += row.candidate.iter().sum::<f64>();
         stats.primary_tasks += u64::try_from(row.control.len()).unwrap_or(0);
         for (left, right) in row.control.iter().zip(&row.candidate) {
+            if left.to_bits() == 1.0_f64.to_bits() {
+                stats.control_hits += 1;
+            }
+            if right.to_bits() == 1.0_f64.to_bits() {
+                stats.candidate_hits += 1;
+            }
             if right < left {
                 stats.task_losses += 1;
             }
         }
     }
     Ok(stats)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn hits_mean(hits: u64, primary_tasks: u64) -> Result<f64> {
+    if primary_tasks == 0 {
+        return Err(VerificationError::Integrity("empty score group".to_owned()));
+    }
+    Ok(round_six(hits as f64 / primary_tasks as f64))
 }
 
 fn paper_counts(base: &[f64], cand: &[f64]) -> (u64, u64, u64) {
@@ -740,11 +752,11 @@ fn verdict_body(
     body.insert("by_kind".to_owned(), Value::Object(by_kind_value));
     body.insert(
         "control_mean".to_owned(),
-        json!(round_six(mean(&stats.base)?)),
+        json!(hits_mean(stats.control_hits, stats.primary_tasks)?),
     );
     body.insert(
         "candidate_mean".to_owned(),
-        json!(round_six(mean(&stats.cand)?)),
+        json!(hits_mean(stats.candidate_hits, stats.primary_tasks)?),
     );
     body.insert("delta".to_owned(), json!(delta));
     body.insert("p_value".to_owned(), json!(p_value));
@@ -814,14 +826,17 @@ pub fn evaluate_with_policy(
     });
     let graded = grade_tasks(&tasks, &arms, &universe, &expected)?;
     let stats = summarize_papers(&graded.per_paper)?;
-    // Count primary gains over exact sums before dividing: averaging rounded
-    // per-paper thirds can put a true 6/120 gain below the inclusive 0.05 gate.
+    // Count primary gains from exact integer hit totals before dividing:
+    // averaging rounded per-paper thirds can put a true 6/120 gain below the
+    // inclusive 0.05 gate and shifts replay-visible means at half-even ties.
     let delta = if stats.primary_tasks == 0 {
         0.0
     } else {
         #[allow(clippy::cast_precision_loss)]
+        let gain = stats.candidate_hits as f64 - stats.control_hits as f64;
+        #[allow(clippy::cast_precision_loss)]
         let primary_tasks = stats.primary_tasks as f64;
-        (stats.candidate_total - stats.control_total) / primary_tasks
+        gain / primary_tasks
     };
     let p_value = hermes_evolve_stats::permutation::paired_permutation_pvalue_default(
         &stats.base,

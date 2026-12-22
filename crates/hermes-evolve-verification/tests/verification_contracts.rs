@@ -523,6 +523,70 @@ fn primary_gain_boundaries() -> TestResult {
 }
 
 #[test]
+fn primary_means_round_once_at_half_even_boundary() -> TestResult {
+    // 21 exact title hits over 384 primary tasks is 0.0546875, a half-even tie
+    // at six decimals; accumulating per-paper thirds puts the mean just below.
+    let papers: Vec<Paper> = (1..=256)
+        .map(|index| Paper {
+            arxiv_id: format!("2301.{index:05}"),
+            title: format!("Offline fixture number {index:03} end"),
+            first_author: format!("Test Author{index:03}"),
+            year: 2023,
+        })
+        .collect();
+    let (manifest, sealed) = harness::seal(&papers, 11, 0.5, None, false)?;
+    let tasks = sealed
+        .get("tasks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| VerificationError::Integrity("missing tasks".to_owned()))?;
+    let mut hidden_papers: Vec<String> = tasks
+        .iter()
+        .filter_map(|task| task.get("paper").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    hidden_papers.sort();
+    hidden_papers.dedup();
+    let first_hidden: BTreeSet<&str> = hidden_papers.iter().take(21).map(String::as_str).collect();
+    let control_artifact = b"control artifact";
+    let candidate_artifact = b"candidate artifact";
+    let mut control = response_arm(tasks, control_artifact, false);
+    let mut candidate = response_arm(tasks, candidate_artifact, false);
+    for task in tasks {
+        if task.get("kind").and_then(Value::as_str) != Some("title") {
+            continue;
+        }
+        let Some(paper) = task.get("paper").and_then(Value::as_str) else {
+            continue;
+        };
+        if !first_hidden.contains(paper) {
+            continue;
+        }
+        let id = task
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| VerificationError::Integrity("missing task id".to_owned()))?;
+        let answer = task
+            .get("answer")
+            .and_then(Value::as_str)
+            .ok_or_else(|| VerificationError::Integrity("missing task answer".to_owned()))?;
+        set_response(&mut control, id, answer)?;
+        set_response(&mut candidate, id, answer)?;
+    }
+    let frozen = harness::freeze(&manifest, control_artifact, candidate_artifact)?;
+    let verdict = harness::evaluate(
+        &manifest,
+        &sealed,
+        &frozen,
+        control_artifact,
+        candidate_artifact,
+        &control,
+        &candidate,
+    )?;
+    assert_eq!(verdict["control_mean"].as_f64(), Some(0.054688));
+    assert_eq!(verdict["candidate_mean"].as_f64(), Some(0.054688));
+    Ok(())
+}
+
+#[test]
 fn answer_economics_and_ratchet_contracts() -> TestResult {
     let gold = json!({"name": "Ada", "count": 2, "ok": true});
     assert_eq!(answer::grade_record(None, &gold)?, "missing");
