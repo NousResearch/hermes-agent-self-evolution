@@ -369,13 +369,42 @@ fn refuse_symlink(path: &Path) -> VerificationError {
 /// error instead of leaving an unexpanded link in the result.
 const MAX_SYMLINK_HOPS: usize = 40;
 
+/// One owned path component queued for resolution.
+enum PathStep {
+    Prefix(OsString),
+    RootDir(OsString),
+    ParentDir,
+    Normal(OsString),
+}
+
+impl PathStep {
+    /// Convert a borrowed standard-library component into an owned step.
+    fn from_component(component: Component<'_>) -> Option<Self> {
+        match component {
+            Component::Prefix(prefix) => Some(Self::Prefix(prefix.as_os_str().to_os_string())),
+            Component::RootDir => Some(Self::RootDir(component.as_os_str().to_os_string())),
+            Component::ParentDir => Some(Self::ParentDir),
+            Component::Normal(part) => Some(Self::Normal(part.to_os_string())),
+            Component::CurDir => None,
+        }
+    }
+}
+
+/// Queue every non-current-directory component of `path` as a typed step.
+fn path_steps(path: &Path) -> impl DoubleEndedIterator<Item = PathStep> + '_ {
+    path.components().filter_map(PathStep::from_component)
+}
+
 /// Resolve a path to an absolute path, following symlinks component by
 /// component.
 ///
 /// Components are walked left to right through a bounded queue: every
-/// appended component is checked with `symlink_metadata` and expanded as soon
-/// as it is appended, even when the link target does not exist, so a later
-/// `..` pops the expanded target's parent instead of the link's own location.
+/// appended normal component is checked with `symlink_metadata` and expanded
+/// as soon as it is appended, even when the link target does not exist, so a
+/// later `..` pops the expanded target's parent instead of the link's own
+/// location. Prefix and root components are appended without filesystem
+/// probes: Windows rejects metadata calls on bare drive, UNC, and verbatim
+/// prefixes, and a filesystem root is never a symlink.
 /// A relative target replaces just the link component, an absolute target
 /// also resets the resolved prefix. A component that is still a symlink once
 /// `MAX_SYMLINK_HOPS` link reads have been performed fails closed instead of
@@ -389,27 +418,41 @@ const MAX_SYMLINK_HOPS: usize = 40;
 /// roots resolved through the same ancestor, including Windows paths whose
 /// canonical form expands short names or adds a verbatim prefix.
 pub fn resolve_path(path: &Path) -> Result<PathBuf> {
+    resolve_path_with(path, |path| fs::symlink_metadata(path))
+}
+
+/// Resolve `path`, using `probe_metadata` for each normal component.
+fn resolve_path_with<F>(path: &Path, mut probe_metadata: F) -> Result<PathBuf>
+where
+    F: FnMut(&Path) -> std::io::Result<fs::Metadata>,
+{
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()?.join(path)
     };
-    let mut queue: VecDeque<OsString> = absolute
-        .components()
-        .map(|component| component.as_os_str().to_os_string())
-        .collect();
+    let mut queue: VecDeque<PathStep> = path_steps(&absolute).collect();
     let mut resolved = PathBuf::new();
     let mut hops = 0usize;
-    while let Some(component) = queue.pop_front() {
-        if component == ".." {
-            resolved.pop();
-            continue;
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::Prefix(prefix) => {
+                resolved.push(prefix);
+                continue;
+            }
+            PathStep::RootDir(root) => {
+                resolved.push(root);
+                continue;
+            }
+            PathStep::ParentDir => {
+                resolved.pop();
+                continue;
+            }
+            PathStep::Normal(part) => {
+                resolved.push(part);
+            }
         }
-        if component == "." {
-            continue;
-        }
-        resolved.push(component);
-        let metadata = match fs::symlink_metadata(&resolved) {
+        let metadata = match probe_metadata(&resolved) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
@@ -431,8 +474,8 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf> {
         } else {
             resolved.pop();
         }
-        for part in target.components().rev() {
-            queue.push_front(part.as_os_str().to_os_string());
+        for step in path_steps(&target).rev() {
+            queue.push_front(step);
         }
     }
     if let Ok(canonical) = resolved.canonicalize() {
@@ -678,5 +721,27 @@ mod tests {
         assert!(same_file_identity(&first_meta, &same_meta));
         assert!(!same_file_identity(&first_meta, &second_meta));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use std::path::Path;
+
+    use super::resolve_path_with;
+
+    #[cfg(windows)]
+    const ROOTS: &[&str] = &[r"C:\", r"\\?\C:\"];
+    #[cfg(not(windows))]
+    const ROOTS: &[&str] = &["/"];
+
+    #[test]
+    fn root_and_prefix_steps_skip_metadata() {
+        for root in ROOTS {
+            let resolved = resolve_path_with(Path::new(root), |_| {
+                panic!("symlink_metadata must not be called for prefix or root components")
+            });
+            assert!(resolved.is_ok());
+        }
     }
 }
