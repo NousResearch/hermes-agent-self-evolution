@@ -2,18 +2,18 @@
 
 use std::collections::BTreeMap;
 
-use hermes_evolve_stats::permutation::paired_permutation_pvalue_default;
+use hermes_evolve_stats::permutation::{PairedPermutationOptions, paired_permutation_pvalue_exact};
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::Zero;
+use num_traits::{ToPrimitive, Zero};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::contract::{DecisionExample, Splits, Suite, assert_disjoint, normalize_request};
 use crate::error::{Result, TargetsError};
 use crate::policy::Policy;
-use crate::search::{Scored, score_text, target_problems};
-use crate::util::{collapse_ws, py_float_str, py_format_fixed, py_mean, py_round};
+use crate::search::{score_text, target_problems};
+use crate::util::{collapse_ws, py_float_str, py_format_fixed, py_round};
 
 /// Exit code for a deployable improvement.
 pub const IMPROVED: i32 = 0;
@@ -80,8 +80,67 @@ fn unit_key(example: &DecisionExample) -> (u8, String) {
     }
 }
 
-/// Average scores within independent groups, preserving first-seen ordering.
-pub fn group_scores(examples: &[DecisionExample], scores: &[f64]) -> Result<Vec<f64>> {
+/// Parse a plain decimal string (`[-]digits[.digits]`) into an exact rational.
+fn rational_from_decimal(text: &str) -> Option<BigRational> {
+    let (negative, body) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let (integer_part, fraction_part) = match body.split_once('.') {
+        Some((left, right)) => (left, right),
+        None => (body, ""),
+    };
+    if integer_part.is_empty() && fraction_part.is_empty() {
+        return None;
+    }
+    if !integer_part.as_bytes().iter().all(u8::is_ascii_digit)
+        || !fraction_part.as_bytes().iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let mut digits = String::with_capacity(integer_part.len() + fraction_part.len());
+    digits.push_str(integer_part);
+    digits.push_str(fraction_part);
+    let numer: BigInt = digits.parse().ok()?;
+    let scale = u32::try_from(fraction_part.len()).ok()?;
+    let denominator = BigInt::from(10_u32).pow(scale);
+    let value = BigRational::new(numer, denominator);
+    Some(if negative { -value } else { value })
+}
+
+/// Convert one score to an exact rational, reading the float through its
+/// shortest decimal form the way `Fraction(str(score))` does.
+fn score_fraction(score: f64) -> Result<BigRational> {
+    if !score.is_finite() {
+        return Err(TargetsError::Contract(
+            "group scores must be finite numbers".to_owned(),
+        ));
+    }
+    rational_from_decimal(&py_float_str(score))
+        .ok_or_else(|| TargetsError::Contract("group scores must be finite numbers".to_owned()))
+}
+
+/// Exact mean over rational scores; an empty list is zero.
+fn rational_mean(values: &[BigRational]) -> BigRational {
+    if values.is_empty() {
+        return BigRational::zero();
+    }
+    let mut total = BigRational::zero();
+    for value in values {
+        total += value;
+    }
+    total / BigRational::from(BigInt::from(values.len()))
+}
+
+/// Round an exact rational to a float for reported summaries only.
+fn rational_f64(value: &BigRational) -> f64 {
+    value.to_f64().unwrap_or(0.0)
+}
+
+/// Average scores within independent groups as exact rationals, preserving
+/// first-seen ordering.
+pub fn group_scores(examples: &[DecisionExample], scores: &[f64]) -> Result<Vec<BigRational>> {
     if examples.len() != scores.len() {
         let message = if scores.len() < examples.len() {
             "zip() argument 2 is shorter than argument 1"
@@ -91,7 +150,7 @@ pub fn group_scores(examples: &[DecisionExample], scores: &[f64]) -> Result<Vec<
         return Err(TargetsError::Contract(message.to_owned()));
     }
     let mut index: BTreeMap<(u8, String), usize> = BTreeMap::new();
-    let mut groups: Vec<Vec<f64>> = Vec::new();
+    let mut groups: Vec<Vec<BigRational>> = Vec::new();
     for (example, score) in examples.iter().zip(scores) {
         let key = unit_key(example);
         let slot = if let Some(&slot) = index.get(&key) {
@@ -102,13 +161,13 @@ pub fn group_scores(examples: &[DecisionExample], scores: &[f64]) -> Result<Vec<
             index.insert(key, slot);
             slot
         };
-        groups[slot].push(*score);
+        groups[slot].push(score_fraction(*score)?);
     }
-    Ok(groups.iter().map(|values| py_mean(values)).collect())
+    Ok(groups.iter().map(|values| rational_mean(values)).collect())
 }
 
-/// Select a constant label on train, weighted by rows or independent groups.
-pub fn majority_score(splits: &Splits, test_golds: &[String], grouped: bool) -> Result<f64> {
+/// Select a constant label on train, weighting rows or independent groups.
+fn majority_mean(splits: &Splits, test_golds: &[String], grouped: bool) -> Result<BigRational> {
     let mut sizes: BTreeMap<(u8, String), usize> = BTreeMap::new();
     if grouped {
         for example in &splits.train {
@@ -147,7 +206,12 @@ pub fn majority_score(splits: &Splits, test_golds: &[String], grouped: bool) -> 
         .map(|gold| if gold == top_label { 1.0 } else { 0.0 })
         .collect();
     let grouped_scores = group_scores(&splits.test, &scores)?;
-    Ok(py_mean(&grouped_scores))
+    Ok(rational_mean(&grouped_scores))
+}
+
+/// Select a constant label on train, weighted by rows or independent groups.
+pub fn majority_score(splits: &Splits, test_golds: &[String], grouped: bool) -> Result<f64> {
+    Ok(rational_f64(&majority_mean(splits, test_golds, grouped)?))
 }
 
 fn build_contenders(
@@ -174,77 +238,91 @@ fn build_contenders(
     contenders
 }
 
+/// One contender arm scored over one split with exact rational group averages.
+struct Arm {
+    /// Exact per-group score averages.
+    groups: Vec<BigRational>,
+    /// Exact mean of the group averages.
+    mean: BigRational,
+}
+
 fn score_arms(
     policy: &dyn Policy,
     suite: &Suite,
     contenders: &[(String, String)],
     examples: &[DecisionExample],
-) -> Result<BTreeMap<String, Scored>> {
-    let mut arms: BTreeMap<String, Scored> = BTreeMap::new();
+) -> Result<BTreeMap<String, Arm>> {
+    let mut arms: BTreeMap<String, Arm> = BTreeMap::new();
     for (name, text) in contenders {
         let scored = score_text(policy, suite, text, examples)?;
-        arms.insert(name.clone(), scored);
-    }
-    for arm in arms.values_mut() {
-        arm.scores = group_scores(examples, &arm.scores)?;
+        let groups = group_scores(examples, &scored.scores)?;
+        let mean = rational_mean(&groups);
+        arms.insert(name.clone(), Arm { groups, mean });
     }
     Ok(arms)
 }
 
-fn rounded_means(arms: &BTreeMap<String, Scored>) -> BTreeMap<String, f64> {
+fn rounded_means(arms: &BTreeMap<String, Arm>) -> BTreeMap<String, f64> {
     arms.iter()
-        .map(|(name, arm)| (name.clone(), py_round(arm.mean(), 4)))
+        .map(|(name, arm)| (name.clone(), py_round(rational_f64(&arm.mean), 4)))
         .collect()
 }
 
 fn select_on_validation(
     report: &mut GateReport,
     contenders: &[(String, String)],
-    val_arms: &BTreeMap<String, Scored>,
+    val_arms: &BTreeMap<String, Arm>,
 ) -> String {
     let mut best_name = String::new();
-    let mut best_mean = f64::NEG_INFINITY;
+    let mut best_mean: Option<BigRational> = None;
     for (name, _) in contenders {
-        let mean = val_arms.get(name).map_or(f64::NEG_INFINITY, Scored::mean);
-        if best_name.is_empty() || mean > best_mean {
+        let Some(mean) = val_arms.get(name).map(|arm| &arm.mean) else {
+            continue;
+        };
+        if best_mean.as_ref().is_none_or(|best| mean > best) {
             best_name.clone_from(name);
-            best_mean = mean;
+            best_mean = Some(mean.clone());
         }
     }
     report.selected_on_val.clone_from(&best_name);
     if best_name != "evolved"
-        && let Some(evolved_arm) = val_arms.get("evolved")
+        && let (Some(evolved_arm), Some(best)) = (val_arms.get("evolved"), best_mean.as_ref())
     {
         report.reasons.push(format!(
             "{best_name} wins or ties on val ({} >= {})",
-            py_format_fixed(best_mean, 3),
-            py_format_fixed(evolved_arm.mean(), 3)
+            py_format_fixed(rational_f64(best), 3),
+            py_format_fixed(rational_f64(&evolved_arm.mean), 3)
         ));
     }
     best_name
 }
 
-fn insert_test_controls(report: &mut GateReport, splits: &Splits) -> Result<(f64, f64)> {
+fn insert_test_controls(
+    report: &mut GateReport,
+    splits: &Splits,
+) -> Result<(BigRational, BigRational)> {
     let golds: Vec<String> = splits
         .test
         .iter()
         .map(|example| example.gold.clone())
         .collect();
-    let majority = majority_score(splits, &golds, false)?;
-    let group_majority = majority_score(splits, &golds, true)?;
-    report.test.insert("control:majority".to_owned(), majority);
+    let majority = majority_mean(splits, &golds, false)?;
+    let group_majority = majority_mean(splits, &golds, true)?;
     report
         .test
-        .insert("control:group_majority".to_owned(), group_majority);
+        .insert("control:majority".to_owned(), rational_f64(&majority));
+    report.test.insert(
+        "control:group_majority".to_owned(),
+        rational_f64(&group_majority),
+    );
     Ok((majority, group_majority))
 }
 
 fn check_alternatives(
     report: &mut GateReport,
     contenders: &[(String, String)],
-    test_arms: &BTreeMap<String, Scored>,
-    evolved_arm: &Scored,
-    evolved_mean: f64,
+    test_arms: &BTreeMap<String, Arm>,
+    evolved_arm: &Arm,
 ) -> Result<()> {
     for (name, _) in contenders {
         if !name.starts_with("alt:") {
@@ -253,44 +331,46 @@ fn check_alternatives(
         let Some(alternative_arm) = test_arms.get(name) else {
             continue;
         };
-        let p_value =
-            paired_permutation_pvalue_default(&alternative_arm.scores, &evolved_arm.scores)?;
+        let p_value = paired_permutation_pvalue_exact(
+            &alternative_arm.groups,
+            &evolved_arm.groups,
+            PairedPermutationOptions::default(),
+        )?;
         report.p_vs_alternatives.insert(name.clone(), p_value);
-        if evolved_mean <= alternative_arm.mean() {
+        if evolved_arm.mean <= alternative_arm.mean {
             report.reasons.push(format!(
                 "test: evolved {} does not beat {name} {}",
-                py_format_fixed(evolved_mean, 3),
-                py_format_fixed(alternative_arm.mean(), 3)
+                py_format_fixed(rational_f64(&evolved_arm.mean), 3),
+                py_format_fixed(rational_f64(&alternative_arm.mean), 3)
             ));
         }
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_controls_and_power(
     report: &mut GateReport,
-    evolved_mean: f64,
-    baseline_mean: f64,
-    majority: f64,
-    group_majority: f64,
-    group_count: usize,
+    evolved_arm: &Arm,
+    baseline_mean: &BigRational,
+    majority: &BigRational,
+    group_majority: &BigRational,
     alpha: f64,
 ) {
-    if evolved_mean <= majority {
+    if evolved_arm.mean <= *majority {
         report
             .reasons
             .push("test: evolved does not beat the majority-label control".to_owned());
-    } else if evolved_mean <= group_majority {
+    } else if evolved_arm.mean <= *group_majority {
         report
             .reasons
             .push("test: evolved does not beat the group-weighted training majority".to_owned());
     }
-    if evolved_mean <= baseline_mean {
+    if evolved_arm.mean <= *baseline_mean {
         report
             .reasons
             .push("test: evolved does not beat baseline".to_owned());
     }
+    let group_count = evolved_arm.groups.len();
     let minimum_p = if group_count > 1023 {
         0.0
     } else {
@@ -352,23 +432,18 @@ pub fn gate(
     let baseline_arm = test_arms.get("baseline").ok_or_else(|| {
         TargetsError::Contract("baseline arm is missing from test results".to_owned())
     })?;
-    let evolved_mean = evolved_arm.mean();
-    report.p_vs_baseline =
-        paired_permutation_pvalue_default(&baseline_arm.scores, &evolved_arm.scores)?;
-    check_alternatives(
-        &mut report,
-        &contenders,
-        &test_arms,
-        evolved_arm,
-        evolved_mean,
+    report.p_vs_baseline = paired_permutation_pvalue_exact(
+        &baseline_arm.groups,
+        &evolved_arm.groups,
+        PairedPermutationOptions::default(),
     )?;
+    check_alternatives(&mut report, &contenders, &test_arms, evolved_arm)?;
     check_controls_and_power(
         &mut report,
-        evolved_mean,
-        baseline_arm.mean(),
-        majority,
-        group_majority,
-        evolved_arm.scores.len(),
+        evolved_arm,
+        &baseline_arm.mean,
+        &majority,
+        &group_majority,
         alpha,
     );
     if report.reasons.is_empty() {

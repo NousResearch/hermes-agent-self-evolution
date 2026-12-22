@@ -134,6 +134,81 @@ fn set_response(arm: &mut Value, id: &str, answer: &str) -> VResult<()> {
     Ok(())
 }
 
+/// Build a response arm that only misses the answers of `wrong` papers.
+fn response_arm_for_papers(tasks: &[Value], artifact: &[u8], wrong: &BTreeSet<&str>) -> Value {
+    let mut responses = serde_json::Map::new();
+    for task in tasks {
+        let id = task
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let paper = task
+            .get("paper")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let answer = if wrong.contains(paper) {
+            "I am not sure.".to_owned()
+        } else {
+            task.get("answer")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        responses.insert(id, Value::String(answer));
+    }
+    json!({
+        "artifact_sha256": harness::sha256(artifact),
+        "responses": Value::Object(responses),
+    })
+}
+
+type IntegrityRun = (Value, Value, Value, Value, Value);
+
+/// Seal a hidden set with a fully wrong control and a fully right candidate.
+fn integrity_run() -> Result<IntegrityRun, Box<dyn std::error::Error>> {
+    let papers = sample_papers(22);
+    let (manifest, sealed) = harness::seal(&papers, 11, 0.5, None, false)?;
+    let frozen = harness::freeze(&manifest, b"control artifact", b"candidate artifact")?;
+    let tasks = sealed
+        .get("tasks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| VerificationError::Integrity("missing tasks".to_owned()))?;
+    let mut hidden: Vec<String> = tasks
+        .iter()
+        .filter_map(|task| task.get("paper").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    hidden.sort();
+    hidden.dedup();
+    let wrong: BTreeSet<&str> = hidden.iter().map(String::as_str).collect();
+    let control = response_arm_for_papers(tasks, b"control artifact", &wrong);
+    let candidate = response_arm_for_papers(tasks, b"candidate artifact", &BTreeSet::new());
+    Ok((manifest, sealed, frozen, control, candidate))
+}
+
+/// Evaluate a corrupted run and return the failure it must raise.
+fn evaluate_error(
+    manifest: &Value,
+    sealed: &Value,
+    frozen: &Value,
+    control: &[u8],
+    candidate: &[u8],
+    control_responses: &Value,
+    candidate_responses: &Value,
+) -> Result<VerificationError, Box<dyn std::error::Error>> {
+    Ok(harness::evaluate(
+        manifest,
+        sealed,
+        frozen,
+        control,
+        candidate,
+        control_responses,
+        candidate_responses,
+    )
+    .err()
+    .ok_or("evaluation unexpectedly succeeded")?)
+}
+
 fn report(digest_byte: char, order: &[&str], failed: &[&str]) -> Value {
     let mut nodes = serde_json::Map::new();
     for node in ["a", "b", "c"] {
@@ -583,6 +658,181 @@ fn primary_means_round_once_at_half_even_boundary() -> TestResult {
     )?;
     assert_eq!(verdict["control_mean"].as_f64(), Some(0.054688));
     assert_eq!(verdict["candidate_mean"].as_f64(), Some(0.054688));
+    Ok(())
+}
+
+#[test]
+fn one_regressed_paper_rejects_an_otherwise_significant_gain() -> TestResult {
+    let papers = sample_papers(22);
+    let (manifest, sealed) = harness::seal(&papers, 11, 0.5, None, false)?;
+    let tasks = sealed
+        .get("tasks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| VerificationError::Integrity("missing tasks".to_owned()))?;
+    let mut hidden: Vec<String> = tasks
+        .iter()
+        .filter_map(|task| task.get("paper").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    hidden.sort();
+    hidden.dedup();
+    // The candidate regresses one hidden paper while improving every other.
+    let control_wrong: BTreeSet<&str> = hidden[1..].iter().map(String::as_str).collect();
+    let candidate_wrong: BTreeSet<&str> = [hidden[0].as_str()].into_iter().collect();
+    let control = response_arm_for_papers(tasks, b"control artifact", &control_wrong);
+    let candidate = response_arm_for_papers(tasks, b"candidate artifact", &candidate_wrong);
+    let frozen = harness::freeze(&manifest, b"control artifact", b"candidate artifact")?;
+    let verdict = harness::evaluate(
+        &manifest,
+        &sealed,
+        &frozen,
+        b"control artifact",
+        b"candidate artifact",
+        &control,
+        &candidate,
+    )?;
+    assert!(
+        verdict["p_value"]
+            .as_f64()
+            .is_some_and(|value| value < 0.05)
+    );
+    assert!(verdict["delta"].as_f64().is_some_and(|value| value >= 0.05));
+    assert_eq!(verdict["regressed_papers"].as_i64(), Some(1));
+    assert_eq!(verdict["decision"].as_str(), Some("reject"));
+    Ok(())
+}
+
+#[test]
+fn unchecked_integrity_paths_fail_closed() -> TestResult {
+    // A tampered control digest inside the freeze record.
+    let (manifest, sealed, mut frozen, control, candidate) = integrity_run()?;
+    if let Some(object) = frozen.as_object_mut() {
+        object.insert("control_sha256".to_owned(), Value::String("0".repeat(64)));
+    }
+    let error = evaluate_error(
+        &manifest,
+        &sealed,
+        &frozen,
+        b"control artifact",
+        b"candidate artifact",
+        &control,
+        &candidate,
+    )?;
+    assert!(error.to_string().contains("control_sha256"));
+
+    // Hidden answers leaked into the control artifact.
+    let (manifest, sealed, _frozen, mut control, candidate) = integrity_run()?;
+    let blob: Vec<u8> = sealed
+        .get("tasks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| VerificationError::Integrity("missing tasks".to_owned()))?
+        .iter()
+        .filter_map(|task| task.get("answer").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into_bytes();
+    let frozen = harness::freeze(&manifest, &blob, b"candidate artifact")?;
+    if let Some(object) = control.as_object_mut() {
+        object.insert(
+            "artifact_sha256".to_owned(),
+            Value::String(harness::sha256(&blob)),
+        );
+    }
+    let error = evaluate_error(
+        &manifest,
+        &sealed,
+        &frozen,
+        &blob,
+        b"candidate artifact",
+        &control,
+        &candidate,
+    )?;
+    assert!(error.to_string().contains("leaked into control"));
+
+    // A candidate response beyond the length cap.
+    let (manifest, sealed, frozen, control, mut candidate) = integrity_run()?;
+    {
+        let responses = candidate
+            .get_mut("responses")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| VerificationError::Integrity("missing responses".to_owned()))?;
+        let first = responses
+            .keys()
+            .next()
+            .cloned()
+            .ok_or("empty candidate responses")?;
+        responses.insert(
+            first,
+            Value::String("x".repeat(harness::MAX_RESPONSE_CHARS + 1)),
+        );
+    }
+    let error = evaluate_error(
+        &manifest,
+        &sealed,
+        &frozen,
+        b"control artifact",
+        b"candidate artifact",
+        &control,
+        &candidate,
+    )?;
+    assert!(error.to_string().contains("too long"));
+
+    // A grader digest that no longer matches the sealed set.
+    let (mut manifest, mut sealed, _frozen, control, candidate) = integrity_run()?;
+    if let Some(object) = manifest.as_object_mut() {
+        object.insert("grader_sha256".to_owned(), Value::String("0".repeat(64)));
+    }
+    if let Some(object) = sealed.as_object_mut() {
+        let digest = harness::sha256(canonical_string(&manifest)?.as_bytes());
+        object.insert("manifest_sha256".to_owned(), Value::String(digest));
+    }
+    let frozen = harness::freeze(&manifest, b"control artifact", b"candidate artifact")?;
+    let error = evaluate_error(
+        &manifest,
+        &sealed,
+        &frozen,
+        b"control artifact",
+        b"candidate artifact",
+        &control,
+        &candidate,
+    )?;
+    assert!(error.to_string().contains("grader changed"));
+    Ok(())
+}
+
+#[test]
+fn response_at_length_cap_is_scored() -> TestResult {
+    let (manifest, sealed, frozen, control, mut candidate) = integrity_run()?;
+    let tasks = sealed
+        .get("tasks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| VerificationError::Integrity("missing tasks".to_owned()))?;
+    let title_task = tasks
+        .iter()
+        .find(|task| task.get("kind").and_then(Value::as_str) == Some("title"))
+        .ok_or("missing title task")?;
+    let id = title_task
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or("missing task id")?;
+    set_response(&mut candidate, id, &"x".repeat(harness::MAX_RESPONSE_CHARS))?;
+    let verdict = harness::evaluate(
+        &manifest,
+        &sealed,
+        &frozen,
+        b"control artifact",
+        b"candidate artifact",
+        &control,
+        &candidate,
+    )?;
+    let feedback = verdict
+        .get("candidate_feedback")
+        .and_then(Value::as_array)
+        .ok_or("missing candidate feedback")?;
+    assert!(
+        feedback
+            .iter()
+            .any(|row| row.get("task").and_then(Value::as_str) == Some(id))
+    );
     Ok(())
 }
 

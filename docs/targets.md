@@ -27,7 +27,7 @@ Exit codes: `0` improved (writes `candidate.txt`), `1` no deployable improvement
 ## Gate (`gate.py`)
 1. A `PolicyError` anywhere aborts the run with exit 2. A missing answer is never scored as zero.
 2. The evolved text must differ from the baseline and pass the constraints.
-3. Validation and test average within independent groups before comparing arms. A validation loss leaves test untouched. Selection uses **val** only, among baseline, the fixed alternatives and the evolved text. On a tie, the baseline wins first, then the alternatives.
+3. Validation and test average within independent groups before comparing arms. Group averages stay exact rationals through validation selection, test comparisons and the paired permutation test; only reported summaries round to floats. A validation loss leaves test untouched. Selection uses **val** only, among baseline, the fixed alternatives and the evolved text. On a tie, the baseline wins first, then the alternatives.
 4. The frozen choice is scored on the disjoint **test** split. To ship, it needs all of the following:
    - a strictly higher mean than the baseline, every alternative, and both constant-label controls.
      `control:majority` picks the most frequent training label by row as before.

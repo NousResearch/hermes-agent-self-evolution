@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::float_cmp)]
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hermes_evolve_targets::contract::{
@@ -14,7 +14,9 @@ use hermes_evolve_targets::gate::{
     GateReport, IMPROVED, INVALID, NO_IMPROVEMENT, gate, group_scores, majority_score,
 };
 use hermes_evolve_targets::policy::{LexicalPolicy, Policy};
-use hermes_evolve_targets::search::Scored;
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{ToPrimitive, Zero};
 use serde_json::{Value, json};
 
 fn example_path() -> PathBuf {
@@ -328,9 +330,10 @@ fn group_scores_average_within_groups_and_enforce_lengths() {
             group: "one".to_owned(),
         })
         .collect();
+    let half = BigRational::new(BigInt::from(1), BigInt::from(2));
     assert_eq!(
         group_scores(&rows, &[1.0, 1.0, 1.0, 0.0, 0.0, 0.0]).unwrap(),
-        vec![0.5]
+        vec![half.clone()]
     );
     let mismatch = group_scores(&rows, &[1.0]).unwrap_err();
     assert!(matches!(mismatch, TargetsError::Contract(_)));
@@ -353,8 +356,8 @@ fn group_scores_average_within_groups_and_enforce_lengths() {
             group: String::new(),
         },
     ];
-    assert_eq!(group_scores(&normalized, &[1.0, 0.0]).unwrap(), vec![0.5]);
-    assert_eq!(group_scores(&[], &[]).unwrap(), [] as [f64; 0]);
+    assert_eq!(group_scores(&normalized, &[1.0, 0.0]).unwrap(), vec![half]);
+    assert_eq!(group_scores(&[], &[]).unwrap(), [] as [BigRational; 0]);
 }
 
 #[test]
@@ -386,16 +389,17 @@ fn majority_score_matches_exact_group_fractions() {
         .iter()
         .map(|gold| if gold == "a" { 1.0 } else { 0.0 })
         .collect();
-    let constant = Scored {
-        scores: group_scores(&rows, &scores).unwrap(),
-        predictions: Vec::new(),
-    };
+    let grouped = group_scores(&rows, &scores).unwrap();
+    let total = grouped
+        .iter()
+        .fold(BigRational::zero(), |sum, value| sum + value);
+    let constant_mean = total / BigRational::from(BigInt::from(grouped.len()));
     assert_eq!(
-        constant.mean(),
+        constant_mean.to_f64().unwrap(),
         majority_score(&splits, &labels, true).unwrap()
     );
     assert_eq!(
-        constant.mean(),
+        constant_mean.to_f64().unwrap(),
         majority_score(&splits, &labels, false).unwrap()
     );
 
@@ -523,4 +527,285 @@ fn prompt_section_kind_runs_through_same_contract() {
     let report = gate(&suite, &splits, &LexicalPolicy::new(), &candidate, 0.05).unwrap();
     assert!(report.exit_code == IMPROVED || report.exit_code == NO_IMPROVEMENT);
     assert!(report.n_test >= 1);
+}
+
+fn scripted_suite() -> Suite {
+    let raw = json!({
+        "target": {
+            "kind": "tool_description",
+            "name": "SEARCH",
+            "label": "a",
+            "text": "Baseline card."
+        },
+        "labels": {"a": "Baseline card.", "b": "Other card.", "c": "Unused card."},
+        "alternatives": {"hand": "Handwritten card."},
+        "examples": [
+            {"id": "0", "request": "seed a", "gold": "a"},
+            {"id": "1", "request": "seed b", "gold": "b"}
+        ]
+    });
+    parse_suite(&raw).unwrap()
+}
+
+/// Decides by which arm's card sits under label `a`, then follows its hit set.
+struct ByArmPolicy {
+    base_text: String,
+    alt_text: String,
+    evolved_text: String,
+    hits: BTreeMap<&'static str, BTreeSet<String>>,
+}
+
+impl ByArmPolicy {
+    fn new(suite: &Suite, evolved: &str, hits: BTreeMap<&'static str, BTreeSet<String>>) -> Self {
+        Self {
+            base_text: suite.target.text.clone(),
+            alt_text: suite
+                .alternatives
+                .get("hand")
+                .expect("handwritten alternative")
+                .clone(),
+            evolved_text: evolved.to_owned(),
+            hits,
+        }
+    }
+}
+
+impl Policy for ByArmPolicy {
+    fn name(&self) -> &'static str {
+        "by_arm"
+    }
+
+    fn decide(
+        &self,
+        cards: &BTreeMap<String, String>,
+        request: &str,
+    ) -> Result<String, TargetsError> {
+        let card = cards
+            .get("a")
+            .ok_or_else(|| TargetsError::Contract("missing card for label a".to_owned()))?;
+        let arm = if card == &self.base_text {
+            "base"
+        } else if card == &self.alt_text {
+            "alt"
+        } else if card == &self.evolved_text {
+            "ev"
+        } else {
+            return Err(TargetsError::Contract("unknown arm card".to_owned()));
+        };
+        let hit = self
+            .hits
+            .get(arm)
+            .is_some_and(|requests| requests.contains(request));
+        Ok(if hit { "a".to_owned() } else { "b".to_owned() })
+    }
+}
+
+#[test]
+fn exact_rational_val_tie_goes_to_baseline_without_touching_test() {
+    let suite = scripted_suite();
+    let evolved = "Baseline card. Revised.";
+    // Five 3-turn groups (15 requests): baseline scores 3 * (1/3) = 1/5 and
+    // evolved scores 1 * (3/3) = 1/5, an exact tie that floats would break.
+    let val: Vec<DecisionExample> = (0..5)
+        .flat_map(|group| {
+            (0..3).map(move |turn| DecisionExample {
+                id: format!("v{group}_{turn}"),
+                request: format!("val {group} {turn}"),
+                gold: "a".to_owned(),
+                group: format!("vg{group}"),
+            })
+        })
+        .collect();
+    let test: Vec<DecisionExample> = (0..6)
+        .map(|group| DecisionExample {
+            id: format!("t{group}"),
+            request: format!("test {group}"),
+            gold: "a".to_owned(),
+            group: format!("tg{group}"),
+        })
+        .collect();
+    let train = vec![DecisionExample {
+        id: "tr".to_owned(),
+        request: "train row".to_owned(),
+        gold: "b".to_owned(),
+        group: "trg".to_owned(),
+    }];
+    let base_hits: BTreeSet<String> = (0..3).map(|group| format!("val {group} 0")).collect();
+    let mut ev_hits: BTreeSet<String> = (0..3).map(|turn| format!("val 0 {turn}")).collect();
+    for example in &test {
+        ev_hits.insert(example.request.clone());
+    }
+    let policy = ByArmPolicy::new(
+        &suite,
+        evolved,
+        BTreeMap::from([
+            ("base", base_hits),
+            ("alt", BTreeSet::new()),
+            ("ev", ev_hits),
+        ]),
+    );
+    let splits = Splits { train, val, test };
+    let report = gate(&suite, &splits, &policy, evolved, 0.05).unwrap();
+    assert_eq!(report.decision, "no_improvement");
+    assert_eq!(report.exit_code, NO_IMPROVEMENT);
+    assert_eq!(report.selected_on_val, "baseline");
+    assert!(report.test.is_empty());
+}
+
+#[test]
+fn exact_rational_test_ties_cannot_promote_candidate() {
+    for tie_target in ["alt", "majority", "group_majority"] {
+        let suite = scripted_suite();
+        let evolved = "Baseline card. Revised.";
+        let val = vec![DecisionExample {
+            id: "v0".to_owned(),
+            request: "val win".to_owned(),
+            gold: "a".to_owned(),
+            group: "vg0".to_owned(),
+        }];
+        // Thirteen 3-turn groups (39 requests): evolved scores 6 * (3/3) = 6/13
+        // and the tied comparator scores 9 * (2/3) = 6/13 (18/39 == 18/39).
+        let test: Vec<DecisionExample> = (0..13)
+            .flat_map(|group| {
+                (0..3).map(move |turn| {
+                    let gold_a = tie_target == "alt" || (group < 9 && turn < 2);
+                    DecisionExample {
+                        id: format!("t{group}_{turn}"),
+                        request: format!("test {group} {turn}"),
+                        gold: if gold_a {
+                            "a".to_owned()
+                        } else {
+                            "b".to_owned()
+                        },
+                        group: format!("tg{group}"),
+                    }
+                })
+            })
+            .collect();
+        let train = if tie_target == "group_majority" {
+            // Row majority is 'c' (8 vs 2, scoring 0 on test), while the
+            // group-weighted majority is 'a' (2 votes vs 1).
+            (0..2)
+                .map(|index| DecisionExample {
+                    id: format!("tra{index}"),
+                    request: format!("train a {index}"),
+                    gold: "a".to_owned(),
+                    group: format!("tra{index}"),
+                })
+                .chain((0..8).map(|index| DecisionExample {
+                    id: format!("trc{index}"),
+                    request: format!("train c {index}"),
+                    gold: "c".to_owned(),
+                    group: "trc_one".to_owned(),
+                }))
+                .collect()
+        } else if tie_target == "majority" {
+            vec![DecisionExample {
+                id: "tra0".to_owned(),
+                request: "train a 0".to_owned(),
+                gold: "a".to_owned(),
+                group: "tra0".to_owned(),
+            }]
+        } else {
+            vec![DecisionExample {
+                id: "trb0".to_owned(),
+                request: "train b 0".to_owned(),
+                gold: "b".to_owned(),
+                group: "trb0".to_owned(),
+            }]
+        };
+        let mut ev_hits: BTreeSet<String> = BTreeSet::from(["val win".to_owned()]);
+        for (index, example) in test.iter().enumerate() {
+            let want_correct = index / 3 < 6;
+            if (example.gold == "a") == want_correct {
+                ev_hits.insert(example.request.clone());
+            }
+        }
+        // The baseline predicts 'a' exactly on the gold-'b' requests, so it
+        // scores 0/39 on test.
+        let base_hits: BTreeSet<String> = test
+            .iter()
+            .filter(|example| example.gold == "b")
+            .map(|example| example.request.clone())
+            .collect();
+        let alt_hits: BTreeSet<String> = if tie_target == "alt" {
+            (0..9)
+                .flat_map(|group| (0..2).map(move |turn| format!("test {group} {turn}")))
+                .collect()
+        } else {
+            base_hits.clone()
+        };
+        let policy = ByArmPolicy::new(
+            &suite,
+            evolved,
+            BTreeMap::from([("base", base_hits), ("alt", alt_hits), ("ev", ev_hits)]),
+        );
+        let splits = Splits { train, val, test };
+        let report = gate(&suite, &splits, &policy, evolved, 0.05).unwrap();
+        assert!(report.p_vs_baseline < 0.05);
+        assert_eq!(report.decision, "no_improvement");
+        assert_eq!(report.exit_code, NO_IMPROVEMENT);
+        let round_tripped: GateReport =
+            serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(round_tripped.decision, "no_improvement");
+    }
+}
+
+#[test]
+fn paired_permutation_preserves_equal_fractional_group_steps() {
+    let suite = scripted_suite();
+    let evolved = "Baseline card. Revised.";
+    let train = vec![DecisionExample {
+        id: "tr".to_owned(),
+        request: "train b".to_owned(),
+        gold: "b".to_owned(),
+        group: "trg".to_owned(),
+    }];
+    let val = vec![DecisionExample {
+        id: "v0".to_owned(),
+        request: "val win".to_owned(),
+        gold: "a".to_owned(),
+        group: "vg0".to_owned(),
+    }];
+    // Six 3-turn conversations: five gains (2/3 -> 3/3, +1/3) and one loss
+    // (1/3 -> 0/3, -1/3). All six nonzero differences share the magnitude
+    // 1/3, so the exact p-value is (1 + 6) / 64 = 7/64 > 0.05.
+    let test: Vec<DecisionExample> = (0..6)
+        .flat_map(|group| {
+            (0..3).map(move |turn| DecisionExample {
+                id: format!("t{group}_{turn}"),
+                request: format!("test {group} {turn}"),
+                gold: "a".to_owned(),
+                group: format!("tg{group}"),
+            })
+        })
+        .collect();
+    let mut base_hits: BTreeSet<String> = (0..5)
+        .flat_map(|group| (0..2).map(move |turn| format!("test {group} {turn}")))
+        .collect();
+    base_hits.insert("test 5 0".to_owned());
+    let ev_hits: BTreeSet<String> = ["val win".to_owned()]
+        .into_iter()
+        .chain((0..5).flat_map(|group| (0..3).map(move |turn| format!("test {group} {turn}"))))
+        .collect();
+    let policy = ByArmPolicy::new(
+        &suite,
+        evolved,
+        BTreeMap::from([
+            ("base", base_hits),
+            ("alt", BTreeSet::new()),
+            ("ev", ev_hits),
+        ]),
+    );
+    let splits = Splits { train, val, test };
+    let report = gate(&suite, &splits, &policy, evolved, 0.05).unwrap();
+    assert_eq!(report.p_vs_baseline, 7.0 / 64.0);
+    assert_eq!(report.decision, "no_improvement");
+    assert_eq!(report.exit_code, NO_IMPROVEMENT);
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("not significant"))
+    );
 }
