@@ -193,6 +193,8 @@ pub struct PipelineDependencies<'a> {
     pub judge: Option<Arc<dyn RubricJudge>>,
     /// Optional responder used by the lesson-probe gate.
     pub probe_responder: Option<&'a mut dyn Responder>,
+    /// Pre-loaded probe set that bypasses sidecar discovery and validation.
+    pub probe_set: Option<ProbeSet>,
     /// Optional test-suite gate used when tests are enabled.
     pub test_gate: Option<&'a mut dyn CandidateTestGate>,
     /// Pre-built model factory. When absent, one is built from options.
@@ -214,6 +216,7 @@ impl<'a> PipelineDependencies<'a> {
             optimizer,
             judge: None,
             probe_responder: None,
+            probe_set: None,
             test_gate: None,
             model_factory: None,
             timestamp: None,
@@ -241,6 +244,12 @@ impl<'a> PipelineDependencies<'a> {
     /// Attach a custom lesson-probe responder.
     pub fn with_probe_responder(mut self, responder: &'a mut dyn Responder) -> Self {
         self.probe_responder = Some(responder);
+        self
+    }
+
+    /// Attach an already-loaded probe set instead of reading a sidecar.
+    pub fn with_probe_set(mut self, probes: ProbeSet) -> Self {
+        self.probe_set = Some(probes);
         self
     }
 
@@ -301,7 +310,14 @@ fn prepare_run(
         }
     })?;
     let skill_slug = safe_skill_slug(&skill);
-    let probes = load_probe_sidecar(options, &skill)?;
+    let probes = if options.lesson_probes {
+        match dependencies.probe_set.clone() {
+            Some(probes) => Some(probes),
+            None => load_probe_sidecar(options, &skill)?,
+        }
+    } else {
+        None
+    };
     validate_pre_baseline(options, hermes_path.is_none())?;
     let mut config = effective_config(options, hermes_path)?;
     let frozen = char_count(&skill.raw).min(MAX_FROZEN_SKILL_SIZE);
@@ -795,6 +811,7 @@ fn execute_run(
         optimizer,
         judge,
         probe_responder,
+        probe_set: _,
         test_gate,
         model_factory: _,
         timestamp,

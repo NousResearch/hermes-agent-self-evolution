@@ -31,7 +31,7 @@ use hermes_evolve_ingest::external_importers::{
 use hermes_evolve_lm::LmError;
 use hermes_evolve_lm::budget::CallBudget;
 use hermes_evolve_lm::roles::{EvolutionSpec, FactoryOptions, ModelFactory, Role, RoleSpec};
-use hermes_evolve_optimize::lesson_probes::{ResponderError, SIDECAR_NAME};
+use hermes_evolve_optimize::lesson_probes::{ResponderError, SIDECAR_NAME, load_probes};
 use hermes_evolve_optimize::skill_module::SkillPredictor;
 use hermes_evolve_pipeline::dataset::{
     DatasetProvider, DatasetRequest, GoldenDatasetProvider, RawDatasetProvider,
@@ -998,13 +998,20 @@ fn write_lesson_sidecar(skill: &Path) {
     fs::write(sidecar, format!("{header}\n{probe}\n")).unwrap();
 }
 
-/// Run the lesson-deleting candidate through the probe gate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockedLesson {
+    Regression,
+    Inconclusive,
+    Error,
+    Invalid,
+}
+
+/// Run the lesson-deleting candidate through the probe gate for one verdict.
 ///
-/// `unavailable` replaces every probe measurement with a `ValueError`, matching
-/// an execution failure rather than a measurable regression. The temporary
-/// tree is returned so callers can inspect the run artifacts.
-fn evolve_with_lesson_probe(
-    unavailable: bool,
+/// An `Invalid` verdict injects a probe set whose recorded prior body cannot be
+/// recreated, mirroring a sidecar-level failure after preflight.
+fn evolve_with_blocked_lesson(
+    verdict: BlockedLesson,
 ) -> (
     tempfile::TempDir,
     hermes_evolve_pipeline::EvolveResult,
@@ -1021,32 +1028,44 @@ fn evolve_with_lesson_probe(
     let predictor = heuristic_predictor(&holdout);
     let provider = StaticDatasetProvider::new(dataset);
     let mut optimizer = StaticOptimizer::new(LESSON_CANDIDATE_BODY);
-    let mut responder =
-        |skill_text: &str, _scenario: &str| -> std::result::Result<String, ResponderError> {
-            if unavailable {
-                return Err(ResponderError::with_message("ValueError", "no measurement"));
-            }
+    let mut responder = move |skill_text: &str, _scenario: &str| match verdict {
+        BlockedLesson::Error => Err(ResponderError::with_message("ValueError", "no measurement")),
+        BlockedLesson::Inconclusive => Ok(String::new()),
+        BlockedLesson::Regression | BlockedLesson::Invalid => {
             if skill_text.contains("Always take a backup") {
                 Ok("Keep a backup before migrations.".to_owned())
             } else {
                 Ok("Proceed without extra steps.".to_owned())
             }
-        };
-    let result = evolve(
-        &options,
-        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
-            .with_timestamp(TIMESTAMP)
-            .with_probe_responder(&mut responder),
-    )
-    .unwrap();
+        }
+    };
+    let mut dependencies = PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+        .with_timestamp(TIMESTAMP)
+        .with_probe_responder(&mut responder);
+    if verdict == BlockedLesson::Invalid {
+        let sidecar = skill.parent().unwrap().join(SIDECAR_NAME);
+        let header = json!({"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": 6}});
+        let probe = json!({
+            "lesson_id": "backup",
+            "anchor": "Always take a backup",
+            "scenario": "Should migrations run now?",
+            "must_include": ["backup"],
+            "prior_body_sha256": "0".repeat(64),
+        });
+        fs::write(&sidecar, format!("{header}\n{probe}\n")).unwrap();
+        let probes = load_probes(&sidecar, None).unwrap().unwrap();
+        dependencies = dependencies.with_probe_set(probes);
+    }
+    let result = evolve(&options, dependencies).unwrap();
     let calls = predictor.calls();
     (temp, result, calls)
 }
 
 #[test]
 fn lesson_probe_regression_fails_constraints_and_writes_report() {
-    let (_temp, result, calls) = evolve_with_lesson_probe(false);
+    let (_temp, result, calls) = evolve_with_blocked_lesson(BlockedLesson::Regression);
     assert_eq!(result.status, RunStatus::ConstraintsFailed);
+    assert_eq!(result.exit_code(), EXIT_NO_IMPROVEMENT);
     let constraints = result.metrics["constraints"].as_array().unwrap();
     let probe_entry = constraints
         .iter()
@@ -1067,12 +1086,28 @@ fn lesson_probe_regression_fails_constraints_and_writes_report() {
     assert_eq!(report["passed"], Value::Bool(false));
     assert_eq!(report["verdict"], json!("regression"));
     assert_eq!(report["responder_calls"], json!(6));
+    assert_ne!(fs::read_to_string(run_dir.join("skill.diff")).unwrap(), "");
+    assert_eq!(calls, [] as [(String, String); 0]);
+}
+
+#[test]
+fn lesson_probe_inconclusive_fails_constraints_and_writes_report() {
+    let (_temp, result, calls) = evolve_with_blocked_lesson(BlockedLesson::Inconclusive);
+    assert_eq!(result.status, RunStatus::ConstraintsFailed);
+    assert_eq!(result.exit_code(), EXIT_NO_IMPROVEMENT);
+    let run_dir = result.output_dir.unwrap();
+    let report: Value =
+        serde_json::from_str(&fs::read_to_string(run_dir.join("lesson_probes.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["passed"], Value::Bool(false));
+    assert_eq!(report["verdict"], json!("inconclusive"));
+    assert_ne!(fs::read_to_string(run_dir.join("skill.diff")).unwrap(), "");
     assert_eq!(calls, [] as [(String, String); 0]);
 }
 
 #[test]
 fn lesson_probe_unavailable_returns_evaluation_failed_without_a_regression() {
-    let (temp, result, _calls) = evolve_with_lesson_probe(true);
+    let (temp, result, _calls) = evolve_with_blocked_lesson(BlockedLesson::Error);
     assert_eq!(result.status, RunStatus::EvaluationFailed);
     assert_eq!(result.exit_code(), EXIT_ERROR);
     assert_eq!(result.metrics["failure_stage"], json!("lesson_probes"));
@@ -1088,6 +1123,40 @@ fn lesson_probe_unavailable_returns_evaluation_failed_without_a_regression() {
         serde_json::from_str(&fs::read_to_string(run_dir.join("lesson_probes.json")).unwrap())
             .unwrap();
     assert_eq!(report["verdict"], json!("error"));
+    let baseline = fs::read_to_string(temp.path().join("skills/operations/SKILL.md")).unwrap();
+    assert_eq!(
+        fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap(),
+        baseline
+    );
+    assert_eq!(fs::read_to_string(run_dir.join("skill.diff")).unwrap(), "");
+    let candidate = fs::read_to_string(run_dir.join("evolved_candidate.md")).unwrap();
+    assert!(candidate.contains("record what changed"));
+    let candidate_diff = fs::read_to_string(run_dir.join("candidate.diff")).unwrap();
+    assert!(candidate_diff.contains("Always take a backup"));
+}
+
+#[test]
+fn lesson_probe_invalid_returns_evaluation_failed_without_a_regression() {
+    let (temp, result, _calls) = evolve_with_blocked_lesson(BlockedLesson::Invalid);
+    assert_eq!(result.status, RunStatus::EvaluationFailed);
+    assert_eq!(result.exit_code(), EXIT_ERROR);
+    assert_eq!(result.metrics["failure_stage"], json!("lesson_probes"));
+    assert_eq!(
+        result.metrics["failure_type"],
+        json!("lesson_probe_invalid")
+    );
+    assert_eq!(result.metrics["constraints_passed"], Value::Null);
+    assert_eq!(result.metrics["candidate_preserved"], Value::Bool(true));
+    for key in ["baseline_score", "evolved_score", "improvement", "p_value"] {
+        assert_eq!(result.metrics[key], Value::Null);
+    }
+    assert!(result.metric("constraints").is_none());
+    let run_dir = result.output_dir.unwrap();
+    let report: Value =
+        serde_json::from_str(&fs::read_to_string(run_dir.join("lesson_probes.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["verdict"], json!("invalid"));
+    assert!(!report["error"].is_null());
     let baseline = fs::read_to_string(temp.path().join("skills/operations/SKILL.md")).unwrap();
     assert_eq!(
         fs::read_to_string(run_dir.join("evolved_skill.md")).unwrap(),
