@@ -175,3 +175,124 @@ def test_cli_usage_errors(tmp_path):
                     str(tmp_path / 'missing.jsonl'), '--seeds', '1']) == 2
     with pytest.raises(SystemExit):
         cs.main(['--skills-dir', str(tmp_path), '--seeds', '0'])
+
+# ---- opt-in query cache (evolution.factory.query_cache) ----
+
+from dataclasses import replace as _replace  # noqa: E402
+
+from evolution.factory import query_cache as qcm  # noqa: E402
+
+
+def _toy_slots():
+    cat, ds = toy()
+    train = ds.split('train')
+    sel = LexicalSelector()
+    return cat, train, sel, cs.discover(cat, train, sel)
+
+
+def _all_policies(slots):
+    pols = [()]
+    for s in slots:
+        pols = [p + (g,) for p in pols for g in range(1 + len(s['options']))]
+    return pols
+
+
+def test_query_cache_develop_matches_public_grader_and_is_call_local(monkeypatch):
+    cat, ds = toy()
+    made, calls = [], []
+    real_mg, real_qc = cs.make_grader, qcm.QueryCache
+
+    class Spy(real_qc):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            made.append(self)
+
+    def mg(*a, query_cache=None):
+        calls.append(query_cache)
+        return real_mg(*a, query_cache=query_cache)
+
+    hand = {'maps': 'Drive routes and travel time.'}
+    base = cs.develop(cat, ds.split('train'), ds.split('dev'), seeds=[0, 1, 2], policies=6, handwritten=hand)[0]
+    monkeypatch.setattr(cs, 'make_grader', mg)
+    monkeypatch.setattr(qcm, 'QueryCache', Spy)
+    for _ in range(2):
+        got = cs.develop(cat, ds.split('train'), ds.split('dev'), seeds=[0, 1, 2], policies=6,
+                         handwritten=hand, query_cache=True)[0]
+        assert got == base
+    assert len(made) == 2 and made[0] is not made[1]  # one cache per develop call
+    assert all(not c.memo and not c.qtok for c in made)  # released when develop returns
+    assert made[0].hits > 0
+    # 4 methods x 3 seeds search graders share the cache; the 4 replay graders never get one
+    assert [c is None for c in calls[:16]].count(True) == 4
+    assert {id(c) for c in calls[:16] if c is not None} == {id(made[0])}
+
+
+def test_query_cache_never_carries_labels_across_examples():
+    cat, train, sel, slots = _toy_slots()
+    names = sorted(cat.names)
+    # Same tokens, different text and changed labels (including abstention).
+    clones = [_replace(e, id=e.id + '-rq', query=e.query + ' please',
+                       expected=None if i % 2 else next(n for n in names if n != e.expected),
+                       kind='no_skill' if i % 2 else 'positive', decoy=None)
+              for i, e in enumerate(train.examples)]
+    data = RoutingDataset([*train.examples, *clones])
+    qc = qcm.QueryCache(cat, sel)
+    pub, hit = cs.make_grader(cat, slots, data, sel), cs.make_grader(cat, slots, data, sel, query_cache=qc)
+    ids = [e.id for e in data.examples]
+    pols = _all_policies(slots)
+    want = [pub(p, t) for p in pols for t in ids]
+    assert [hit(p, t) for p in pols for t in ids] == want
+    assert [hit(p, t) for p in pols for t in ids] == want  # warm cache, still equal
+    # The same cache shared with a grader whose labels all changed still scores against the new labels.
+    flipped = RoutingDataset([_replace(e, expected=None if e.expected else names[0],
+                                       kind='no_skill' if e.expected else 'positive', decoy=None)
+                              for e in data.examples])
+    hits0 = qc.hits
+    pub2, hit2 = cs.make_grader(cat, slots, flipped, sel), cs.make_grader(cat, slots, flipped, sel, query_cache=qc)
+    want2 = [pub2(p, t) for p in pols for t in ids]
+    assert want2 != want and [hit2(p, t) for p in pols for t in ids] == want2
+    assert qc.hits - hits0 == len(want2) - sum(x is None for x in want2)  # every decision reused, no label reused
+
+
+def test_query_cache_selector_guards_and_fallback():
+    cat, train, sel, slots = _toy_slots()
+    qc = qcm.QueryCache(cat, sel)
+    g = cs.make_grader(cat, slots, train, sel, query_cache=qc)
+    g((0,) * len(slots), train.examples[0].id)
+    sel.threshold = 99.0  # a changed selector must not reuse decisions made under the old one
+    with pytest.raises(ValueError, match='selector changed'):
+        g((0,) * len(slots), train.examples[0].id)
+    with pytest.raises(ValueError, match='another catalog or selector'):
+        cs.make_grader(cat, slots, train, LexicalSelector(), query_cache=qc)
+    for other in (LexicalSelector(fields=('name', 'description', 'body')), LexicalSelector(k1=1.5)):
+        assert not qcm.supports(other)
+        with pytest.raises(ValueError, match='default LexicalSelector'):
+            qcm.QueryCache(cat, other)
+
+
+def test_query_cache_threshold_shift_parity(monkeypatch):
+    from evolution import routing
+    cat, ds = toy()
+    real = routing.calibrate_lexical
+
+    def shifted(dev, catalog, *a, **k):
+        s = real(dev, catalog, *a, **k)
+        s.threshold, s.margin = s.threshold * 1.5 + 0.5, 0.1
+        return s
+
+    monkeypatch.setattr(routing, 'calibrate_lexical', shifted)
+    kw = dict(seeds=[0, 1], policies=6, handwritten={'maps': 'Drive routes and travel time.'})
+    off = cs.develop(cat, ds.split('train'), ds.split('dev'), **kw)[0]
+    on = cs.develop(cat, ds.split('train'), ds.split('dev'), query_cache=True, **kw)[0]
+    assert off['selector']['margin'] == 0.1 and on == off
+
+
+@real
+def test_query_cache_real_benchmark_parity_and_cli(tmp_path):
+    a = cs.run_benchmark(SKILLS, DATA, seeds=[0, 1, 2], policies=6)
+    b = cs.run_benchmark(SKILLS, DATA, seeds=[0, 1, 2], policies=6, query_cache=True)
+    assert a == b
+    out = tmp_path / 'r.json'
+    assert cs.main(['--skills-dir', str(SKILLS), '--routing-root', str(ROUTING), '--dataset', str(DATA),
+                    '--seeds', '3', '--policies', '6', '--query-cache', '--output', str(out)]) == 0
+    assert json.loads(out.read_text()) == json.loads(json.dumps(a, ensure_ascii=False))
