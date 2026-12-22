@@ -62,7 +62,7 @@ The audit reports **2 training, 1 validation and 6 holdout cases**. The dry run 
 
 1. **Freeze the comparison.** Keep training, validation and holdout tasks separate. Group turns from the same conversation so one long exchange cannot dominate the result.
 2. **Propose an edit.** [DSPy](https://github.com/stanfordnlp/dspy) runs the skill. [GEPA](https://github.com/gepa-ai/gepa) uses feedback from failed examples to revise the instructions. It can repair an edit that breaks a size or content constraint before scoring it.
-3. **Compare on unseen tasks.** The skill pipeline scores the original and candidate on the same holdout. It requires a positive gain and a paired permutation test with *p* < 0.05. A failed or incomplete evaluation cannot establish a win.
+3. **Compare on unseen tasks.** The skill pipeline scores the original and candidate on the same holdout. It requires a positive gain and a paired permutation test with *p* < 0.05. A failed or incomplete evaluation cannot establish a win. Optionally, [veto edits that break protected tasks](docs/skills.md#protect-behavior-that-already-works).
 4. **Inspect the evidence.** Review `skill.diff`, `metrics.json` and the original and evolved files in `output/<skill>/<timestamp>/`. Check what the judge rewarded, which model answered and how many calls the comparison used.
 
 By default the source stays untouched. `--apply` can replace the local skill after a qualifying judge run. The CLI does not commit changes, open a PR or deploy to Hermes Agent. [Skill evaluation reference](docs/skills.md) · [Models, caching and budgets](docs/models.md)
