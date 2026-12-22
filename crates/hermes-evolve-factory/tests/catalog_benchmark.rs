@@ -20,11 +20,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
-use hermes_evolve_factory::Loss;
 use hermes_evolve_factory::catalog::{
-    EditSlot, HANDWRITTEN, HANDWRITTEN_ENTRIES, MAX_EDITS, MAX_OPTIONS, METHODS, WordSpan,
-    apply_edit, attach_routing, build, changed_descriptions, check_examples, develop, discover,
-    hits, main, make_grader, paired, run_benchmark, select_method, sign_p, spans, validate_seeds,
+    CrossoverAudit, EditSlot, HANDWRITTEN, HANDWRITTEN_ENTRIES, MAX_EDITS, MAX_OPTIONS, METHODS,
+    WordSpan, apply_edit, attach_routing, build, changed_descriptions, check_examples,
+    crossover_audit, develop, discover, hits, main, make_grader, paired, run_benchmark,
+    select_method, sign_p, spans, validate_seeds,
 };
 use hermes_evolve_factory::routing::validate_candidate;
 use hermes_evolve_factory::routing::{
@@ -34,6 +34,7 @@ use hermes_evolve_factory::routing::{
     calibrate_lexical_with, check_integrity, check_integrity_with, decide_all, is_correct,
     normalize, stem, tokenize,
 };
+use hermes_evolve_factory::{HistoryRow, Loss};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -952,6 +953,53 @@ fn catalog_edit_spans_apply_and_discover_build() {
 }
 
 #[test]
+fn crossover_audit_distinguishes_net_gains_from_preservation() {
+    fn row(genes: u64, losses: &[Option<i128>], parents: &[u64]) -> HistoryRow {
+        HistoryRow {
+            genes: vec![genes],
+            parents: parents.iter().map(|parent| vec![*parent]).collect(),
+            op: if parents.is_empty() {
+                "sample"
+            } else {
+                "cross"
+            }
+            .to_owned(),
+            order: Vec::new(),
+            losses: losses.iter().map(|loss| loss.map(Loss::Int)).collect(),
+            status: if losses.contains(&None) {
+                "refuted"
+            } else {
+                "scored"
+            }
+            .to_owned(),
+            chain: String::new(),
+        }
+    }
+
+    let rows = [
+        row(0, &[Some(1), Some(1), Some(1), Some(1), Some(0)], &[]),
+        row(1, &[Some(0), Some(1), Some(1), Some(1), Some(0)], &[]),
+        row(2, &[Some(1), Some(0), Some(1), Some(1), Some(0)], &[]),
+        row(3, &[Some(0), Some(0), Some(1), Some(1), Some(0)], &[1, 2]),
+        row(4, &[Some(1), Some(0), Some(0), Some(1), Some(0)], &[1, 2]),
+        row(5, &[Some(0), Some(0), Some(0), Some(0), Some(1)], &[1, 3]),
+        row(6, &[None, None, None, None, None], &[1, 2]),
+    ];
+    assert_eq!(
+        crossover_audit(&rows).unwrap(),
+        CrossoverAudit {
+            scored: 3,
+            refuted: 1,
+            nested: 1,
+            nested_wins: 1,
+            count_wins: 3,
+            preserving_wins: 1,
+            shared_pass_losses: 1,
+        }
+    );
+}
+
+#[test]
 fn develop_toy_matches_python_golden() {
     let catalog = toy_catalog();
     let dataset = toy_dataset();
@@ -960,6 +1008,10 @@ fn develop_toy_matches_python_golden() {
     let hand = handwritten_maps();
     let result = develop(&catalog, &train, &dev, &[0, 1], 4, Some(&hand)).unwrap();
     let report = &result.report;
+
+    for row in report["runs"]["hill"].as_array().unwrap() {
+        assert_eq!(row["crossover"]["scored"], json!(0));
+    }
 
     assert_eq!(report["train_n"], json!(3));
     assert_eq!(report["dev_n"], json!(2));

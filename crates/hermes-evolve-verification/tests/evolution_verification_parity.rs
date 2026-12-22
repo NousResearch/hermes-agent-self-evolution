@@ -853,9 +853,11 @@ fn repair_edits_scopes_files_and_distinguishes_bytecode_paths() -> TestResult {
     );
     fs::remove_file(work.join("agent/b.py"))?;
     fs::remove_file(work.join("agent/c.py"))?;
+    #[cfg(unix)]
     std::os::unix::fs::symlink(base.join("agent/c.py"), work.join("agent/c.py"))?;
     write_file(&work, "agent/new.py", "")?;
     write_file(&work, "private note", "never export")?;
+    #[cfg(unix)]
     assert_eq!(
         repair_edits::collect(&work, &base),
         json!({
@@ -865,6 +867,19 @@ fn repair_edits_scopes_files_and_distinguishes_bytecode_paths() -> TestResult {
                 "deleted": 1,
                 "new": 1,
                 "link": 1,
+                "outside": 1
+            }
+        })
+    );
+    #[cfg(not(unix))]
+    assert_eq!(
+        repair_edits::collect(&work, &base),
+        json!({
+            "eligible": false,
+            "count": 4,
+            "rejected": {
+                "deleted": 2,
+                "new": 1,
                 "outside": 1
             }
         })
@@ -887,6 +902,7 @@ fn repair_edits_scopes_files_and_distinguishes_bytecode_paths() -> TestResult {
         })
     );
     fs::write(work.join("agent/a.py"), vec![0xff_u8])?;
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         let mut permissions = fs::metadata(work.join("agent/b.py"))?.permissions();
@@ -895,6 +911,7 @@ fn repair_edits_scopes_files_and_distinguishes_bytecode_paths() -> TestResult {
     }
     let oversize = usize::try_from(repair_edits::MAX_PATCH_BYTES)?.saturating_add(1);
     fs::write(work.join("agent/c.py"), vec![b'x'; oversize])?;
+    #[cfg(unix)]
     assert_eq!(
         repair_edits::collect(&work, &base),
         json!({
@@ -903,6 +920,18 @@ fn repair_edits_scopes_files_and_distinguishes_bytecode_paths() -> TestResult {
             "rejected": {
                 "encoding": 1,
                 "mode": 1,
+                "oversize": 1
+            }
+        })
+    );
+    #[cfg(not(unix))]
+    assert_eq!(
+        repair_edits::collect(&work, &base),
+        json!({
+            "eligible": false,
+            "count": 2,
+            "rejected": {
+                "encoding": 1,
                 "oversize": 1
             }
         })

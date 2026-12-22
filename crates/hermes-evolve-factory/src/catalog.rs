@@ -23,7 +23,7 @@ use crate::routing::{
     Decision, LexicalSelector, RoutingDataset, RoutingExample, STOP_WORDS, Selector, SkillCatalog,
     SkillEntry, calibrate_lexical, check_integrity, check_integrity_with, is_correct, tokenize,
 };
-use crate::search::{Loss, SearchConfig, replay_result, search};
+use crate::search::{HistoryRow, Loss, SearchConfig, replay_result, search};
 use crate::{FactoryError, Result};
 
 /// Search methods compared by the catalog benchmark, in reference order.
@@ -608,6 +608,114 @@ pub fn make_grader<'a, S: Selector + ?Sized>(
     CatalogGrader::new(catalog, slots, dataset, selector)
 }
 
+/// Crossover outcome counters describing one search history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CrossoverAudit {
+    /// Scored crossover children.
+    pub scored: u64,
+    /// Crossover attempts stopped by contract violations.
+    pub refuted: u64,
+    /// Pairs whose improvements nest, including equality.
+    pub nested: u64,
+    /// Nested pairs whose child beat both parents.
+    pub nested_wins: u64,
+    /// Children passing more training tasks than either parent.
+    pub count_wins: u64,
+    /// Children retaining every pass of each parent.
+    pub preserving_wins: u64,
+    /// Children losing at least one task both parents passed.
+    pub shared_pass_losses: u64,
+}
+
+impl CrossoverAudit {
+    /// Encode in reference dictionary order.
+    pub fn to_pyjson(&self) -> PyJson {
+        PyJson::object(vec![
+            ("scored", PyJson::Int(i128::from(self.scored))),
+            ("refuted", PyJson::Int(i128::from(self.refuted))),
+            ("nested", PyJson::Int(i128::from(self.nested))),
+            ("nested_wins", PyJson::Int(i128::from(self.nested_wins))),
+            ("count_wins", PyJson::Int(i128::from(self.count_wins))),
+            (
+                "preserving_wins",
+                PyJson::Int(i128::from(self.preserving_wins)),
+            ),
+            (
+                "shared_pass_losses",
+                PyJson::Int(i128::from(self.shared_pass_losses)),
+            ),
+        ])
+    }
+}
+
+fn loss_truthy(loss: &Loss) -> bool {
+    match loss {
+        Loss::Int(value) => *value != 0,
+        Loss::Float(value) => *value != 0.0,
+    }
+}
+
+fn proper_subset(child: &HashSet<usize>, parent: &HashSet<usize>) -> bool {
+    child.is_subset(parent) && child.len() < parent.len()
+}
+
+/// Describe binary train outcomes after search; never use refutations as task scores.
+pub fn crossover_audit(history: &[HistoryRow]) -> Result<CrossoverAudit> {
+    let mut counts = CrossoverAudit::default();
+    let mut failures: HashMap<Vec<u64>, HashSet<usize>> = HashMap::new();
+    for row in history {
+        let cross = row.op == "cross";
+        if row.status != "scored" {
+            counts.refuted += u64::from(cross);
+            continue;
+        }
+        let child: HashSet<usize> = row
+            .losses
+            .iter()
+            .enumerate()
+            .filter(|(_, loss)| loss.as_ref().is_some_and(loss_truthy))
+            .map(|(index, _)| index)
+            .collect();
+        failures.insert(row.genes.clone(), child.clone());
+        if !cross {
+            continue;
+        }
+        let [first, second] = row.parents.as_slice() else {
+            return Err(FactoryError::Value(
+                "crossover rows must name two parents".to_owned(),
+            ));
+        };
+        let parent = |genes: &[u64]| {
+            failures
+                .get(genes)
+                .cloned()
+                .ok_or_else(|| FactoryError::Value("missing crossover parent".to_owned()))
+        };
+        let a = parent(first)?;
+        let b = parent(second)?;
+        let baseline = history
+            .first()
+            .and_then(|first_row| failures.get(&first_row.genes))
+            .cloned()
+            .ok_or_else(|| FactoryError::Value("missing crossover baseline".to_owned()))?;
+        let left: HashSet<usize> = baseline.difference(&a).copied().collect();
+        let right: HashSet<usize> = baseline.difference(&b).copied().collect();
+        let nested = left.is_subset(&right) || right.is_subset(&left);
+        let wins = child.len() < a.len().min(b.len());
+        counts.scored += 1;
+        counts.nested += u64::from(nested);
+        counts.nested_wins += u64::from(nested && wins);
+        counts.count_wins += u64::from(wins);
+        counts.preserving_wins += u64::from(proper_subset(&child, &a) && proper_subset(&child, &b));
+        counts.shared_pass_losses += u64::from(
+            child
+                .iter()
+                .any(|index| !a.contains(index) && !b.contains(index)),
+        );
+    }
+    Ok(counts)
+}
+
 /// Exact two-sided paired sign-test p-value.
 pub fn sign_p(wins: u64, losses: u64) -> f64 {
     let trials = wins + losses;
@@ -772,6 +880,7 @@ struct RunRow {
     train: f64,
     dev: f64,
     commitment: String,
+    crossover: CrossoverAudit,
 }
 
 impl RunRow {
@@ -798,6 +907,7 @@ impl RunRow {
             ("train", PyJson::Float(self.train)),
             ("dev", PyJson::Float(self.dev)),
             ("commitment", PyJson::String(self.commitment.clone())),
+            ("crossover", self.crossover.to_pyjson()),
         ])
     }
 }
@@ -956,6 +1066,7 @@ pub fn develop<S: BuildHasher>(
                 ),
                 4,
             );
+            let crossover = crossover_audit(&result.history)?;
             rows.push(RunRow {
                 seed,
                 winner,
@@ -970,6 +1081,7 @@ pub fn develop<S: BuildHasher>(
                 train: train_rate,
                 dev: dev_rate,
                 commitment: result.commitment,
+                crossover,
             });
         }
         let json_rows = PyJson::Array(rows.iter().map(RunRow::to_pyjson).collect());
