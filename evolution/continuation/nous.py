@@ -5,6 +5,7 @@ import re
 import json
 import math
 import os
+import threading
 import time
 
 from evolution.verification.economics import summarize
@@ -90,6 +91,48 @@ def _smoke_authorization(model, limit, authorize):
     raise ValueError("the lesson smoke scope only sends a pinned public lesson probe")
 
 
+class _SmokeStream:
+    """Terminal discipline for the lesson smoke scope only; the continuation parser is unchanged.
+
+    States: ``open`` -> ``finished`` (exactly one choice carried a finish_reason) -> ``done`` ([DONE]).
+    Every chunk with a nonempty ``choices`` list must hold exactly one index-0 choice object, and no
+    choice may follow the finish; usage-only trailers (no or empty ``choices``) stay legal after it.
+    Any violation raises, so the receipt is flushed billing-only (``stream_failed``).
+    """
+
+    def __init__(self):
+        self.state = "open"
+
+    def choices(self, event):
+        if self.state == "done":
+            raise ValueError("Nous stream continued after [DONE]; check billing before retrying")
+        choices = event.get("choices", [])
+        if not isinstance(choices, list):
+            raise ValueError("invalid Nous choices")
+        if not choices:
+            return []  # usage-only (or empty) chunk: legal before and after the finish
+        if self.state == "finished":
+            raise ValueError("Nous stream sent a choice after its finish; check billing before retrying")
+        if len(choices) != 1:
+            raise ValueError("expected exactly one choice per Nous smoke chunk")
+        (choice,) = choices
+        if (not isinstance(choice, dict) or type(choice.get("index")) is not int or choice["index"] != 0
+                or not isinstance(choice.get("delta", {}), dict)):
+            raise ValueError("expected one index-0 Nous choice")
+        if choice.get("finish_reason"):
+            self.state = "finished"
+        return choices
+
+    def done(self):
+        if self.state != "finished":
+            raise ValueError("Nous stream reached [DONE] without a finish; check billing before retrying")
+        self.state = "done"
+
+    def end(self):
+        if self.state != "done":
+            raise ValueError("Nous stream ended without [DONE]; check billing before retrying")
+
+
 class Nous:
     def __init__(self, model, limit, receipts, scope=MODELS, authorize=None):
         validate_num_predict(limit)
@@ -106,6 +149,7 @@ class Nous:
         else:
             self._authorized = self._remaining = None
         self.require_done = scope is LESSON_SMOKE_MODELS
+        self._claim_lock = threading.Lock()
         self.key = os.environ.get("NOUS_API_KEY", "").strip()
         if not self.key:
             raise ValueError("set NOUS_API_KEY for --provider nous")
@@ -114,14 +158,23 @@ class Nous:
     def body(self, messages):
         return request_body(self.name, self.num_predict, messages)
 
+    def _claim(self, request_hash):
+        """Atomically spend the smoke scope's single allowance before any transport exists.
+
+        The digest check and the spend happen under one lock, so concurrent calls on one authorized
+        client cannot both pass; an unrelated body is refused without consuming the allowance.
+        """
+        with self._claim_lock:
+            if request_hash != self._authorized:
+                raise ValueError("request body differs from the authorized lesson smoke; nothing sent")
+            if self._remaining != 1:
+                raise RuntimeError("the lesson smoke scope authorizes exactly one request")
+            self._remaining = 0  # spent before dispatch, so a failed attempt cannot be retried
+
     def __call__(self, messages):
         body = self.body(messages)
         if self._remaining is not None:
-            if self._remaining < 1:
-                raise RuntimeError("the lesson smoke scope authorizes exactly one request")
-            if hashlib.sha256(body.encode()).hexdigest() != self._authorized:
-                raise ValueError("request body differs from the authorized lesson smoke; nothing sent")
-            self._remaining = 0  # spent before dispatch, so a failed attempt cannot be retried
+            self._claim(hashlib.sha256(body.encode()).hexdigest())
         start = time.monotonic()
         conn = http.client.HTTPSConnection("inference-api.nousresearch.com", timeout=140)
         try:
@@ -141,6 +194,7 @@ class Nous:
         costs = []
         partial = event_error = done = False
         complete = False
+        stream = _SmokeStream() if getattr(self, "require_done", False) else None
         try:
             for line in response:
                 if line.startswith(b"event:") and line[6:].strip() == b"error":
@@ -149,6 +203,8 @@ class Nous:
                     continue
                 data = line[5:].strip()
                 if data == b"[DONE]":
+                    if stream is not None:
+                        stream.done()
                     done = True
                     break
                 event, duplicate = _stream_event(data)
@@ -179,7 +235,7 @@ class Nous:
                     if not isinstance(event["model"], str):
                         raise ValueError("invalid Nous model")
                     models.add(event["model"])
-                for choice in event.get("choices", []):
+                for choice in (event.get("choices", []) if stream is None else stream.choices(event)):
                     if choice.get("index") != 0:
                         raise ValueError("expected one completion")
                     content = choice.get("delta", {}).get("content")
@@ -191,8 +247,8 @@ class Nous:
                         finishes.append(choice["finish_reason"])
             if event_error:
                 raise ValueError("Nous stream reported an error")
-            if getattr(self, "require_done", False) and not done:
-                raise ValueError("Nous stream ended without [DONE]; check billing before retrying")
+            if stream is not None:
+                stream.end()
             if len(costs) > 1:
                 raise ValueError("conflicting Nous charges; reconcile billing before retrying")
             if partial:

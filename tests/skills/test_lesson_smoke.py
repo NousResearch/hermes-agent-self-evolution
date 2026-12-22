@@ -354,3 +354,174 @@ def test_gate_minimum_is_unchanged_and_one_sample_cannot_gate():
                                  lambda *_: "ANSWER: do-not-commit", samples=1, max_model_calls=3)
     # The pinned probe discriminates offline: its anchor is unique and the lesion removes it.
     assert probe.lesion(lesson_smoke.PUBLIC_SKILL) is not None and probe.anchor in lesson_smoke.PUBLIC_SKILL
+
+
+def test_one_authorized_client_dispatches_once_under_forced_interleaving(tmp_path, monkeypatch):
+    """Both threads are held inside the claim's entry together; only one may reach the transport."""
+    import concurrent.futures
+    import sys
+    import threading
+
+    sent = []
+    _wire(monkeypatch, sent)
+    fixture = lesson_smoke.messages(lesson_smoke.PROBES["exit-code"])
+    client = nous.Nous(APPROVED[0], 512, tmp_path / "r.jsonl", scope=nous.LESSON_SMOKE_MODELS,
+                       authorize=_authorize(APPROVED[0], 512))
+    barrier, code = threading.Barrier(2, timeout=5), nous.Nous._claim.__code__
+
+    def trace(frame, event, arg):
+        if event == "call" and frame.f_code is code:
+            barrier.wait()  # both callers have passed the allowance-free prelude before either claims
+        return None
+
+    def call(messages):
+        try:
+            return client(messages)
+        except RuntimeError as exc:
+            return exc
+
+    threading.settrace(trace)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(call, [fixture, fixture]))
+    finally:
+        threading.settrace(None)
+        sys.settrace(None)
+    assert len(sent) == 1 and sum(isinstance(r, RuntimeError) for r in results) == 1
+    assert len((tmp_path / "r.jsonl").read_text().splitlines()) == 1
+
+
+def _chunk(choices=None, **extra):
+    event = dict(extra)
+    if choices is not None:
+        event["choices"] = choices
+    return b"data: " + json.dumps(event).encode()
+
+
+@pytest.mark.parametrize("name, lines", [
+    ("text after stop", [_chunk([dict(index=0, delta={"content": "ANSWER: "}, finish_reason="stop")]),
+                         _chunk([dict(index=0, delta={"content": "commit"}, finish_reason=None)])]),
+    ("empty choice after stop", [_chunk([dict(index=0, delta={"content": "ANSWER: do-not-commit"},
+                                              finish_reason="stop")]),
+                                 _chunk([dict(index=0, delta={})])]),
+    ("second finish", [_chunk([dict(index=0, delta={"content": "ANSWER: do-not-commit"}, finish_reason="stop")]),
+                       _chunk([dict(index=0, delta={}, finish_reason="stop")])]),
+    ("duplicate index 0", [_chunk([dict(index=0, delta={"content": "reason\n"}),
+                                   dict(index=0, delta={"content": "ANSWER: do-not-commit"}, finish_reason="stop")])]),
+    ("index 1", [_chunk([dict(index=1, delta={"content": "ANSWER: do-not-commit"}, finish_reason="stop")])]),
+    ("bool index", [_chunk([dict(index=False, delta={"content": "ANSWER: do-not-commit"}, finish_reason="stop")])]),
+    ("choice not object", [_chunk(["ANSWER: do-not-commit"])]),
+    ("choices not list", [_chunk({"index": 0})]),
+    ("delta not object", [_chunk([dict(index=0, delta="ANSWER: do-not-commit", finish_reason="stop")])]),
+    ("done without finish", [_chunk([dict(index=0, delta={"content": "ANSWER: do-not-commit"})])]),
+])
+def test_smoke_stream_terminal_discipline_is_billing_only(tmp_path, monkeypatch, name, lines):
+    usage = dict(prompt_tokens=120, completion_tokens=14, cost=0.0004)
+
+    class Stream:
+        def __init__(self, host, *args, **kwargs):
+            pass
+
+        def request(self, method, path, body, headers):
+            sent.append(body)
+
+        def getresponse(self):
+            self.status = 200
+            return self
+
+        def __iter__(self):
+            model = json.loads(sent[-1])["model"]
+            yield b"data: " + json.dumps(dict(model=model, choices=[], usage=usage)).encode()
+            yield from lines
+            yield b"data: [DONE]"
+
+        def close(self):
+            pass
+
+    sent = []
+    monkeypatch.setattr(nous.http.client, "HTTPSConnection", Stream)
+    monkeypatch.setenv("NOUS_API_KEY", "offline-fixture")
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out)) == 3, name
+    (receipt,) = map(json.loads, out.with_suffix(".receipts.jsonl").read_text().splitlines())
+    row = json.loads(out.read_text())
+    assert len(sent) == 1 and receipt["stream_failed"] is True and receipt["cost"] == 0.0004
+    assert row["status"] == "failed" and "output_sha256" not in receipt
+    assert lesson_smoke.main(["verify", str(out)]) == 4
+
+
+def test_usage_only_trailers_after_finish_stay_legal(tmp_path, monkeypatch):
+    sent = []
+    trailers = [_chunk(usage=dict(prompt_tokens=120, completion_tokens=14, cost=0.0004)),
+                _chunk([], usage=dict(prompt_tokens=120, completion_tokens=14, cost=0.0004))]
+    _wire(monkeypatch, sent, tail=trailers)
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out)) == 0 and len(sent) == 1
+    assert lesson_smoke.main(["verify", str(out)]) == 0
+
+
+def test_continuation_scope_keeps_its_inherited_stream_parser(tmp_path, monkeypatch):
+    class Two:
+        def __iter__(self):
+            yield _chunk([dict(index=0, delta={"content": "ACTION: "}, finish_reason="stop")],
+                         model=APPROVED[3], usage=dict(prompt_tokens=10, completion_tokens=2, cost=0.0))
+            yield _chunk([dict(index=0, delta={"content": "look"})])
+            yield b"data: [DONE]"
+
+    monkeypatch.setenv("NOUS_API_KEY", "offline-fixture")
+    legacy = nous.Nous(APPROVED[3], 512, tmp_path / "c.jsonl")
+    assert legacy._read(Two(), 0.0, "0" * 64)["text"] == "ACTION: look"
+
+
+@pytest.mark.parametrize("change", [
+    dict(arm="lesion"), dict(arm=None), dict(provider="nous"), dict(provider="elsewhere"), dict(extra=1),
+    dict(seconds=-1.0), dict(seconds=True), dict(seconds=float("nan")),
+])
+def test_verify_rejects_relabelled_or_extended_ok_rows(tmp_path, monkeypatch, change):
+    sent = []
+    _wire(monkeypatch, sent)
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out)) == 0
+    row = json.loads(out.read_text())
+    out.write_text(json.dumps(dict(row, **change)))
+    assert lesson_smoke.main(["verify", str(out)]) == 2
+    out.write_text(json.dumps({k: v for k, v in row.items() if k != "arm"}))
+    assert lesson_smoke.main(["verify", str(out)]) == 2
+    out.write_text(json.dumps(row))
+    assert lesson_smoke.main(["verify", str(out)]) == 0
+
+
+@pytest.mark.parametrize("ok, change", [
+    (True, dict(stream_failed=True)), (True, dict(reported_costs=[0.1, 0.2])), (True, dict(extra=1)),
+    (True, dict(models="m")), (True, dict(cache=[])), (True, dict(finish="stop")),
+    (False, dict(extra=1)), (False, dict(output_sha256="0" * 64)), (False, dict(reported_costs=[0.1])),
+    (False, dict(prompt=-1)), (False, dict(prompt=True)), (False, dict(cost=float("inf"))),
+    (False, dict(cache=None)), (False, dict(finish=[1])),
+])
+def test_verify_rejects_receipts_outside_the_written_shapes(tmp_path, monkeypatch, ok, change):
+    """Rehashed consistently so only the shape check, not the digest binding, can refuse it."""
+    sent = []
+    _wire(monkeypatch, sent, **({} if ok else dict(tail=[b'data: {"error":{"message":"boom"}}'])))
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out)) == (0 if ok else 3)
+    receipts = out.with_suffix(".receipts.jsonl")
+    receipt, row = json.loads(receipts.read_text()), json.loads(out.read_text())
+    edited = dict(receipt, **change)
+    receipts.write_text(json.dumps(edited) + "\n")
+    out.write_text(json.dumps(dict(row, receipt_sha256=nous._receipt_hash(edited))))
+    assert lesson_smoke.main(["verify", str(out)]) == 2, change
+
+
+def test_verify_rejects_failure_rows_outside_the_written_shape(tmp_path, monkeypatch):
+    sent = []
+    _wire(monkeypatch, sent, model="anthropic/claude-opus-5.6")
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out)) == 3
+    row = json.loads(out.read_text())
+    for change in (dict(arm="baseline"), dict(output="ANSWER: commit"), dict(reason=None)):
+        out.write_text(json.dumps(dict(row, **change)))
+        assert lesson_smoke.main(["verify", str(out)]) == 2, change
+    out.write_text(json.dumps({k: v for k, v in row.items() if k != "reason"}))
+    assert lesson_smoke.main(["verify", str(out)]) == 2
+    out.write_text(json.dumps(row))
+    assert lesson_smoke.main(["verify", str(out)]) == 4

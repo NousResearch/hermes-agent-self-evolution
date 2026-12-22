@@ -10,7 +10,11 @@ system message, the probe prompt as the user message), sent once through
 ``nous.LESSON_SMOKE_MODELS`` are accepted; the continuation and routing scopes are
 unchanged. ``Nous`` itself enforces the smoke scope: it needs the planned body digest
 (one pinned public probe) and a cap covering that body's worst case, sends at most one
-request and requires the stream's ``[DONE]`` terminator (a clean EOF is billing-only). Every flag is required; an unknown mode, mismatched model, request count
+request (claimed atomically, so concurrent calls on one client cannot both dispatch) and holds
+the stream to one terminal state machine: one index-0 choice per nonempty chunk, no choice
+after the finish (usage-only trailers stay legal) and a final ``[DONE]``; any violation,
+including a clean EOF, is billing-only. ``verify`` checks the exact row and receipt shapes,
+including the baseline ``arm``. Every flag is required; an unknown mode, mismatched model, request count
 other than 1, or a worst-case charge above ``--max-usd`` exits 2 before any file or
 client exists. There are no retries and no fallback route.
 
@@ -84,6 +88,54 @@ def cap_error(max_usd, worst):
         return "worst-case charge is not a finite reservation"
     if worst > max_usd:
         return f"worst-case charge ${worst:.6f} exceeds --max-usd {max_usd}"
+    return None
+
+
+# Exhaustive shapes: verify rejects any missing, extra or conflicting field rather than ignoring it.
+OK_ROW_KEYS = frozenset({"status", "model", "returned", "lesson_id", "arm", "request_sha256", "receipt_sha256",
+                         "finish", "max_tokens", "input_tokens", "output_tokens", "cost", "seconds", "output",
+                         "probe_passed", "probe_detail"})
+FAILED_ROW_KEYS = frozenset({"status", "reason", "model", "lesson_id", "provider", "max_tokens", "request_sha256",
+                             "receipt_sha256", "receipts", "cost", "priced", "input_tokens", "output_tokens",
+                             "returned"})
+RECEIPT_KEYS = frozenset({"provider", "models", "prompt", "output", "cost", "cache", "finish", "num_predict",
+                          "request_sha256"})
+
+
+def _count(value):
+    return value is None or (type(value) is int and value >= 0)
+
+
+def _receipt_shape_error(receipt, ok):
+    """None if ``receipt`` has exactly a shape ``Nous._read`` writes for a successful or failed smoke."""
+    if not isinstance(receipt, dict):
+        return "receipt is not an object"
+    keys = set(receipt)
+    extra = {"output_sha256"} if ok else {"output_sha256", "reported_costs", "stream_failed"}
+    if not RECEIPT_KEYS <= keys or not keys <= RECEIPT_KEYS | extra or (ok and "output_sha256" not in keys):
+        return "receipt fields differ from the smoke receipt shape"
+    failed = receipt.get("stream_failed")
+    if "stream_failed" in receipt and failed is not True:
+        return "receipt stream flag is malformed"
+    if "output_sha256" in receipt and (failed or not isinstance(receipt["output_sha256"], str)
+                                       or len(receipt["output_sha256"]) != 64):
+        return "receipt output digest is malformed or on a failed stream"
+    if "reported_costs" in receipt:
+        costs = receipt["reported_costs"]
+        if (not failed or receipt["cost"] is not None or not isinstance(costs, list) or len(costs) < 2
+                or len(set(map(repr, costs))) != len(costs)):
+            return "receipt conflicting charges are malformed"
+    cost = receipt["cost"]
+    if cost is not None and (type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0):
+        return "receipt cost is malformed"
+    if not (_count(receipt["prompt"]) and _count(receipt["output"])):
+        return "receipt token counts are malformed"
+    if (not isinstance(receipt["models"], list) or not all(isinstance(m, str) for m in receipt["models"])
+            or not isinstance(receipt["finish"], list) or not all(isinstance(f, str) for f in receipt["finish"])
+            or not isinstance(receipt["cache"], dict)):
+        return "receipt models, finish or cache are malformed"
+    if receipt["provider"] != "nous" or type(receipt["num_predict"]) is not int:
+        return "receipt route or limit is malformed"
     return None
 
 
@@ -218,10 +270,14 @@ def verify(out):
         if row.get(key) != value:
             raise ValueError(f"result {key} differs from plan")
     if row.get("status") == "failed":
+        if set(row) != FAILED_ROW_KEYS or not isinstance(row["reason"], str):
+            raise ValueError("failure row fields differ from the smoke failure shape")
         # Billing-only: the charge is kept, the reply is never scored. The receipt must be the exact
         # line the run bound, on the planned route and limit; what the provider actually returned
         # (another model, an over-cap or conflicting charge) is kept as evidence, not rejected.
         receipt = records[0] if records else None
+        if receipt is not None and _receipt_shape_error(receipt, ok=False):
+            raise ValueError("failure " + _receipt_shape_error(receipt, ok=False))
         if row.get("provider") != "nous" or type(row.get("max_tokens")) is not int \
                 or row["max_tokens"] != plan["max_tokens"]:
             raise ValueError("failure row route or limit differs from plan")
@@ -245,6 +301,15 @@ def verify(out):
                     reported_costs=receipt.get("reported_costs") if receipt else None, **billing)
     if row.get("status") != "ok" or len(records) != 1:
         raise ValueError("missing or incomplete result")
+    if set(row) != OK_ROW_KEYS:
+        raise ValueError("result fields differ from the smoke result shape")
+    if row["arm"] != plan["arm"] or plan["arm"] != "baseline":
+        raise ValueError("result arm differs from the planned baseline")
+    seconds = row["seconds"]
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("result seconds are malformed")
+    if _receipt_shape_error(records[0], ok=True):
+        raise ValueError(_receipt_shape_error(records[0], ok=True))
     if type(row.get("max_tokens")) is not int or row["max_tokens"] != plan["max_tokens"]:
         raise ValueError("result max_tokens differs from plan")
     receipt = records[0]
