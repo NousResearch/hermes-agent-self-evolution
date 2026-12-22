@@ -845,7 +845,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn symlink_components_refuse_trusted_os_prefixes_as_effective_leaves() -> Result<()> {
+    fn symlink_components_refuse_trusted_os_prefixes_as_effective_leaves() {
         for leaf in [
             "/var/",
             "/var/.",
@@ -858,7 +858,6 @@ mod tests {
                 "{leaf} must refuse the root-owned link as its effective leaf"
             );
         }
-        Ok(())
     }
 
     #[test]
@@ -895,14 +894,13 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn create_dir_all_checked_refuses_trusted_os_prefixes_as_effective_leaves() -> Result<()> {
+    fn create_dir_all_checked_refuses_trusted_os_prefixes_as_effective_leaves() {
         for leaf in ["/var/", "/var/.", "/var/folders/.."] {
             assert!(
                 create_dir_all_checked(std::path::Path::new(leaf)).is_err(),
                 "{leaf} must refuse the root-owned link as its effective leaf"
             );
         }
-        Ok(())
     }
 }
 

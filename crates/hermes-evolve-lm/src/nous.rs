@@ -16,6 +16,20 @@ use crate::roles::SecretKey;
 
 /// Supported route identifiers.
 pub const MODELS: [&str; 2] = ["anthropic/claude-opus-5.5", "openai/gpt-6.3-astra"];
+/// Exact route identifiers approved for the one-request lesson smoke.
+///
+/// Continuation and routing keep [`MODELS`]; only the smoke scope accepts
+/// these four identifiers.
+pub const LESSON_SMOKE_MODELS: [&str; 4] = [
+    "qwen/qwen4-35b-a3b",
+    "deepseek/deepseek-v4.1-flash-1214",
+    "openai/gpt-6.3-astra",
+    "anthropic/claude-opus-5.5",
+];
+/// Finish reasons accepted by the closed lesson-smoke stream grammar.
+pub const SMOKE_FINISHES: [&str; 2] = ["stop", "length"];
+/// Cache detail keys retained by the lesson-smoke receipt.
+pub const SMOKE_CACHE_KEYS: [&str; 2] = ["cached_tokens", "cache_write_tokens"];
 /// Provider label recorded in receipts.
 pub const PROVIDER: &str = "nous";
 /// Protocol label recorded with linked action evidence.
@@ -48,6 +62,90 @@ pub fn validate_num_predict(value: u32) -> Result<u32> {
     }
 }
 
+/// Build the JSON request body with upstream field order and spacing.
+///
+/// The body depends only on the route identifier, the output limit and the
+/// messages, so it can be reproduced offline for an exact digest comparison.
+pub fn request_body(model: &str, num_predict: u32, messages: &[ChatMessage]) -> String {
+    let mut body = String::new();
+    body.push_str("{\"model\": ");
+    body.push_str(&python_json_string(model));
+    body.push_str(", \"messages\": [");
+    for (index, message) in messages.iter().enumerate() {
+        if index > 0 {
+            body.push_str(", ");
+        }
+        body.push_str("{\"role\": ");
+        body.push_str(&python_json_string(&message.role));
+        body.push_str(", \"content\": ");
+        body.push_str(&python_json_string(&message.content));
+        body.push('}');
+    }
+    body.push_str("], \"max_tokens\": ");
+    body.push_str(&num_predict.to_string());
+    body.push_str(", \"reasoning_effort\": ");
+    body.push_str(&python_json_string(REASONING_EFFORT));
+    body.push_str(", \"stream\": true, \"stream_options\": {\"include_usage\": true}}");
+    body
+}
+
+/// Report whether a value is a bounded route identifier.
+///
+/// Accepted identifiers start with an ASCII letter or digit and continue with
+/// letters, digits, `.`, `_`, `:`, `/`, `@` or `-`, up to 128 characters.
+pub fn is_model_id(value: &Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let mut characters = text.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() || text.chars().count() > 128 {
+        return false;
+    }
+    characters.all(|character| {
+        character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | ':' | '/' | '@' | '-')
+    })
+}
+
+/// Report whether a value is a nonnegative JSON integer token count.
+pub fn is_count(value: &Value) -> bool {
+    let Some(number) = value.as_number() else {
+        return false;
+    };
+    if number.is_f64() {
+        return false;
+    }
+    number.as_u64().is_some() || number.as_i64().is_some_and(|count| count >= 0)
+}
+
+/// Report whether a value is a nonnegative finite JSON charge.
+pub fn is_charge(value: &Value) -> bool {
+    value
+        .as_f64()
+        .is_some_and(|charge| charge.is_finite() && charge >= 0.0)
+}
+
+/// Return why a smoke charge cap cannot cover a worst-case reservation.
+///
+/// `None` means the cap is a positive finite number and covers the
+/// nonnegative finite reservation.
+pub fn smoke_cap_error(max_usd: f64, worst: f64) -> Option<String> {
+    if !max_usd.is_finite() || max_usd <= 0.0 {
+        return Some("--max-usd must be a positive finite charge cap".to_owned());
+    }
+    if !worst.is_finite() || worst < 0.0 {
+        return Some("worst-case charge is not a finite reservation".to_owned());
+    }
+    if worst > max_usd {
+        return Some(format!(
+            "worst-case charge ${worst:.6} exceeds --max-usd {max_usd}"
+        ));
+    }
+    None
+}
+
 /// Validated settings for one explicit continuation route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NousRoute {
@@ -58,8 +156,16 @@ pub struct NousRoute {
 impl NousRoute {
     /// Validate a supported route identifier and output limit.
     pub fn new(model: &str, num_predict: u32) -> Result<Self> {
+        Self::new_with_models(model, num_predict, &MODELS)
+    }
+
+    /// Validate a route identifier against an explicit approved list.
+    ///
+    /// The lesson-smoke scope passes [`LESSON_SMOKE_MODELS`]; every other
+    /// caller keeps the continuation list through [`NousRoute::new`].
+    pub fn new_with_models(model: &str, num_predict: u32, models: &[&str]) -> Result<Self> {
         let num_predict = validate_num_predict(num_predict)?;
-        if !MODELS.contains(&model) {
+        if !models.contains(&model) {
             return Err(invalid("choose a supported Nous model"));
         }
         Ok(Self {
@@ -80,26 +186,7 @@ impl NousRoute {
 
     /// Build the JSON request body with upstream field order and spacing.
     pub fn request_body(&self, messages: &[ChatMessage]) -> String {
-        let mut body = String::new();
-        body.push_str("{\"model\": ");
-        body.push_str(&python_json_string(&self.model));
-        body.push_str(", \"messages\": [");
-        for (index, message) in messages.iter().enumerate() {
-            if index > 0 {
-                body.push_str(", ");
-            }
-            body.push_str("{\"role\": ");
-            body.push_str(&python_json_string(&message.role));
-            body.push_str(", \"content\": ");
-            body.push_str(&python_json_string(&message.content));
-            body.push('}');
-        }
-        body.push_str("], \"max_tokens\": ");
-        body.push_str(&self.num_predict.to_string());
-        body.push_str(", \"reasoning_effort\": ");
-        body.push_str(&python_json_string(REASONING_EFFORT));
-        body.push_str(", \"stream\": true, \"stream_options\": {\"include_usage\": true}}");
-        body
+        request_body(&self.model, self.num_predict, messages)
     }
 
     /// Return the SHA-256 digest of the request body.

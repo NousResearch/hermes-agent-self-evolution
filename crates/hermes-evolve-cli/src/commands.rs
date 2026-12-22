@@ -3,6 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use hermes_evolve_continuation::cli as continuation_cli;
+use hermes_evolve_continuation::cli::CliContext;
+use hermes_evolve_continuation::nous::{Nous, SmokeAuthorization};
+use hermes_evolve_continuation::runner::Model as _;
 use hermes_evolve_continuation::tasks;
 use hermes_evolve_core::config::EvolutionConfig;
 use hermes_evolve_dataset::audit::{NEAR_DUPLICATE_THRESHOLD, audit_dataset};
@@ -11,7 +14,9 @@ use hermes_evolve_dataset::split::{link_related, split_examples};
 use hermes_evolve_dataset::types::{DatasetSplit, Split};
 use hermes_evolve_gates::ConstraintValidator;
 use hermes_evolve_lm::budget::{DEFAULT_NUM_RETRIES, DEFAULT_TIMEOUT_SECONDS, MAX_NUM_RETRIES};
+use hermes_evolve_lm::client::ChatMessage;
 use hermes_evolve_lm::roles::{Endpoint, SecretKey};
+use hermes_evolve_optimize::lesson_smoke::{self, RunOptions, SmokeDispatch, SmokeReply};
 use hermes_evolve_pipeline::fsutil;
 use hermes_evolve_pipeline::mock::{ScriptedPredictor, StaticDatasetProvider, StaticOptimizer};
 use hermes_evolve_pipeline::{PipelineDependencies, evolve};
@@ -41,11 +46,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::args::{
-    DatasetArgs, DatasetAuditArgs, DatasetCommand, DatasetSplitArgs, ForwardArgs, MonitorArgs,
-    MonitorCommand, MonitorDiffArgs, MonitorDuplicatesArgs, MonitorInspectArgs,
-    MonitorInventoryArgs, MonitorPortableArgs, MonitorSnapshotArgs, ReportArgs, RoutingArgs,
-    RoutingBenchmarkArgs, RoutingCatalogArgs, RoutingCommand, RoutingDatasetArgs, RoutingOrderArgs,
-    RoutingShortlistArgs, SkillArgs, ValidateArgs, VerifyArgs,
+    DatasetArgs, DatasetAuditArgs, DatasetCommand, DatasetSplitArgs, ForwardArgs, LessonSmokeArgs,
+    LessonSmokeCommand, MonitorArgs, MonitorCommand, MonitorDiffArgs, MonitorDuplicatesArgs,
+    MonitorInspectArgs, MonitorInventoryArgs, MonitorPortableArgs, MonitorSnapshotArgs, ReportArgs,
+    RoutingArgs, RoutingBenchmarkArgs, RoutingCatalogArgs, RoutingCommand, RoutingDatasetArgs,
+    RoutingOrderArgs, RoutingShortlistArgs, SkillArgs, ValidateArgs, VerifyArgs,
 };
 use crate::{Cli, CliError, Command, ExitCode};
 
@@ -65,12 +70,13 @@ pub(crate) struct CommandOutput {
 }
 
 /// Execute one parsed command.
-pub(crate) fn execute(cli: &Cli) -> Result<CommandOutput, CliError> {
+pub(crate) fn execute(cli: &Cli, context: &CliContext) -> Result<CommandOutput, CliError> {
     match &cli.command {
         Command::Skill(args) => run_skill(args.as_ref(), cli.json),
         Command::Report(args) => run_report(args, cli.json),
         Command::Validate(args) => run_validate(args, cli.json),
         Command::Verify(args) => Ok(run_verify(args)),
+        Command::LessonSmoke(args) => run_lesson_smoke(args, context),
         Command::Targets(args) => run_targets(args),
         Command::Continuation(args) => run_continuation(args, cli.json),
         Command::Routing(args) => run_routing(args, cli.json),
@@ -561,6 +567,149 @@ fn run_continuation(args: &ForwardArgs, json: bool) -> Result<CommandOutput, Cli
         stdout,
         stderr: String::new(),
     })
+}
+
+/// Adapter from the scoped route client to the smoke request edge.
+struct NousSmokeDispatch<'a> {
+    client: &'a Nous,
+}
+
+impl SmokeDispatch for NousSmokeDispatch<'_> {
+    fn request_sha256(&self, messages: &[ChatMessage]) -> Option<String> {
+        Some(hermes_evolve_core::digest::sha256_str(
+            &self.client.body(messages),
+        ))
+    }
+
+    fn dispatch(&self, messages: &[ChatMessage]) -> std::result::Result<SmokeReply, String> {
+        match self.client.call(messages) {
+            Ok(output) => Ok(SmokeReply {
+                text: output.text,
+                incomplete: output.incomplete,
+                receipt_sha256: output.receipt_sha256,
+                prompt_tokens: output.prompt_tokens,
+                output_tokens: output.output_tokens,
+                seconds: output.seconds,
+            }),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+/// Run or replay one metered lesson smoke.
+fn run_lesson_smoke(
+    args: &LessonSmokeArgs,
+    context: &CliContext,
+) -> Result<CommandOutput, CliError> {
+    match &args.command {
+        LessonSmokeCommand::Verify(verify) => match lesson_smoke::verify(&verify.out) {
+            Ok(outcome) => {
+                let stdout = serde_json::to_string(&outcome.value)?;
+                Ok(CommandOutput {
+                    code: ExitCode::from_i32(outcome.code),
+                    stdout: format!("{stdout}\n"),
+                    stderr: String::new(),
+                })
+            }
+            Err(error) => Ok(CommandOutput {
+                code: ExitCode::Usage,
+                stdout: String::new(),
+                stderr: format!("smoke rejected: {error}\n"),
+            }),
+        },
+        LessonSmokeCommand::Run(run) => {
+            let options = RunOptions {
+                mode: run.mode.clone(),
+                provider: run.provider.clone(),
+                model: run.model.clone(),
+                max_tokens: run.max_tokens,
+                max_requests: run.max_requests,
+                max_usd: run.max_usd,
+                lesson_id: run.lesson_id.clone(),
+                out: run.out.clone(),
+            };
+            let plan = match lesson_smoke::plan_smoke(&options) {
+                Ok(plan) => plan,
+                Err(lesson_smoke::SmokeError::Usage(message)) => {
+                    return Ok(smoke_usage_failure(&message));
+                }
+                Err(lesson_smoke::SmokeError::Failure(message)) => {
+                    return Ok(smoke_failure(&message));
+                }
+            };
+            let Some(key) = resolve_lesson_smoke_key(context) else {
+                return Ok(smoke_usage_failure("set NOUS_API_KEY for --provider nous"));
+            };
+            let Some(transport) = context.nous_transport.clone() else {
+                return Ok(smoke_usage_failure(
+                    "lesson smoke run requires an injected HTTPS transport",
+                ));
+            };
+            let authorization = match SmokeAuthorization::new(
+                plan.expected_request_sha256.clone(),
+                plan.max_usd,
+                plan.worst_case_usd,
+            ) {
+                Ok(authorization) => authorization,
+                Err(error) => return Ok(smoke_usage_failure(&error.to_string())),
+            };
+            let (_, _, receipts) = lesson_smoke::paths(&options.out);
+            let client = match Nous::with_lesson_smoke_transport(
+                &plan.model,
+                plan.max_tokens,
+                receipts,
+                &key,
+                transport,
+                authorization,
+            ) {
+                Ok(client) => client.with_bind_output(true),
+                Err(error) => return Ok(smoke_usage_failure(&error.to_string())),
+            };
+            let dispatch = NousSmokeDispatch { client: &client };
+            match lesson_smoke::run(&options, &dispatch) {
+                Ok(outcome) => Ok(CommandOutput {
+                    code: ExitCode::from_i32(outcome.code),
+                    stdout: outcome.stdout,
+                    stderr: outcome.stderr,
+                }),
+                Err(lesson_smoke::SmokeError::Usage(message)) => Ok(smoke_usage_failure(&message)),
+                Err(lesson_smoke::SmokeError::Failure(message)) => Ok(smoke_failure(&message)),
+            }
+        }
+    }
+}
+
+/// Build a usage failure for the lesson-smoke command.
+fn smoke_usage_failure(message: &str) -> CommandOutput {
+    CommandOutput {
+        code: ExitCode::Usage,
+        stdout: String::new(),
+        stderr: format!(
+            "usage: evolve lesson-smoke run --mode smoke --provider nous --model IDENTIFIER \
+             --max-tokens N --max-requests 1 --max-usd USD --lesson-id ID --out PATH\n\
+             error: {message}\n"
+        ),
+    }
+}
+
+/// Build a post-dispatch failure for the lesson-smoke command.
+fn smoke_failure(message: &str) -> CommandOutput {
+    CommandOutput {
+        code: ExitCode::NoImprovement,
+        stdout: String::new(),
+        stderr: format!("error: {message}\n"),
+    }
+}
+
+/// Resolve the smoke credential from the injected environment or the process.
+fn resolve_lesson_smoke_key(context: &CliContext) -> Option<String> {
+    let value = match &context.environ {
+        Some(environ) => environ.get("NOUS_API_KEY").cloned(),
+        None => std::env::var("NOUS_API_KEY").ok(),
+    };
+    value
+        .map(|key| key.trim().to_owned())
+        .filter(|key| !key.is_empty())
 }
 
 /// Metadata summary for the embedded continuation manifest.

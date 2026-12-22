@@ -11,6 +11,7 @@ use std::io::Write;
 
 use clap::Parser as _;
 use hermes_evolve_continuation::ContinuationError;
+use hermes_evolve_continuation::cli::CliContext;
 use hermes_evolve_dataset::DatasetError;
 use hermes_evolve_pipeline::PipelineError;
 use hermes_evolve_report::ReportError;
@@ -152,6 +153,7 @@ impl CliError {
 /// can route them to standard output. Strict clap failures return
 /// [`CliError::Usage`] with exit code [`ExitCode::Usage`].
 pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
+    refuse_duplicate_smoke_flags(args)?;
     let mut full_args = Vec::with_capacity(args.len() + 1);
     full_args.push("evolve".to_owned());
     let mut json = false;
@@ -182,12 +184,52 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
     }
 }
 
+/// Refuse a repeated flag on `lesson-smoke run` before any file or client.
+///
+/// The smoke command surface accepts each flag exactly once, mirroring the
+/// reference parser. Values may start with a single hyphen; only a second
+/// `--flag` occurrence is refused.
+fn refuse_duplicate_smoke_flags(args: &[String]) -> Result<(), CliError> {
+    if args.first().map(String::as_str) != Some("lesson-smoke")
+        || args.get(1).map(String::as_str) != Some("run")
+    {
+        return Ok(());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for argument in args.iter().skip(2) {
+        let Some(flag) = argument.strip_prefix("--") else {
+            continue;
+        };
+        let name = flag.split('=').next().unwrap_or(flag);
+        if !seen.insert(name.to_owned()) {
+            return Err(CliError::Usage(format!(
+                "argument --{name} cannot be used multiple times"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Execute a parsed command against captured output streams.
 ///
 /// Returns the process exit code. Domain failures are written to `stderr` with
 /// deterministic codes; this function never panics on invalid input.
 pub fn run(cli: &Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
-    match commands::execute(cli) {
+    run_with_context(cli, stdout, stderr, &CliContext::default())
+}
+
+/// Execute a parsed command with injected environment and request transport.
+///
+/// The context supplies credentials and an HTTPS transport to commands that
+/// dispatch remote requests; passing [`CliContext::default`] performs no
+/// injection.
+pub fn run_with_context(
+    cli: &Cli,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    context: &CliContext,
+) -> i32 {
+    match commands::execute(cli, context) {
         Ok(output) => {
             let stdout_ok =
                 output.stdout.is_empty() || write_message(stdout, &output.stdout).is_ok();

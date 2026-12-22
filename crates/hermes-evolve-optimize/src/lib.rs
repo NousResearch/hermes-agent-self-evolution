@@ -7,6 +7,8 @@
 pub mod error;
 /// Lesion-validated lesson probes and gate integration.
 pub mod lesson_probes;
+/// One metered lesson-smoke request and its offline replay.
+pub mod lesson_smoke;
 /// Constraint-aware instruction propositions for skill evolution.
 pub mod proposer;
 /// Reference-compatible JSON encoding for identity digests.

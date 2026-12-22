@@ -31,13 +31,13 @@
 //! If no usage arrived, check provider billing before retrying; missing usage
 //! is not a zero charge.
 
-use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use hermes_evolve_core::digest::sha256_str;
 use hermes_evolve_lm::client::ChatMessage;
@@ -58,12 +58,76 @@ use crate::transport::{
 use crate::util::{MAX_RECORD_BYTES, read_text_bounded};
 
 pub use hermes_evolve_lm::nous::{
-    MAX_NUM_PREDICT, MODELS, MeterSummary, NOUS_API_KEY_ENV, NOUS_HOST, NOUS_PATH,
-    NOUS_TIMEOUT_SECONDS, NUM_CTX, NousResult, NousRoute, PROTOCOL, PROVIDER, REASONING_EFFORT,
-    Receipt, USER_AGENT, action_link, assemble_stream, finish_completion, parse_record,
-    receipt_hash, request_headers, resolve_nous_key, resolve_nous_key_from, validate_nous_status,
-    validate_num_predict, verify_meter as verify_meter_records, verify_meter_jsonl,
+    LESSON_SMOKE_MODELS, MAX_NUM_PREDICT, MODELS, MeterSummary, NOUS_API_KEY_ENV, NOUS_HOST,
+    NOUS_PATH, NOUS_TIMEOUT_SECONDS, NUM_CTX, NousResult, NousRoute, PROTOCOL, PROVIDER,
+    REASONING_EFFORT, Receipt, SMOKE_CACHE_KEYS, SMOKE_FINISHES, USER_AGENT, action_link,
+    assemble_stream, finish_completion, is_charge, is_count, is_model_id, parse_record,
+    receipt_hash, request_body, request_headers, resolve_nous_key, resolve_nous_key_from,
+    smoke_cap_error, validate_nous_status, validate_num_predict,
+    verify_meter as verify_meter_records, verify_meter_jsonl,
 };
+
+/// Named request scopes accepted by [`Nous`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NousScope {
+    /// The default continuation scope over [`MODELS`].
+    Continuation,
+    /// The one-request lesson-smoke scope over [`LESSON_SMOKE_MODELS`].
+    LessonSmoke,
+}
+
+/// Authorization for the single lesson-smoke request.
+///
+/// The caller pins the exact request body digest and a charge cap that covers
+/// the planned worst case. [`Nous::with_transport_scope`] refuses a cap that
+/// does not cover the reservation, and the client call refuses any body whose
+/// digest differs before a transport is created.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmokeAuthorization {
+    /// SHA-256 digest of the planned request body.
+    pub request_sha256: String,
+    /// Positive finite charge cap in USD.
+    pub max_usd: f64,
+    /// Nonnegative finite worst-case reservation in USD.
+    pub worst_case_usd: f64,
+}
+
+impl SmokeAuthorization {
+    /// Validate a pinned digest and a cap covering the worst-case reservation.
+    pub fn new(
+        request_sha256: impl Into<String>,
+        max_usd: f64,
+        worst_case_usd: f64,
+    ) -> Result<Self> {
+        let authorization = Self {
+            request_sha256: request_sha256.into(),
+            max_usd,
+            worst_case_usd,
+        };
+        authorization.validate()?;
+        Ok(authorization)
+    }
+
+    /// Re-check the pinned digest and the reservation cap.
+    fn validate(&self) -> Result<()> {
+        if self.request_sha256.len() != 64
+            || !self
+                .request_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(ContinuationError::value(
+                "the lesson smoke scope needs a lowercase SHA-256 request digest",
+            ));
+        }
+        if let Some(error) = smoke_cap_error(self.max_usd, self.worst_case_usd) {
+            return Err(ContinuationError::value(format!(
+                "lesson smoke scope: {error}"
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// Receipt-backed client for the explicit Nous route.
 pub struct Nous {
@@ -72,7 +136,11 @@ pub struct Nous {
     receipts: PathBuf,
     transport: Arc<dyn HttpTransport>,
     bind_output: bool,
-    action_position: Option<Cell<usize>>,
+    action_position: Option<Mutex<usize>>,
+    scope: NousScope,
+    authorized: Option<SmokeAuthorization>,
+    claim_lock: Mutex<()>,
+    claimed: AtomicBool,
 }
 
 impl fmt::Debug for Nous {
@@ -131,9 +199,16 @@ impl Nous {
         key: &str,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<Self> {
-        let route = NousRoute::new(model, limit).map_err(ContinuationError::from_lm)?;
         let key = resolve_nous_key_from(Some(key)).map_err(ContinuationError::from_lm)?;
-        Ok(Self::build(route, key, receipts.into(), transport))
+        Self::with_transport_scope(
+            model,
+            limit,
+            receipts,
+            key,
+            transport,
+            NousScope::Continuation,
+            None,
+        )
     }
 
     /// Create a client from the process environment credential and injected transport.
@@ -147,9 +222,85 @@ impl Nous {
         receipts: impl Into<PathBuf>,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<Self> {
-        let route = NousRoute::new(model, limit).map_err(ContinuationError::from_lm)?;
         let key = resolve_nous_key().map_err(ContinuationError::from_lm)?;
-        Ok(Self::build(route, key, receipts.into(), transport))
+        Self::with_transport_scope(
+            model,
+            limit,
+            receipts,
+            key,
+            transport,
+            NousScope::Continuation,
+            None,
+        )
+    }
+
+    /// Create a client for one named scope with an already-resolved credential.
+    ///
+    /// Only two scopes exist, and each accepts exactly its own identifiers. The
+    /// continuation scope takes no authorization. The lesson-smoke scope needs
+    /// a pinned body digest and a cap covering its worst-case reservation; a
+    /// caller cannot widen either list or pass its own.
+    pub fn with_transport_scope(
+        model: &str,
+        limit: u32,
+        receipts: impl Into<PathBuf>,
+        key: SecretKey,
+        transport: Arc<dyn HttpTransport>,
+        scope: NousScope,
+        authorize: Option<SmokeAuthorization>,
+    ) -> Result<Self> {
+        let models: &[&str] = match scope {
+            NousScope::Continuation => &MODELS,
+            NousScope::LessonSmoke => &LESSON_SMOKE_MODELS,
+        };
+        let route =
+            NousRoute::new_with_models(model, limit, models).map_err(ContinuationError::from_lm)?;
+        let authorized = match (scope, authorize) {
+            (NousScope::LessonSmoke, Some(authorization)) => {
+                authorization.validate()?;
+                Some(authorization)
+            }
+            (NousScope::LessonSmoke, None) => {
+                return Err(ContinuationError::value(
+                    "the lesson smoke scope needs authorize=dict(request_sha256=..., max_usd=...)",
+                ));
+            }
+            (NousScope::Continuation, Some(_)) => {
+                return Err(ContinuationError::value(
+                    "authorize applies only to the lesson smoke scope",
+                ));
+            }
+            (NousScope::Continuation, None) => None,
+        };
+        Ok(Self::build(
+            route,
+            key,
+            receipts.into(),
+            transport,
+            scope,
+            authorized,
+        ))
+    }
+
+    /// Create a lesson-smoke client with an explicit credential and transport.
+    pub fn with_lesson_smoke_transport(
+        model: &str,
+        limit: u32,
+        receipts: impl Into<PathBuf>,
+        key: &str,
+        transport: Arc<dyn HttpTransport>,
+        authorization: SmokeAuthorization,
+    ) -> Result<Self> {
+        let key = resolve_nous_key_from(Some(key)).map_err(ContinuationError::from_lm)?;
+        Self::with_transport_scope(
+            model,
+            limit,
+            receipts,
+            key,
+            transport,
+            NousScope::LessonSmoke,
+            Some(authorization),
+        )
     }
 
     /// Assemble validated parts into a client.
@@ -158,6 +309,8 @@ impl Nous {
         key: SecretKey,
         receipts: PathBuf,
         transport: Arc<dyn HttpTransport>,
+        scope: NousScope,
+        authorized: Option<SmokeAuthorization>,
     ) -> Self {
         Self {
             route,
@@ -166,7 +319,16 @@ impl Nous {
             transport,
             bind_output: false,
             action_position: None,
+            scope,
+            authorized,
+            claim_lock: Mutex::new(()),
+            claimed: AtomicBool::new(false),
         }
+    }
+
+    /// Return the named request scope this client was built for.
+    pub fn scope(&self) -> NousScope {
+        self.scope
     }
 
     /// Return the validated route settings.
@@ -200,7 +362,7 @@ impl Nous {
     /// over the request digest, response digest, position, finish reason,
     /// normalized action and verdict.
     pub fn with_action_protocol(mut self) -> Self {
-        self.action_position = Some(Cell::new(0));
+        self.action_position = Some(Mutex::new(0));
         self
     }
 
@@ -216,11 +378,44 @@ impl Nous {
         self.route.request_body(messages)
     }
 
+    /// Atomically spend the lesson-smoke allowance before a transport exists.
+    ///
+    /// The digest comparison and the spend happen under one lock. An unrelated
+    /// body is refused without consuming the allowance; concurrent callers on
+    /// one authorized client cannot both pass.
+    fn claim(&self, request_hash: &str) -> Result<()> {
+        let _guard = self
+            .claim_lock
+            .lock()
+            .map_err(|_| ContinuationError::runtime("lesson smoke claim lock is unusable"))?;
+        let Some(authorization) = self.authorized.as_ref() else {
+            return Err(ContinuationError::value(
+                "the lesson smoke scope is not authorized",
+            ));
+        };
+        if request_hash != authorization.request_sha256.as_str() {
+            return Err(ContinuationError::value(
+                "request body differs from the authorized lesson smoke; nothing sent",
+            ));
+        }
+        if self
+            .claimed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(ContinuationError::runtime(
+                "the lesson smoke scope authorizes exactly one request",
+            ));
+        }
+        Ok(())
+    }
+
     /// Validate the streamed reply, append its receipt, and return the reply.
     ///
     /// Observed usage is persisted even when the stream later fails; the
     /// retained receipt carries `stream_failed: true` and is rejected by
     /// [`verify_meter`] for episode scoring.
+    #[allow(clippy::cognitive_complexity)]
     pub fn call_stream<'a>(
         &self,
         lines: impl IntoIterator<Item = &'a str>,
@@ -233,9 +428,12 @@ impl Nous {
             ));
         }
         let mut state = StreamState::default();
-        let read = self.read_stream(&mut state, lines, request_hash);
+        let read = match self.scope {
+            NousScope::Continuation => self.read_stream(&mut state, lines, request_hash),
+            NousScope::LessonSmoke => self.read_smoke_stream(&mut state, lines),
+        };
         let mut receipt_line: Option<String> = None;
-        if !state.usage.is_empty() {
+        if !state.usage.is_empty() || !state.costs.is_empty() {
             // A later parse or transport failure must not erase reported spend.
             let line = stream_receipt_json(&state, self.route.num_predict(), request_hash)
                 .to_string_unsorted();
@@ -250,6 +448,11 @@ impl Nous {
             receipt_line = Some(line);
         }
         read?;
+        if state.partial {
+            return Err(ContinuationError::value(
+                "partial Nous usage update; check billing before retrying",
+            ));
+        }
         let Some(line) = receipt_line else {
             return Err(ContinuationError::value(
                 "missing Nous usage; check billing before retrying",
@@ -307,8 +510,10 @@ impl Nous {
             if payload == "[DONE]" {
                 break;
             }
-            let (event, duplicate) = stream_event(payload)?;
+            let event = stream_event(payload)?;
+            let duplicate = event.duplicate;
             let object = event
+                .value
                 .as_object()
                 .ok_or_else(|| invalid_value("expected a Nous stream object"))?;
             merge_usage(state, object)?;
@@ -346,14 +551,98 @@ impl Nous {
         if let Some(position) = &self.action_position
             && (stop || length)
         {
-            let evidence =
-                capture_action(&state.text, &state.finishes, request_hash, position.get());
+            let mut position = position
+                .lock()
+                .map_err(|_| ContinuationError::runtime("action position lock is unusable"))?;
+            let evidence = capture_action(&state.text, &state.finishes, request_hash, *position);
             state.action_evidence = Some(evidence);
-            position.set(position.get().saturating_add(1));
+            *position = position.saturating_add(1);
         } else if stop && self.bind_output {
             state.output_digest = Some(sha256_str(&state.text));
         }
         state.complete = true;
+        Ok(())
+    }
+
+    /// Read one lesson-smoke stream under its closed grammar.
+    ///
+    /// `[DONE]` is the terminal sentinel: nothing after it is read. Every
+    /// nonempty `choices` list must hold exactly one index-0 choice whose
+    /// finish reason is absent, null, `stop` or `length`; no choice may follow
+    /// the finish, while usage-only trailers may. The first violation is kept
+    /// and raised after usage has been collected up to `[DONE]`, EOF or the
+    /// billing bounds.
+    fn read_smoke_stream<'a>(
+        &self,
+        state: &mut StreamState,
+        lines: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        self.read_smoke_stream_with(state, lines, SmokeLimits::default())
+    }
+
+    /// Read a lesson-smoke stream with explicit billing bounds.
+    #[allow(clippy::cognitive_complexity)]
+    fn read_smoke_stream_with<'a>(
+        &self,
+        state: &mut StreamState,
+        lines: impl IntoIterator<Item = &'a str>,
+        limits: SmokeLimits,
+    ) -> Result<()> {
+        let mut violation: Option<ContinuationError> = None;
+        let mut done = false;
+        let mut counted = 0_usize;
+        let mut deadline: Option<Instant> = None;
+        for line in lines {
+            if line
+                .strip_prefix("event:")
+                .is_some_and(|rest| rest.trim() == "error")
+            {
+                smoke_refuse(&mut violation, "Nous stream reported an error");
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                let payload = rest.trim();
+                if payload == "[DONE]" {
+                    done = true;
+                    break;
+                }
+                smoke_event(state, payload, &mut violation);
+            }
+            if !state.finishes.is_empty() || violation.is_some() {
+                counted = counted.saturating_add(1);
+                let deadline = *deadline
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(limits.seconds));
+                if counted > limits.lines || Instant::now() > deadline {
+                    smoke_refuse(&mut violation, "Nous stream kept going without [DONE]");
+                    break;
+                }
+            }
+        }
+        if let Some(failure) = violation {
+            return Err(failure);
+        }
+        if done && state.finishes.is_empty() {
+            return Err(ContinuationError::value(
+                "Nous stream reached [DONE] without a finish; check billing before retrying",
+            ));
+        }
+        if !done {
+            return Err(ContinuationError::value(
+                "Nous stream ended without [DONE]; check billing before retrying",
+            ));
+        }
+        if state.costs.len() > 1 {
+            return Err(ContinuationError::value(
+                "conflicting Nous charges; reconcile billing before retrying",
+            ));
+        }
+        if state.partial {
+            return Err(ContinuationError::value(
+                "partial Nous usage update; check billing before retrying",
+            ));
+        }
+        state.complete = true;
+        if is_single_finish(&state.finishes, "stop") && self.bind_output {
+            state.output_digest = Some(sha256_str(&state.text));
+        }
         Ok(())
     }
 }
@@ -371,6 +660,10 @@ impl Model for Nous {
         let body = self.body(messages);
         let request_hash = sha256_str(&body);
         ensure_request_size(body.len())?;
+        if self.scope == NousScope::LessonSmoke {
+            // Spend the single allowance before any transport exists.
+            self.claim(&request_hash)?;
+        }
         let headers = request_headers(&self.key);
         let timeout_seconds = f64::from(u32::try_from(NOUS_TIMEOUT_SECONDS).unwrap_or(140));
         let request = HttpRequest {
@@ -391,6 +684,253 @@ impl Model for Nous {
         let elapsed = started.elapsed().as_secs_f64();
         self.call_stream(text.split('\n'), &request_hash, elapsed)
     }
+}
+
+/// Maximum lines counted after a smoke reply ends while waiting for `[DONE]`.
+pub const SMOKE_BILLING_LINES: usize = 16_384;
+/// Maximum seconds spent after a smoke reply ends while waiting for `[DONE]`.
+pub const SMOKE_BILLING_SECONDS: u64 = 60;
+
+/// Billing collection bounds for one lesson-smoke stream.
+#[derive(Debug, Clone, Copy)]
+struct SmokeLimits {
+    lines: usize,
+    seconds: u64,
+}
+
+impl Default for SmokeLimits {
+    fn default() -> Self {
+        Self {
+            lines: SMOKE_BILLING_LINES,
+            seconds: SMOKE_BILLING_SECONDS,
+        }
+    }
+}
+
+/// Keep the first smoke violation, bound to the billing warning.
+fn smoke_refuse(violation: &mut Option<ContinuationError>, message: &str) {
+    if violation.is_none() {
+        *violation = Some(ContinuationError::value(format!(
+            "{message}; check billing before retrying"
+        )));
+    }
+}
+
+/// Record one normally priced charge, keeping first-seen order.
+#[allow(clippy::float_cmp)]
+fn smoke_charge(state: &mut StreamState, cost: Option<Value>) {
+    let duplicate = state.costs.iter().any(|seen| match (seen, &cost) {
+        (Value::Number(left), Some(Value::Number(right))) => {
+            left.as_f64().is_some() && left.as_f64() == right.as_f64()
+        }
+        (Value::Null, None) => true,
+        _ => false,
+    });
+    if !duplicate {
+        state.costs.push(cost.unwrap_or(Value::Null));
+    }
+}
+
+/// Process one lesson-smoke data payload under the closed grammar.
+fn smoke_event(state: &mut StreamState, payload: &str, violation: &mut Option<ContinuationError>) {
+    let Ok(event) = stream_event(payload) else {
+        smoke_refuse(violation, "malformed Nous stream event");
+        return;
+    };
+    let reported = event.value.get("usage");
+    let usage_duplicate = event.keys.contains("usage");
+    let cost_duplicate = event
+        .child_keys
+        .get("usage")
+        .is_some_and(|keys| keys.contains("cost"));
+    if usage_duplicate || cost_duplicate {
+        // Contradictory within one event: never pick one.
+        smoke_charge(state, None);
+    }
+    smoke_usage(state, reported, violation);
+    if event.duplicate {
+        smoke_refuse(violation, "duplicate Nous stream field");
+    }
+    if event
+        .value
+        .get("error")
+        .is_some_and(|value| !value.is_null())
+    {
+        smoke_refuse(violation, "Nous stream reported an error");
+    }
+    if violation.is_none() {
+        smoke_reply(state, &event.value, violation);
+    }
+}
+
+/// Merge the billing fields of one reported usage object.
+#[allow(clippy::cognitive_complexity)]
+fn smoke_usage(
+    state: &mut StreamState,
+    reported: Option<&Value>,
+    violation: &mut Option<ContinuationError>,
+) {
+    let Some(reported) = reported.filter(|value| !value.is_null()) else {
+        return;
+    };
+    let Some(snapshot) = reported.as_object() else {
+        smoke_charge(state, None);
+        smoke_refuse(violation, "invalid Nous usage");
+        return;
+    };
+    let mut seen = BTreeSet::new();
+    for key in ["prompt_tokens", "completion_tokens", "cost"] {
+        let Some(value) = snapshot.get(key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        seen.insert(key);
+        let valid = if key == "cost" {
+            is_charge(value)
+        } else {
+            is_count(value)
+        };
+        if !valid {
+            smoke_refuse(violation, &format!("invalid Nous {key}"));
+            if key == "cost" {
+                smoke_charge(state, None);
+            }
+            continue;
+        }
+        state.usage.insert(key.to_owned(), value.clone());
+        if key == "cost" {
+            smoke_charge(state, Some(value.clone()));
+        }
+    }
+    let mut details = snapshot
+        .get("prompt_tokens_details")
+        .filter(|value| !value.is_null());
+    if details.is_some_and(|value| !value.is_object()) {
+        smoke_refuse(violation, "invalid Nous cache details");
+        details = None;
+    }
+    // Other detail keys (audio and so on) are not metered here and are not stored.
+    let mut cache = Map::new();
+    if let Some(details) = details.and_then(Value::as_object) {
+        for key in SMOKE_CACHE_KEYS {
+            if let Some(value) = details.get(key).filter(|value| !value.is_null()) {
+                cache.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    let previous = state
+        .usage
+        .get("prompt_tokens_details")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    state.partial = state
+        .usage
+        .keys()
+        .any(|key| key.as_str() != "prompt_tokens_details" && !seen.contains(key.as_str()))
+        || previous.keys().any(|key| !cache.contains_key(key.as_str()));
+    if !cache.values().all(is_count) {
+        smoke_refuse(violation, "invalid Nous cache details");
+    }
+    let valid: Map<String, Value> = cache
+        .into_iter()
+        .filter(|(_, value)| is_count(value))
+        .collect();
+    if !previous.is_empty() || !valid.is_empty() {
+        let mut merged = previous;
+        for (key, value) in valid {
+            merged.insert(key, value);
+        }
+        state
+            .usage
+            .insert("prompt_tokens_details".to_owned(), Value::Object(merged));
+    }
+}
+
+/// Record the model, text and finish reason of one reply event.
+#[allow(clippy::cognitive_complexity)]
+fn smoke_reply(state: &mut StreamState, event: &Value, violation: &mut Option<ContinuationError>) {
+    if let Some(model) = event.get("model").filter(|value| !value.is_null()) {
+        if !is_model_id(model) {
+            smoke_refuse(violation, "invalid Nous model");
+            return;
+        }
+        if let Some(name) = model.as_str() {
+            state.models.insert(name.to_owned());
+        }
+    }
+    let choices = match event.get("choices") {
+        None => return,
+        Some(Value::Array(choices)) => choices,
+        Some(_) => {
+            smoke_refuse(violation, "invalid Nous choices");
+            return;
+        }
+    };
+    if choices.is_empty() {
+        // Usage-only (or empty) chunk: legal before and after the finish.
+        return;
+    }
+    if !state.finishes.is_empty() {
+        smoke_refuse(violation, "Nous stream sent a choice after its finish");
+        return;
+    }
+    if choices.len() != 1 {
+        smoke_refuse(
+            violation,
+            "expected exactly one choice per Nous smoke chunk",
+        );
+        return;
+    }
+    let Some(choice) = choices[0].as_object() else {
+        smoke_refuse(
+            violation,
+            "expected exactly one choice per Nous smoke chunk",
+        );
+        return;
+    };
+    let delta = match choice.get("delta") {
+        None => None,
+        Some(Value::Object(delta)) => Some(delta),
+        Some(_) => {
+            smoke_refuse(violation, "expected one index-0 Nous choice");
+            return;
+        }
+    };
+    if !is_integer_zero(choice.get("index")) {
+        smoke_refuse(violation, "expected one index-0 Nous choice");
+        return;
+    }
+    // Checked before the text is kept: false, "", 0, objects and unknown strings are not open.
+    let finish = choice.get("finish_reason").filter(|value| !value.is_null());
+    if let Some(finish) = finish {
+        let supported = finish
+            .as_str()
+            .is_some_and(|reason| SMOKE_FINISHES.contains(&reason));
+        if !supported {
+            smoke_refuse(violation, "unsupported Nous finish_reason");
+            return;
+        }
+    }
+    if let Some(delta) = delta
+        && let Some(content) = delta.get("content").filter(|value| !value.is_null())
+    {
+        let Some(text) = content.as_str() else {
+            smoke_refuse(violation, "invalid Nous content");
+            return;
+        };
+        state.text.push_str(text);
+    }
+    if let Some(finish) = finish {
+        state.finishes.push(finish.clone());
+    }
+}
+
+/// Report whether a JSON value is the integer zero, excluding booleans.
+fn is_integer_zero(value: Option<&Value>) -> bool {
+    let Some(number) = value.and_then(Value::as_number) else {
+        return false;
+    };
+    !number.is_f64() && (number.as_i64() == Some(0) || number.as_u64() == Some(0))
 }
 
 /// Linked action evidence captured from one completed response.
@@ -415,10 +955,14 @@ struct StreamState {
     action_evidence: Option<ActionEvidence>,
 }
 
-/// One parsed stream event with its duplicate-key flag.
+/// One parsed stream event with its duplicate-key audit.
 struct StreamEvent {
     value: Value,
     duplicate: bool,
+    /// Keys repeated directly in this object, with later values dropped.
+    keys: BTreeSet<String>,
+    /// Repeated keys of direct object-valued children, such as `usage`.
+    child_keys: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl StreamEvent {
@@ -427,6 +971,8 @@ impl StreamEvent {
         Self {
             value,
             duplicate: false,
+            keys: BTreeSet::new(),
+            child_keys: BTreeMap::new(),
         }
     }
 }
@@ -507,6 +1053,8 @@ impl<'de> Visitor<'de> for EventVisitor {
         Ok(StreamEvent {
             value: Value::Array(values),
             duplicate,
+            keys: BTreeSet::new(),
+            child_keys: BTreeMap::new(),
         })
     }
 
@@ -516,21 +1064,30 @@ impl<'de> Visitor<'de> for EventVisitor {
     {
         let mut object = Map::new();
         let mut seen = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        let mut child_keys = BTreeMap::new();
         let mut duplicate = false;
         while let Some(key) = access.next_key::<String>()? {
             let event = access.next_value::<StreamEvent>()?;
             duplicate |= event.duplicate;
             if seen.contains(&key) {
                 duplicate = true;
+                keys.insert(key.clone());
                 object.remove(&key);
+                child_keys.remove(&key);
             } else {
                 seen.insert(key.clone());
+                if !event.keys.is_empty() {
+                    child_keys.insert(key.clone(), event.keys);
+                }
                 object.insert(key, event.value);
             }
         }
         Ok(StreamEvent {
             value: Value::Object(object),
             duplicate,
+            keys,
+            child_keys,
         })
     }
 }
@@ -538,15 +1095,17 @@ impl<'de> Visitor<'de> for EventVisitor {
 /// Parse one stream data payload, discarding keys that appear more than once.
 ///
 /// Duplicate keys invalidate the event for scoring, but the independently
-/// readable fields are still returned so reported spend can be retained.
-fn stream_event(payload: &str) -> Result<(Value, bool)> {
+/// readable fields are still returned so reported spend can be retained. The
+/// returned audit names keys repeated at the root and within direct object
+/// children, so a caller can tell `usage.cost` from an unrelated `cost`.
+fn stream_event(payload: &str) -> Result<StreamEvent> {
     let mut deserializer = serde_json::Deserializer::from_str(payload);
     let event = StreamEvent::deserialize(&mut deserializer)
         .map_err(|error| invalid_value(error.to_string()))?;
     deserializer
         .end()
         .map_err(|error| invalid_value(error.to_string()))?;
-    Ok((event.value, event.duplicate))
+    Ok(event)
 }
 
 /// Merge one event's usage snapshot into the accumulated usage fields.
@@ -881,4 +1440,603 @@ fn reject_failed_streams(receipts: &[Value]) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod smoke_scope_tests {
+    #![allow(
+        clippy::float_cmp,
+        clippy::items_after_statements,
+        clippy::similar_names,
+        clippy::too_many_lines,
+        clippy::type_complexity
+    )]
+
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    use hermes_evolve_lm::client::ChatMessage;
+    use hermes_evolve_lm::roles::SecretKey;
+
+    use super::*;
+    use crate::transport::HttpResponse;
+
+    struct NoopTransport;
+
+    impl HttpTransport for NoopTransport {
+        fn send(&self, _request: &HttpRequest<'_>) -> Result<HttpResponse> {
+            Err(ContinuationError::runtime("unused transport"))
+        }
+    }
+
+    struct CountingTransport {
+        sends: AtomicUsize,
+        body: String,
+    }
+
+    impl HttpTransport for CountingTransport {
+        fn send(&self, _request: &HttpRequest<'_>) -> Result<HttpResponse> {
+            self.sends.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpResponse {
+                status: 200,
+                body: self.body.clone().into_bytes(),
+            })
+        }
+    }
+
+    fn authorization() -> Option<SmokeAuthorization> {
+        SmokeAuthorization::new("0".repeat(64), 1.0, 0.0).ok()
+    }
+
+    fn smoke_client(model: &str, receipts: &Path) -> Option<Nous> {
+        Nous::with_lesson_smoke_transport(
+            model,
+            512,
+            receipts.to_path_buf(),
+            "offline-fixture",
+            Arc::new(NoopTransport),
+            authorization()?,
+        )
+        .ok()
+    }
+
+    fn line(value: &Value) -> String {
+        format!("data: {value}")
+    }
+
+    fn reply(model: &str, content: &str, finish: Option<&str>, usage: Option<Value>) -> String {
+        let mut event = serde_json::json!({
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {"content": content},
+                "finish_reason": finish,
+            }],
+        });
+        if let Some(usage) = usage
+            && let Some(object) = event.as_object_mut()
+        {
+            object.insert("usage".to_owned(), usage);
+        }
+        line(&event)
+    }
+
+    fn usage(cost: f64) -> Value {
+        serde_json::json!({
+            "prompt_tokens": 120,
+            "completion_tokens": 14,
+            "cost": cost,
+        })
+    }
+
+    fn receipts(path: &Path) -> Vec<Value> {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    fn hash() -> String {
+        "0".repeat(64)
+    }
+
+    #[test]
+    fn scopes_are_exact_and_authorization_is_not_widened() {
+        assert_eq!(LESSON_SMOKE_MODELS.len(), 4);
+        assert_eq!(
+            MODELS,
+            ["anthropic/claude-opus-5.5", "openai/gpt-6.3-astra"]
+        );
+        assert!(!MODELS.contains(&LESSON_SMOKE_MODELS[0]));
+
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let receipts = temp.path().join("receipts.jsonl");
+        let Some(auth) = authorization() else {
+            return;
+        };
+        assert!(
+            Nous::with_transport_scope(
+                LESSON_SMOKE_MODELS[0],
+                512,
+                &receipts,
+                resolve_nous_key_from(Some("offline-fixture"))
+                    .unwrap_or_else(|_| { SecretKey::new("offline-fixture".to_owned()) }),
+                Arc::new(NoopTransport),
+                NousScope::Continuation,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            Nous::with_transport_scope(
+                LESSON_SMOKE_MODELS[0],
+                512,
+                &receipts,
+                resolve_nous_key_from(Some("offline-fixture"))
+                    .unwrap_or_else(|_| { SecretKey::new("offline-fixture".to_owned()) }),
+                Arc::new(NoopTransport),
+                NousScope::LessonSmoke,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            Nous::with_transport_scope(
+                MODELS[0],
+                512,
+                &receipts,
+                resolve_nous_key_from(Some("offline-fixture"))
+                    .unwrap_or_else(|_| { SecretKey::new("offline-fixture".to_owned()) }),
+                Arc::new(NoopTransport),
+                NousScope::Continuation,
+                Some(auth),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn one_authorized_client_dispatches_once_under_concurrency() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = LESSON_SMOKE_MODELS[0];
+        let messages = vec![
+            ChatMessage::new("system", "pinned public probe"),
+            ChatMessage::new("user", "answer the pinned question"),
+        ];
+        let body = request_body(model, 512, &messages);
+        let Some(auth) = SmokeAuthorization::new(sha256_str(&body), 1.0, 0.0).ok() else {
+            return;
+        };
+        let transport = Arc::new(CountingTransport {
+            sends: AtomicUsize::new(0),
+            body: format!(
+                "{}\n{}\n",
+                reply(
+                    model,
+                    "ANSWER: do-not-commit",
+                    Some("stop"),
+                    Some(usage(0.0004))
+                ),
+                "data: [DONE]"
+            ),
+        });
+        let receipts_path = temp.path().join("receipts.jsonl");
+        let Ok(client) = Nous::with_lesson_smoke_transport(
+            model,
+            512,
+            &receipts_path,
+            "offline-fixture",
+            Arc::clone(&transport) as Arc<dyn HttpTransport>,
+            auth,
+        ) else {
+            return;
+        };
+        let mut results = Vec::new();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| client.call(&messages));
+            let second = scope.spawn(|| client.call(&messages));
+            if let Ok(first) = first.join() {
+                results.push(first);
+            }
+            if let Ok(second) = second.join() {
+                results.push(second);
+            }
+        });
+        assert_eq!(transport.sends.load(Ordering::SeqCst), 1);
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(results.iter().any(|result| {
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.to_string().contains("exactly one request"))
+        }));
+        assert_eq!(receipts(&receipts_path).len(), 1);
+    }
+
+    #[test]
+    fn choice_after_finish_is_billing_only() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = LESSON_SMOKE_MODELS[0];
+        let Some(client) = smoke_client(model, &temp.path().join("receipts.jsonl")) else {
+            return;
+        };
+        let lines = [
+            reply(model, "ANSWER: ", Some("stop"), Some(usage(0.0004))),
+            reply(model, "commit", None, None),
+            "data: [DONE]".to_owned(),
+        ];
+        let result = client.call_stream(lines.iter().map(String::as_str), &hash(), 0.0);
+        let error = match result {
+            Ok(_) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("after its finish"));
+        let records = receipts(client.receipts_path());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].get("stream_failed"), Some(&Value::Bool(true)));
+        assert_eq!(records[0].get("cost").and_then(Value::as_f64), Some(0.0004));
+        assert!(records[0].get("output_sha256").is_none());
+    }
+
+    #[test]
+    fn usage_only_trailers_are_legal_and_bind_the_output_digest() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = LESSON_SMOKE_MODELS[0];
+        let path = temp.path().join("receipts.jsonl");
+        let Some(client) = smoke_client(model, &path).map(|client| client.with_bind_output(true))
+        else {
+            return;
+        };
+        let trailer = line(&serde_json::json!({"choices": [], "usage": usage(0.0004)}));
+        let lines = [
+            reply(
+                model,
+                "ANSWER: do-not-commit",
+                Some("stop"),
+                Some(usage(0.0004)),
+            ),
+            trailer,
+            "data: [DONE]".to_owned(),
+        ];
+        let Ok(output) = client.call_stream(lines.iter().map(String::as_str), &hash(), 0.0) else {
+            return;
+        };
+        assert_eq!(output.text, "ANSWER: do-not-commit");
+        let records = receipts(&path);
+        assert_eq!(records[0].get("finish"), Some(&serde_json::json!(["stop"])));
+        assert_eq!(
+            records[0].get("output_sha256").and_then(Value::as_str),
+            Some(sha256_str(&output.text).as_str())
+        );
+        assert!(records[0].get("stream_failed").is_none());
+    }
+
+    #[test]
+    fn done_is_terminal_and_nothing_after_it_is_read() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = LESSON_SMOKE_MODELS[0];
+        let Some(client) = smoke_client(model, &temp.path().join("receipts.jsonl")) else {
+            return;
+        };
+        let consumed = Cell::new(0_usize);
+        let lines = [
+            reply(
+                model,
+                "ANSWER: do-not-commit",
+                Some("stop"),
+                Some(usage(0.0004)),
+            ),
+            "data: [DONE]".to_owned(),
+            reply(model, "later", None, Some(usage(0.12))),
+        ];
+        struct CountedLines<'a> {
+            lines: &'a [String],
+            consumed: &'a Cell<usize>,
+            index: usize,
+        }
+        impl<'a> Iterator for CountedLines<'a> {
+            type Item = &'a str;
+            fn next(&mut self) -> Option<Self::Item> {
+                let line = self.lines.get(self.index)?;
+                self.index = self.index.saturating_add(1);
+                self.consumed.set(self.consumed.get().saturating_add(1));
+                Some(line.as_str())
+            }
+        }
+        let iterator = CountedLines {
+            lines: &lines,
+            consumed: &consumed,
+            index: 0,
+        };
+        let Ok(output) = client.call_stream(iterator, &hash(), 0.0) else {
+            return;
+        };
+        assert_eq!(output.text, "ANSWER: do-not-commit");
+        assert_eq!(consumed.get(), 2);
+    }
+
+    #[test]
+    fn malformed_finish_is_billing_only_and_never_stored() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = LESSON_SMOKE_MODELS[0];
+        for finish in [
+            Value::Bool(false),
+            Value::from(0_u64),
+            Value::String(String::new()),
+            Value::String(" stop".to_owned()),
+            Value::String("STOP".to_owned()),
+            Value::String("tool_calls".to_owned()),
+            Value::String("ANSWER: do-not-commit".to_owned()),
+        ] {
+            let path = temp.path().join("receipts.jsonl");
+            let _ = std::fs::remove_file(&path);
+            let Some(client) = smoke_client(model, &path) else {
+                return;
+            };
+            let bad = line(&serde_json::json!({
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "ANSWER: do-not-commit"},
+                    "finish_reason": finish,
+                }],
+                "usage": usage(0.0004),
+            }));
+            let lines = [bad, "data: [DONE]".to_owned()];
+            let result = client.call_stream(lines.iter().map(String::as_str), &hash(), 0.0);
+            let error = match result {
+                Ok(_) => String::new(),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("finish_reason"));
+            let records = receipts(&path);
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].get("finish"), Some(&serde_json::json!([])));
+            assert_eq!(records[0].get("cost").and_then(Value::as_f64), Some(0.0004));
+            assert!(!records[0].to_string().contains("do-not-commit"));
+        }
+    }
+
+    #[test]
+    fn conflicting_charges_are_never_priced() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = LESSON_SMOKE_MODELS[0];
+        let path = temp.path().join("receipts.jsonl");
+        let Some(client) = smoke_client(model, &path) else {
+            return;
+        };
+        let first = line(&serde_json::json!({
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "ANSWER: do-not-commit"},
+                "finish_reason": "stop",
+            }],
+            "usage": usage(0.0004),
+        }));
+        let second = line(&serde_json::json!({"choices": [], "usage": usage(0.1)}));
+        let third = line(&serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "later"},
+                "finish_reason": null,
+            }],
+        }));
+        let lines = [first, third, second, "data: [DONE]".to_owned()];
+        let result = client.call_stream(lines.iter().map(String::as_str), &hash(), 0.0);
+        assert!(result.is_err());
+        let records = receipts(&path);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].get("cost").is_some_and(Value::is_null));
+        assert_eq!(
+            records[0].get("reported_costs"),
+            Some(&serde_json::json!([0.0004, 0.1]))
+        );
+        assert_eq!(records[0].get("stream_failed"), Some(&Value::Bool(true)));
+
+        let clean_path = temp.path().join("clean.jsonl");
+        let Some(clean) = smoke_client(model, &clean_path) else {
+            return;
+        };
+        let clean_lines = [
+            reply(
+                model,
+                "ANSWER: do-not-commit",
+                Some("stop"),
+                Some(usage(0.0004)),
+            ),
+            line(&serde_json::json!({"choices": [], "usage": usage(0.1)})),
+            "data: [DONE]".to_owned(),
+        ];
+        let result = clean.call_stream(clean_lines.iter().map(String::as_str), &hash(), 0.0);
+        let error = match result {
+            Ok(_) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("conflicting"));
+        let records = receipts(&clean_path);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].get("cost").is_some_and(Value::is_null));
+        assert_eq!(
+            records[0].get("reported_costs"),
+            Some(&serde_json::json!([0.0004, 0.1]))
+        );
+        assert_eq!(records[0].get("stream_failed"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn duplicates_outside_the_charge_path_stay_priced() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = LESSON_SMOKE_MODELS[0];
+        let path = temp.path().join("receipts.jsonl");
+        let Some(client) = smoke_client(model, &path) else {
+            return;
+        };
+        let lines = [
+            reply(
+                model,
+                "ANSWER: do-not-commit",
+                Some("stop"),
+                Some(usage(0.0004)),
+            ),
+            "data: {\"metadata\":{\"cost\":1,\"cost\":2}}".to_owned(),
+            "data: [DONE]".to_owned(),
+        ];
+        let result = client.call_stream(lines.iter().map(String::as_str), &hash(), 0.0);
+        let error = match result {
+            Ok(_) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("duplicate"));
+        let records = receipts(&path);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].get("cost").and_then(Value::as_f64), Some(0.0004));
+        assert!(records[0].get("reported_costs").is_none());
+    }
+
+    #[test]
+    fn duplicates_on_the_charge_path_are_never_priced() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = LESSON_SMOKE_MODELS[0];
+        let path = temp.path().join("receipts.jsonl");
+        let Some(client) = smoke_client(model, &path) else {
+            return;
+        };
+        let lines = [
+            reply(
+                model,
+                "ANSWER: do-not-commit",
+                Some("stop"),
+                Some(usage(0.0004)),
+            ),
+            "data: {\"usage\":{\"cost\":0.1,\"cost\":0.2}}".to_owned(),
+            "data: [DONE]".to_owned(),
+        ];
+        let result = client.call_stream(lines.iter().map(String::as_str), &hash(), 0.0);
+        let error = match result {
+            Ok(_) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("duplicate"));
+        let records = receipts(&path);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].get("cost").is_some_and(Value::is_null));
+        assert_eq!(
+            records[0].get("reported_costs"),
+            Some(&serde_json::json!([0.0004, null]))
+        );
+    }
+
+    #[test]
+    fn missing_done_is_billing_only() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = LESSON_SMOKE_MODELS[0];
+        let path = temp.path().join("receipts.jsonl");
+        let Some(client) = smoke_client(model, &path) else {
+            return;
+        };
+        let lines = [reply(
+            model,
+            "ANSWER: do-not-commit",
+            Some("stop"),
+            Some(usage(0.00001)),
+        )];
+        let result = client.call_stream(lines.iter().map(String::as_str), &hash(), 0.0);
+        let error = match result {
+            Ok(_) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("[DONE]"));
+        let records = receipts(&path);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].get("stream_failed"), Some(&Value::Bool(true)));
+        assert_eq!(
+            records[0].get("cost").and_then(Value::as_f64),
+            Some(0.00001)
+        );
+    }
+
+    #[test]
+    fn billing_collection_is_bounded_after_the_reply_ends() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = LESSON_SMOKE_MODELS[0];
+        let Some(client) = smoke_client(model, &temp.path().join("receipts.jsonl")) else {
+            return;
+        };
+        let mut lines = vec![reply(
+            model,
+            "ANSWER: do-not-commit",
+            Some("stop"),
+            Some(usage(0.0004)),
+        )];
+        for _ in 0..50 {
+            lines.push(": keep-alive".to_owned());
+        }
+        let mut state = StreamState::default();
+        let result = client.read_smoke_stream_with(
+            &mut state,
+            lines.iter().map(String::as_str),
+            SmokeLimits {
+                lines: 5,
+                seconds: 60,
+            },
+        );
+        let error = match result {
+            Ok(()) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("without [DONE]"));
+        assert_eq!(state.costs.len(), 1);
+    }
+
+    #[test]
+    fn continuation_scope_keeps_its_inherited_reader() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = MODELS[0];
+        let Ok(client) = Nous::with_transport(
+            model,
+            512,
+            temp.path().join("receipts.jsonl"),
+            "offline-fixture",
+            Arc::new(NoopTransport),
+        ) else {
+            return;
+        };
+        let lines = [
+            reply(model, "ACTION: ", Some("stop"), Some(usage(0.0))),
+            reply(model, "look", None, None),
+            "data: [DONE]".to_owned(),
+        ];
+        let Ok(output) = client.call_stream(lines.iter().map(String::as_str), &hash(), 0.0) else {
+            return;
+        };
+        assert_eq!(output.text, "ACTION: look");
+    }
 }

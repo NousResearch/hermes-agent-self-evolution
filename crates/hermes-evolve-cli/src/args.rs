@@ -44,6 +44,8 @@ pub enum Command {
     Validate(ValidateArgs),
     /// Run an offline verification subcommand with safe file transport.
     Verify(VerifyArgs),
+    /// Run one metered lesson smoke or replay its saved evidence offline.
+    LessonSmoke(LessonSmokeArgs),
     /// Forward arguments to the target-suite command surface.
     Targets(ForwardArgs),
     /// Verify the embedded continuation manifest or run `freeze`, `verify`, `run`, or `report`.
@@ -265,6 +267,60 @@ pub struct ForwardArgs {
         required = false
     )]
     pub args: Vec<String>,
+}
+
+/// Arguments for `evolve lesson-smoke`.
+#[derive(Debug, Clone, PartialEq, Args)]
+pub struct LessonSmokeArgs {
+    /// Smoke operation to execute.
+    #[command(subcommand)]
+    pub command: LessonSmokeCommand,
+}
+
+/// Lesson-smoke operations.
+#[derive(Debug, Clone, PartialEq, Subcommand)]
+pub enum LessonSmokeCommand {
+    /// Send one metered request for the pinned public probe.
+    Run(LessonSmokeRunArgs),
+    /// Replay the saved plan, receipt and result offline.
+    Verify(LessonSmokeVerifyArgs),
+}
+
+/// Flags for `evolve lesson-smoke run`; every flag is required.
+#[derive(Debug, Clone, PartialEq, Args)]
+pub struct LessonSmokeRunArgs {
+    /// Request mode; only `smoke` is accepted.
+    #[arg(long, value_name = "MODE")]
+    pub mode: String,
+    /// Request provider; only `nous` is accepted.
+    #[arg(long, value_name = "PROVIDER")]
+    pub provider: String,
+    /// Exact approved route identifier.
+    #[arg(long, value_name = "IDENTIFIER")]
+    pub model: String,
+    /// Output token limit.
+    #[arg(long = "max-tokens", value_name = "N", allow_hyphen_values = true)]
+    pub max_tokens: i64,
+    /// Request count; must be one.
+    #[arg(long = "max-requests", value_name = "N", allow_hyphen_values = true)]
+    pub max_requests: i64,
+    /// Positive finite charge cap in USD.
+    #[arg(long = "max-usd", value_name = "USD", allow_hyphen_values = true)]
+    pub max_usd: f64,
+    /// Pinned probe identifier.
+    #[arg(long = "lesson-id", value_name = "ID")]
+    pub lesson_id: String,
+    /// Result path; plan and receipt paths derive from it.
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+}
+
+/// Arguments for `evolve lesson-smoke verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct LessonSmokeVerifyArgs {
+    /// Result path written by `run`.
+    #[arg(value_name = "PATH")]
+    pub out: PathBuf,
 }
 
 /// Arguments for `evolve routing`.

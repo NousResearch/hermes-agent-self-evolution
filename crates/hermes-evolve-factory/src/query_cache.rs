@@ -36,6 +36,10 @@ use crate::{FactoryError, Result};
 pub const FIELDS: [&str; 2] = ["name", "description"];
 /// Decision memo capacity before the whole memo is dropped.
 pub const MAX_ENTRIES: usize = 1_000_000;
+/// Query-token memo capacity before further queries stop being memoized.
+pub const MAX_QUERY_TOKENS: usize = 65_536;
+/// Per-view term memo capacity before further terms stop being memoized.
+pub const MAX_TERM_ENTRIES: usize = 4_096;
 
 /// Reports whether only the stock lexical router ranking is reproduced here.
 pub fn supports(selector: &LexicalSelector) -> bool {
@@ -88,6 +92,8 @@ pub struct QueryCache<'a> {
     query_tokens: RefCell<HashMap<String, Vec<String>>>,
     memo: RefCell<HashMap<CacheKey, Decision>>,
     max_entries: usize,
+    max_query_tokens: usize,
+    max_term_entries: usize,
     hits: Cell<usize>,
     misses: Cell<usize>,
 }
@@ -98,6 +104,27 @@ impl<'a> QueryCache<'a> {
     /// Refuses selectors other than the stock lexical router; check
     /// [`supports`] first to fall back to the public grader instead.
     pub fn new(catalog: &'a SkillCatalog, selector: &'a LexicalSelector) -> Result<Self> {
+        Self::with_limits(
+            catalog,
+            selector,
+            MAX_ENTRIES,
+            MAX_QUERY_TOKENS,
+            MAX_TERM_ENTRIES,
+        )
+    }
+
+    /// Build a cache with explicit map capacities.
+    ///
+    /// A full decision memo is dropped before the next insert. Full auxiliary
+    /// memos stop accepting entries, so memory stays bounded while every
+    /// decision remains exactly the uncached result.
+    pub fn with_limits(
+        catalog: &'a SkillCatalog,
+        selector: &'a LexicalSelector,
+        max_entries: usize,
+        max_query_tokens: usize,
+        max_term_entries: usize,
+    ) -> Result<Self> {
         if !supports(selector) {
             return Err(FactoryError::Value(
                 "query cache supports only the default LexicalSelector".to_owned(),
@@ -147,7 +174,9 @@ impl<'a> QueryCache<'a> {
             first,
             query_tokens: RefCell::new(HashMap::new()),
             memo: RefCell::new(HashMap::new()),
-            max_entries: MAX_ENTRIES,
+            max_entries,
+            max_query_tokens,
+            max_term_entries,
             hits: Cell::new(0),
             misses: Cell::new(0),
         })
@@ -245,9 +274,10 @@ impl<'a> QueryCache<'a> {
             return found.clone();
         }
         let tokens = tokenize(query);
-        self.query_tokens
-            .borrow_mut()
-            .insert(query.to_owned(), tokens.clone());
+        let mut memo = self.query_tokens.borrow_mut();
+        if memo.len() < self.max_query_tokens {
+            memo.insert(query.to_owned(), tokens.clone());
+        }
         tokens
     }
 
@@ -300,7 +330,9 @@ impl<'a> QueryCache<'a> {
                 .ln()
         };
         let entry = (idf, rows);
-        view.term_memo.insert(term.to_owned(), entry.clone());
+        if view.term_memo.len() < self.max_term_entries {
+            view.term_memo.insert(term.to_owned(), entry.clone());
+        }
         entry
     }
 
@@ -365,5 +397,75 @@ impl<'a> QueryCache<'a> {
     pub fn close(&self) {
         self.memo.borrow_mut().clear();
         self.query_tokens.borrow_mut().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::float_cmp, clippy::too_many_lines, clippy::type_complexity)]
+
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::routing::{SkillCatalog, SkillEntry};
+
+    fn fixture() -> Option<(SkillCatalog, LexicalSelector, SkillCatalog)> {
+        let catalog = SkillCatalog::new(vec![
+            SkillEntry::new("alpha-skill", "organize inventory items"),
+            SkillEntry::new("beta-skill", "plan calendar entries"),
+        ])
+        .ok()?;
+        let selector = LexicalSelector::default();
+        let mut descriptions = HashMap::new();
+        descriptions.insert(
+            "alpha-skill".to_owned(),
+            "organize inventory items list".to_owned(),
+        );
+        let candidate = catalog.with_descriptions(&descriptions).ok()?;
+        Some((catalog, selector, candidate))
+    }
+
+    #[test]
+    fn auxiliary_memos_stop_at_their_capacity_without_changing_results() {
+        let Some((catalog, selector, candidate)) = fixture() else {
+            return;
+        };
+        let Ok(cache) = QueryCache::with_limits(&catalog, &selector, 8, 2, 2) else {
+            return;
+        };
+        for query in ["alpha one", "alpha two", "alpha three"] {
+            let _ = cache.toks(query);
+        }
+        assert_eq!(cache.query_tokens.borrow().len(), 2);
+
+        let Ok(mut view) = cache.view(&candidate) else {
+            return;
+        };
+        for term in ["alpha", "beta", "gamma", "delta"] {
+            let bounded = cache.term(&mut view, term);
+            let Ok(fresh_cache) = QueryCache::new(&catalog, &selector) else {
+                return;
+            };
+            let Ok(mut fresh_view) = fresh_cache.view(&candidate) else {
+                return;
+            };
+            assert_eq!(bounded, fresh_cache.term(&mut fresh_view, term));
+        }
+        assert_eq!(view.term_memo.len(), 2);
+
+        let bounded_decision = cache.decide(&mut view, "alpha inventory");
+        let Ok(uncapped_cache) = QueryCache::new(&catalog, &selector) else {
+            return;
+        };
+        let Ok(mut uncapped_view) = uncapped_cache.view(&candidate) else {
+            return;
+        };
+        let uncapped_decision = uncapped_cache.decide(&mut uncapped_view, "alpha inventory");
+        let (Ok(bounded), Ok(uncapped)) = (bounded_decision, uncapped_decision) else {
+            return;
+        };
+        assert_eq!(bounded.selected, uncapped.selected);
+        assert_eq!(bounded.abstained, uncapped.abstained);
+        assert_eq!(bounded.scores, uncapped.scores);
     }
 }

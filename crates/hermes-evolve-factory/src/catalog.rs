@@ -557,7 +557,14 @@ pub struct CatalogGrader<'a, S: Selector + ?Sized> {
     memo: HashMap<Vec<u64>, Option<SkillCatalog>>,
     query_cache: Option<&'a QueryCache<'a>>,
     views: HashMap<Vec<u64>, QueryView>,
+    memo_limit: usize,
+    views_limit: usize,
 }
+
+/// Candidate memo capacity before the candidate memo and views are dropped.
+pub const MAX_GRADER_MEMO: usize = 100_000;
+/// Per-policy view capacity before the view map is dropped.
+pub const MAX_GRADER_VIEWS: usize = 4_096;
 
 impl<'a, S: Selector + ?Sized> CatalogGrader<'a, S> {
     /// Construct a grader over the train-only dataset.
@@ -581,13 +588,23 @@ impl<'a, S: Selector + ?Sized> CatalogGrader<'a, S> {
             memo: HashMap::new(),
             query_cache: None,
             views: HashMap::new(),
+            memo_limit: MAX_GRADER_MEMO,
+            views_limit: MAX_GRADER_VIEWS,
         })
+    }
+
+    /// Override both cache capacities for a bounded regression check.
+    #[cfg(test)]
+    fn set_cache_limits(&mut self, memo_limit: usize, views_limit: usize) {
+        self.memo_limit = memo_limit;
+        self.views_limit = views_limit;
     }
 
     /// Grade one policy against one train example ID.
     ///
     /// With a query cache attached, only the routing decision comes from the
     /// cache; the loss is always scored against this example's own label.
+    #[allow(clippy::cognitive_complexity)]
     pub fn grade(&mut self, policy: &[u64], task: &str) -> Result<Option<Loss>> {
         let Self {
             catalog,
@@ -597,8 +614,14 @@ impl<'a, S: Selector + ?Sized> CatalogGrader<'a, S> {
             memo,
             query_cache,
             views,
+            memo_limit,
+            views_limit,
         } = self;
         if !memo.contains_key(policy) {
+            if memo.len() >= *memo_limit {
+                memo.clear();
+                views.clear();
+            }
             let built = build(catalog, slots, policy);
             memo.insert(policy.to_vec(), built);
         }
@@ -612,6 +635,9 @@ impl<'a, S: Selector + ?Sized> CatalogGrader<'a, S> {
             None => selector.select(&example.query, candidate),
             Some(cache) => {
                 if !views.contains_key(policy) {
+                    if views.len() >= *views_limit {
+                        views.clear();
+                    }
                     let view = cache.view(candidate)?;
                     views.insert(policy.to_vec(), view);
                 }
@@ -1702,10 +1728,18 @@ pub fn main(argv: &[String]) -> i32 {
         }
         CliParse::Args(parsed_args) => parsed_args,
     };
+    if parsed.policies < 0 {
+        eprintln!("error: --policies must be a nonnegative integer");
+        return 2;
+    }
     if parsed.seeds < 1 || parsed.policies < 1 {
         eprintln!("error: --seeds and --policies must be >= 1");
         return 2;
     }
+    let Ok(policies) = u64::try_from(parsed.policies) else {
+        eprintln!("error: --policies must be a nonnegative integer");
+        return 2;
+    };
     if let Err(error) = attach_routing(parsed.routing_root.as_deref()) {
         eprintln!("error: {error}");
         return 2;
@@ -1726,7 +1760,7 @@ pub fn main(argv: &[String]) -> i32 {
         &parsed.skills_dir,
         &dataset,
         &seed_values,
-        u64::try_from(parsed.policies).unwrap_or(u64::MAX),
+        policies,
         options,
     ) {
         Ok(report) => report,
@@ -1777,4 +1811,98 @@ pub fn main(argv: &[String]) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod cache_bound_tests {
+    #![allow(clippy::float_cmp, clippy::too_many_lines, clippy::type_complexity)]
+
+    use super::*;
+    use crate::query_cache::QueryCache;
+    use crate::routing::{
+        LexicalSelector, RoutingDataset, RoutingExample, SkillCatalog, SkillEntry,
+    };
+
+    fn grader_fixture() -> Option<(SkillCatalog, LexicalSelector, RoutingDataset, Vec<EditSlot>)> {
+        let catalog = SkillCatalog::new(vec![
+            SkillEntry::new("alpha-skill", "organize inventory items"),
+            SkillEntry::new("beta-skill", "plan calendar entries"),
+        ])
+        .ok()?;
+        let selector = LexicalSelector::default();
+        let dataset = RoutingDataset {
+            examples: vec![RoutingExample::new(
+                "a",
+                "organize inventory",
+                Some("alpha-skill"),
+                "train",
+            )],
+        };
+        let slots = vec![EditSlot {
+            source: "a".to_owned(),
+            kind: "boost".to_owned(),
+            skill: "alpha-skill".to_owned(),
+            options: vec![
+                (
+                    "alpha-skill".to_owned(),
+                    "inventory".to_owned(),
+                    "inventory list".to_owned(),
+                ),
+                (
+                    "alpha-skill".to_owned(),
+                    "inventory".to_owned(),
+                    "inventory table".to_owned(),
+                ),
+            ],
+        }];
+        Some((catalog, selector, dataset, slots))
+    }
+
+    #[test]
+    fn grader_caches_stay_bounded_and_losses_are_unchanged() {
+        let Some((catalog, selector, dataset, slots)) = grader_fixture() else {
+            return;
+        };
+        let Ok(cache) = QueryCache::new(&catalog, &selector) else {
+            return;
+        };
+        let Ok(mut capped) =
+            CatalogGrader::with_query_cache(&catalog, &slots, &dataset, &selector, &cache)
+        else {
+            return;
+        };
+        capped.set_cache_limits(1, 1);
+        let first = capped.grade(&[1], "a");
+        let second = capped.grade(&[2], "a");
+        let third = capped.grade(&[1], "a");
+        assert!(capped.memo.len() <= 1);
+        assert!(capped.views.len() <= 1);
+
+        let Ok(plain_cache) = QueryCache::new(&catalog, &selector) else {
+            return;
+        };
+        let Ok(mut plain) =
+            CatalogGrader::with_query_cache(&catalog, &slots, &dataset, &selector, &plain_cache)
+        else {
+            return;
+        };
+        assert_eq!(first.ok().flatten(), plain.grade(&[1], "a").ok().flatten());
+        assert_eq!(second.ok().flatten(), plain.grade(&[2], "a").ok().flatten());
+        assert_eq!(third.ok().flatten(), plain.grade(&[1], "a").ok().flatten());
+    }
+
+    #[test]
+    fn catalog_main_refuses_negative_policies() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let skills = temp.path().display().to_string();
+        let args = vec![
+            "--skills-dir".to_owned(),
+            skills,
+            "--policies".to_owned(),
+            "-1".to_owned(),
+        ];
+        assert_eq!(main(&args), 2);
+    }
 }
