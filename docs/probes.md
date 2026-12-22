@@ -171,8 +171,10 @@ case. Use an independent execution check for code, not just a required spelling.
 ## Usage
 
 * `python -m evolution.skills.evolve_skill --skill X …`: the gate runs automatically when a sidecar exists,
-  after the structural constraints pass. Its report is saved as `lesson_probes.json` in the run directory, and a
-  failure produces the status `constraints_failed`. Turn it off with `--no-lesson-probes`.
+  after the structural constraints pass. See `lesson_probes.json` for the verdict. A regression or
+  inconclusive result blocks the change with `constraints_failed` (exit 3). A probe execution error
+  or invalid report returns `evaluation_failed` (exit 1, stage `lesson_probes`), preserving the
+  proposal separately without claiming a regression. Turn it off with `--no-lesson-probes`.
 * `python -m evolution.skills.lesson_probes --baseline A/SKILL.md --candidate B.md [--probes F] [--report R.json]
   [--responder extractive|model:<id>]` exits 0 on pass and 2 on fail. `extractive` is an offline,
   deterministic stand-in agent: it returns the two skill paragraphs that share the most words with the scenario.
