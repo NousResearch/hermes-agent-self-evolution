@@ -184,7 +184,9 @@ def evaluate(manifest: dict, sealed: dict, frozen: dict, control: bytes, candida
     # Every sealed paper has the same primary tasks. Count binary scores first:
     # summing six rounded thirds can put a true 6/120 gain below the 0.05 gate.
     primary_tasks = sum(len(row["control"]) for row in per_paper.values())
-    delta = sum(sum(row["candidate"]) - sum(row["control"]) for row in per_paper.values()) / primary_tasks
+    control_hits = sum(sum(row["control"]) for row in per_paper.values())
+    candidate_hits = sum(sum(row["candidate"]) for row in per_paper.values())
+    delta = (candidate_hits - control_hits) / primary_tasks
     regressions = sum(c < b for b, c in zip(base, cand))
     task_losses = sum(c < b for row in per_paper.values()
                       for b, c in zip(row["control"], row["candidate"], strict=True))
@@ -215,8 +217,8 @@ def evaluate(manifest: dict, sealed: dict, frozen: dict, control: bytes, candida
         "diagnostic_only": ["year"],
         "by_kind": {kind: {arm: round(sum(values) / len(values), 6)
                            for arm, values in scores.items()} for kind, scores in by_kind.items()},
-        "control_mean": round(sum(base) / len(papers), 6),
-        "candidate_mean": round(sum(cand) / len(papers), 6),
+        "control_mean": round(control_hits / primary_tasks, 6),
+        "candidate_mean": round(candidate_hits / primary_tasks, 6),
         "delta": delta,
         "p_value": p_value,
         "improved_papers": sum(c > b for b, c in zip(base, cand)),
