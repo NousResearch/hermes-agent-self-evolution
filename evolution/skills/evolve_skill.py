@@ -277,13 +277,31 @@ def _keyword_tail(baseline, evolved, *, max_n: int, max_states: int) -> float | 
     return (hits if cap == losses else (1 << n) - hits) / (1 << n)
 
 
-def _score_holdout(module, examples, metric) -> list[float | Fraction]:
+def _is_timeout(exc: BaseException) -> bool:
+    """Whether a timeout caused this error, by class only: messages can quote the request.
+
+    DSPy reports a client read timeout as LMTransportError, like a refused
+    connection. Only the explicit cause chain tells them apart.
+    """
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, (TimeoutError, dspy.LMTimeoutError)):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__
+    return False
+
+
+def _score_holdout(module, examples, metric, at: Optional[dict] = None) -> list[float | Fraction]:
+    at = {} if at is None else at
     scores = []
     for ex in examples:
+        at["phase"] = "response"
         pred = module(task_input=ex.task_input)
         output = getattr(pred, "output", None)
         if not isinstance(output, str) or not output.strip():
             raise EvolutionError("Missing or blank holdout output")
+        at["phase"] = "grading"
         score = metric(ex, pred)
         if not 0 <= score <= 1:
             raise EvolutionError("Invalid holdout score")
@@ -291,18 +309,24 @@ def _score_holdout(module, examples, metric) -> list[float | Fraction]:
     return scores
 
 
-def _score_pairs(baseline, candidate, examples, metric, units, seed):
-    """One independent order draw per inference unit, not per turn."""
+def _score_pairs(baseline, candidate, examples, metric, units, seed, at: Optional[dict] = None):
+    """One independent order draw per inference unit, not per turn.
+
+    ``at`` tracks the measurement in progress, so a caller can attribute an
+    exception without wrapping it or reading its message.
+    """
+    at = {} if at is None else at
     rng = random.Random(f"holdout-order:{seed}")
     first = {unit: rng.getrandbits(1) for unit in dict.fromkeys(units)}
     modules = (baseline, candidate)
     scores = ([], [])
     order = []
-    for ex, unit in zip(examples, units, strict=True):
+    for case, (ex, unit) in enumerate(zip(examples, units, strict=True), 1):
         start = first[unit]
         order.append(start)
-        for arm in (start, 1 - start):
-            scores[arm].extend(_score_holdout(modules[arm], [ex], metric))
+        for position, arm in enumerate((start, 1 - start), 1):
+            at.update(arm=("baseline", "evolved")[arm], case=case, arm_position=position)
+            scores[arm].extend(_score_holdout(modules[arm], [ex], metric, at))
     return scores[0], scores[1], order
 
 
@@ -749,17 +773,25 @@ def evolve(
     # ── 8. Evaluate on holdout set ──────────────────────────────────────
     start_stage("holdout")
     console.print(f"\n[bold]Evaluating on holdout set ({len(holdout)} examples)[/bold]")
+    at, failed = {}, None
     try:
         with dspy.context(lm=task_lm):
             baseline_scores, evolved_scores, order = _score_pairs(
                 baseline_module, optimized_module, holdout,
-                make_skill_metric(judge, exact=metric == "exact", holdout=True), units, config.seed)
-    except BudgetExhausted:
-        return budget_stop("holdout")
+                make_skill_metric(judge, exact=metric == "exact", holdout=True), units, config.seed, at=at)
     except Exception as exc:
-        finish("evaluation_failed", failure_stage="holdout", failure_type=type(exc).__name__,
+        failed = (type(exc).__name__, isinstance(exc, BudgetExhausted))
+        metrics["holdout_failure"] = {**at, "timed_out": _is_timeout(exc)}
+    if failed is not None:
+        # Outside the handler, so the provider error is not chained: its message
+        # and traceback can carry the held-out request or the response.
+        kind, budget_spent = failed
+        if budget_spent:
+            return budget_stop("holdout")
+        finish("evaluation_failed", failure_stage="holdout", failure_type=kind,
                baseline_score=None, evolved_score=None, improvement=None, p_value=None)
-        raise EvolutionError(f"Incomplete holdout ({type(exc).__name__}); no verdict") from exc
+        where = f"{at['arm']} arm, case {at['case']}, {at['phase']}" if at else "before the first case"
+        raise EvolutionError(f"Incomplete holdout ({kind}): {where}; no verdict")
     base_units = _means(units, baseline_scores)
     new_units = _means(units, evolved_scores)
     avg_baseline = sum(base_units) / len(base_units)
