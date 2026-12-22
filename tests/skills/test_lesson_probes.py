@@ -353,9 +353,9 @@ def test_lesson_budget_refusal_preserves_candidate_without_a_verdict(tmp_path, m
     assert (run / "evolved_candidate.md").read_text() != skill.read_text()
 
 
-@pytest.mark.parametrize("unavailable", [False, True])
-def test_evolve_blocks_lesson_deleting_candidate(tmp_path, monkeypatch, unavailable):
-    """A measurable regression and an unavailable evaluation both block application, for different reasons."""
+@pytest.mark.parametrize("verdict", ["regression", "inconclusive", "error", "invalid"])
+def test_evolve_blocks_lesson_deleting_candidate(tmp_path, monkeypatch, verdict):
+    """Regression/inconclusive block as constraints_failed; an unavailable evaluation as evaluation_failed."""
     import dspy
 
     from evolution.skills import evolve_skill as es
@@ -376,17 +376,30 @@ def test_evolve_blocks_lesson_deleting_candidate(tmp_path, monkeypatch, unavaila
     def broken(text, scenario):
         raise ValueError("no measurement")
 
-    monkeypatch.setattr(lp, "dspy_responder", lambda lm: broken if unavailable else extractive_responder)
+    responder = {"error": broken, "inconclusive": lambda text, scenario: ""}.get(verdict, extractive_responder)
+    monkeypatch.setattr(lp, "dspy_responder", lambda lm: responder)
+    gate = lp.gate
+
+    def forced_invalid(*a, **k):  # forced path: preflight normally rejects an invalid sidecar
+        res, rep = gate(*a, **k)
+        rep.error = "forced invalid report"
+        return res, rep
+
+    if verdict == "invalid":
+        monkeypatch.setattr(lp, "gate", forced_invalid)
     result = es.evolve(str(skill), eval_source="golden", dataset_path=str(data), metric="heuristic",
                        eval_model="openai/task", optimizer_model="openai/refl", hermes_repo=str(tmp_path), output_dir=str(tmp_path / "out"))
-    if unavailable:
+    run = Path(result["output_dir"])
+    assert json.loads((run / "lesson_probes.json").read_text())["verdict"] == verdict
+    if verdict in {"error", "invalid"}:
         assert result["status"] == "evaluation_failed" and result["failure_stage"] == "lesson_probes"
-        run = Path(result["output_dir"])
-        assert json.loads((run / "lesson_probes.json").read_text())["verdict"] == "error"
+        assert all(result[k] is None for k in ("baseline_score", "evolved_score", "improvement", "p_value"))
         assert (run / "evolved_skill.md").read_bytes() == skill.read_bytes()
         assert not (run / "skill.diff").read_bytes() and (run / "candidate.diff").read_bytes()
         return
-    assert result["status"] == "constraints_failed"
+    assert result["status"] == "constraints_failed" and (run / "skill.diff").read_bytes()
+    if verdict == "inconclusive":
+        return
     probe = [c for c in result["constraints"] if c["name"] == "lesson_probes"][0]
     assert not probe["passed"] and "migrations" in probe["message"]
     saved = json.loads((Path(result["output_dir"]) / "lesson_probes.json").read_text())
