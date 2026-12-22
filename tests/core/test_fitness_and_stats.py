@@ -72,6 +72,16 @@ def test_equal_family_effects_keep_the_same_exact_tail_at_half_scale():
         ) == expected
 
 
+def test_unanimous_unequal_gains_have_an_exact_tail_without_sampling():
+    # Seventeen improvements cross the usual enumeration cutoff. Ties add no signs.
+    base = [0] * 17 + [1]
+    improved = [1 / 3, 2 / 3] * 8 + [1, 1]
+    for seed in (0, 7):
+        assert paired_permutation_pvalue(base, improved, seed=seed) == 2 ** -17
+        assert paired_permutation_pvalue(improved, base, seed=seed) == 1.0
+    assert paired_permutation_pvalue([0] * 1075, [1, 2] + [1] * 1073) == math.ulp(0.0)
+
+
 def test_unequal_effects_still_use_their_magnitudes():
     # Two small wins cannot outweigh the one large loss in most flips.
     assert paired_permutation_pvalue([0, 0, 1], [.25, .25, 0]) == 5 / 8
