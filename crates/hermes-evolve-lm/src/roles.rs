@@ -156,6 +156,8 @@ pub struct Endpoint {
     api_base: String,
     api_key_env: Option<String>,
     allow_remote: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    allow_private_hosts: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -165,6 +167,8 @@ struct RawEndpoint {
     api_key_env: Option<String>,
     #[serde(default)]
     allow_remote: bool,
+    #[serde(default)]
+    allow_private_hosts: Vec<String>,
 }
 
 impl<'de> Deserialize<'de> for Endpoint {
@@ -173,10 +177,11 @@ impl<'de> Deserialize<'de> for Endpoint {
         D: serde::Deserializer<'de>,
     {
         let raw = RawEndpoint::deserialize(deserializer)?;
-        Self::new(
+        Self::with_private_hosts(
             raw.api_base.as_str(),
             raw.api_key_env.as_deref(),
             raw.allow_remote,
+            &raw.allow_private_hosts,
         )
         .map_err(<D::Error as serde::de::Error>::custom)
     }
@@ -189,8 +194,30 @@ impl Endpoint {
         api_key_env: Option<&str>,
         allow_remote: bool,
     ) -> Result<Self> {
+        Self::with_private_hosts(api_base, api_key_env, allow_remote, &[])
+    }
+
+    /// Validate explicit endpoint settings with private-host allowlist entries.
+    ///
+    /// Each entry must be an exact lowercase ASCII hostname; wildcards, ports,
+    /// IP literals, and local hostnames are rejected. Because every listed
+    /// host is by construction non-local, endpoint validation keeps the
+    /// allowlist HTTPS-only: plain HTTP for a listed host is refused.
+    pub fn with_private_hosts(
+        api_base: impl Into<String>,
+        api_key_env: Option<&str>,
+        allow_remote: bool,
+        allow_private_hosts: &[String],
+    ) -> Result<Self> {
         let api_base = api_base.into();
         validate_api_base(&api_base, allow_remote)?;
+        let mut hosts: Vec<String> = Vec::with_capacity(allow_private_hosts.len());
+        for host in allow_private_hosts {
+            validate_private_host(host)?;
+            if !hosts.contains(host) {
+                hosts.push(host.clone());
+            }
+        }
         let api_key_env = match api_key_env {
             Some(name) => {
                 validate_api_key_env(name)?;
@@ -202,6 +229,7 @@ impl Endpoint {
             api_base,
             api_key_env,
             allow_remote,
+            allow_private_hosts: hosts,
         })
     }
 
@@ -218,6 +246,11 @@ impl Endpoint {
     /// Report whether remote hosts were explicitly permitted.
     pub fn allow_remote(&self) -> bool {
         self.allow_remote
+    }
+
+    /// Return the exact hostnames allowed to resolve to private addresses.
+    pub fn allow_private_hosts(&self) -> &[String] {
+        &self.allow_private_hosts
     }
 
     /// Report whether the host is loopback or private (RFC1918 / IPv6 ULA).
@@ -1481,6 +1514,48 @@ fn is_env_var_name(name: &str) -> bool {
     saw_alphanumeric
 }
 
+/// Validate one `--allow-private-host` entry.
+///
+/// Entries must be exact lowercase ASCII hostnames: no wildcards, ports,
+/// schemes, or surrounding whitespace, and no IP literals or already-local
+/// names (those never need the allowlist). Matching against a resolved host is
+/// a plain string comparison, so nothing looser than a hostname can be
+/// expressed here.
+fn validate_private_host(host: &str) -> Result<()> {
+    let invalid = || {
+        LmError::Config(format!(
+            "allow-private-host entries must be exact lowercase ASCII hostnames without wildcards, ports, or IP literals, got '{host}'"
+        ))
+    };
+    if host.is_empty() || host.len() > 253 || !host.is_ascii() {
+        return Err(invalid());
+    }
+    if host.chars().any(|character| {
+        !(character.is_ascii_lowercase()
+            || character.is_ascii_digit()
+            || matches!(character, '-' | '.'))
+    }) {
+        return Err(invalid());
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(invalid());
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(invalid());
+        }
+    }
+    if host.parse::<Ipv4Addr>().is_ok() || host.parse::<Ipv6Addr>().is_ok() {
+        return Err(invalid());
+    }
+    if is_local_host(host) {
+        return Err(LmError::Config(format!(
+            "allow-private-host entry '{host}' is already a local host; only remote hostnames need the allowlist"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_host(raw: &str) -> Option<String> {
     let (_, remainder) = raw.split_once("://")?;
     let authority = authority_of(remainder)?;
@@ -1881,6 +1956,7 @@ mod tests {
             api_base: "http://localhost:8080/v1".to_owned(),
             api_key_env: Some("sk_live_fake_12345".to_owned()),
             allow_remote: false,
+            allow_private_hosts: Vec::new(),
         };
         let error = endpoint
             .resolve_key_from(|_| Some("must-not-be-read".to_owned()))
@@ -1897,6 +1973,7 @@ mod tests {
             api_base: "http://localhost:8080/v1".to_owned(),
             api_key_env: Some("AWS_SECRET_ACCESS_KEY".to_owned()),
             allow_remote: false,
+            allow_private_hosts: Vec::new(),
         };
         let error = endpoint
             .resolve_key_from(|_| Some("must-not-be-read".to_owned()))
@@ -1946,5 +2023,116 @@ mod tests {
         assert!(!has_credentials(None));
         assert!(!is_local_host("fe80::1%eth0"));
         assert!(parse_host("http://user:secret@localhost/v1").is_none());
+    }
+
+    #[test]
+    fn private_host_allowlist_accepts_exact_remote_hostnames() {
+        let host = "mad-router.mad-proxy.svc.cluster.local";
+        let endpoint = Endpoint::with_private_hosts(
+            format!("https://{host}/v1"),
+            None,
+            true,
+            &[host.to_owned()],
+        )
+        .expect("listed https endpoint");
+        assert_eq!(endpoint.allow_private_hosts().len(), 1);
+        assert_eq!(endpoint.allow_private_hosts()[0], host);
+        // Duplicates collapse and the endpoint itself still validates.
+        let endpoint = Endpoint::with_private_hosts(
+            format!("https://{host}/v1"),
+            None,
+            true,
+            &[host.to_owned(), host.to_owned()],
+        )
+        .expect("listed https endpoint");
+        assert_eq!(endpoint.allow_private_hosts().len(), 1);
+        assert_eq!(endpoint.allow_private_hosts()[0], host);
+    }
+
+    #[test]
+    fn private_host_allowlist_is_https_only_for_listed_hosts() {
+        let host = "mad-router.mad-proxy.svc.cluster.local";
+        // Plain HTTP for a listed host is refused: a listed host is never
+        // local, so the remote-HTTPS rule applies.
+        let error = Endpoint::with_private_hosts(
+            format!("http://{host}/v1"),
+            None,
+            true,
+            &[host.to_owned()],
+        )
+        .expect_err("listed host over plain http");
+        let message = error.to_string();
+        assert!(
+            message.contains("remote endpoints must use https"),
+            "{message}"
+        );
+        // And without remote permission the same host is refused up front.
+        assert!(
+            Endpoint::with_private_hosts(
+                format!("https://{host}/v1"),
+                None,
+                false,
+                &[host.to_owned()]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn private_host_allowlist_rejects_wildcards_and_non_hostnames() {
+        for bad in [
+            "*.lan",
+            "mad-router.*",
+            "",
+            "Mad-Router.internal",
+            "MAD-ROUTER.INTERNAL",
+            "mad router",
+            "mad-router.internal:443",
+            "https://mad-router.internal",
+            "mad-router.internal/",
+            "10.96.0.10",
+            "::1",
+            "localhost",
+            "worker.localhost",
+            "127.0.0.1",
+            "-leading.example",
+            "trailing-.example",
+            "a..b",
+            ".mad-router.internal",
+            "mad-router.internal.",
+        ] {
+            let error = Endpoint::with_private_hosts(
+                "https://api.example.com/v1",
+                None,
+                true,
+                &[bad.to_owned()],
+            )
+            .expect_err("invalid allowlist entry");
+            assert!(matches!(error, LmError::Config(_)), "{bad}: {error}");
+        }
+        // The wildcard refusal names the flag contract.
+        let error = Endpoint::with_private_hosts(
+            "https://api.example.com/v1",
+            None,
+            true,
+            &["*.lan".to_owned()],
+        )
+        .expect_err("wildcard entry");
+        assert!(error.to_string().contains("without wildcards"), "{}", error);
+    }
+
+    #[test]
+    fn local_http_endpoints_stay_usable_while_the_allowlist_is_set() {
+        // Mixed local-HTTP plus remote-HTTPS setups keep working: the
+        // allowlist does not turn a local loopback endpoint into a refused
+        // one, because the listed hosts only ever describe remote names.
+        let endpoint = Endpoint::with_private_hosts(
+            "http://127.0.0.1:8000/v1",
+            None,
+            true,
+            &["mad-router.mad-proxy.svc.cluster.local".to_owned()],
+        )
+        .expect("local http endpoint with allowlist");
+        assert!(endpoint.is_local());
     }
 }

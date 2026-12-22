@@ -241,11 +241,13 @@ pub fn verify_model(response: &LlmResponse, expected: &str, role: &str) -> Resul
     Ok(())
 }
 
-/// Return the model identifier with its first routing prefix removed.
+/// Return the model identifier a well-behaved endpoint reports for `model`.
+///
+/// Endpoints echo the wire identifier back, and only one leading `openai/`
+/// provider prefix is stripped on the wire, so the default expectation keeps
+/// every other prefix intact (`azure/foo` expects `azure/foo`).
 pub fn default_served_model(model: &str) -> String {
-    model
-        .split_once('/')
-        .map_or_else(|| model.to_owned(), |(_, rest)| rest.to_owned())
+    model.strip_prefix("openai/").unwrap_or(model).to_owned()
 }
 
 /// One direct exact-label invocation per decision, without adapter fallback.

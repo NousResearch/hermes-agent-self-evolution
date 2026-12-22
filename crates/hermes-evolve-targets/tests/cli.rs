@@ -59,9 +59,7 @@ impl Lm for FnLm {
 }
 
 fn strip_first_prefix(model: &str) -> String {
-    model
-        .split_once('/')
-        .map_or_else(|| model.to_owned(), |(_, rest)| rest.to_owned())
+    model.strip_prefix("openai/").unwrap_or(model).to_owned()
 }
 
 struct MockBackend;

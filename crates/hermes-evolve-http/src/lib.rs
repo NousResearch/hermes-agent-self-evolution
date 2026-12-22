@@ -48,6 +48,7 @@ pub(crate) fn build_agent(
     timeout: Duration,
     https_only: bool,
     require_public_ip: bool,
+    allow_private_hosts: Arc<[String]>,
 ) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .tls_config(tls_config.clone())
@@ -65,6 +66,7 @@ pub(crate) fn build_agent(
         DefaultConnector::default(),
         FilteringResolver {
             require_public_ip,
+            allow_private_hosts,
             inner: DefaultResolver::default(),
         },
     )
@@ -154,19 +156,81 @@ fn is_local_endpoint_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// IPv6 cloud instance-metadata endpoint used by some providers.
+const IPV6_CLOUD_METADATA: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
+/// Addresses an explicitly allowlisted private host may resolve to.
+///
+/// Only RFC1918 and IPv6 unique-local space is permitted: loopback
+/// (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), and the
+/// cloud metadata endpoints (`169.254.169.254`, `fd00:ec2::254`) stay strictly
+/// refused even for listed hosts, so an allowlist entry can never be turned
+/// into an SSRF probe of local services.
+fn is_allowlisted_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(address) => address.is_private(),
+        IpAddr::V6(address) => {
+            if let Some(mapped) = address.to_ipv4_mapped() {
+                return mapped.is_private();
+            }
+            (address.octets()[0] & 0xfe) == 0xfc && address != IPV6_CLOUD_METADATA
+        }
+    }
+}
+
+/// Outcome of filtering one resolved address set.
+#[derive(Debug, PartialEq, Eq)]
+enum Resolution {
+    /// At least one address passed the policy.
+    Allowed(Vec<std::net::SocketAddr>),
+    /// DNS returned no answers at all.
+    NoAnswers,
+    /// DNS answered but every address was refused by endpoint policy.
+    Refused,
+}
+
 /// Resolver that filters every DNS answer before ureq can connect.
 #[derive(Debug)]
 struct FilteringResolver {
     require_public_ip: bool,
+    allow_private_hosts: Arc<[String]>,
     inner: DefaultResolver,
 }
 
 impl FilteringResolver {
-    fn permits(&self, ip: IpAddr) -> bool {
-        if self.require_public_ip {
+    /// Exact match of the resolved host against one allowlisted entry.
+    ///
+    /// DNS hostnames are case-insensitive; the allowlist is validated to
+    /// lowercase ASCII, so the comparison stays an exact string match with no
+    /// wildcard or suffix behavior.
+    fn lists(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        self.allow_private_hosts.contains(&host)
+    }
+
+    fn permits(&self, host: &str, ip: IpAddr) -> bool {
+        let base = if self.require_public_ip {
             is_public_ip(ip)
         } else {
             is_local_endpoint_ip(ip)
+        };
+        base || (self.lists(host) && is_allowlisted_private_ip(ip))
+    }
+
+    /// Apply the address policy to one resolved set, deterministically.
+    fn filter_addresses(&self, host: &str, addresses: &[std::net::SocketAddr]) -> Resolution {
+        let mut allowed = Vec::new();
+        for address in addresses {
+            if self.permits(host, address.ip()) {
+                allowed.push(*address);
+            }
+        }
+        if !allowed.is_empty() {
+            Resolution::Allowed(allowed)
+        } else if addresses.is_empty() {
+            Resolution::NoAnswers
+        } else {
+            Resolution::Refused
         }
     }
 }
@@ -178,28 +242,59 @@ impl Resolver for FilteringResolver {
         config: &Config,
         timeout: NextTimeout,
     ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+        let host = uri.host().unwrap_or_default().to_ascii_lowercase();
         let addresses = self.inner.resolve(uri, config, timeout)?;
+        let filtered: Vec<std::net::SocketAddr> = addresses.iter().copied().collect();
         let mut allowed = <Self as Resolver>::empty(self);
-        for address in addresses.iter().copied() {
-            if self.permits(address.ip()) {
-                allowed.push(address);
+        match self.filter_addresses(&host, &filtered) {
+            Resolution::Allowed(permitted) => {
+                for address in permitted {
+                    allowed.push(address);
+                }
+                Ok(allowed)
             }
-        }
-        if allowed.is_empty() {
-            Err(ureq::Error::HostNotFound)
-        } else {
-            Ok(allowed)
+            Resolution::NoAnswers => Err(ureq::Error::HostNotFound),
+            // Every DNS answer was blocked by policy: surface a distinct,
+            // non-retryable permission refusal instead of a host-not-found
+            // transport error that would be replayed.
+            Resolution::Refused => Err(policy_refused(&host)),
         }
     }
+}
+
+/// Build the transport error signalling an endpoint-policy refusal.
+fn policy_refused(host: &str) -> ureq::Error {
+    ureq::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("endpoint policy refused every resolved address of {host}"),
+    ))
 }
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
 
     fn ip(raw: &str) -> IpAddr {
         raw.parse().expect("test IP address")
+    }
+
+    fn resolver(require_public_ip: bool, allow_private_hosts: &[&str]) -> FilteringResolver {
+        FilteringResolver {
+            require_public_ip,
+            allow_private_hosts: Arc::from(
+                allow_private_hosts
+                    .iter()
+                    .map(|host| (*host).to_owned())
+                    .collect::<Vec<_>>(),
+            ),
+            inner: DefaultResolver::default(),
+        }
+    }
+
+    fn socket(raw: &str) -> SocketAddr {
+        SocketAddr::new(ip(raw), 443)
     }
 
     #[test]
@@ -252,10 +347,7 @@ mod tests {
 
     #[test]
     fn dns_answer_filter_rejects_non_global_unicast_ipv6() {
-        let resolver = FilteringResolver {
-            require_public_ip: true,
-            inner: DefaultResolver::default(),
-        };
+        let subject = resolver(true, &[]);
         for raw in [
             "fec0::1",
             "5f00::1",
@@ -265,11 +357,11 @@ mod tests {
             "3fff::1",
         ] {
             assert!(!is_public_ip(ip(raw)), "{raw}");
-            assert!(!resolver.permits(ip(raw)), "{raw}");
+            assert!(!subject.permits("api.example.com", ip(raw)), "{raw}");
         }
         for raw in ["2606:4700:4700::1111", "2001:4860:4860::8888"] {
             assert!(is_public_ip(ip(raw)), "{raw}");
-            assert!(resolver.permits(ip(raw)), "{raw}");
+            assert!(subject.permits("api.example.com", ip(raw)), "{raw}");
         }
     }
 
@@ -286,5 +378,126 @@ mod tests {
         ] {
             assert!(!is_local_endpoint_ip(ip(raw)), "{raw}");
         }
+    }
+
+    #[test]
+    fn allowlisted_host_resolves_private_but_not_loopback_or_metadata() {
+        let host = "mad-router.mad-proxy.svc.cluster.local";
+        let listed = resolver(true, &[host]);
+
+        // A listed host resolving to an RFC1918 address is allowed.
+        assert!(
+            listed.permits(host, ip("10.96.0.10")),
+            "listed at 10.96.0.10"
+        );
+        assert!(
+            listed.permits(host, ip("::ffff:10.96.0.10")),
+            "listed at mapped 10.96.0.10"
+        );
+
+        // The same listed host stays refused at loopback, link-local, and
+        // cloud metadata addresses, IPv4 and IPv6 alike.
+        for raw in [
+            "127.0.0.1",
+            "127.0.0.8",
+            "::1",
+            "169.254.0.10",
+            "169.254.169.254",
+            "fe80::1",
+            "fd00:ec2::254",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(!listed.permits(host, ip(raw)), "listed host at {raw}");
+            assert!(!is_allowlisted_private_ip(ip(raw)), "{raw}");
+        }
+
+        // Public answers keep working for the listed host.
+        assert!(listed.permits(host, ip("8.8.8.8")));
+
+        // Matching is exact: suffix look-alikes of the listed host gain
+        // nothing from the allowlist.
+        for other in [
+            "evil.mad-proxy.svc.cluster.local",
+            "mad-router.mad-proxy.svc.cluster.loca",
+            "mad-router.mad-proxy.svc.cluster.local.",
+        ] {
+            assert!(
+                !listed.permits(other, ip("10.96.0.10")),
+                "unlisted look-alike {other}"
+            );
+        }
+
+        // Unlisted hosts gain nothing from the allowlist.
+        let unlisted = resolver(true, &["other.internal"]);
+        assert!(
+            !unlisted.permits(host, ip("10.96.0.10")),
+            "unlisted host at 10.96.0.10"
+        );
+    }
+
+    #[test]
+    fn allowlisted_private_space_excludes_only_metadata_ula() {
+        for raw in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.0.1",
+            "fd12:3456:789a::1",
+            "fc00::1",
+        ] {
+            assert!(is_allowlisted_private_ip(ip(raw)), "{raw}");
+        }
+        for raw in [
+            "127.0.0.1",
+            "169.254.1.1",
+            "169.254.169.254",
+            "::1",
+            "fe80::1",
+            "fd00:ec2::254",
+            "8.8.8.8",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(!is_allowlisted_private_ip(ip(raw)), "{raw}");
+        }
+    }
+
+    #[test]
+    fn refused_answers_surface_as_policy_not_host_not_found() {
+        let host = "mad-router.mad-proxy.svc.cluster.local";
+        let unlisted = resolver(true, &["other.internal"]);
+
+        // An unlisted host at a private address is refused by policy.
+        assert_eq!(
+            unlisted.filter_addresses(host, &[socket("10.96.0.10")]),
+            Resolution::Refused
+        );
+        // A listed host at the same address is allowed through.
+        let listed = resolver(true, &[host]);
+        assert_eq!(
+            listed.filter_addresses(host, &[socket("10.96.0.10")]),
+            Resolution::Allowed(vec![socket("10.96.0.10")])
+        );
+        // Mixed answers keep the permitted subset.
+        assert_eq!(
+            listed.filter_addresses(
+                host,
+                &[
+                    socket("10.96.0.10"),
+                    socket("169.254.169.254"),
+                    socket("8.8.8.8")
+                ]
+            ),
+            Resolution::Allowed(vec![socket("10.96.0.10"), socket("8.8.8.8")])
+        );
+        // No DNS answers at all stays a plain host-not-found outcome.
+        assert_eq!(unlisted.filter_addresses(host, &[]), Resolution::NoAnswers);
+
+        // The refusal error is the permission-denied marker the transport
+        // layer classifies as a distinct, non-retryable policy failure.
+        let error = policy_refused(host);
+        assert!(matches!(
+            error,
+            ureq::Error::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied
+        ));
     }
 }

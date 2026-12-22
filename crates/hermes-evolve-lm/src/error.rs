@@ -42,6 +42,18 @@ pub enum LmError {
         /// HTTP status code.
         status: u16,
     },
+    /// An SSRF endpoint policy refused the destination before connecting.
+    ///
+    /// Raised when every resolved address of a host was blocked (loopback,
+    /// link-local, cloud metadata, or private without an allowlist entry).
+    /// Policy refusals are never retried.
+    #[error(
+        "endpoint policy refused the request to {host} (blocked or non-allowlisted private address)"
+    )]
+    PolicyRefused {
+        /// Destination host refused by policy.
+        host: String,
+    },
     /// A transport or client operation failed.
     #[error("{0}")]
     Client(String),
@@ -78,6 +90,7 @@ impl LmError {
             Self::ModelIdentity { .. } | Self::ModelIdentityCheckFailed => "ModelIdentityError",
             Self::InvalidValue(_) => "ValueError",
             Self::HttpStatus { .. } | Self::Client(_) => "RuntimeError",
+            Self::PolicyRefused { .. } => "SSRFPolicyError",
             Self::MockExhausted => "MockExhausted",
         }
     }

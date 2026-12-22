@@ -1312,13 +1312,17 @@ pub trait RelevanceJudge {
     /// Returns the raw scoring text emitted by the judge.
     fn score(&self, request: &ScoringRequest<'_>) -> std::result::Result<String, String>;
 
-    /// Whether an unparseable score should stop the run and charge the budget.
+    /// Whether relevance-judge request and parse failures should be recorded
+    /// against the caller's call budget.
+    ///
+    /// Both error kinds always fail closed with [`IngestError::RelevanceScore`]
+    /// regardless of this flag.
     #[allow(clippy::unused_self)]
     fn records_budget_failures(&self) -> bool {
         false
     }
 
-    /// Record one unparseable-score budget failure.
+    /// Record one relevance-judge request or unparseable-score budget failure.
     ///
     /// Stateless judges keep the default no-op; budgeted judges forward the
     /// stable failure kind and scrubbed message to their call budget.
@@ -1578,16 +1582,23 @@ impl RelevanceFilter {
                 user_message: &view,
                 assistant_response: &assistant_view,
             };
-            let Ok(raw_scoring) = judge.score(&request) else {
-                continue;
+            let raw_scoring = match judge.score(&request) {
+                Ok(raw) => raw,
+                Err(message) => {
+                    if judge.records_budget_failures() {
+                        judge.record_budget_failure("relevance", &message);
+                    }
+                    return Err(IngestError::RelevanceScore(format!(
+                        "relevance judge request failed: {message}"
+                    )));
+                }
             };
             let Some(scoring) = parse_scoring_json(&raw_scoring) else {
+                let message = "Could not parse relevance scoring JSON";
                 if judge.records_budget_failures() {
-                    let message = "Could not parse relevance scoring JSON";
                     judge.record_budget_failure("relevance", message);
-                    return Err(IngestError::RelevanceScore(message.to_owned()));
                 }
-                continue;
+                return Err(IngestError::RelevanceScore(message.to_owned()));
             };
             let relevant = scoring.get("relevant").is_some_and(is_relevant_flag);
             if relevant {

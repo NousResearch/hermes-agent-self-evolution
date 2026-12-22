@@ -1179,37 +1179,45 @@ fn filter_validation_and_cap_respected() {
 
     let malformed = FixedJudge("I cannot determine relevance right now".to_owned());
     let mut filter = RelevanceFilter::new("stub");
-    assert_eq!(
-        filter
-            .filter_and_score(
-                &malformed,
-                &[SessionMessage::new(
-                    "hermes",
-                    "sort these messages by topic please"
-                )],
-                "categorize",
-                "Sort text into topics.",
-                &FilterOptions::new(10),
-            )
-            .unwrap(),
-        [] as [hermes_evolve_ingest::dataset_builder::EvalExample; 0]
+    let malformed_err = filter
+        .filter_and_score(
+            &malformed,
+            &[SessionMessage::new(
+                "hermes",
+                "sort these messages by topic please",
+            )],
+            "categorize",
+            "Sort text into topics.",
+            &FilterOptions::new(10),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            malformed_err,
+            hermes_evolve_ingest::IngestError::RelevanceScore(_)
+        ),
+        "malformed relevance JSON must fail closed, got {malformed_err:?}"
     );
 
     let mut filter = RelevanceFilter::new("stub");
-    assert_eq!(
-        filter
-            .filter_and_score(
-                &FailingJudge,
-                &[SessionMessage::new(
-                    "hermes",
-                    "sort these messages by topic please"
-                )],
-                "categorize",
-                "Sort text into topics.",
-                &FilterOptions::new(10),
-            )
-            .unwrap(),
-        [] as [hermes_evolve_ingest::dataset_builder::EvalExample; 0]
+    let failing_err = filter
+        .filter_and_score(
+            &FailingJudge,
+            &[SessionMessage::new(
+                "hermes",
+                "sort these messages by topic please",
+            )],
+            "categorize",
+            "Sort text into topics.",
+            &FilterOptions::new(10),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            failing_err,
+            hermes_evolve_ingest::IngestError::RelevanceScore(_)
+        ),
+        "relevance judge error must propagate fail-closed, got {failing_err:?}"
     );
 }
 

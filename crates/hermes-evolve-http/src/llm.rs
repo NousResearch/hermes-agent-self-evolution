@@ -1,6 +1,7 @@
 //! Blocking chat-completions client with bounded responses and retries.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hermes_evolve_lm::budget::{MAX_NUM_RETRIES, UsageSnapshot, validate_timeout_seconds};
@@ -34,10 +35,11 @@ impl HttpLlmClient {
         let configured = binding.endpoint.as_ref().ok_or_else(|| {
             LmError::Config("an explicit endpoint is required for the HTTP client".to_owned())
         })?;
-        let endpoint = Endpoint::new(
+        let endpoint = Endpoint::with_private_hosts(
             configured.api_base(),
             configured.api_key_env(),
             configured.allow_remote(),
+            configured.allow_private_hosts(),
         )?;
         let timeout_seconds = validate_timeout_seconds(binding.timeout_seconds)?;
         if binding.num_retries > MAX_NUM_RETRIES {
@@ -93,7 +95,13 @@ impl HttpLlmClient {
         })?;
 
         Ok(Self {
-            agent: build_agent(&tls_config, timeout, https_only, require_public_ip),
+            agent: build_agent(
+                &tls_config,
+                timeout,
+                https_only,
+                require_public_ip,
+                Arc::from(endpoint.allow_private_hosts().to_vec()),
+            ),
             url,
             host,
             api_key,
@@ -122,13 +130,7 @@ impl HttpLlmClient {
             .header("Authorization", authorization.as_str())
             .content_type("application/json")
             .send(body)
-            .map_err(|error| {
-                if is_retryable_transport(&error) {
-                    AttemptError::RetryableTransport
-                } else {
-                    AttemptError::Transport
-                }
-            })?;
+            .map_err(|error| classify_transport(&error))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(AttemptError::Status(status));
@@ -148,7 +150,7 @@ impl HttpLlmClient {
 
     fn request_body(&self, request: &LlmRequest) -> Result<Vec<u8>> {
         let outbound = OutboundRequest {
-            model: &request.model,
+            model: wire_model(&request.model),
             messages: &request.messages,
             stream: false,
             max_tokens: request.max_tokens,
@@ -172,6 +174,9 @@ impl HttpLlmClient {
             AttemptError::Status(status) => LmError::HttpStatus {
                 provider: self.host.clone(),
                 status,
+            },
+            AttemptError::PolicyRefused => LmError::PolicyRefused {
+                host: self.host.clone(),
             },
             AttemptError::ResponseTooLarge => LmError::Client(format!(
                 "response from {} exceeds {MAX_RESPONSE_BYTES} bytes",
@@ -215,12 +220,7 @@ impl LlmClient for HttpLlmClient {
             match self.complete_attempt(&body, total_deadline) {
                 Ok(response) => return Ok(response),
                 Err(error) => {
-                    let retryable = matches!(
-                        error,
-                        AttemptError::RetryableTransport
-                            | AttemptError::Status(408 | 429 | 500..=599)
-                    );
-                    if !retryable || attempt == self.num_retries {
+                    if !is_retryable_attempt(error) || attempt == self.num_retries {
                         return Err(self.error(error));
                     }
                     let delay = retry_delay(attempt);
@@ -289,6 +289,7 @@ enum AttemptError {
     ResponseTooLarge,
     InvalidResponse,
     Deadline,
+    PolicyRefused,
 }
 
 fn parse_response(bytes: &[u8]) -> std::result::Result<LlmResponse, ()> {
@@ -311,6 +312,18 @@ fn parse_response(bytes: &[u8]) -> std::result::Result<LlmResponse, ()> {
     Ok(response.with_optional_finish_reason(choice.finish_reason))
 }
 
+/// The model identifier sent on the wire to OpenAI-compatible endpoints.
+///
+/// At most one leading `openai/` provider prefix is stripped, because the
+/// provider hint exists for route selection and identity checks, while the
+/// endpoint expects the bare identifier: `openai/foo` is sent as `foo` and
+/// `openai/moonshotai/Kimi-K3.1-Pro` as `moonshotai/Kimi-K3.1-Pro`. Other
+/// prefixed names such as `azure/foo` pass through unchanged, and a doubled
+/// prefix keeps its remainder.
+fn wire_model(model: &str) -> &str {
+    model.strip_prefix("openai/").unwrap_or(model)
+}
+
 /// Transport failures observed before the response status line arrived: the
 /// upstream has not committed to the request, so replaying the attempt is safe.
 fn is_retryable_transport(error: &ureq::Error) -> bool {
@@ -320,6 +333,42 @@ fn is_retryable_transport(error: &ureq::Error) -> bool {
             | ureq::Error::Timeout(_)
             | ureq::Error::HostNotFound
             | ureq::Error::ConnectionFailed
+    )
+}
+
+/// Report whether a transport error is an endpoint-policy refusal.
+///
+/// The filtering resolver signals blocked addresses with a
+/// `PermissionDenied` I/O error, which ordinary transport failures never use.
+fn is_policy_refusal(error: &ureq::Error) -> bool {
+    matches!(
+        error,
+        ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied
+    )
+}
+
+/// Map one transport failure to its attempt category.
+///
+/// Policy refusals are classified before the retryable-transport check so an
+/// SSRF refusal can never be replayed.
+fn classify_transport(error: &ureq::Error) -> AttemptError {
+    if is_policy_refusal(error) {
+        AttemptError::PolicyRefused
+    } else if is_retryable_transport(error) {
+        AttemptError::RetryableTransport
+    } else {
+        AttemptError::Transport
+    }
+}
+
+/// Report whether one failed attempt may be replayed.
+///
+/// Policy refusals are deliberately absent: a blocked address is refused
+/// without any retry.
+fn is_retryable_attempt(error: AttemptError) -> bool {
+    matches!(
+        error,
+        AttemptError::RetryableTransport | AttemptError::Status(408 | 429 | 500..=599)
     )
 }
 
@@ -475,5 +524,80 @@ mod tests {
         let binding = binding("http://127.0.0.1:8000/v1@user", false);
         let error = HttpLlmClient::from_binding(&binding).expect_err("smuggled credentials");
         assert!(matches!(error, LmError::Config(_)));
+    }
+
+    #[test]
+    fn wire_model_strips_exactly_one_leading_openai_prefix() {
+        assert_eq!(wire_model("openai/foo"), "foo");
+        assert_eq!(
+            wire_model("openai/moonshotai/Kimi-K3.1-Pro"),
+            "moonshotai/Kimi-K3.1-Pro"
+        );
+        // A doubled prefix keeps its remainder: only one is stripped.
+        assert_eq!(wire_model("openai/openai/foo"), "openai/foo");
+        // Names without the provider hint pass through unchanged.
+        assert_eq!(wire_model("test/completion"), "test/completion");
+        assert_eq!(wire_model("azure/foo"), "azure/foo");
+        assert_eq!(wire_model("task"), "task");
+        assert_eq!(wire_model(""), "");
+    }
+
+    #[test]
+    fn policy_refusals_are_distinct_and_never_retried() {
+        // An unlisted private host is refused by the resolver with a
+        // permission-denied I/O error; the classifier maps it to a distinct
+        // policy category before any retryable-transport matching.
+        let refused = ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "endpoint policy refused every resolved address",
+        ));
+        assert!(is_policy_refusal(&refused));
+        assert!(matches!(
+            classify_transport(&refused),
+            AttemptError::PolicyRefused
+        ));
+        assert!(
+            !is_retryable_attempt(AttemptError::PolicyRefused),
+            "a refused address must not be replayed"
+        );
+
+        // Ordinary transport failures keep their retry behavior.
+        let not_found = ureq::Error::HostNotFound;
+        assert!(!is_policy_refusal(&not_found));
+        assert!(matches!(
+            classify_transport(&not_found),
+            AttemptError::RetryableTransport
+        ));
+        assert!(is_retryable_attempt(AttemptError::RetryableTransport));
+        assert!(!is_retryable_attempt(AttemptError::Transport));
+        assert!(!is_retryable_attempt(AttemptError::Status(404)));
+        assert!(is_retryable_attempt(AttemptError::Status(503)));
+
+        // The surfaced error names the SSRF policy refusal distinctly.
+        let remote = binding("https://192.0.2.1/v1", true);
+        let client = HttpLlmClient::from_binding(&remote).expect("remote HTTPS client");
+        match client.error(AttemptError::PolicyRefused) {
+            LmError::PolicyRefused { host } => assert_eq!(host, "192.0.2.1"),
+            other => panic!("expected a policy refusal error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_binding_carries_the_private_host_allowlist() {
+        // The allowlist lives on the validated endpoint, so a client built
+        // from the binding re-validates and keeps the same entries.
+        let host = "mad-router.mad-proxy.svc.cluster.local";
+        let mut spec = binding(&format!("https://{host}/v1"), true);
+        spec.endpoint = Some(
+            Endpoint::with_private_hosts(
+                format!("https://{host}/v1"),
+                None,
+                true,
+                &[host.to_owned()],
+            )
+            .expect("listed https endpoint"),
+        );
+        let client = HttpLlmClient::from_binding(&spec).expect("client with allowlist");
+        drop(client);
     }
 }

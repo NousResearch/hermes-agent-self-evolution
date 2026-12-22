@@ -338,6 +338,7 @@ dependencies = [
  "hermes-evolve-routing",
  "hermes-evolve-targets",
  "hermes-evolve-verification",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

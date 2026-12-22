@@ -710,8 +710,13 @@ fn build_factory(options: &PipelineOptions) -> Result<ModelFactory> {
             .api_key_env
             .as_deref()
             .filter(|value| !value.is_empty());
-        let endpoint = Endpoint::new(api_base, api_key_env, options.allow_remote_endpoint)
-            .map_err(|error| map_lm_config(&error))?;
+        let endpoint = Endpoint::with_private_hosts(
+            api_base,
+            api_key_env,
+            options.allow_remote_endpoint,
+            &options.allow_private_hosts,
+        )
+        .map_err(|error| map_lm_config(&error))?;
         factory_options = factory_options.with_endpoint(endpoint);
     }
     if let Some(reflection_api_base) = options
@@ -723,10 +728,11 @@ fn build_factory(options: &PipelineOptions) -> Result<ModelFactory> {
             .reflection_api_key_env
             .as_deref()
             .filter(|value| !value.is_empty());
-        let endpoint = Endpoint::new(
+        let endpoint = Endpoint::with_private_hosts(
             reflection_api_base,
             api_key_env,
             options.allow_remote_endpoint,
+            &options.allow_private_hosts,
         )
         .map_err(|error| map_lm_config(&error))?;
         spec = spec.with_reflection_endpoint(endpoint);

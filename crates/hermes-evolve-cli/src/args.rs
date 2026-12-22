@@ -126,6 +126,11 @@ pub struct SkillArgs {
     /// Permit remote endpoints; remote routes still require HTTPS and public addresses.
     #[arg(long = "allow-remote-endpoint")]
     pub allow_remote_endpoint: bool,
+    /// Allow one exact HTTPS hostname to resolve to private addresses; repeat
+    /// for multiple hosts. Loopback, link-local, and cloud metadata addresses
+    /// stay refused.
+    #[arg(long = "allow-private-host", value_name = "HOST")]
+    pub allow_private_hosts: Vec<String>,
     /// Per-request timeout in seconds, greater than zero and at most 300.
     #[arg(
         long = "request-timeout",
@@ -734,6 +739,9 @@ impl SkillArgs {
             .reflection_api_key_env
             .clone_from(&self.reflection_api_key_env);
         options.allow_remote_endpoint = self.allow_remote_endpoint;
+        options
+            .allow_private_hosts
+            .clone_from(&self.allow_private_hosts);
         options.request_timeout = self.request_timeout.unwrap_or(DEFAULT_TIMEOUT_SECONDS);
         options.lm_retries = self.lm_retries.unwrap_or(DEFAULT_NUM_RETRIES);
         options.max_lm_calls = self.max_lm_calls;

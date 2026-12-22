@@ -21,7 +21,7 @@ pub enum IngestError {
     /// A generator answered, but its output cannot form an evaluation dataset.
     #[error("{0}")]
     SyntheticDataset(String),
-    /// A budgeted relevance decision did not contain a scoring object.
+    /// A relevance judge request failed or did not return a valid scoring object.
     #[error("{0}")]
     RelevanceScore(String),
     /// A required skill or golden dataset file was not found.

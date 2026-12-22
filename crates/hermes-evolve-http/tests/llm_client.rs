@@ -463,6 +463,28 @@ fn http_client_builds_remote_https_and_rejects_remote_plaintext() {
 }
 
 #[test]
+fn http_client_sends_stripped_openai_model_on_the_wire() {
+    // The configured name keeps its `openai/` provider hint for cache keys and
+    // identity checks, but the serialized request carries the bare identifier
+    // the OpenAI-compatible endpoint expects.
+    let server = TestServer::start(vec![Reply::success()]);
+    let binding = binding(&server.base_url, None, None);
+    let client = HttpLlmClient::from_binding(&binding).expect("HTTP client");
+    let request = LlmRequest::new(
+        "openai/moonshotai/Kimi-K3.1-Pro",
+        vec![ChatMessage::user("bounded input")],
+    );
+
+    client.complete(&request).expect("completion response");
+
+    let requests = server.finish();
+    assert_eq!(
+        request_json(&requests[0])["model"],
+        "moonshotai/Kimi-K3.1-Pro"
+    );
+}
+
+#[test]
 fn http_client_times_out() {
     let server = TestServer::start(vec![
         Reply::success().with_delay(Duration::from_millis(200)),

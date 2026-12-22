@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hermes_evolve_continuation::error::ContinuationError;
@@ -36,7 +37,9 @@ impl HttpsTransport {
         target: &RequestTarget,
     ) -> hermes_evolve_continuation::Result<HttpResponse> {
         let timeout = request_timeout(request.timeout_seconds)?;
-        let agent = build_agent(&self.tls_config, timeout, true, true);
+        // The continuation transport is public-internet only: no hostname is
+        // ever allowlisted to resolve to private addresses.
+        let agent = build_agent(&self.tls_config, timeout, true, true, Arc::from(Vec::new()));
         let mut builder = agent.post(target.url.as_str());
         for (name, value) in request.headers {
             builder = builder.header(name.as_str(), value.as_str());

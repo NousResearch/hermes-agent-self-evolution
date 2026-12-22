@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -16,6 +16,10 @@ use serde_json::{Value, json};
 
 const SECRET: &str = "synthetic-secret-never-print-this-value";
 const KEY_NAME: &str = "LOCAL_EVOLVE_TEST_KEY";
+/// Prompt marker identifying relevance-judge requests in the loopback mock.
+const RELEVANCE_MARKER: &str = "<untrusted_user_message>";
+/// Scenario marker driving the lesson-probe alternation test.
+const PROBE_SCENARIO: &str = "probe alternation scenario for instability sampling";
 const SKILL: &str = "---\nname: synthetic-skill\ndescription: Synthetic fixture skill\n---\n\n# Synthetic Skill\n\nReturn the baseline answer and preserve the synthetic checklist.\n";
 const TARGET_SUITE: &str = r#"{
   "target": {
@@ -93,6 +97,85 @@ fn write_skill(root: &Path) -> PathBuf {
     let skill = root.join("skills").join("synthetic-skill").join("SKILL.md");
     write_fixture(&skill, SKILL);
     skill
+}
+
+/// Write a lesson-probe sidecar with two A/A samples for the baseline anchor.
+fn write_probe_sidecar(root: &Path) {
+    let header = json!({"lesson_probes": {"version": 1, "samples": 2, "max_model_calls": 6}});
+    let probe = json!({
+        "lesson_id": "synthetic-checklist",
+        "anchor": "preserve the synthetic checklist",
+        "scenario": PROBE_SCENARIO,
+        "must_include": ["checklist-token"]
+    });
+    let sidecar = root
+        .join("skills")
+        .join("synthetic-skill")
+        .join("SKILL.probes.jsonl");
+    write_fixture(&sidecar, &format!("{header}\n{probe}\n"));
+}
+
+/// Write a Hermes Agent `state.db` with thirty-two distinct CLI sessions.
+///
+/// The session identifiers hash deterministically across train, validation,
+/// and holdout families with enough holdout units for the paired significance
+/// gate to pass.
+fn write_session_db(root: &Path) {
+    let home = root.join("hermes-home");
+    std::fs::create_dir_all(&home).expect("hermes home directory");
+    let db_path = home.join("state.db");
+    let connection = rusqlite::Connection::open(&db_path).expect("session state database");
+    connection
+        .execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL);
+             CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT,
+                role TEXT,
+                content TEXT,
+                active INTEGER NOT NULL DEFAULT 1
+             );",
+        )
+        .expect("session schema");
+    for index in 0..32_u32 {
+        let session = format!("s{index}");
+        connection
+            .execute(
+                "INSERT INTO sessions (id, source, started_at) VALUES (?1, 'cli', ?2)",
+                rusqlite::params![session, f64::from(index)],
+            )
+            .expect("session row");
+        connection
+            .execute(
+                "INSERT INTO messages (session_id, role, content, active) \
+                 VALUES (?1, 'user', ?2, 1)",
+                rusqlite::params![
+                    session,
+                    format!("synthetic checklist request number {index}")
+                ],
+            )
+            .expect("user message");
+        connection
+            .execute(
+                "INSERT INTO messages (session_id, role, content, active) \
+                 VALUES (?1, 'assistant', ?2, 1)",
+                rusqlite::params![
+                    session,
+                    format!("Here is the synthetic checklist summary {index}.")
+                ],
+            )
+            .expect("assistant message");
+    }
+}
+
+/// Count the JSONL rows persisted by one sessiondb import.
+fn count_dataset_rows(root: &Path) -> usize {
+    ["train.jsonl", "val.jsonl", "holdout.jsonl"]
+        .iter()
+        .map(|name| root.join("session-data").join(name))
+        .map(|path| std::fs::read_to_string(path).unwrap_or_default())
+        .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+        .sum()
 }
 
 fn write_golden(root: &Path, judge: bool) -> PathBuf {
@@ -186,15 +269,28 @@ struct RecordedRequest {
     authorization: Option<String>,
 }
 
+/// Shared response behavior of one loopback mock beyond request recording.
+struct ServerPlan {
+    /// HTTP status served to relevance-judge requests; 200 serves normally.
+    relevance_status: u16,
+    /// Lesson-probe scenario requests already answered, for alternation.
+    probe_answers: AtomicUsize,
+}
+
 struct MockServer {
     base_url: String,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    plan: Arc<ServerPlan>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl MockServer {
     fn start() -> Self {
+        Self::start_with_relevance_status(200)
+    }
+
+    fn start_with_relevance_status(relevance_status: u16) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback listener");
         listener
             .set_nonblocking(true)
@@ -202,12 +298,17 @@ impl MockServer {
         let address = listener.local_addr().expect("listener address");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
+        let plan = Arc::new(ServerPlan {
+            relevance_status,
+            probe_answers: AtomicUsize::new(0),
+        });
+        let behavior = Arc::clone(&plan);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
             while !stopping.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => serve_connection(&mut stream, &recorded),
+                    Ok((mut stream, _)) => serve_connection(&mut stream, &recorded, &behavior),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(2));
                     }
@@ -218,6 +319,7 @@ impl MockServer {
         Self {
             base_url: format!("http://{address}/v1"),
             requests,
+            plan,
             stop,
             thread: Some(thread),
         }
@@ -232,8 +334,21 @@ impl MockServer {
             .count()
     }
 
+    fn count_prompt(&self, marker: &str) -> usize {
+        self.requests
+            .lock()
+            .expect("recorded requests")
+            .iter()
+            .filter(|request| request_prompt(&request.body).contains(marker))
+            .count()
+    }
+
     fn request_count(&self) -> usize {
         self.requests.lock().expect("recorded requests").len()
+    }
+
+    fn probe_answers(&self) -> usize {
+        self.plan.probe_answers.load(Ordering::SeqCst)
     }
 }
 
@@ -297,7 +412,11 @@ fn content_length(head: &str) -> usize {
         .expect("request content length")
 }
 
-fn serve_connection(stream: &mut TcpStream, requests: &Arc<Mutex<Vec<RecordedRequest>>>) {
+fn serve_connection(
+    stream: &mut TcpStream,
+    requests: &Arc<Mutex<Vec<RecordedRequest>>>,
+    plan: &ServerPlan,
+) {
     let raw = read_request(stream);
     if raw.is_empty() {
         return;
@@ -314,22 +433,30 @@ fn serve_connection(stream: &mut TcpStream, requests: &Arc<Mutex<Vec<RecordedReq
             .then(|| value.trim().to_owned())
     });
     let body: Value = serde_json::from_str(body).expect("request JSON");
-    let content = completion_text(&body);
-    let requested_model = body["model"].as_str().expect("request model");
-    let served_model = requested_model
-        .split_once('/')
-        .map_or(requested_model, |(_, rest)| rest);
-    let response_body = json!({
-        "model": served_model,
-        "choices": [{
-            "message": {"role": "assistant", "content": content},
-            "finish_reason": "stop"
-        }],
-        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
-    });
+    let prompt = request_prompt(&body);
+    // The mock never rewrites the wire model: the request carries exactly the
+    // identifier the client serialized, provider prefix or not.
+    let status = if prompt.contains(RELEVANCE_MARKER) && plan.relevance_status != 200 {
+        plan.relevance_status
+    } else {
+        200
+    };
+    let response_body = if status == 200 {
+        json!({
+            "model": body["model"].as_str().expect("request model"),
+            "choices": [{
+                "message": {"role": "assistant", "content": completion_text(&body, &prompt, plan)},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        })
+    } else {
+        json!({"error": "relevance judge unavailable"})
+    };
     let response = serde_json::to_vec(&response_body).expect("response JSON");
+    let reason = if status == 200 { "OK" } else { "Error" };
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         response.len()
     );
     stream.write_all(head.as_bytes()).expect("response headers");
@@ -345,18 +472,41 @@ fn serve_connection(stream: &mut TcpStream, requests: &Arc<Mutex<Vec<RecordedReq
         });
 }
 
-fn completion_text(request: &Value) -> String {
-    let model = request["model"].as_str().unwrap_or_default();
-    let prompt = request["messages"].as_array().map_or_default(|messages| {
+/// Concatenate every message content of one recorded request body.
+fn request_prompt(body: &Value) -> String {
+    body["messages"].as_array().map_or_default(|messages| {
         messages
             .iter()
             .filter_map(|message| message["content"].as_str())
             .collect::<Vec<_>>()
             .join("\n")
-    });
+    })
+}
+
+fn completion_text(request: &Value, prompt: &str, plan: &ServerPlan) -> String {
+    let model = request["model"].as_str().unwrap_or_default();
+    if prompt.contains(RELEVANCE_MARKER) {
+        return json!({
+            "relevant": true,
+            "reason": "Synthetic match",
+            "expected_behavior": "exact:correct",
+            "difficulty": "medium",
+            "category": "session"
+        })
+        .to_string();
+    }
     match model {
-        "test/task" => {
-            if prompt.contains("improved answer") {
+        "test/task" | "task" => {
+            if prompt.contains(PROBE_SCENARIO) {
+                // The lesson-probe responder must observe fresh samples:
+                // alternate a passing and a failing completion.
+                let served = plan.probe_answers.fetch_add(1, Ordering::SeqCst);
+                if served == 0 {
+                    "checklist-token present".to_owned()
+                } else {
+                    "checklist token missing".to_owned()
+                }
+            } else if prompt.contains("improved answer") {
                 "correct".to_owned()
             } else {
                 "wrong".to_owned()
@@ -397,7 +547,6 @@ fn completion_text(request: &Value) -> String {
                 .collect();
             json!({"test_cases": cases}).to_string()
         }
-        "test/relevance" => json!({"relevant": true, "reason": "Synthetic match"}).to_string(),
         _ => "correct".to_owned(),
     }
 }
@@ -494,6 +643,186 @@ fn live_skill_judge_child() {
     args.extend(["--api-key-env".to_owned(), KEY_NAME.to_owned()]);
     let out = invoke(&args);
     assert_improved_skill_run(&out, &root);
+}
+
+#[test]
+fn live_skill_strips_one_leading_openai_prefix_on_the_wire() {
+    let server = MockServer::start();
+    let (_temp, root) = temp_root();
+    write_skill(&root);
+    write_golden(&root, false);
+
+    let mut args = skill_args(&root, &server.base_url, "exact", "gepa");
+    let eval_index = args
+        .iter()
+        .position(|argument| argument == "--eval-model")
+        .expect("eval model option")
+        + 1;
+    args[eval_index] = "openai/task".to_owned();
+
+    let out = invoke(&args);
+
+    // The configured name keeps its provider hint for cache keys and pins,
+    // while every physical request carries the stripped identifier.
+    assert_improved_skill_run(&out, &root);
+    assert!(
+        server.count_model("task") >= 8,
+        "the bare task model must reach the endpoint"
+    );
+    assert_eq!(
+        server.count_model("openai/task"),
+        0,
+        "the openai/ prefix must never be sent on the wire"
+    );
+    assert_eq!(server.count_model("test/reflection"), 1);
+}
+
+#[test]
+fn live_skill_lesson_probes_sample_two_fresh_answers_and_flag_instability() {
+    let server = MockServer::start();
+    let (_temp, root) = temp_root();
+    write_skill(&root);
+    write_golden(&root, false);
+    write_probe_sidecar(&root);
+
+    // Caching stays enabled and the probe sidecar gates the run: the probe
+    // responder must bypass the shared task cache so repeated samples of one
+    // prompt are served as distinct physical requests.
+    let mut args = skill_args(&root, &server.base_url, "exact", "gepa");
+    args.retain(|argument| argument != "--no-response-cache" && argument != "--no-lesson-probes");
+
+    let out = invoke(&args);
+
+    assert_eq!(out.code, 3, "stdout={} stderr={}", out.stdout, out.stderr);
+    let value: Value = serde_json::from_str(&out.stdout).expect("skill JSON output");
+    assert_eq!(value["status"].as_str(), Some("constraints_failed"));
+    assert_eq!(value["constraints_passed"].as_bool(), Some(false));
+    let run_dir = PathBuf::from(value["output_dir"].as_str().expect("run directory"));
+    let report = std::fs::read_to_string(run_dir.join("lesson_probes.json")).expect("probe report");
+    assert!(report.contains("unstable"), "{report}");
+    assert!(report.contains("baseline A/A samples disagree"), "{report}");
+    // Exactly two probe samples reached the loopback server as two separate
+    // HTTP requests, one passing and one failing, so the probe is unstable.
+    assert_eq!(server.probe_answers(), 2);
+    assert_eq!(server.count_prompt(PROBE_SCENARIO), 2);
+}
+
+#[test]
+fn live_skill_session_history_yields_dataset_rows_from_sqlite() {
+    let server = MockServer::start();
+    let (_temp, root) = temp_root();
+    write_skill(&root);
+    write_session_db(&root);
+    let test_binary = std::env::current_exe().expect("current test binary");
+    let output = ProcessCommand::new(test_binary)
+        .args(["--exact", "live_skill_session_child", "--nocapture"])
+        .env("EVOLVE_TEST_SESSION", "rows")
+        .env("EVOLVE_TEST_ROOT", &root)
+        .env("EVOLVE_TEST_API_BASE", &server.base_url)
+        .env("HERMES_HOME", root.join("hermes-home"))
+        .env("HOME", &root)
+        .output()
+        .expect("run isolated sessiondb scenario");
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{combined}");
+    // The relevance judge was consulted over HTTP with the full extraction
+    // prompt and its answer was mined into dataset split rows.
+    assert!(server.count_prompt(RELEVANCE_MARKER) >= 1, "{combined}");
+    let rows = count_dataset_rows(&root);
+    assert!(
+        rows >= 1,
+        "sessiondb import must yield dataset rows, got {rows}"
+    );
+    let train =
+        std::fs::read_to_string(root.join("session-data").join("train.jsonl")).unwrap_or_default();
+    assert!(
+        train.contains("expected_behavior"),
+        "mined rows must carry the judge-provided rubric: {train}"
+    );
+}
+
+#[test]
+fn live_skill_session_history_exits_nonzero_when_the_judge_errors() {
+    let server = MockServer::start_with_relevance_status(500);
+    let (_temp, root) = temp_root();
+    write_skill(&root);
+    write_session_db(&root);
+    let test_binary = std::env::current_exe().expect("current test binary");
+    let output = ProcessCommand::new(test_binary)
+        .args(["--exact", "live_skill_session_child", "--nocapture"])
+        .env("EVOLVE_TEST_SESSION", "judge500")
+        .env("EVOLVE_TEST_ROOT", &root)
+        .env("EVOLVE_TEST_API_BASE", &server.base_url)
+        .env("HERMES_HOME", root.join("hermes-home"))
+        .env("HOME", &root)
+        .output()
+        .expect("run isolated judge-failure scenario");
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{combined}");
+    assert!(combined.contains("evaluation_failed"), "{combined}");
+    assert!(combined.contains("RelevanceScoreError"), "{combined}");
+    // The judge failure was propagated, not silently skipped: exactly one
+    // relevance request was attempted and no dataset rows were written.
+    assert_eq!(server.count_prompt(RELEVANCE_MARKER), 1);
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(count_dataset_rows(&root), 0);
+}
+
+#[test]
+fn live_skill_session_child() {
+    let Some(mode) = std::env::var_os("EVOLVE_TEST_SESSION") else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var_os("EVOLVE_TEST_ROOT").expect("child fixture root"));
+    let base_url = std::env::var("EVOLVE_TEST_API_BASE").expect("child API base");
+    // Session rows carry judge-mined rubrics, and exact scoring is golden-only,
+    // so the sessiondb import is evaluated with the judge metric.
+    let mut args = skill_args(&root, &base_url, "judge", "gepa");
+    let mode_index = args
+        .iter()
+        .position(|argument| argument == "--dataset-mode")
+        .expect("dataset mode option")
+        + 1;
+    args[mode_index] = "sessiondb".to_owned();
+    let dataset_index = args
+        .iter()
+        .position(|argument| argument == "--dataset")
+        .expect("dataset option")
+        + 1;
+    args[dataset_index] = root.join("session-data").to_string_lossy().into_owned();
+    args.push("--consent-sessions".to_owned());
+    let out = invoke(&args);
+    if mode == "judge500" {
+        assert_eq!(out.code, 1, "{}", out.stderr);
+        let value: Value = serde_json::from_str(&out.stdout).expect("skill JSON output");
+        assert_eq!(value["status"].as_str(), Some("evaluation_failed"));
+        assert_eq!(value["failure_stage"].as_str(), Some("dataset"));
+        assert_eq!(value["failure_type"].as_str(), Some("RelevanceScoreError"));
+        // Surface the failed-run JSON for the parent scenario.
+        eprint!("{}", out.stdout);
+        return;
+    }
+    assert_improved_skill_run(&out, &root);
+    let value: Value = serde_json::from_str(&out.stdout).expect("skill JSON output");
+    let total = ["train_examples", "val_examples", "holdout_examples"]
+        .iter()
+        .filter_map(|key| value[key].as_u64())
+        .sum::<u64>();
+    assert!(
+        total >= 1,
+        "metrics must report the mined examples: {}",
+        out.stdout
+    );
 }
 
 #[test]

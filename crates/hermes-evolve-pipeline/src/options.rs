@@ -199,6 +199,8 @@ pub struct PipelineOptions {
     pub reflection_api_key_env: Option<String>,
     /// Whether non-local endpoints are permitted.
     pub allow_remote_endpoint: bool,
+    /// Exact HTTPS hostnames allowed to resolve to private addresses.
+    pub allow_private_hosts: Vec<String>,
     /// Per-request timeout in seconds.
     pub request_timeout: f64,
     /// Retry count for transient request failures.
@@ -246,6 +248,7 @@ impl PipelineOptions {
             reflection_api_base: None,
             reflection_api_key_env: None,
             allow_remote_endpoint: false,
+            allow_private_hosts: Vec::new(),
             request_timeout: DEFAULT_TIMEOUT_SECONDS,
             lm_retries: DEFAULT_NUM_RETRIES,
             max_lm_calls: None,
