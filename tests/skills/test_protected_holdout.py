@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from click.testing import CliRunner
 
-from evolution.core.dataset_builder import EvalDataset, EvalExample
+from evolution.core.dataset_builder import EvalDataset, EvalExample, link_related
 from evolution.skills import evolve_skill as cli
 from evolution.skills.protected_holdout import ProtectedRule, dataset_digest, row_ref
 from tests.core.openai_fixture import OpenAIFixture, fields_answer, requested_fields
@@ -166,6 +166,15 @@ def test_every_category_needs_its_own_coverage():
     assert _evaluate(scores, **both, min_units=2)["verdict"] == "insufficient_coverage"
     # A seen loss is reported even where coverage is also short.
     assert _evaluate([(1, 1), (1, 1), (1, 0)], **both, min_units=2)["verdict"] == "regression"
+
+
+def test_reordering_inferred_groups_preserves_content_references():
+    rows = [EvalExample("ask", "x", case_id="task-123"), EvalExample("see task-123", "y"), EvalExample("other", "z")]
+    forward = link_related(rows)
+    reverse = link_related(rows[::-1])[::-1]
+    assert forward[0].group != reverse[0].group
+    assert list(map(row_ref, forward)) == list(map(row_ref, reverse))
+    assert dataset_digest(EvalDataset(holdout=forward)) != dataset_digest(EvalDataset(holdout=reverse))
 
 
 def test_references_follow_the_row_and_the_digest_follows_the_dataset():

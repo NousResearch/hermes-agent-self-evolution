@@ -23,8 +23,8 @@ def _digest(value) -> str:
 
 
 def row_ref(example) -> str:
-    """Content reference for one row: survives reordering, changes with any field."""
-    return _digest(example.to_dict())
+    """Group labels may encode row positions; bind them only in the dataset digest."""
+    return _digest({k: v for k, v in example.to_dict().items() if k != "group"})
 
 
 def dataset_digest(dataset) -> str:

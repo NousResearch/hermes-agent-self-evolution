@@ -136,8 +136,8 @@ scores and p-value. `metrics.json` adds `protected_holdout`:
 | `categories` | Row and unit counts, passing rows and units before the edit, and broken rows |
 | `rows` | Per protected row: content reference, one-based holdout position, category and pass/fail for each arm |
 
-A row reference survives reordering and changes when any field of the row
-changes. The audit stores no task text, rubric or case ID, but plain hashes of
+A row reference excludes the group label because inferred labels can depend on
+row order. The dataset digest still covers grouping and order. The audit stores no task text, rubric or case ID, but plain hashes of
 short or guessable tasks can be matched by guessing. Category names are saved
 as given; do not put secrets in them.
 
