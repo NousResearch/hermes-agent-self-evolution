@@ -195,6 +195,22 @@ def test_primary_gain_boundaries(count, wins, decision, other_answers_correct):
     assert verdict["delta"] == wins / (3 * count)
 
 
+def test_primary_means_round_once_at_half_even_boundary():
+    # On Python 3.11, adding 21 rounded thirds puts the mean just below 7/128.
+    papers = [Paper(f"2301.{i:05d}", f"Offline fixture number {i:03d} end", f"Test Author{i:03d}", 2023)
+              for i in range(1, 257)]
+    manifest, sealed = harness.seal(papers, seed=11, hidden_fraction=0.5)
+    hidden = sorted({t["paper"] for t in sealed["tasks"]})
+    control, candidate = (_arm(papers, sealed, blob, set(hidden)) for blob in (CONTROL, CANDIDATE))
+    for task in sealed["tasks"]:
+        if task["kind"] == "title" and task["paper"] in hidden[:21]:
+            for arm in (control, candidate):
+                arm["responses"][task["id"]] = task["answer"]
+    verdict = harness.evaluate(manifest, sealed, harness.freeze(manifest, CONTROL, CANDIDATE),
+                               CONTROL, CANDIDATE, control, candidate)
+    assert verdict["control_mean"] == verdict["candidate_mean"] == 0.054688
+
+
 def test_accepts_real_gain_and_replays(run):
     v = _eval(run)
     assert v["decision"] == "accept" and v["p_value"] < 0.05 and v["regressed_papers"] == 0
