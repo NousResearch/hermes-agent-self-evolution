@@ -8,7 +8,9 @@ The request is the baseline arm of one pinned public lesson probe (skill text as
 system message, the probe prompt as the user message), sent once through
 ``continuation.nous.Nous`` with the exact Portal model ID. Only the four IDs in
 ``nous.LESSON_SMOKE_MODELS`` are accepted; the continuation and routing scopes are
-unchanged. Every flag is required; an unknown mode, mismatched model, request count
+unchanged. ``Nous`` itself enforces the smoke scope: it needs the planned body digest
+(one pinned public probe) and a cap covering that body's worst case, sends at most one
+request and requires the stream's ``[DONE]`` terminator (a clean EOF is billing-only). Every flag is required; an unknown mode, mismatched model, request count
 other than 1, or a worst-case charge above ``--max-usd`` exits 2 before any file or
 client exists. There are no retries and no fallback route.
 
@@ -127,7 +129,8 @@ def run(a, parser):
     if any(p.exists() for p in (out, plan_path, receipts)):
         parser.error(f"refusing to reuse existing smoke outputs for {out}")
     try:
-        client = nous.Nous(a.model, a.max_tokens, receipts, scope=nous.LESSON_SMOKE_MODELS)
+        client = nous.Nous(a.model, a.max_tokens, receipts, scope=nous.LESSON_SMOKE_MODELS,
+                           authorize=dict(request_sha256=plan["expected_request_sha256"], max_usd=a.max_usd))
     except ValueError as exc:
         parser.error(str(exc))
     client.bind_output = True

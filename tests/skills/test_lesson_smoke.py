@@ -57,6 +57,75 @@ def _args(out, **change):
     return ["run"] + [x for k, v in flags.items() if v is not None for x in (k, v)]
 
 
+def _authorize(model, limit, max_usd=0.25):
+    body = nous.request_body(model, limit, lesson_smoke.messages(lesson_smoke.PROBES["exit-code"]))
+    return dict(request_sha256=hashlib.sha256(body.encode()).hexdigest(), max_usd=max_usd)
+
+
+def test_smoke_scope_is_enforced_by_the_client_before_dispatch(tmp_path, monkeypatch):
+    sent = []
+    _wire(monkeypatch, sent)
+    path, model = tmp_path / "r.jsonl", APPROVED[0]
+    fixture = lesson_smoke.messages(lesson_smoke.PROBES["exit-code"])
+    other = [dict(role="user", content="unrelated public control")]
+    other_sha = hashlib.sha256(nous.request_body(model, 512, other).encode()).hexdigest()
+    worst = lesson_smoke.worst_case_usd(model, nous.request_body(model, 512, fixture), 512)
+    for authorize in (None, {}, dict(request_sha256=other_sha, max_usd=0.25),       # no plan / non-fixture body
+                      _authorize(model, 512, max_usd=worst / 2), _authorize(model, 512, max_usd=True),
+                      _authorize(model, 512, max_usd=float("nan")), dict(_authorize(model, 512), extra=1),
+                      _authorize(model, 64)):                                     # digest for another limit
+        with pytest.raises(ValueError):
+            nous.Nous(model, 512, path, scope=nous.LESSON_SMOKE_MODELS, authorize=authorize)
+    with pytest.raises(ValueError):  # the default continuation scope takes no smoke authorization
+        nous.Nous(APPROVED[3], 512, path, authorize=_authorize(APPROVED[3], 512))
+    client = nous.Nous(model, 512, path, scope=nous.LESSON_SMOKE_MODELS, authorize=_authorize(model, 512))
+    with pytest.raises(ValueError):
+        client(other)  # an unrelated body is refused before any connection
+    assert sent == [] and not path.exists()
+    client(fixture)
+    with pytest.raises(RuntimeError):
+        client(fixture)  # one request per authorization, even for the same body
+    assert len(sent) == 1 and len(path.read_text().splitlines()) == 1
+
+
+def test_smoke_scope_requires_done_but_continuation_scope_is_unchanged(tmp_path, monkeypatch):
+    class Eof:
+        def __init__(self, model):
+            self.model = model
+
+        def __iter__(self):
+            event = dict(model=self.model, usage=dict(prompt_tokens=100, completion_tokens=10, cost=0.00001),
+                         choices=[dict(index=0, delta=dict(content="ANSWER: do-not-commit"), finish_reason="stop")])
+            yield b"data: " + json.dumps(event).encode()  # clean EOF after stop+usage, no [DONE]
+
+    monkeypatch.setenv("NOUS_API_KEY", "offline-fixture")
+    smoke = nous.Nous(APPROVED[0], 512, tmp_path / "s.jsonl", scope=nous.LESSON_SMOKE_MODELS,
+                      authorize=_authorize(APPROVED[0], 512))
+    with pytest.raises(ValueError, match=r"\[DONE\]"):
+        smoke._read(Eof(APPROVED[0]), 0.0, "0" * 64)
+    (receipt,) = map(json.loads, (tmp_path / "s.jsonl").read_text().splitlines())
+    assert receipt["stream_failed"] is True and receipt["cost"] == 0.00001
+    legacy = nous.Nous(APPROVED[3], 512, tmp_path / "c.jsonl")  # inherited protocol kept for continuation
+    assert legacy._read(Eof(APPROVED[3]), 0.0, "0" * 64)["text"] == "ANSWER: do-not-commit"
+
+
+def test_cli_smoke_without_done_is_billing_only(tmp_path, monkeypatch):
+    sent = []
+    _wire(monkeypatch, sent)
+    fixture = nous.http.client.HTTPSConnection
+
+    class NoDone(fixture):
+        def __iter__(self):
+            for line in super().__iter__():
+                if line != b"data: [DONE]":
+                    yield line
+
+    monkeypatch.setattr(nous.http.client, "HTTPSConnection", NoDone)
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out)) == 3 and len(sent) == 1
+    assert lesson_smoke.main(["verify", str(out)]) == 4
+
+
 def test_scopes_are_exact_and_other_scopes_are_not_widened():
     assert nous.LESSON_SMOKE_MODELS == APPROVED
     assert set(lesson_smoke.PRICES) == set(APPROVED)
@@ -71,7 +140,7 @@ def test_nous_client_scope_cannot_be_widened(tmp_path, monkeypatch):
     for model in APPROVED[:2]:
         with pytest.raises(ValueError):
             nous.Nous(model, 64, path)  # continuation default scope stays two models
-        nous.Nous(model, 64, path, scope=nous.LESSON_SMOKE_MODELS)
+        nous.Nous(model, 64, path, scope=nous.LESSON_SMOKE_MODELS, authorize=_authorize(model, 64))
     with pytest.raises(ValueError):
         nous.Nous("qwen/qwen4-35b-a3b", 64, path, scope=list(nous.LESSON_SMOKE_MODELS))
     with pytest.raises(ValueError):

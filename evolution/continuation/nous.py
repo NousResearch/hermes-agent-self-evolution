@@ -74,12 +74,38 @@ def _stream_event(data):
     return event, duplicate
 
 
+def _smoke_authorization(model, limit, authorize):
+    """The smoke scope dispatches only one pinned public fixture body whose worst case fits the cap."""
+    from evolution.skills import lesson_smoke  # lazy: lesson_smoke imports this module
+
+    if not isinstance(authorize, dict) or set(authorize) != {"request_sha256", "max_usd"}:
+        raise ValueError("the lesson smoke scope needs authorize=dict(request_sha256=..., max_usd=...)")
+    for probe in lesson_smoke.PROBES.values():
+        body = request_body(model, limit, lesson_smoke.messages(probe))
+        if hashlib.sha256(body.encode()).hexdigest() == authorize["request_sha256"]:
+            error = lesson_smoke.cap_error(authorize["max_usd"], lesson_smoke.worst_case_usd(model, body, limit))
+            if error:
+                raise ValueError("lesson smoke scope: " + error)
+            return authorize["request_sha256"]
+    raise ValueError("the lesson smoke scope only sends a pinned public lesson probe")
+
+
 class Nous:
-    def __init__(self, model, limit, receipts, scope=MODELS):
+    def __init__(self, model, limit, receipts, scope=MODELS, authorize=None):
         validate_num_predict(limit)
         # Only the two named scopes exist; a caller cannot pass its own list.
         if not any(scope is s for s in _SCOPES) or model not in scope:
             raise ValueError("choose a supported Nous model")
+        # The continuation scope is unchanged. The smoke scope is enforced here, not only at its CLI:
+        # one request, for the authorized public fixture body, under a cap covering its worst case,
+        # and a reply must end with [DONE].
+        if scope is LESSON_SMOKE_MODELS:
+            self._authorized, self._remaining = _smoke_authorization(model, limit, authorize), 1
+        elif authorize is not None:
+            raise ValueError("authorize applies only to the lesson smoke scope")
+        else:
+            self._authorized = self._remaining = None
+        self.require_done = scope is LESSON_SMOKE_MODELS
         self.key = os.environ.get("NOUS_API_KEY", "").strip()
         if not self.key:
             raise ValueError("set NOUS_API_KEY for --provider nous")
@@ -90,6 +116,12 @@ class Nous:
 
     def __call__(self, messages):
         body = self.body(messages)
+        if self._remaining is not None:
+            if self._remaining < 1:
+                raise RuntimeError("the lesson smoke scope authorizes exactly one request")
+            if hashlib.sha256(body.encode()).hexdigest() != self._authorized:
+                raise ValueError("request body differs from the authorized lesson smoke; nothing sent")
+            self._remaining = 0  # spent before dispatch, so a failed attempt cannot be retried
         start = time.monotonic()
         conn = http.client.HTTPSConnection("inference-api.nousresearch.com", timeout=140)
         try:
@@ -107,7 +139,7 @@ class Nous:
         models, text, finishes = set(), [], []
         usage = {}
         costs = []
-        partial = event_error = False
+        partial = event_error = done = False
         complete = False
         try:
             for line in response:
@@ -117,6 +149,7 @@ class Nous:
                     continue
                 data = line[5:].strip()
                 if data == b"[DONE]":
+                    done = True
                     break
                 event, duplicate = _stream_event(data)
                 if event.get("usage") is not None:
@@ -158,6 +191,8 @@ class Nous:
                         finishes.append(choice["finish_reason"])
             if event_error:
                 raise ValueError("Nous stream reported an error")
+            if getattr(self, "require_done", False) and not done:
+                raise ValueError("Nous stream ended without [DONE]; check billing before retrying")
             if len(costs) > 1:
                 raise ValueError("conflicting Nous charges; reconcile billing before retrying")
             if partial:
