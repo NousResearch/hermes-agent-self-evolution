@@ -82,8 +82,8 @@ Use a dedicated factory per concurrent run to keep the breakdown attributable.
 | 0 | Successful dry run, or improved: passed every constraint and significantly beat the baseline |
 | 1 | Error (skill not found, bad arguments, provider failure, or lesson probe measurement failure) |
 | 2 | Command-line usage error |
-| 3 | No deployable improvement: unchanged, failed constraints, or gain not significant |
-| 4 | Skipped: need ≥2 train and ≥1 holdout row; `--apply` also needs ≥5 independent holdout votes at α=0.05 |
+| 3 | No deployable improvement: unchanged, failed constraints, gain not significant, or a [protected-row veto](#protect-behavior-that-already-works) |
+| 4 | Skipped: need ≥2 train and ≥1 holdout row; `--apply` also needs ≥5 independent holdout votes at α=0.05; protected categories need their minimum units |
 | 5 | Model call or wall-time budget exhausted |
 
 `python -m evolution.core.dataset_builder audit PATH` exits nonzero for repeated
@@ -92,6 +92,59 @@ in the loaded splits, not source line numbers. The optimizer ignores case and
 punctuation around words when identifying repeats. If different answers share
 one visible task, include the missing evidence or remove the ambiguity; changing
 case IDs alone cannot distinguish the inputs.
+
+### Protect behavior that already works
+
+The significance test asks whether the edit helps on average. It can pass while
+the edit breaks tasks the original skill handled. To refuse such edits, name the
+holdout categories that must not lose a passing row:
+
+```bash
+python -m evolution.skills.evolve_skill --skill my-skill \
+  --eval-source golden --dataset-path datasets/skills/my-skill \
+  --optimizer-model PROVIDER/MODEL --eval-model PROVIDER/MODEL --apply \
+  --protect-category safety --protect-category billing \
+  --protect-pass-threshold 0.7 --protect-min-units 5
+```
+
+All three options are required together. There are no defaults: choose the
+categories, threshold and minimum before seeing holdout results. The Python API
+takes `protected_categories`, `protected_pass_threshold` and
+`protected_min_units`. Categories match the rows' `category` exactly.
+
+- **Pass:** the row scores at or above the threshold.
+- **Veto:** any protected row passes before the edit and fails after it. Rows are
+  checked one by one, so gains elsewhere in the same `group` cannot hide a loss.
+- **Coverage:** each category needs the minimum number of independent units
+  (conversation groups or ungrouped rows) with at least one protected row the
+  original skill passes. Rows it already fails cannot reveal a loss.
+
+If the holdout has too few units in a category, the run stops before optimization,
+with or without `--apply`, and exits 4. Building the dataset may already have
+used model calls. If too few units pass, or a protected row breaks, a significant
+gain is recorded as `protected_veto` and exits 3; the source skill is not
+written. A gain that was not significant stays `not_improved`.
+
+The check reuses the holdout scores: no extra calls, redraws or changes to the
+scores and p-value. `metrics.json` adds `protected_holdout`:
+
+| Field | Meaning |
+| --- | --- |
+| `verdict` | `passed`, `regression`, `insufficient_coverage`, or `not_evaluated` if the run stopped before the check. A regression is reported even when coverage is also short |
+| `pass_threshold`, `min_units` | The rule used |
+| `dataset_digest` | SHA-256 over all loaded train, validation and holdout rows, in order |
+| `categories` | Row and unit counts, passing rows and units before the edit, and broken rows |
+| `rows` | Per protected row: content reference, one-based holdout position, category and pass/fail for each arm |
+
+A row reference survives reordering and changes when any field of the row
+changes. The audit stores no task text, rubric or case ID, but plain hashes of
+short or guessable tasks can be matched by guessing. Category names are saved
+as given; do not put secrets in them.
+
+`passed` means no loss was observed, not that none exists. With one draw per row,
+a noisy judge near the threshold can block a harmless edit or miss a real loss.
+Losses in unnamed categories do not block; compare `baseline_scores` with
+`evolved_scores` to find them.
 
 ### Incomplete holdouts
 
