@@ -8,7 +8,7 @@ import pytest
 
 from evolution.verification import harness
 from evolution.verification.arxiv import (
-    VerificationError, grade, load_papers, parse_atom, split_by_paper, tasks_for,
+    Paper, VerificationError, grade, load_papers, parse_atom, split_by_paper, tasks_for,
 )
 from evolution.verification.cli import main
 
@@ -167,6 +167,32 @@ def test_sealed_task_guard_catches_a_loss_hidden_by_paper_gains(papers):
             manifest["preserve_primary"] = False
             with pytest.raises(VerificationError, match="different manifest"):
                 harness.evaluate(*args)
+
+
+@pytest.mark.parametrize("count, wins, decision", [
+    (39, 6, "accept"), (40, 6, "accept"), (41, 6, "reject"),
+    (20, 4, "reject"), (20, 5, "accept"),  # Only five wins clear the significance gate.
+])
+@pytest.mark.parametrize("other_answers_correct", [False, True])
+def test_primary_gain_boundaries(count, wins, decision, other_answers_correct):
+    # Six improved answers among 120 primary tasks meet the inclusive 5% gate.
+    papers = [Paper(f"2301.{i:05d}", f"Offline fixture number {i:03d} end", f"Test Author{i:03d}", 2023)
+              for i in range(1, 2 * count + 1)]
+    manifest, sealed = harness.seal(papers, seed=11, hidden_fraction=0.5)
+    hidden = sorted({t["paper"] for t in sealed["tasks"]})
+    assert len(hidden) == count
+    wrong = set() if other_answers_correct else set(hidden)
+    control = _arm(papers, sealed, CONTROL, wrong)
+    candidate = _arm(papers, sealed, CANDIDATE, wrong)
+    for task in sealed["tasks"]:
+        if task["paper"] in hidden[:wins] and task["kind"] == "title":
+            control["responses"][task["id"]] = "I am not sure."
+            candidate["responses"][task["id"]] = task["answer"]
+    verdict = harness.evaluate(manifest, sealed, harness.freeze(manifest, CONTROL, CANDIDATE),
+                               CONTROL, CANDIDATE, control, candidate)
+    assert verdict["p_value"] == 2 ** -wins
+    assert verdict["decision"] == decision
+    assert verdict["delta"] == wins / (3 * count)
 
 
 def test_accepts_real_gain_and_replays(run):

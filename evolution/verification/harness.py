@@ -181,7 +181,10 @@ def evaluate(manifest: dict, sealed: dict, frozen: dict, control: bytes, candida
     papers = sorted(per_paper)
     base = [sum(per_paper[p]["control"]) / len(per_paper[p]["control"]) for p in papers]
     cand = [sum(per_paper[p]["candidate"]) / len(per_paper[p]["candidate"]) for p in papers]
-    delta = sum(c - a for c, a in zip(cand, base)) / len(papers)
+    # Every sealed paper has the same primary tasks. Count binary scores first:
+    # summing six rounded thirds can put a true 6/120 gain below the 0.05 gate.
+    primary_tasks = sum(len(row["control"]) for row in per_paper.values())
+    delta = sum(sum(row["candidate"]) - sum(row["control"]) for row in per_paper.values()) / primary_tasks
     regressions = sum(c < b for b, c in zip(base, cand))
     task_losses = sum(c < b for row in per_paper.values()
                       for b, c in zip(row["control"], row["candidate"], strict=True))
@@ -208,7 +211,7 @@ def evaluate(manifest: dict, sealed: dict, frozen: dict, control: bytes, candida
                        candidate_responses_sha256=sha256(canonical(candidate_responses))),
         "hidden_papers": len(papers),
         "hidden_tasks": len(hidden),
-        "primary_tasks": sum(len(row['control']) for row in per_paper.values()),
+        "primary_tasks": primary_tasks,
         "diagnostic_only": ["year"],
         "by_kind": {kind: {arm: round(sum(values) / len(values), 6)
                            for arm, values in scores.items()} for kind, scores in by_kind.items()},
