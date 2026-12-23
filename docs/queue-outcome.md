@@ -37,6 +37,26 @@ Use `null` for a position the gate never reached. If the replay reaches a `null`
 | 1 | `unresolved` | No observed veto; this is a descriptive report, not a promotion test |
 | 2 | none | Missing, extra or malformed records, another artifact, a changed plan or labels, or a proposal shared by two workflows |
 
+## Other arrival orders
+
+The recorded order may favor one gate. Add `--order-weights weights.json` to see what both gates would ship if the same proposals had arrived in a random order:
+
+```json
+{"harmful first": {"p1": 4, "p2": 1}}
+```
+
+Each next proposal is drawn from those left, with probability proportional to its weight. Every scenario must give every planned proposal a positive whole number. Both gates see the same order. The report gains an `order` section:
+
+- `scenarios` gives the expected change in points, solved episodes gained and lost, and expected checks. `equal` is always included. Values are computed exactly, not sampled.
+- `any_order` gives the lowest and highest change if each episode could arrive in any order at all. Every set of weights falls inside this range.
+
+This does not change `decision` or the exit code.
+
+- Every decision must be recorded: `null` is refused, because another order can reach any proposal.
+- Each decision and its cost are reused at every position. Do not use this for a gate that reacts to earlier proposals or gets cheaper as it goes.
+- Trying only the largest and smallest weights does not find the worst case. Use `any_order` for a bound.
+- Work grows with the number of distinct proposals that fit in the budget. The walk refuses before inserting more than 100,000 continuing states or 1,600,000 proposal-kind slots across those states. It also refuses if a running check or transition probability sum needs a denominator wider than 4,096 bits. These per-queue limits are not a wall-clock guarantee.
+
 ## Limits
 
 - The harm limit uses the observed average, not its interval. No observed harm does not prove safety.

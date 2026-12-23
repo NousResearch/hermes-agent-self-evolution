@@ -114,6 +114,7 @@ def main(argv=None) -> int:
     queue.add_argument("--labels", required=True, help="independent outcome of every proposal")
     queue.add_argument("--plan", required=True, help="queues, budget and thresholds fixed before the run")
     queue.add_argument("--plan-sha256", required=True, help="plan digest recorded before the run")
+    queue.add_argument("--order-weights", help="named proposal weights; adds exact results for other arrival orders")
     cache = sub.add_parser("cache-sensitivity", help="stress-test a cost comparison for cache carryover")
     cache.add_argument("panel")
     paired = sub.add_parser("paired-requests", help="check matched tool-result prompt measurements")
@@ -230,7 +231,8 @@ def main(argv=None) -> int:
         if a.cmd == "queue-outcome":
             from hashlib import sha256
             from .queue_outcome import evaluate
-            raw = {k: Path(getattr(a, k)).read_bytes() for k in ("plan", "traces", "labels")}
+            names = ("plan", "traces", "labels") + (("order_weights",) if a.order_weights else ())
+            raw = {k: Path(getattr(a, k)).read_bytes() for k in names}
             digests = {f"{k}_sha256": sha256(v).hexdigest() for k, v in raw.items()}
             if digests["plan_sha256"] != a.plan_sha256:
                 raise ValueError("plan digest mismatch")
@@ -238,9 +240,13 @@ def main(argv=None) -> int:
                 data = {k: json.loads(v, object_pairs_hook=_unique, parse_constant=_finite, parse_float=_finite) for k, v in raw.items()}
             except RecursionError as exc:
                 raise ValueError("JSON is nested too deeply") from exc
+            weights = data.pop("order_weights", None)
             result = evaluate(**data)
             if digests["labels_sha256"] != data["plan"]["labels_sha256"]:
                 raise ValueError("outcome labels digest mismatch")
+            if a.order_weights:
+                from .queue_order import order_sensitivity
+                result["order"] = order_sensitivity(**data, weights=weights)
             print(json.dumps({**result, **digests}, sort_keys=True, allow_nan=False))
             return 1  # Descriptive replay never grants promotion.
         if a.cmd == "instruction-delivery":
