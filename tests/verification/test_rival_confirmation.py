@@ -355,7 +355,7 @@ def test_origin_used_in_two_stages_is_refused_before_any_run(camp, shared):
 
 @pytest.mark.parametrize("a, b, c", [(["a"], ["a", "b"], ["b"]), (["a"], ["b"], ["a", "b"])])
 def test_siblings_count_once(camp, a, b, c):
-    """Seven families, five sources: the big source loses, and siblings cannot vote it up or down."""
+    """Seven families, five sources: the three siblings contribute one source mean, not three votes."""
     camp.edit(lambda plan: plan["families"].update(f12={"t12": ["new"]}))
     label(camp, f6=a, f7=b, f8=c)
     camp.origins["families"]["f12"] = ["repo-f12"]

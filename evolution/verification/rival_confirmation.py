@@ -17,6 +17,7 @@ from pathlib import Path
 from .attempt_ledger import create, read, rows
 from .cli import _finite, _unique
 from .content_placebo import ARMS, _names, check_placebo_plan, compare
+from .grader_controls import check_report
 from .matched_baselines import _digest, need
 
 SCOPE = "recorded rival campaign only; not permission to apply"
@@ -80,8 +81,8 @@ def load(folder, pin):
     raw = (folder / "campaign.json").read_bytes()
     need(sha256(raw).hexdigest() == pin, "campaign digest mismatch")
     campaign = _json(raw)
-    need(isinstance(campaign, dict) and set(campaign) - {"origins"} == {"rivals"} and isinstance(campaign["rivals"], list)
-         and len(campaign["rivals"]) >= 2, "campaign must list at least two rivals and, optionally, origins")
+    need(isinstance(campaign, dict) and set(campaign) - {"origins", "grader_controls"} == {"rivals"} and isinstance(campaign["rivals"], list)
+         and len(campaign["rivals"]) >= 2, "campaign must list at least two rivals and, optionally, origins and grader_controls")
     rivals = {}
     for entry in campaign["rivals"]:
         need(isinstance(entry, dict) and set(entry) == {"name", "select_sha256", "confirm_sha256"},
@@ -115,6 +116,13 @@ def load(folder, pin):
     need(not old["families"].keys() & new["families"].keys(), "a selection family is used for confirmation")
     need(not {t for f in old["families"].values() for t in f} & {t for f in new["families"].values() for t in f},
          "a selection task is used for confirmation")
+    if "grader_controls" in campaign:
+        given = campaign["grader_controls"]
+        need(isinstance(given, dict) and set(given) == set(STAGES), "grader_controls must pin a report for each stage")
+        for stage in STAGES:
+            raw = (folder / f"{stage}-controls.json").read_bytes()
+            need(sha256(raw).hexdigest() == given[stage], f"{stage}: grader control report digest mismatch")
+            check_report(_json(raw), first[stage])  # all rivals share the stage's tasks and grader
     if "origins" in campaign:
         units = _check_origins(campaign["origins"], rivals)
         for rival in rivals.values():
@@ -155,7 +163,7 @@ def _no_confirmation(folder, names):
         need(not (folder / name / "confirm.jsonl").exists(), f"{name}: confirmation was already started")
 
 
-def select(folder, rivals, pin):
+def select(folder, rivals, pin, choose=choose):
     need(not (folder / "selection.json").exists(), "a leader was already selected")
     _no_confirmation(folder, rivals)
     report, _ = choose(folder, rivals, pin)
@@ -167,7 +175,7 @@ def select(folder, rivals, pin):
     return report
 
 
-def confirm(folder, rivals, pin):
+def confirm(folder, rivals, pin, choose=choose):
     raw = (folder / "selection.json").read_bytes()
     chosen, runs = choose(folder, rivals, pin)
     need(_json(raw) == chosen, "selection record does not follow from the selection ledgers")
