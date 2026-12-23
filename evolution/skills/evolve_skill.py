@@ -57,6 +57,7 @@ from evolution.core.models import (
 from evolution.core.stats import paired_permutation_pvalue
 from evolution.skills import lesson_probes as lp
 from evolution.skills import protected_holdout as ph
+from evolution.skills.gepa_budget import MINIBATCH, GepaBudget
 from evolution.skills.proposer import SkillEditProposer
 from evolution.skills.skill_module import (
     SkillModule,
@@ -194,13 +195,15 @@ def _body_char_budget(skill: dict, config: EvolutionConfig) -> int:
 
 
 def _make_optimizer(name: str, metric, config: EvolutionConfig, task_lm, reflection_lm, log_dir: Path,
-                    proposer=None):
+                    proposer=None, budget: Optional[GepaBudget] = None):
     if name == "gepa":
-        # max_full_evals bounds the budget in units of full train+val passes,
-        # which is the closest analogue of "iterations" in GEPA's API.
+        if budget is None:
+            raise EvolutionError("GEPA needs an evaluation budget")
         return dspy.GEPA(
-            metric=metric,
-            max_full_evals=config.iterations,
+            metric=budget.counted(metric),
+            max_metric_calls=budget.limit,
+            reflection_minibatch_size=MINIBATCH,
+            gepa_kwargs={"stop_callbacks": [budget.should_stop]},
             reflection_lm=reflection_lm,
             instruction_proposer=proposer,
             num_threads=config.num_threads,
@@ -520,7 +523,9 @@ def evolve(
     if dry_run:
         console.print("\n[bold green]DRY RUN — local setup validated; model availability not checked.[/bold green]")
         console.print(f"  Would build eval dataset (source: {eval_source})")
-        console.print(f"  Would run {optimizer.upper()} optimization (budget: {iterations} full evals)")
+        limit = (f"at most {iterations} x (train + val) logical GEPA slots" if optimizer == "gepa"
+                 else "auto=light; --iterations does not apply")
+        console.print(f"  Would run {optimizer.upper()} optimization ({limit})")
         console.print("  Would validate constraints and score baseline vs evolved on the holdout set")
         return {"status": "dry_run", "skill_path": str(skill_path)}
 
@@ -548,6 +553,7 @@ def evolve(
         return timestamp, run_dir
 
     baseline_full = skill["raw"]
+    gepa_budget = None
 
     def early_stop(stage, exc):
         # Nothing trustworthy came back; keep the baseline and the budget ledger.
@@ -568,6 +574,7 @@ def evolve(
             "elapsed_seconds": time.monotonic() - run_start, "candidate_preserved": False, **outcome,
             "baseline_score": None, "evolved_score": None, "improvement": None, "p_value": None,
             **protected_report,
+            **({"gepa_budget": gepa_budget.report()} if gepa_budget else {}),
         }
         record_stages(metrics["lm_budget"])
         (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
@@ -636,9 +643,20 @@ def evolve(
             console.print("Skipping --apply before optimization. Omit --apply to explore without promotion.")
             return {"status": "too_few_examples", "skill_path": str(skill_path)}
 
+    limit = "auto=light; --iterations does not apply"
+    if optimizer == "gepa":
+        gepa_budget = GepaBudget(iterations, len(dataset.train), len(dataset.val))
+        if gepa_budget.limit < gepa_budget.minimum:
+            raise EvolutionError(
+                f"--iterations {iterations} allows {gepa_budget.limit} logical GEPA slots, but GEPA needs "
+                f"{gepa_budget.minimum} on this split to validate the baseline and test one edit. "
+                f"Use --iterations {gepa_budget.min_iterations} or more."
+            )
+        limit = f"at most {gepa_budget.limit} logical GEPA slots"
+
     # ── 4. Set up DSPy + optimizer ──────────────────────────────────────
     console.print("\n[bold]Configuring optimizer[/bold]")
-    console.print(f"  Optimizer: {optimizer.upper()} (budget: {iterations} full evals)")
+    console.print(f"  Optimizer: {optimizer.upper()} ({limit})")
     for role in ("task", "reflection", "judge" if metric == "judge" else None):
         if role:
             console.print(f"  {role.title()} model: {factory.roles[role].model}", markup=False)
@@ -669,7 +687,7 @@ def evolve(
         min_retention=config.min_content_retention,
     )
     opt = _make_optimizer(optimizer, metric_fn, config, task_lm, reflection_lm, run_dir / f"{optimizer}_logs",
-                          proposer=proposer)
+                          proposer=proposer, budget=gepa_budget)
     compile_kwargs = {"trainset": trainset, "valset": valset}
     if optimizer == "mipro":
         compile_kwargs["requires_permission_to_run"] = False
@@ -681,6 +699,11 @@ def evolve(
         return early_stop("optimization", exc)
     optimization_seconds = time.monotonic() - optimization_start
     console.print(f"\n  Optimization completed in {optimization_seconds:.1f}s")
+    if gepa_budget:
+        spent = gepa_budget.report()
+        calls = spent["metric_calls"]
+        console.print(f"  Logical GEPA slots: {spent['evaluations_charged']} of {gepa_budget.limit}. "
+                      f"Metric calls: {calls['scoring']} scoring, {calls['feedback']} feedback (not in the limit)")
     if optimizer == "gepa" and proposer.rejected:
         console.print(f"  [dim]{proposer.rejected} proposal(s) discarded for failing skill checks[/dim]")
 
@@ -718,6 +741,7 @@ def evolve(
         "baseline_size": len(baseline_full),
         "evolved_size": len(evolved_full),
         **protected_report,
+        **({"gepa_budget": gepa_budget.report()} if gepa_budget else {}),
     }
 
     def finish(status: str, **extra) -> dict:
@@ -938,7 +962,9 @@ def evolve(
 
 @click.command()
 @click.option("--skill", required=True, help="Skill name, or path to a SKILL.md / skill directory")
-@click.option("--iterations", default=10, show_default=True, help="Optimization budget, in full train+val evaluations")
+@click.option("--iterations", default=10, show_default=True,
+              help="GEPA only: limit logical GEPA slots to this many times the train + val cases. "
+                   "Feedback scoring, reflection and the holdout are extra")
 @click.option("--eval-source", default="synthetic", show_default=True,
               type=click.Choice(["synthetic", "golden", "sessiondb"]),
               help="Source for evaluation dataset")
