@@ -14,6 +14,10 @@ The evolved text ships only if every check passes:
    higher mean than every fixed alternative and than the majority-label
    control, and the test split must be large enough that p < alpha is
    attainable at all (otherwise: underpowered, fail closed).
+
+With ``suite.required_variants`` the evolved text must pass all of the above
+AND the same strict comparisons on complete scenarios (every declared variant
+correct). This second check can only refuse more; it never replaces the mean.
 """
 
 from __future__ import annotations
@@ -24,7 +28,9 @@ from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 
 from evolution.core.stats import paired_permutation_pvalue
-from evolution.targets.contract import Splits, Suite, ContractError, assert_disjoint, normalize_request
+from evolution.targets.contract import (
+    ContractError, Splits, Suite, assert_disjoint, normalize_request, validate_variants,
+)
 from evolution.targets.policy import Policy
 from evolution.targets.search import score_text, target_problems
 
@@ -45,9 +51,13 @@ class GateReport:
     n_val: int = 0
     n_test: int = 0
     evolved_text: str = ""
+    complete: dict | None = None  # only with required_variants
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        doc = asdict(self)
+        if self.complete is None:
+            del doc["complete"]  # default reports keep their existing shape
+        return doc
 
 
 def _unit(e):
@@ -75,6 +85,27 @@ def group_scores(examples, scores) -> list[Fraction]:
     return [_mean(values) for values in groups.values()]
 
 
+def complete_scenarios(examples, scores) -> dict[str, bool]:
+    """Whether every row of each scenario is correct; callers validate the roster first."""
+    done: dict[str, bool] = {}
+    for e, score in zip(examples, scores, strict=True):
+        done[e.group] = done.get(e.group, True) and score == 1
+    return done
+
+
+def _share(done: dict[str, bool]) -> Fraction:
+    return _mean([Fraction(int(v)) for v in done.values()])
+
+
+def _complete_majority(splits: Splits) -> dict[str, bool]:
+    """Test scenarios completed by the constant label that completes most training scenarios."""
+    counts = Counter({e.gold: 0 for e in splits.train})
+    for label in counts:
+        counts[label] = sum(complete_scenarios(splits.train, [int(e.gold == label) for e in splits.train]).values())
+    top = min(counts, key=lambda label: (-counts[label], label))
+    return complete_scenarios(splits.test, [int(e.gold == top) for e in splits.test])
+
+
 def _majority_mean(splits: Splits, test_golds: list[str], *, grouped: bool = False) -> Fraction:
     sizes = Counter(_unit(e) for e in splits.train) if grouped else None
     counts: dict[str, Fraction] = {}
@@ -90,6 +121,22 @@ def majority_score(splits: Splits, test_golds: list[str], *, grouped: bool = Fal
     return float(_majority_mean(splits, test_golds, grouped=grouped))
 
 
+def _compare_complete(rep: GateReport, splits: Splits, done: dict[str, dict[str, bool]], alpha: float) -> None:
+    before, after = done["baseline"], done["evolved"]
+    done["control:complete_majority"] = _complete_majority(splits)
+    p = paired_permutation_pvalue([int(v) for v in before.values()], [int(v) for v in after.values()])
+    rep.complete.update(
+        test={k: round(float(_share(v)), 4) for k, v in done.items()}, p_vs_baseline=p,
+        n_test_scenarios=len(after), n_before=sum(before.values()), n_after=sum(after.values()),
+        gained=sorted(g for g in after if after[g] and not before[g]),
+        lost=sorted(g for g in after if before[g] and not after[g]))
+    for name, other in done.items():
+        if name != "evolved" and _share(after) <= _share(other):
+            rep.reasons.append(f"test: evolved does not complete more scenarios than {name}")
+    if p >= alpha:
+        rep.reasons.append(f"test complete-scenario gain not significant (p={p:.4f} >= {alpha})")
+
+
 def gate(
     suite: Suite,
     splits: Splits,
@@ -101,6 +148,12 @@ def gate(
     if not 0 < alpha < 1:
         raise ContractError('alpha must be in (0, 1)')
     assert_disjoint(splits)
+    # Recheck here: Python callers can build a suite or splits without parse_suite.
+    if suite.required_variants is not None:
+        rows = splits.train + splits.val + splits.test
+        validate_variants(suite.required_variants, rows)
+        if Counter(rows) != Counter(suite.examples):
+            raise ContractError("split rows must match the declared suite examples exactly")
     rep = GateReport("no_improvement", NO_IMPROVEMENT, n_train=len(splits.train),
                      n_val=len(splits.val), n_test=len(splits.test), evolved_text=evolved_text)
     baseline = suite.target.text
@@ -114,6 +167,10 @@ def gate(
         rep.reasons += [f"evolved rejected: {p}" for p in problems]
 
     val = {name: score_text(policy, suite, text, splits.val) for name, text in contenders.items()}
+    if suite.required_variants is not None:
+        val_done = {k: complete_scenarios(splits.val, v.scores) for k, v in val.items()}
+        rep.complete = {"required_variants": list(suite.required_variants),
+                        "val": {k: round(float(_share(v)), 4) for k, v in val_done.items()}}
     for arm in val.values():
         arm.scores = group_scores(splits.val, arm.scores)
     val_means = {k: _mean(v.scores) for k, v in val.items()}
@@ -125,8 +182,16 @@ def gate(
         if "evolved" in val:
             rep.reasons.append(f"{best} wins or ties on val ({val[best].mean:.3f} >= {val['evolved'].mean:.3f})")
         return rep
+    if rep.complete is not None:
+        for name, done in val_done.items():
+            if name != "evolved" and _share(val_done["evolved"]) <= _share(done):
+                rep.reasons.append(f"val: evolved does not complete more scenarios than {name}")
+        if rep.reasons:
+            return rep  # leave test untouched, as for a mean loss
 
     test = {name: score_text(policy, suite, text, splits.test) for name, text in contenders.items()}
+    if rep.complete is not None:
+        _compare_complete(rep, splits, {k: complete_scenarios(splits.test, v.scores) for k, v in test.items()}, alpha)
     for arm in test.values():
         arm.scores = group_scores(splits.test, arm.scores)
     test_means = {k: _mean(v.scores) for k, v in test.items()}

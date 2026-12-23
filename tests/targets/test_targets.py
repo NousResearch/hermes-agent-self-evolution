@@ -500,3 +500,235 @@ def test_paired_permutation_preserves_equal_fractional_group_steps():
     assert rep.p_vs_baseline == 7 / 64
     assert rep.decision == "no_improvement" and rep.exit_code == NO_IMPROVEMENT
     assert any("not significant" in r for r in rep.reasons)
+
+
+def _variant_suite(outcomes, required=("old", "new"), golds=None):
+    """outcomes: per scenario {arm: tuple of correct flags by variant}; same mix in every split."""
+    from evolution.targets.contract import DecisionExample, Suite, Target
+
+    names, table, parts = list(required or ("old", "new")), {}, []
+    for part in ("train", "val", "test"):
+        rows = []
+        for i, arms in enumerate(outcomes[part] if isinstance(outcomes, dict) else outcomes):
+            for j, variant in enumerate(names):
+                request = f"{part} scenario {i} {variant}"
+                gold = golds(i, j) if golds else f"label{i % 7}"
+                table[request] = gold, {arm: flags[j] for arm, flags in arms.items()}
+                rows.append(DecisionExample(request, request, gold, f"{part}-{i:02}", variant))
+        parts.append(rows)
+
+    class Table:
+        name = "table"
+        seen = []
+
+        def decide(self, cards, request):
+            self.seen.append(request)
+            gold, passed = table[request]
+            return gold if passed.get(cards["label0"], 0) else NO_DECISION
+
+    suite = Suite(Target("prompt_section", "t", "label0", "baseline"),
+                  {f"label{i}": "baseline" if i == 0 else f"card{i}" for i in range(7)},
+                  {"alt": "alternative"}, sum(parts, []),
+                  required_variants=list(required) if required else None)
+    return suite, Splits(*parts), Table()
+
+
+def _arms(before, after):
+    return {"baseline": before, "evolved": after}
+
+
+BOTH, NEITHER, NEW, OLD = (1, 1), (0, 0), (0, 1), (1, 0)
+
+
+@pytest.mark.parametrize("cells,default,required", [
+    ([_arms(NEITHER, NEW)] * 12 + [_arms(BOTH, NEW)] * 2, "improved", "no_improvement"),  # joint losses
+    ([_arms(NEITHER, NEW)] * 12 + [_arms(BOTH, BOTH)] * 2, "improved", "no_improvement"),  # partial only
+    ([_arms(OLD, NEW)] * 14, "no_improvement", "no_improvement"),
+    ([_arms(NEITHER, BOTH)] * 12 + [_arms(BOTH, BOTH)] * 2, "improved", "improved"),
+    ([_arms(NEITHER, NEITHER)] * 12 + [_arms(BOTH, BOTH)] * 2, "no_improvement", "no_improvement"),
+])
+def test_required_variants_add_a_complete_scenario_gate(cells, default, required):
+    suite, splits, policy = _variant_suite(cells, None)
+    plain = gate(suite, splits, policy, "evolved")
+    assert plain.decision == default
+    assert "complete" not in plain.to_dict()
+    suite, splits, policy = _variant_suite(cells)
+    rep = gate(suite, splits, policy, "evolved")
+    assert rep.decision == required, rep.reasons
+    assert rep.val == plain.val  # mean arithmetic is untouched
+    if required == "improved":
+        assert (rep.test, rep.p_vs_baseline) == (plain.test, plain.p_vs_baseline)
+        c = rep.to_dict()["complete"]
+        assert (c["n_before"], c["n_after"], len(c["gained"]), c["lost"]) == (2, 14, 12, [])
+        assert c["p_vs_baseline"] == 2.0 ** -12
+
+
+def test_mean_stays_mandatory_when_complete_scenarios_rise():
+    # Six scenarios go 2/3 -> 3/3 while five go 2/3 -> 0/3: completion alone has p = 1/64.
+    cells = [_arms((1, 1, 0), (1, 1, 1))] * 6 + [_arms((1, 1, 0), (0, 0, 0))] * 5
+    suite, splits, policy = _variant_suite(cells, ("a", "b", "c"))
+    rep = gate(suite, splits, policy, "evolved")
+    assert rep.complete["val"]["evolved"] > rep.complete["val"]["baseline"]
+    assert rep.selected_on_val == "baseline" and rep.decision == "no_improvement"
+    # Same trade on test only, behind a real validation win.
+    win = [_arms((0, 0, 0), (1, 1, 1))] * 11
+    suite, splits, policy = _variant_suite({"train": win, "val": win, "test": cells}, ("a", "b", "c"))
+    rep = gate(suite, splits, policy, "evolved")
+    assert rep.complete["p_vs_baseline"] == 1 / 64
+    assert not any("complet" in r for r in rep.reasons)
+    assert "test: evolved does not beat baseline" in rep.reasons and rep.exit_code == NO_IMPROVEMENT
+
+
+def test_complete_scenario_checks_apply_on_each_split():
+    win = [_arms(NEITHER, BOTH)] * 14
+    trade = [_arms(NEITHER, NEW)] * 12 + [_arms(BOTH, NEW)] * 2
+    suite, splits, policy = _variant_suite({"train": win, "val": trade, "test": win})
+    policy.seen = []
+    rep = gate(suite, splits, policy, "evolved")
+    assert "val: evolved does not complete more scenarios than baseline" in rep.reasons
+    assert rep.test == {} and not any(r.startswith("test") for r in policy.seen)
+
+    suite, splits, policy = _variant_suite({"train": win, "val": win, "test": trade})
+    rep = gate(suite, splits, policy, "evolved")
+    assert rep.p_vs_baseline < 0.05 and rep.decision == "no_improvement"
+    assert "test: evolved does not complete more scenarios than baseline" in rep.reasons
+    assert rep.complete["lost"] == ["test-12", "test-13"]
+
+
+def test_complete_gain_must_itself_be_significant():
+    cells = [_arms(NEITHER, NEW)] * 10 + [_arms(NEITHER, BOTH)] * 4
+    suite, splits, policy = _variant_suite(cells)
+    rep = gate(suite, splits, policy, "evolved")
+    assert rep.p_vs_baseline == 2.0 ** -14
+    assert rep.reasons == ["test complete-scenario gain not significant (p=0.0625 >= 0.05)"]
+
+
+@pytest.mark.parametrize("split", ["val", "test"])
+def test_alternative_completing_more_scenarios_blocks_promotion(split):
+    # Rows: evolved 22/28, alternative 18/28. Complete: evolved 8/14, alternative 9/14.
+    cells = [{"evolved": BOTH if i >= 6 else NEW, "alternative": BOTH if i < 9 else NEITHER} for i in range(14)]
+    win = [_arms(NEITHER, BOTH)] * 14
+    suite, splits, policy = _variant_suite({"train": win, "val": win, "test": win, split: cells})
+    rep = gate(suite, splits, policy, "evolved")
+    assert rep.selected_on_val == "evolved"
+    assert rep.reasons == [f"{split}: evolved does not complete more scenarios than alt:alt"]
+
+
+def test_constant_label_controls_cover_complete_scenarios():
+    # Label a completes 8/20 scenarios; evolved wins on rows but completes only 7.
+    def golds(i, j):
+        return "label1" if i < 8 else f"label{2 + (i + j) % 5}"
+    cells = [_arms(NEITHER, BOTH if i < 7 else NEW) for i in range(20)]
+    suite, splits, policy = _variant_suite(cells, golds=golds)
+    rep = gate(suite, splits, policy, "evolved")
+    assert rep.test["evolved"] > rep.test["control:majority"] == rep.test["control:group_majority"] == 0.4
+    assert rep.complete["test"]["control:complete_majority"] == 0.4
+    assert rep.reasons == ["test: evolved does not complete more scenarios than control:complete_majority"]
+
+
+def test_mean_majority_control_still_rejects_a_constant_answer():
+    def golds(i, j):
+        return "label1" if i < 12 else f"label{2 + (i + j) % 5}"
+    cells = [_arms(NEITHER, BOTH if i < 12 else NEITHER) for i in range(20)]
+    suite, splits, policy = _variant_suite(cells, golds=golds)
+    rep = gate(suite, splits, policy, "evolved")
+    assert "test: evolved does not beat the majority-label control" in rep.reasons
+
+
+def _roster_raw():
+    r = raw()
+    labels = sorted(r["labels"])
+    r["required_variants"] = ["old", "new"]
+    r["examples"] = [{"id": f"{i}-{v}", "request": f"scenario {i} {v}", "gold": labels[i % len(labels)],
+                      "group": f"g{i}", "variant": v} for i in range(60) for v in ("old", "new")]
+    return r
+
+
+@pytest.mark.parametrize("mutate,msg", [
+    (lambda r: r["examples"].pop(0), "missing variants"),
+    (lambda r: r["examples"][0].update(variant="odl"), "unknown variant"),
+    (lambda r: r["examples"][0].pop("variant"), "unknown variant"),
+    (lambda r: r["examples"][0].update(variant="new"), "repeated variant"),
+    (lambda r: r["examples"][0].update(group="g0-typo"), "missing variants"),
+    (lambda r: r["examples"][0].pop("group"), "explicit group"),
+    (lambda r: r["examples"][0].update(request=r["examples"][1]["request"]), "identical requests"),
+    (lambda r: r.update(required_variants=None), "required_variants"),
+    (lambda r: r.update(required_variants=[]), "required_variants"),
+    (lambda r: r.update(required_variants=["old"]), "required_variants"),
+    (lambda r: r.update(required_variants=["old", "old"]), "required_variants"),
+    (lambda r: r.update(required_variants="old"), "required_variants"),
+    (lambda r: r.update(required_variants=["old", 1]), "required_variants"),
+])
+def test_invalid_variant_rosters_fail_before_search(tmp_path, capsys, mutate, msg):
+    r = _roster_raw()
+    parse_suite(r)
+    mutate(r)
+    path, out = tmp_path / "suite.json", tmp_path / "out"
+    path.write_text(json.dumps(r))
+    assert cli.run([str(path), "--out", str(out)]) == INVALID
+    assert msg in json.loads(capsys.readouterr().out)["error"]
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("key", ["group", "variant"])
+def test_null_is_not_a_scenario_name(key):
+    r = _roster_raw()
+    original = r["examples"][0][key]
+    for row in r["examples"]:
+        if row[key] == original:
+            row[key] = None
+    if key == "variant":
+        r["required_variants"][0] = "None"
+    with pytest.raises(ContractError, match="must be strings"):
+        parse_suite(r)
+
+
+@pytest.mark.parametrize("omit", [True, False])
+def test_gate_requires_original_scenario_membership(omit):
+    from dataclasses import replace
+    suite, splits, policy = _variant_suite([_arms(NEITHER, BOTH)] * 14)
+    if omit:
+        del splits.test[:2]
+    else:
+        a, b = splits.test[0], splits.test[2]
+        splits.test[0], splits.test[2] = replace(a, group=b.group), replace(b, group=a.group)
+    with pytest.raises(ContractError, match="suite examples"):
+        gate(suite, splits, policy, "evolved")
+    assert not policy.seen
+
+
+def test_gate_rechecks_hand_built_rosters():
+    suite, splits, policy = _variant_suite([_arms(NEITHER, BOTH)] * 14)
+    splits.test.pop()
+    with pytest.raises(ContractError, match="missing variants"):
+        gate(suite, splits, policy, "evolved")
+
+
+@pytest.mark.parametrize("declared", [False, True])
+@pytest.mark.parametrize("evolved_row", [NEW, BOTH])
+def test_cli_search_report_and_promotion_with_required_variants(tmp_path, capsys, monkeypatch, declared, evolved_row):
+    r = _roster_raw()
+    if not declared:
+        del r["required_variants"]  # row variants alone never opt in
+    evolved = r["target"]["text"] + " evolved"
+    golds = {e["request"]: e["gold"] for e in r["examples"]}
+
+    class ScriptedPolicy:
+        name = "scripted"
+
+        def decide(self, cards, request):
+            passed = cards[r["target"]["label"]] == evolved and evolved_row[request.endswith("new")]
+            return golds[request] if passed else NO_DECISION
+
+    monkeypatch.setattr(cli, "LexicalPolicy", ScriptedPolicy)
+    monkeypatch.setattr(cli, "TermFeedbackProposer", lambda: lambda current, rows, suite: evolved)
+    path, out = tmp_path / "suite.json", tmp_path / "out"
+    path.write_text(json.dumps(r))
+    code = cli.run([str(path), "--out", str(out), "--max-metric-calls", "200"])
+    doc = json.loads((out / "report.json").read_text())
+    assert doc == json.loads(capsys.readouterr().out)
+    improves = not declared or evolved_row == BOTH
+    assert doc["evolved_text"] == evolved  # real GEPA search chose it from row scores
+    assert ("complete" in doc) is declared
+    assert code == (IMPROVED if improves else NO_IMPROVEMENT)
+    assert (out / "candidate.txt").exists() is improves
