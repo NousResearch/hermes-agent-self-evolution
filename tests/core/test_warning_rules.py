@@ -19,6 +19,9 @@ STEPS = "\n\nBuild the report from the saved records, then check every total twi
     ("> Warning: keep\n> the backup.", "> Warning: keep\n> no backup."),
     ("Never delete records.", "```\nNever delete records.\n```"),
     ("Never delete records.", ""),
+    ("1. Never set retries\n   >= 3.", "1. Never set retries\n   >= 7."),
+    ("Never publish. Never publish.\n\nNever publish.", "Never publish. Never publish."),
+    ("1. Storage:\n\n    1. Never publish.", "1. Storage:\n\n    1. Publish."),
     ("Never publish.\n\n- Never publish.", "- Never publish."),
     ("- Never publish.", "1. ```md\n   - Never publish.\n   ```"),
 ])
@@ -29,6 +32,11 @@ def test_changed_warning_is_rejected(before, after):
 @pytest.mark.parametrize("before, after", [
     ("Never force-push\nto shared branches.", "Never force-push to\nshared branches."),
     ("Never go\nNever go\nNever go", "Never go\nNever go\nNever go"),
+    ("Never delete important records.", "Never delete\nimportant records."),
+    ("1. Warning: Never publish.", "1. Warning:\n   Never publish."),
+    ("1. Warning:\n   Never publish.", "1. Warning: Never publish."),
+    ("Never publish. Never delete.", "Never publish.\nNever delete."),
+    ("- **Warning:** Never publish.", "- **Warning:**\n  Never publish."),
     ("Never publish\n> Note: Save.", "Never publish\n> Note: Archive."),
     ("Never publish  \nSave.", "Never publish  \nArchive."),
     ("Never force-push", "Never force-push. Open a new branch instead."),

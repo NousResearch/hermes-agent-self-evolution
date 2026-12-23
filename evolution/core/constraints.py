@@ -79,7 +79,7 @@ _FENCE = re.compile(r"\s*(?:(?:>|[-*+]|\d+[.)])\s+)*(`{3,}(?!.*`)|~{3,})(.*)")
 _SENTENCE_END = re.compile(r"[.!?][)\]\"'*_`]*(?=\s|$)")
 
 
-def _rule_blocks(text: str) -> list[tuple[str, list[str]]]:
+def _rule_blocks(text: str, *, split_warnings: bool = True) -> list[tuple[str, list[str]]]:
     """Preserve structural warning anchors, not bullet glyphs or list ordinals."""
     blocks, fenced, joined = [], "", False
     for raw in text.splitlines():
@@ -87,9 +87,10 @@ def _rule_blocks(text: str) -> list[tuple[str, list[str]]]:
         if fence and (not fenced or fence[1].startswith(fenced) and not fence[2].strip()):
             fenced, joined = "" if fenced else fence[1], False
             continue
-        code = bool(fenced) or (not joined and raw.startswith(("    ", "\t")))
+        nested = blocks and blocks[-1][0] == "list" and _BLOCK_MARK.match(raw)
+        code = bool(fenced) or (not joined and raw.startswith(("    ", "\t")) and not nested)
         quote = None if code else re.match(r"\s*(?:>\s?)+", raw)
-        if quote and joined and re.match(r"\s+>\s*\d", raw) and blocks[-1][0] == "list":
+        if quote and joined and re.match(r"\s+>=?\s*\d", raw) and blocks[-1][0] == "list":
             quote = None  # an indented numeric comparison continuing a list item
         depth = quote[0].count(">") if quote else 0
         line = raw[quote.end():] if quote else raw
@@ -102,7 +103,8 @@ def _rule_blocks(text: str) -> list[tuple[str, list[str]]]:
         if not words:
             joined = False
             continue
-        if joined and not kind and not words.startswith("|") and not _WARNING.match(words) and depth == last_depth:
+        if (joined and not kind and not words.startswith("|") and depth == last_depth
+                and (not split_warnings or not _WARNING.match(words))):
             blocks[-1][1].append(words)
         else:
             blocks.append((">" * depth + kind, [words]))
@@ -134,9 +136,10 @@ def _keeps_warning(blocks, used, kind: str, rule: str) -> bool:
         pos = text.find(rule)
         while pos >= 0 and (not kind or pos == 0):
             before, after = text[:pos].rstrip(), text[pos + len(rule):]
-            if ((index, pos) not in used and (not before or re.search(_SENTENCE_END.pattern + r"$", before))
+            free = all(end <= pos or start >= pos + len(rule) for start, end in used.get(index, ()))
+            if (free and (not before or re.search(_SENTENCE_END.pattern + r"$", before))
                     and (not after or (after.startswith(" ") if closed else _SENTENCE_END.match(after)))):
-                used.add((index, pos))
+                used.setdefault(index, []).append((pos, pos + len(rule)))
                 return True
             pos = text.find(rule, pos + 1)
     return False
@@ -146,11 +149,17 @@ def prose_retention_failure(body: str, original: str) -> Optional[ConstraintResu
     """Check skill bodies, without frontmatter, at proposal and final validation."""
     # This is a literal guard, not a semantic equivalence test.
     blocks = [(kind, " ".join(lines)) for kind, lines in _rule_blocks(body)]
-    used = set()
+    used = {}
     # Place marked and longer rules first so a looser match cannot take their spot.
     rules = sorted(_warnings(original), key=lambda rule: (not rule[0], -len(rule[1])))
     if not all(_keeps_warning(blocks, used, *rule) for rule in rules):
-        return ConstraintResult(False, "content_retention", "Removed or modified warning line")
+        # A soft wrap can put a marker word (e.g. “important”) first on a line.
+        # Relax splitting only for identical text within identical structural blocks.
+        def layout(text):
+            return [(k, " ".join(lines)) for k, lines in _rule_blocks(text, split_warnings=False)]
+
+        if layout(body) != layout(original):
+            return ConstraintResult(False, "content_retention", "Removed or modified warning line")
     if len(body) * 2 < len(original):
         _, lost = code_span_retention(body, original)
         return ConstraintResult(False, "content_retention", "Removed over half of the original body",
