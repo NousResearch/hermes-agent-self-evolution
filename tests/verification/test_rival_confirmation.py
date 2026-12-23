@@ -21,7 +21,7 @@ def pin(path):
 
 class Campaign:
     def __init__(self, root, capsys):
-        self.root, self.capsys, self.ids = root, capsys, {}
+        self.root, self.capsys, self.ids, self.origins = root, capsys, {}, None
         for name, word in zip(NAMES, ("seventy", "sixty")):
             here = root / name
             here.mkdir(parents=True)
@@ -56,7 +56,8 @@ class Campaign:
     def seal(self):
         path = self.root / "campaign.json"
         path.write_text(json.dumps({"rivals": [
-            {"name": n, **{f"{s}_sha256": pin(self.root / n / f"{s}.json") for s in ("select", "confirm")}} for n in NAMES]}))
+            {"name": n, **{f"{s}_sha256": pin(self.root / n / f"{s}.json") for s in ("select", "confirm")}} for n in NAMES],
+            **({} if self.origins is None else {"origins": self.origins})}))
         self.pin = pin(path)
 
     def edit(self, change, stages=("confirm",), names=NAMES):
@@ -303,3 +304,141 @@ def test_matched_plan_changed_after_its_report_is_refused(camp):
     path = camp.root / "beta" / "matched-plan.json"
     path.write_text(path.read_text() + " ")
     assert "matched report used another plan" in camp.do("check")[1]
+
+
+def label(camp, **shared):
+    """Give every family its own origin, except those named in `shared`."""
+    prior = json.loads((camp.root / "alpha" / "matched-plan.json").read_text())["scenarios"]
+    names = ["seen", *(f"f{i}" for i in (*SELECT, *CONFIRM))]
+    camp.origins = {"families": {f: shared.get(f, [f"repo-{f}"]) for f in names},
+                    "matched_tasks": {t: ["repo-prior"] for t in prior}}
+    camp.seal()
+
+
+def test_unrelated_origins_change_no_score(camp):
+    camp.screen()
+    before = camp.do("select")[1]
+    camp.fill("beta", "confirm", 6)
+    old = camp.do("confirm")[1]
+    assert "independent_units" not in {**before, **old}
+    label(camp)
+    (camp.root / "selection.json").unlink()
+    shutil.move(camp.root / "beta" / "confirm.jsonl", camp.root / "kept")
+    assert camp.do("check")[1]["independent_units"] == {"select": 6, "confirm": 6}
+    after = camp.do("select")[1]
+    shutil.move(camp.root / "kept", camp.root / "beta" / "confirm.jsonl")
+    new = camp.do("confirm")[1]
+    for a, b in ((before, after), (old, new)):
+        assert b.pop("independent_units") == 6
+        moved = {"campaign_sha256", "selection_sha256"}
+        assert {k: v for k, v in a.items() if k not in moved} == {k: v for k, v in b.items() if k not in moved}
+
+
+def test_missing_origins_are_reported_as_unchecked(camp):
+    assert camp.do("check")[0] == 0
+    rival_main(["check", str(camp.root), "--campaign-sha256", camp.pin])
+    assert "no origins recorded" in camp.capsys.readouterr().err
+    label(camp)
+    rival_main(["check", str(camp.root), "--campaign-sha256", camp.pin])
+    assert camp.capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("shared", [
+    {"f0": ["repo-x"], "f6": ["repo-x"]}, {"f0": ["repo-x", "repo-f7"]},
+    {"seen": ["repo-f3"]}, {"seen": ["repo-f9"]}, {"f2": ["repo-prior"]}, {"f8": ["repo-prior"]}])
+def test_origin_used_in_two_stages_is_refused_before_any_run(camp, shared):
+    assert camp.do("check")[0] == 0  # names alone show nothing
+    label(camp, **shared)
+    code, err = camp.do("check")
+    assert code == 2 and "one origin is used in both" in err
+
+
+@pytest.mark.parametrize("a, b, c", [(["a"], ["a", "b"], ["b"]), (["a"], ["b"], ["a", "b"])])
+def test_siblings_count_once(camp, a, b, c):
+    """Seven families, five sources: the big source loses, and siblings cannot vote it up or down."""
+    camp.edit(lambda plan: plan["families"].update(f12={"t12": ["new"]}))
+    label(camp, f6=a, f7=b, f8=c)
+    camp.origins["families"]["f12"] = ["repo-f12"]
+    camp.seal()
+    assert camp.do("check")[1]["independent_units"] == {"select": 6, "confirm": 5}
+    camp.screen()
+    camp.do("select")
+    for arm in ARMS:
+        for i in (*CONFIRM, 12):
+            assert camp.launch("beta", "confirm", arm, i, arm == "learned" and i not in (6, 9)) == 0
+    code, got = camp.do("confirm")
+    # Units: (0+1+1)/3, 0, 1, 1, 1. By family it would be 5/7 with p = 1/32.
+    assert got["against"]["absent"] == {"gain_points": 73.33, "p_value": 0.0625, "shown": False}
+    assert (code, got["decision"], got["families"], got["independent_units"]) == (1, "hold", 7, 5)
+    assert camp.old_scorer("beta", "confirm")[1]["against"]["absent"] == {"gain_points": 71.43, "p_value": 0.03125, "shown": True}
+
+
+def test_siblings_are_one_unit_in_the_retry_check(camp):
+    camp.edit(lambda plan: plan["families"].update(f12={"t12": ["new"]}))
+    label(camp, f6=["a"], f7=["a"])
+    camp.origins["families"]["f12"] = ["repo-f12"]
+    camp.seal()
+    camp.screen()
+    camp.do("select")
+    camp.launch("beta", "confirm", "learned", 8, mode="null")
+    camp.fill("beta", "confirm", 6)
+    for arm in ARMS:
+        camp.launch("beta", "confirm", arm, 12, False)
+    code, got = camp.do("confirm")
+    # Five winning units reach 1/32; losing the retried one leaves 1/16. Six winning families would leave 1/32.
+    assert (code, got["decision"], got["independent_units"]) == (1, "unknown", 6)
+    assert camp.old_scorer("beta", "confirm")[0] == 0
+
+
+def test_siblings_do_not_choose_the_leader(camp):
+    camp.edit(lambda plan: plan["families"].update(s1={"t20": ["new"]}, s2={"t21": ["new"]}), stages=("select",))
+    label(camp, f0=["a"])
+    camp.origins["families"].update(s1=["a"], s2=["a"])
+    camp.seal()
+    for name, wins in (("alpha", (0, 20, 21)), ("beta", (1, 2))):  # three siblings against two sources
+        camp.ledger("new", name, "select")
+        for arm in ARMS:
+            for i in (*SELECT, 20, 21):
+                camp.launch(name, "select", arm, i, arm == "learned" and i in wins)
+    got = camp.do("select")[1]
+    assert (got["winner"], got["gain_points"], got["independent_units"]) == ("beta", {"alpha": 16.67, "beta": 33.33}, 6)
+
+
+def test_too_few_independent_origins_is_refused(camp):
+    label(camp, f6=["a"], f7=["a", "b"], f8=["b"])
+    assert "confirm: 4 independent origin groups" in camp.do("check")[1]
+
+
+def without(kind, name):
+    return lambda o: o[kind].pop(name)
+
+
+@pytest.mark.parametrize("change, why", [
+    (without("families", "f0"), "exactly"), (without("families", "f11"), "exactly"), (without("families", "seen"), "exactly"),
+    (lambda o: o["matched_tasks"].popitem(), "exactly"), (lambda o: o["families"].update(typo=["a"]), "exactly"),
+    (lambda o: o["families"].update(f0=[]), "f0 needs"), (lambda o: o["families"].update(f0="repo"), "f0 needs"),
+    (lambda o: o["families"].update(f0=["Repo-f6"]), "f0 needs"), (lambda o: o["families"].update(f0=["repo-f6 "]), "f0 needs"),
+    (lambda o: o["families"].update(f0=["a", "a"]), "f0 needs"), (lambda o: o.pop("matched_tasks"), "must label"),
+    (lambda o: o.clear(), "must label"),
+])
+def test_incomplete_origins_are_refused(camp, change, why):
+    label(camp)
+    change(camp.origins)
+    camp.seal()
+    code, err = camp.do("check")
+    assert code == 2 and why in err
+
+
+def test_null_origins_do_not_count_as_absent(camp):
+    path = camp.root / "campaign.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "origins": None}))
+    camp.pin = pin(path)
+    assert "must label" in camp.do("check")[1]
+
+
+def test_origins_cannot_change_after_the_campaign_is_pinned(camp):
+    label(camp)
+    old = camp.pin
+    label(camp, f6=["a"], f7=["a"])
+    camp.pin = old
+    assert "campaign digest" in camp.do("check")[1]

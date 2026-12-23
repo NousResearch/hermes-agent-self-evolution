@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .attempt_ledger import create, read, rows
 from .cli import _finite, _unique
-from .content_placebo import ARMS, check_placebo_plan, compare
+from .content_placebo import ARMS, _names, check_placebo_plan, compare
 from .matched_baselines import _digest, need
 
 SCOPE = "recorded rival campaign only; not permission to apply"
@@ -36,7 +36,43 @@ def _same(a, b, free, why):
 def _score(rival, stage, cells):
     plan = rival[stage]
     results = {"tasks_sha256": plan["tasks_sha256"], "grader_sha256": plan["grader_sha256"], "rows": rows(cells)}
-    return compare(plan, rival["texts"], results, rival["matched-plan"], rival["matched"], cells, exact_gains=stage == "select")
+    return compare(plan, rival["texts"], results, rival["matched-plan"], rival["matched"], cells,
+                   exact_gains=stage == "select", units=rival.get("units", {}).get(stage))
+
+
+def _units(families, origins):
+    """Join families that share an origin, directly or through another family of the panel."""
+    units = []
+    for family in families:
+        linked = [u for u in units if any(origins[family] & origins[f] for f in u)]
+        units = [u for u in units if u not in linked] + [[f for u in linked for f in u] + [family]]
+    return units
+
+
+def _check_origins(given, rivals):
+    """Refuse a source shared between learning, selection and confirmation. Return each stage's independent units."""
+    need(isinstance(given, dict) and set(given) == {"families", "matched_tasks"},
+         "origins must label families and matched_tasks")
+    panels = {stage: next(iter(rivals.values()))[stage]["families"] for stage in STAGES}
+    learned = {f for r in rivals.values() for f in r["select"]["learned_from"]}
+    matched = {t for r in rivals.values() for t in r["matched-plan"]["scenarios"]}
+    for kind, names in (("families", learned.union(*panels.values())), ("matched_tasks", matched)):
+        need(isinstance(given[kind], dict), f"origins: {kind} must map names to origins")
+        odd = min(given[kind].keys() ^ names, default=None)
+        need(odd is None, f"origins must label exactly the campaign's {kind}: {odd}")
+        for name, labels in given[kind].items():
+            need(_names(labels) and labels and all(re.fullmatch(r"[a-z0-9][a-z0-9._:/@#+-]*", x) for x in labels),
+                 f"origins: {name} needs distinct lowercase origin names")
+    origins = {f: set(labels) for f, labels in given["families"].items()}
+    used = {"learning or matched": set().union(*(origins[f] for f in learned), *(given["matched_tasks"][t] for t in matched)),
+            **{stage: set().union(*(origins[f] for f in panels[stage])) for stage in STAGES}}
+    for a, b in (("learning or matched", "select"), ("learning or matched", "confirm"), STAGES):
+        shared = min(used[a] & used[b], default=None)
+        need(shared is None, f"one origin is used in both {a} and {b}: {shared}")
+    units = {stage: _units(panels[stage], origins) for stage in STAGES}
+    for stage, groups in units.items():
+        need(len(groups) >= 5, f"{stage}: {len(groups)} independent origin groups; fewer than five can never reach p < 0.05")
+    return units
 
 
 def load(folder, pin):
@@ -44,8 +80,8 @@ def load(folder, pin):
     raw = (folder / "campaign.json").read_bytes()
     need(sha256(raw).hexdigest() == pin, "campaign digest mismatch")
     campaign = _json(raw)
-    need(isinstance(campaign, dict) and set(campaign) == {"rivals"} and isinstance(campaign["rivals"], list)
-         and len(campaign["rivals"]) >= 2, "campaign must list at least two rivals and nothing else")
+    need(isinstance(campaign, dict) and set(campaign) - {"origins"} == {"rivals"} and isinstance(campaign["rivals"], list)
+         and len(campaign["rivals"]) >= 2, "campaign must list at least two rivals and, optionally, origins")
     rivals = {}
     for entry in campaign["rivals"]:
         need(isinstance(entry, dict) and set(entry) == {"name", "select_sha256", "confirm_sha256"},
@@ -79,6 +115,10 @@ def load(folder, pin):
     need(not old["families"].keys() & new["families"].keys(), "a selection family is used for confirmation")
     need(not {t for f in old["families"].values() for t in f} & {t for f in new["families"].values() for t in f},
          "a selection task is used for confirmation")
+    if "origins" in campaign:
+        units = _check_origins(campaign["origins"], rivals)
+        for rival in rivals.values():
+            rival["units"] = units
     return rivals
 
 
@@ -93,15 +133,16 @@ def _ledger(folder, name, rival, stage, runs):
 
 def choose(folder, rivals, pin):
     """Rank by the smallest of the three control gains. Ties go to the rival listed first."""
-    runs, gains, ledgers, unscored, retried = set(), {}, {}, {}, {}
+    runs, gains, ledgers, unscored, retried, units = set(), {}, {}, {}, {}, {}
     for name, rival in rivals.items():
         cells, ledgers[name] = _ledger(folder, name, rival, "select", runs)
         got = _score(rival, "select", cells)
         unscored[name], retried[name] = sum(got["unscored_rows"].values()), sum(got["retried_rows"].values())
+        units = {k: got[k] for k in ("independent_units",) if k in got}
         if got["against"]:
             gains[name] = min(c["gain_points"] for c in got["against"].values())
     report = {"scope": SCOPE, "campaign_sha256": pin, "ledgers_sha256": ledgers, "unscored_rows": unscored,
-              "retried_rows": retried}
+              "retried_rows": retried, **units}
     if any(unscored.values()):  # show no gains: they could steer which rows get retried
         return {**report, "decision": "unknown", "winner": None}, runs
     # Round only for display: close gains can look identical without being tied.
@@ -146,8 +187,13 @@ def main(argv=None):
     a = p.parse_args(argv)
     try:
         rivals = load(a.folder, a.campaign_sha256)
+        units = next(iter(rivals.values())).get("units")
+        if not units:
+            print("note: no origins recorded; related families are not detected", file=sys.stderr)
         if a.cmd == "check":
             report = {"scope": SCOPE, "decision": "ready", "rivals": list(rivals)}
+            if units:
+                report["independent_units"] = {stage: len(groups) for stage, groups in units.items()}
         else:
             report = (select if a.cmd == "select" else confirm)(a.folder, rivals, a.campaign_sha256)
         print(json.dumps(report, sort_keys=True))

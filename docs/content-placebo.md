@@ -85,7 +85,24 @@ Each rival needs its own `matched-baselines` report that cleared. Give each a fo
 
 Rank gains before rounding; the displayed scores can match even when one rival wins. Split by origin before screening: different IDs for variants of one task do not make them independent.
 
-The selection stage runs all four arms for every rival, so its cost grows with the number of rivals; confirmation costs one panel. A deleted ledger, a renamed or related family, runs made outside the recorder, and a second campaign on the same confirmation families are not detected. A `hold` uses up those families for this purpose.
+### Record where families come from
+
+Two families drawn from one repository, issue or template are not independent, whatever their names. To have this checked, add `origins` to `campaign.json` before recording its digest:
+
+```json
+{"rivals": ["..."],
+ "origins": {"families": {"rename": ["github:acme/tool"], "retry": ["github:acme/tool", "issue-tracker-7"]},
+             "matched_tasks": {"prior-task": ["template-3"]}}}
+```
+
+- **Coverage:** label every family in `select`, `confirm` and any rival's `learned_from`, and every matched task. A missing or unknown name is refused. List every source a family draws on, in lowercase. If a source is unknown, give all such families one shared label; never invent a distinct one.
+- **Across stages:** `check` refuses an origin used in more than one of: learning or matched baselines, selection, confirmation.
+- **Within a stage:** families that share an origin, directly or through another family, form one unit. Each unit has equal weight in the gain and is flipped as a whole in the test. Each stage needs at least five units. With no shared origins the scores do not change.
+- **Without `origins`:** nothing above is checked. Every command says so on standard error, and reports have no `independent_units`.
+
+The labels are taken as declared: a wrong label is not detected. The standalone `content-placebo` command does not read them, so use the `confirm` result.
+
+The selection stage runs all four arms for every rival, so its cost grows with the number of rivals; confirmation costs one panel. A deleted ledger, a renamed or related family that `origins` does not reveal, runs made outside the recorder, and a second campaign on the same confirmation families are not detected. A `hold` uses up those families for this purpose.
 
 ## Limits
 
