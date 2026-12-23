@@ -131,7 +131,8 @@ impl PlaceboPlan<'_> {
     }
 }
 
-fn is_name_list(values: Option<&Value>) -> bool {
+/// Whether a value is a list of distinct named strings.
+pub(crate) fn is_name_list(values: Option<&Value>) -> bool {
     let Some(items) = values.and_then(Value::as_array) else {
         return false;
     };
@@ -593,7 +594,37 @@ pub(crate) fn round_two(value: f64) -> Result<f64> {
     rational_to_f64(&result)
 }
 
-/// Mean gain over equally weighted families, tested by flipping whole families.
+/// One family's mean over its tasks of the fraction of complete repeats.
+fn family_mean(
+    plan: &PlaceboPlan<'_>,
+    score: &BTreeMap<Cell, Option<bool>>,
+    arm: &str,
+    members: &[(&str, Vec<&str>)],
+) -> BigRational {
+    let repeats = BigInt::from(plan.repeats);
+    let mut family_total = BigRational::zero();
+    for (task, variants) in members {
+        let mut passes = BigInt::from(0);
+        for repeat in 0..plan.repeats {
+            let complete = variants.iter().all(|variant| {
+                score.get(&(
+                    arm.to_owned(),
+                    (*task).to_owned(),
+                    (*variant).to_owned(),
+                    repeat,
+                )) == Some(&Some(true))
+            });
+            if complete {
+                passes += BigInt::from(1);
+            }
+        }
+        family_total += BigRational::new(passes, repeats.clone());
+    }
+    family_total / BigRational::from_integer(BigInt::from(members.len()))
+}
+
+/// Mean gain over equally weighted units, tested by flipping whole units. A
+/// family is one unit unless grouped.
 ///
 /// Returns the report entry, whose `gain_points` is rounded for display, and
 /// the exact unrounded gain in points.
@@ -601,47 +632,53 @@ fn contrast(
     plan: &PlaceboPlan<'_>,
     score: &BTreeMap<Cell, Option<bool>>,
     control: &str,
+    units: Option<&[Vec<String>]>,
 ) -> Result<(Value, BigRational)> {
-    let repeats = BigInt::from(plan.repeats);
-    let mut learned_means: Vec<BigRational> = Vec::with_capacity(plan.families.len());
-    let mut control_means: Vec<BigRational> = Vec::with_capacity(plan.families.len());
-    for (_, members) in &plan.families {
-        for arm in ["learned", control] {
-            let mut family_total = BigRational::zero();
-            for (task, variants) in members {
-                let mut passes = BigInt::from(0);
-                for repeat in 0..plan.repeats {
-                    let complete = variants.iter().all(|variant| {
-                        score.get(&(
-                            arm.to_owned(),
-                            (*task).to_owned(),
-                            (*variant).to_owned(),
-                            repeat,
-                        )) == Some(&Some(true))
-                    });
-                    if complete {
-                        passes += BigInt::from(1);
-                    }
-                }
-                family_total += BigRational::new(passes, repeats.clone());
-            }
-            let mean = family_total / BigRational::from_integer(BigInt::from(members.len()));
-            if arm == "learned" {
-                learned_means.push(mean);
-            } else {
-                control_means.push(mean);
-            }
-        }
+    let mut learned_means: BTreeMap<&str, BigRational> = BTreeMap::new();
+    let mut control_means: BTreeMap<&str, BigRational> = BTreeMap::new();
+    for (family, members) in &plan.families {
+        learned_means.insert(*family, family_mean(plan, score, "learned", members));
+        control_means.insert(*family, family_mean(plan, score, control, members));
     }
-    let learned_sum: BigRational = learned_means.iter().sum();
-    let control_sum: BigRational = control_means.iter().sum();
-    let families = BigInt::from(plan.families.len());
-    let gain = (learned_sum - control_sum) / BigRational::from_integer(families);
+    let groups: Vec<Vec<&str>> = match units {
+        Some(groups) if !groups.is_empty() => groups
+            .iter()
+            .map(|unit| unit.iter().map(String::as_str).collect())
+            .collect(),
+        _ => plan
+            .families
+            .iter()
+            .map(|(family, _)| vec![*family])
+            .collect(),
+    };
+    let unit_means = |means: &BTreeMap<&str, BigRational>| -> Result<Vec<BigRational>> {
+        groups
+            .iter()
+            .map(|unit| {
+                if unit.is_empty() {
+                    return Err(value_error("a unit holds no family"));
+                }
+                let mut sum = BigRational::zero();
+                for family in unit {
+                    sum += means.get(*family).ok_or_else(|| {
+                        value_error("a unit names a family the plan does not have")
+                    })?;
+                }
+                Ok(sum / BigRational::from_integer(BigInt::from(unit.len())))
+            })
+            .collect()
+    };
+    let learned_list = unit_means(&learned_means)?;
+    let control_list = unit_means(&control_means)?;
+    let learned_sum: BigRational = learned_list.iter().sum();
+    let control_sum: BigRational = control_list.iter().sum();
+    let unit_count = BigInt::from(groups.len());
+    let gain = (learned_sum - control_sum) / BigRational::from_integer(unit_count);
     let options = PairedPermutationOptions {
         exact_max_n: 24,
         ..PairedPermutationOptions::default()
     };
-    let p_value = paired_permutation_pvalue_exact(&control_means, &learned_means, options)?;
+    let p_value = paired_permutation_pvalue_exact(&control_list, &learned_list, options)?;
     let points = gain * BigInt::from(100);
     let margin = BigRational::from_integer(BigInt::from(plan.min_gain_points));
     let shown = points >= margin && p_value < ALPHA;
@@ -857,8 +894,17 @@ pub fn compare(
     matched: &Value,
     recorded: Option<&Recorded>,
 ) -> Result<Value> {
-    compare_gains(plan, texts, results, matched_plan, matched, recorded, false)
-        .map(|got| got.report)
+    compare_gains(
+        plan,
+        texts,
+        results,
+        matched_plan,
+        matched,
+        recorded,
+        false,
+        None,
+    )
+    .map(|got| got.report)
 }
 
 /// Compare a recorded placebo panel, optionally carrying the exact unrounded
@@ -866,7 +912,10 @@ pub fn compare(
 ///
 /// The report always displays rounded gains. When `exact_gains` is set and no
 /// row is unscored, `gains` holds the exact rational gain in points for every
-/// control, so a caller can rank rivals before rounding.
+/// control, so a caller can rank rivals before rounding. When `units` is
+/// given, families that share a declared origin count as one equally weighted
+/// unit, flipped as a whole in the test, and the report counts the units;
+/// without it every family is one unit.
 ///
 /// # Errors
 ///
@@ -881,6 +930,7 @@ pub fn compare_gains(
     matched: &Value,
     recorded: Option<&Recorded>,
     exact_gains: bool,
+    units: Option<&[Vec<String>]>,
 ) -> Result<Comparison> {
     let placebo = check_placebo_plan(plan)?;
     if placebo.object.contains_key("attempt_ledger") != recorded.is_some() {
@@ -936,6 +986,11 @@ pub fn compare_gains(
                 .map_err(|_| value_error("row count exceeds the JSON integer range"))
         })?,
     );
+    if let Some(groups) = units {
+        let count = u64::try_from(groups.len())
+            .map_err(|_| value_error("unit count exceeds the JSON integer range"))?;
+        report.insert("independent_units".to_owned(), Value::from(count));
+    }
     if let Some(recorded) = recorded {
         report.insert(
             "unfinished_attempts".to_owned(),
@@ -975,7 +1030,7 @@ pub fn compare_gains(
     let mut against = Map::new();
     let mut gains = BTreeMap::new();
     for control in ARMS.iter().copied().skip(1) {
-        let (entry, exact) = contrast(&placebo, &panel.score, control)?;
+        let (entry, exact) = contrast(&placebo, &panel.score, control, units)?;
         if exact_gains {
             gains.insert(control.to_owned(), exact);
         }
@@ -1004,7 +1059,7 @@ pub fn compare_gains(
             worst.insert(key.clone(), Some(key.0 != "learned"));
         }
         for control in ARMS.iter().copied().skip(1) {
-            if !contrast(&placebo, &worst, control)?
+            if !contrast(&placebo, &worst, control, units)?
                 .0
                 .get("shown")
                 .and_then(Value::as_bool)

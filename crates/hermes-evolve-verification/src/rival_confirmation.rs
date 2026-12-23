@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 
 use crate::attempt_ledger::{self, Cell, LedgerOutcome, Recorded};
 use crate::content_placebo::{
-    ARMS, Comparison, PlaceboPlan, check_placebo_plan, compare_gains, round_two,
+    ARMS, Comparison, PlaceboPlan, check_placebo_plan, compare_gains, is_name_list, round_two,
 };
 use crate::error::{Result, VerificationError};
 use crate::harness::sha256;
@@ -61,6 +61,41 @@ pub struct Rival {
     select_sha256: String,
     /// Digest of the confirmation plan file.
     confirm_sha256: String,
+    /// Independent origin groups per stage, when the campaign declares
+    /// origins.
+    units: Option<StageUnits>,
+}
+
+/// The independent origin groups of both stages, built from the campaign's
+/// declared origins.
+#[derive(Clone)]
+struct StageUnits {
+    /// The selection panel's groups of family names.
+    select: Vec<Vec<String>>,
+    /// The confirmation panel's groups of family names.
+    confirm: Vec<Vec<String>>,
+}
+
+impl StageUnits {
+    /// One stage's groups, identified by its stage name.
+    fn groups(&self, stage: &str) -> &[Vec<String>] {
+        if stage == "select" {
+            &self.select
+        } else {
+            &self.confirm
+        }
+    }
+
+    /// The number of groups of each stage, as a JSON object.
+    fn counts(&self) -> Result<Value> {
+        let mut counts = Map::new();
+        for stage in STAGES {
+            let count = u64::try_from(self.groups(stage).len())
+                .map_err(|_| value_error("unit count exceeds the JSON integer range"))?;
+            counts.insert(stage.to_owned(), Value::from(count));
+        }
+        Ok(Value::Object(counts))
+    }
 }
 
 impl Rival {
@@ -101,6 +136,223 @@ fn is_rival_name(name: &str) -> bool {
         character.is_ascii_lowercase()
             || character.is_ascii_digit()
             || matches!(character, '-' | '_')
+    })
+}
+
+/// Origin names are lowercase labels that start with a letter or digit.
+fn is_origin_label(text: &str) -> bool {
+    let mut characters = text.chars();
+    match characters.next() {
+        Some(first) if first.is_ascii_lowercase() || first.is_ascii_digit() => {}
+        _ => return false,
+    }
+    characters.all(|character| {
+        character.is_ascii_lowercase()
+            || character.is_ascii_digit()
+            || matches!(character, '.' | '_' | ':' | '/' | '@' | '#' | '+' | '-')
+    })
+}
+
+/// The family names of one plan, in plan order.
+fn panel_names(plan: &Value) -> Result<Vec<String>> {
+    plan.get("families")
+        .and_then(Value::as_object)
+        .ok_or_else(|| value_error("plan needs named task families"))
+        .map(|families| families.keys().cloned().collect())
+}
+
+/// The string items of one plan list field.
+fn name_list(plan: &Value, field: &str) -> Vec<String> {
+    plan.get(field)
+        .and_then(Value::as_array)
+        .map_or_default(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+}
+
+/// Join families that share an origin, directly or through another family
+/// of the panel.
+fn group_units(
+    families: &[String],
+    origins: &BTreeMap<&str, BTreeSet<&str>>,
+) -> Result<Vec<Vec<String>>> {
+    let mut units: Vec<Vec<String>> = Vec::new();
+    for family in families {
+        let labels = origins
+            .get(family.as_str())
+            .ok_or_else(|| value_error("origins must label exactly the campaign's families"))?;
+        let mut linked: Vec<Vec<String>> = Vec::new();
+        let mut kept: Vec<Vec<String>> = Vec::new();
+        for unit in units {
+            let shares = unit.iter().any(|member| {
+                origins
+                    .get(member.as_str())
+                    .is_some_and(|other| !other.is_disjoint(labels))
+            });
+            if shares {
+                linked.push(unit);
+            } else {
+                kept.push(unit);
+            }
+        }
+        let mut merged: Vec<String> = linked.concat();
+        merged.push(family.to_owned());
+        kept.push(merged);
+        units = kept;
+    }
+    Ok(units)
+}
+
+/// Refuse a source shared between learning, selection and confirmation, and
+/// return each stage's independent units.
+///
+/// # Errors
+///
+/// Returns [`VerificationError::Value`] when the declared origins are
+/// malformed, incomplete, shared between stages, or too few to test.
+#[allow(clippy::cognitive_complexity)]
+fn check_origins(given: &Value, rivals: &[Rival]) -> Result<StageUnits> {
+    let object = given
+        .as_object()
+        .filter(|object| {
+            object.len() == 2
+                && object.contains_key("families")
+                && object.contains_key("matched_tasks")
+        })
+        .ok_or_else(|| value_error("origins must label families and matched_tasks"))?;
+    let first = rivals.first().ok_or_else(|| {
+        value_error("campaign must list at least two rivals and, optionally, origins")
+    })?;
+    let select_panel = panel_names(first.plan("select"))?;
+    let confirm_panel = panel_names(first.plan("confirm"))?;
+    let mut learned: BTreeSet<String> = BTreeSet::new();
+    let mut matched: BTreeSet<String> = BTreeSet::new();
+    for rival in rivals {
+        learned.extend(name_list(&rival.select, "learned_from"));
+        if let Some(scenarios) = rival
+            .matched_plan
+            .get("scenarios")
+            .and_then(Value::as_object)
+        {
+            matched.extend(scenarios.keys().cloned());
+        }
+    }
+    let mut scored_names = learned.clone();
+    scored_names.extend(select_panel.iter().cloned());
+    scored_names.extend(confirm_panel.iter().cloned());
+    for (kind, names) in [("families", &scored_names), ("matched_tasks", &matched)] {
+        let entries = object
+            .get(kind)
+            .and_then(Value::as_object)
+            .ok_or_else(|| value_error(format!("origins: {kind} must map names to origins")))?;
+        let labeled: BTreeSet<String> = entries.keys().cloned().collect();
+        if let Some(odd) = labeled.symmetric_difference(names).min() {
+            return Err(value_error(format!(
+                "origins must label exactly the campaign's {kind}: {odd}"
+            )));
+        }
+        for (name, labels) in entries {
+            let items = labels.as_array();
+            let valid = is_name_list(Some(labels))
+                && items.is_some_and(|items| {
+                    !items.is_empty()
+                        && items
+                            .iter()
+                            .all(|label| label.as_str().is_some_and(is_origin_label))
+                });
+            if !valid {
+                return Err(value_error(format!(
+                    "origins: {name} needs distinct lowercase origin names"
+                )));
+            }
+        }
+    }
+    let family_labels: BTreeMap<&str, BTreeSet<&str>> = object
+        .get("families")
+        .and_then(Value::as_object)
+        .ok_or_else(|| value_error("origins: families must map names to origins"))?
+        .iter()
+        .map(|(family, labels)| {
+            let names: BTreeSet<&str> = labels
+                .as_array()
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .map(|label| {
+                    label
+                        .as_str()
+                        .ok_or_else(|| value_error("origins: families must map names to origins"))
+                })
+                .collect::<Result<_>>()?;
+            Ok((family.as_str(), names))
+        })
+        .collect::<Result<_>>()?;
+    let mut learning: BTreeSet<&str> = BTreeSet::new();
+    for family in &learned {
+        let Some(labels) = family_labels.get(family.as_str()) else {
+            return Err(value_error(
+                "origins must label exactly the campaign's families",
+            ));
+        };
+        learning.extend(labels.iter().copied());
+    }
+    for task in &matched {
+        let labels = object
+            .get("matched_tasks")
+            .and_then(Value::as_object)
+            .and_then(|tasks| tasks.get(task))
+            .and_then(Value::as_array)
+            .ok_or_else(|| value_error("origins: matched_tasks must map names to origins"))?;
+        learning.extend(labels.iter().filter_map(Value::as_str));
+    }
+    let mut select_used: BTreeSet<&str> = BTreeSet::new();
+    for family in &select_panel {
+        let Some(labels) = family_labels.get(family.as_str()) else {
+            return Err(value_error(
+                "origins must label exactly the campaign's families",
+            ));
+        };
+        select_used.extend(labels.iter().copied());
+    }
+    let mut confirm_used: BTreeSet<&str> = BTreeSet::new();
+    for family in &confirm_panel {
+        let Some(labels) = family_labels.get(family.as_str()) else {
+            return Err(value_error(
+                "origins must label exactly the campaign's families",
+            ));
+        };
+        confirm_used.extend(labels.iter().copied());
+    }
+    let used = [
+        ("learning or matched", learning),
+        ("select", select_used),
+        ("confirm", confirm_used),
+    ];
+    for (index, (a, a_used)) in used.iter().enumerate() {
+        for (b, b_used) in used.iter().skip(index + 1) {
+            if let Some(shared) = a_used.intersection(b_used).next() {
+                return Err(value_error(format!(
+                    "one origin is used in both {a} and {b}: {shared}"
+                )));
+            }
+        }
+    }
+    let select_groups = group_units(&select_panel, &family_labels)?;
+    let confirm_groups = group_units(&confirm_panel, &family_labels)?;
+    for (stage, groups) in [("select", &select_groups), ("confirm", &confirm_groups)] {
+        if groups.len() < 5 {
+            return Err(value_error(format!(
+                "{stage}: {} independent origin groups; fewer than five can never reach p < 0.05",
+                groups.len()
+            )));
+        }
+    }
+    Ok(StageUnits {
+        select: select_groups,
+        confirm: confirm_groups,
     })
 }
 
@@ -205,6 +457,7 @@ fn score(rival: &Rival, stage: &str, cells: &Recorded) -> Result<Comparison> {
         &rival.matched,
         Some(cells),
         stage == "select",
+        rival.units.as_ref().map(|units| units.groups(stage)),
     )
 }
 
@@ -304,21 +557,27 @@ pub fn load(folder: &Path, pin: &str) -> Result<Vec<Rival>> {
         return Err(value_error("campaign digest mismatch"));
     }
     let campaign = parse_document(&raw)?;
-    let campaign_object = campaign
-        .as_object()
-        .ok_or_else(|| value_error("campaign must list at least two rivals and nothing else"))?;
-    if campaign_object.len() != 1 || !campaign_object.contains_key("rivals") {
+    let campaign_object = campaign.as_object().ok_or_else(|| {
+        value_error("campaign must list at least two rivals and, optionally, origins")
+    })?;
+    if !campaign_object.contains_key("rivals")
+        || campaign_object
+            .keys()
+            .any(|key| key != "rivals" && key != "origins")
+    {
         return Err(value_error(
-            "campaign must list at least two rivals and nothing else",
+            "campaign must list at least two rivals and, optionally, origins",
         ));
     }
     let entries = campaign_object
         .get("rivals")
         .and_then(Value::as_array)
-        .ok_or_else(|| value_error("campaign must list at least two rivals and nothing else"))?;
+        .ok_or_else(|| {
+            value_error("campaign must list at least two rivals and, optionally, origins")
+        })?;
     if entries.len() < 2 {
         return Err(value_error(
-            "campaign must list at least two rivals and nothing else",
+            "campaign must list at least two rivals and, optionally, origins",
         ));
     }
     let mut rivals: Vec<Rival> = Vec::new();
@@ -360,6 +619,7 @@ pub fn load(folder: &Path, pin: &str) -> Result<Vec<Rival>> {
             matched: parse_document(&raw_matched)?,
             select_sha256: sha256(&raw_select),
             confirm_sha256: sha256(&raw_confirm),
+            units: None,
         };
         for stage in STAGES {
             let (plan, plan_digest, field) = if stage == "select" {
@@ -418,9 +678,9 @@ pub fn load(folder: &Path, pin: &str) -> Result<Vec<Rival>> {
         )?;
         rivals.push(rival);
     }
-    let first = rivals
-        .first()
-        .ok_or_else(|| value_error("campaign must list at least two rivals and nothing else"))?;
+    let first = rivals.first().ok_or_else(|| {
+        value_error("campaign must list at least two rivals and, optionally, origins")
+    })?;
     for rival in &rivals {
         for stage in STAGES {
             same(
@@ -479,6 +739,12 @@ pub fn load(folder: &Path, pin: &str) -> Result<Vec<Rival>> {
     if !task_names(select_plan)?.is_disjoint(&task_names(confirm_plan)?) {
         return Err(value_error("a selection task is used for confirmation"));
     }
+    if let Some(origins) = campaign_object.get("origins") {
+        let units = check_origins(origins, &rivals)?;
+        for rival in &mut rivals {
+            rival.units = Some(units.clone());
+        }
+    }
     Ok(rivals)
 }
 
@@ -504,6 +770,7 @@ fn choose_with_runs(
     let mut unscored: BTreeMap<String, u64> = BTreeMap::new();
     let mut retried: BTreeMap<String, u64> = BTreeMap::new();
     let mut gains: Vec<(String, BigRational)> = Vec::new();
+    let mut unit_entry: Option<Value> = None;
     for rival in rivals {
         let (cells, digest) = read_ledger(folder, rival, "select", &mut runs)?;
         ledgers.insert(rival.name.clone(), digest);
@@ -516,6 +783,9 @@ fn choose_with_runs(
             rival.name.clone(),
             per_arm_total(&got.report, "retried_rows")?,
         );
+        if let Some(entry) = got.report.get("independent_units") {
+            unit_entry = Some(entry.clone());
+        }
         if !got.gains.is_empty() {
             let worst = got
                 .gains
@@ -531,6 +801,9 @@ fn choose_with_runs(
     report.insert("ledgers_sha256".to_owned(), digest_values(ledgers));
     report.insert("unscored_rows".to_owned(), count_values(unscored.clone()));
     report.insert("retried_rows".to_owned(), count_values(retried));
+    if let Some(entry) = unit_entry {
+        report.insert("independent_units".to_owned(), entry);
+    }
     if unscored.values().any(|count| *count > 0) {
         // Show no gains: they could steer which rows get retried.
         report.insert("decision".to_owned(), Value::from("unknown"));
@@ -720,6 +993,7 @@ pub fn run_with_output(args: &[String]) -> LedgerOutcome {
         }
         let parsed = parse_rival_args(&args[1..])?;
         let rivals = load(&parsed.folder, &parsed.campaign_sha256)?;
+        let units = rivals.first().and_then(|rival| rival.units.as_ref());
         let report = match command.as_str() {
             "check" => {
                 let mut report = Map::new();
@@ -734,6 +1008,9 @@ pub fn run_with_output(args: &[String]) -> LedgerOutcome {
                             .collect(),
                     ),
                 );
+                if let Some(units) = units {
+                    report.insert("independent_units".to_owned(), units.counts()?);
+                }
                 Value::Object(report)
             }
             "select" => select(&parsed.folder, &rivals, &parsed.campaign_sha256)?,
@@ -747,10 +1024,15 @@ pub fn run_with_output(args: &[String]) -> LedgerOutcome {
             decision,
             "ready" | "selected" | "content_supported"
         ));
+        let stderr = if units.is_some() {
+            String::new()
+        } else {
+            "note: no origins recorded; related families are not detected\n".to_owned()
+        };
         Ok(LedgerOutcome {
             exit_code: code,
             stdout: format!("{}\n", dumps_default(&report)?),
-            stderr: String::new(),
+            stderr,
         })
     })();
     match result {

@@ -1,11 +1,34 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`f60cf0c` (2026-12-23). The previous recorded snapshot was
-`56eeb7650341`.
+`d87b23c` (2026-12-23). The previous recorded snapshot was
+`f60cf0c3ed1a`.
 
 ## Recorded delta
 
+- `f60cf0c..d87b23c3` is **verified** as PR #563 (`d87b23c3799`,
+  `d87b23c379900d0d43ee1198bb75c860544e1ad3`; 1 commit, 2 upstream Python
+  modules ported in Rust):
+  - PR #563 (`d87b23c3`): keeping related skill families together by
+    declared origin
+    (`docs/content-placebo.md` gained the "Record where families come from"
+    section;
+    `hermes-evolve-verification::content_placebo::compare_gains` accepts
+    declared origin groups, scores the gain and the sign-flip test over
+    equally weighted units of one or more families instead of single
+    families, applies the same grouping to the retry worst-case check, and
+    reports the `independent_units` count;
+    `hermes-evolve-verification::rival_confirmation` reads an optional
+    `origins` object from the pinned `campaign.json`, refuses it unless it
+    labels exactly every family of both stage panels, every family any rival
+    learned from and every matched task with distinct lowercase origin
+    names, refuses an origin shared between learning or matched baselines,
+    selection and confirmation, groups stage-panel families that share an
+    origin directly or through another family into one unit, and refuses a
+    stage with fewer than five units; every subcommand notes on standard
+    error when no origins are recorded, `check` reports the per-stage unit
+    counts, and the selection and confirmation reports carry the unit count
+    behind their scores).
 - `56eeb76..f60cf0c3` is **verified** as PR #562 (`f60cf0c3ed1a`,
   `f60cf0c3ed1ae081205ac6e1df14fb9cb2eefaa2`; 1 commit, 1 upstream Python
   module ported in Rust):

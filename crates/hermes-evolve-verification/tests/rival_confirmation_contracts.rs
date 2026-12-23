@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use hermes_evolve_verification::attempt_ledger::{LedgerOutcome, run_with_output as ledger_run};
-use hermes_evolve_verification::cli::{FsTransport, run_with_transport};
+use hermes_evolve_verification::cli::{CliOutcome, FsTransport, run_with_transport};
 use hermes_evolve_verification::harness::sha256;
 use hermes_evolve_verification::matched_baselines::ARMS as MATCHED_ARMS;
 use hermes_evolve_verification::rival_confirmation::SCOPE;
@@ -210,6 +210,7 @@ struct Campaign {
     root: PathBuf,
     order: Vec<String>,
     ids: BTreeMap<String, BTreeMap<&'static str, Option<String>>>,
+    origins: Option<Value>,
     pin: String,
 }
 
@@ -310,6 +311,7 @@ impl Campaign {
             root,
             order,
             ids,
+            origins: None,
             pin: String::new(),
         };
         campaign.seal()?;
@@ -329,7 +331,12 @@ impl Campaign {
             }
             rivals.push(Value::Object(entry));
         }
-        fs::write(&path, serde_json::to_string(&json!({"rivals": rivals}))?)?;
+        let mut campaign = Map::new();
+        campaign.insert("rivals".to_owned(), Value::Array(rivals));
+        if let Some(origins) = &self.origins {
+            campaign.insert("origins".to_owned(), origins.clone());
+        }
+        fs::write(&path, serde_json::to_string(&Value::Object(campaign))?)?;
         self.pin = pin(&path)?;
         Ok(())
     }
@@ -498,8 +505,8 @@ impl Campaign {
     }
 }
 
-/// Run one rival-confirmation subcommand against one campaign folder.
-fn run_rival_cmd(folder: &Path, pin: &str, cmd: &str) -> (i32, Result<Value, String>) {
+/// Run one rival-confirmation subcommand and capture its full outcome.
+fn run_rival_raw(folder: &Path, pin: &str, cmd: &str) -> CliOutcome {
     let args = vec![
         "rival-confirmation".to_owned(),
         cmd.to_owned(),
@@ -507,7 +514,12 @@ fn run_rival_cmd(folder: &Path, pin: &str, cmd: &str) -> (i32, Result<Value, Str
         "--campaign-sha256".to_owned(),
         pin.to_owned(),
     ];
-    let outcome = run_with_transport(&args, &FsTransport);
+    run_with_transport(&args, &FsTransport)
+}
+
+/// Run one rival-confirmation subcommand against one campaign folder.
+fn run_rival_cmd(folder: &Path, pin: &str, cmd: &str) -> (i32, Result<Value, String>) {
+    let outcome = run_rival_raw(folder, pin, cmd);
     let parsed = if outcome.exit_code < 2 {
         serde_json::from_str(&outcome.stdout).map_err(|error| error.to_string())
     } else {
@@ -607,6 +619,147 @@ fn rename_family(old: &str, new: &str) -> impl Fn(&mut Value) -> TestResult {
         }
         Ok(())
     }
+}
+
+/// Add one family of one task to a plan.
+fn add_family(plan: &mut Value, family: &str, task: &str) -> TestResult<()> {
+    let families = plan
+        .get_mut("families")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| failure("missing families"))?;
+    let mut member = Map::new();
+    member.insert(task.to_owned(), json!(["new"]));
+    families.insert(family.to_owned(), Value::Object(member));
+    Ok(())
+}
+
+/// Give every family its own origin, except those named in `shared`.
+fn label(camp: &mut Campaign, shared: &[(&str, &[&str])]) -> TestResult<()> {
+    let prior: Value = serde_json::from_str(&fs::read_to_string(
+        camp.root.join("alpha").join("matched-plan.json"),
+    )?)?;
+    let scenarios = prior
+        .get("scenarios")
+        .and_then(Value::as_object)
+        .ok_or_else(|| failure("missing scenarios"))?;
+    let mut families = Map::new();
+    for name in std::iter::once("seen".to_owned()).chain(
+        SELECT
+            .iter()
+            .chain(CONFIRM.iter())
+            .map(|index| format!("f{index}")),
+    ) {
+        let labels: Vec<String> = match shared.iter().find(|(key, _)| name == **key) {
+            Some((_, labels)) => labels.iter().map(|label| (*label).to_owned()).collect(),
+            None => vec![format!("repo-{name}")],
+        };
+        families.insert(name, json!(labels));
+    }
+    let mut matched_tasks = Map::new();
+    for task in scenarios.keys() {
+        matched_tasks.insert(task.clone(), json!(["repo-prior"]));
+    }
+    camp.origins = Some(json!({
+        "families": Value::Object(families),
+        "matched_tasks": Value::Object(matched_tasks),
+    }));
+    camp.seal()
+}
+
+/// Drop the named keys from a copy of a report.
+fn strip_keys(value: &Value, keys: &[&str]) -> Value {
+    let mut copy = value.clone();
+    if let Some(object) = copy.as_object_mut() {
+        for key in keys {
+            object.remove(*key);
+        }
+    }
+    copy
+}
+
+/// Every incomplete origins change, as (label, expected fragment).
+fn incomplete_origin_changes() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("drop_select_family", "exactly"),
+        ("drop_confirm_family", "exactly"),
+        ("drop_learned_family", "exactly"),
+        ("drop_matched_task", "exactly"),
+        ("extra_family", "exactly"),
+        ("empty_labels", "f0 needs"),
+        ("string_labels", "f0 needs"),
+        ("uppercase_label", "f0 needs"),
+        ("spaced_label", "f0 needs"),
+        ("duplicate_labels", "f0 needs"),
+        ("drop_matched_tasks", "must label"),
+        ("clear", "must label"),
+    ]
+}
+
+/// The `families` object of an origins document.
+fn origin_families(origins: &mut Value) -> TestResult<&mut Map<String, Value>> {
+    origins
+        .get_mut("families")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| failure("missing families"))
+}
+
+/// Apply one incomplete origins change by label.
+fn apply_origin_change(label: &str, origins: &mut Value) -> TestResult<()> {
+    match label {
+        "drop_select_family" => {
+            origin_families(origins)?.remove("f0");
+        }
+        "drop_confirm_family" => {
+            origin_families(origins)?.remove("f11");
+        }
+        "drop_learned_family" => {
+            origin_families(origins)?.remove("seen");
+        }
+        "drop_matched_task" => {
+            let tasks = origins
+                .get_mut("matched_tasks")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| failure("missing matched_tasks"))?;
+            let last = tasks
+                .keys()
+                .last()
+                .cloned()
+                .ok_or_else(|| failure("missing matched task"))?;
+            tasks.remove(&last);
+        }
+        "extra_family" => {
+            origin_families(origins)?.insert("typo".to_owned(), json!(["a"]));
+        }
+        "empty_labels" => {
+            origin_families(origins)?.insert("f0".to_owned(), json!([]));
+        }
+        "string_labels" => {
+            origin_families(origins)?.insert("f0".to_owned(), json!("repo"));
+        }
+        "uppercase_label" => {
+            origin_families(origins)?.insert("f0".to_owned(), json!(["Repo-f6"]));
+        }
+        "spaced_label" => {
+            origin_families(origins)?.insert("f0".to_owned(), json!(["repo-f6 "]));
+        }
+        "duplicate_labels" => {
+            origin_families(origins)?.insert("f0".to_owned(), json!(["a", "a"]));
+        }
+        "drop_matched_tasks" => {
+            origins
+                .as_object_mut()
+                .ok_or_else(|| failure("expected an object"))?
+                .remove("matched_tasks");
+        }
+        "clear" => {
+            origins
+                .as_object_mut()
+                .ok_or_else(|| failure("expected an object"))?
+                .clear();
+        }
+        _ => return Err(failure(format!("unknown origin change {label}"))),
+    }
+    Ok(())
 }
 
 /// Families whose task counts make close gains: 1, 3, 4, 5, 7 and 11 tasks.
@@ -1245,5 +1398,273 @@ fn exact_unrounded_gains_break_display_ties() -> TestResult {
         assert_eq!(got["gain_points"], json!({"alpha": 25.47, "beta": 25.47}));
         assert_eq!(got["winner"], json!("beta"), "the larger exact gain wins");
     }
+    Ok(())
+}
+
+#[test]
+fn unrelated_origins_change_no_score() -> TestResult {
+    let mut camp = Campaign::new(NAMES, WORDS)?;
+    camp.screen(3, 6)?;
+    let (_, before) = camp.do_cmd("select");
+    let before = before.map_err(failure)?;
+    camp.fill("beta", "confirm", 6, &[])?;
+    let (_, old) = camp.do_cmd("confirm");
+    let old = old.map_err(failure)?;
+    assert!(before.get("independent_units").is_none());
+    assert!(old.get("independent_units").is_none());
+    label(&mut camp, &[])?;
+    fs::remove_file(camp.root.join("selection.json"))?;
+    fs::rename(
+        camp.root.join("beta").join("confirm.jsonl"),
+        camp.root.join("kept"),
+    )?;
+    let (_, got) = camp.do_cmd("check");
+    assert_eq!(
+        got.map_err(failure)?["independent_units"],
+        json!({"select": 6, "confirm": 6})
+    );
+    let (_, after) = camp.do_cmd("select");
+    let after = after.map_err(failure)?;
+    fs::rename(
+        camp.root.join("kept"),
+        camp.root.join("beta").join("confirm.jsonl"),
+    )?;
+    let (_, new) = camp.do_cmd("confirm");
+    let new = new.map_err(failure)?;
+    let moved = ["campaign_sha256", "selection_sha256"];
+    for (a, b) in [(&before, &after), (&old, &new)] {
+        let mut b = b.clone();
+        let object = b
+            .as_object_mut()
+            .ok_or_else(|| failure("expected an object"))?;
+        assert_eq!(object.remove("independent_units"), Some(json!(6)));
+        assert_eq!(strip_keys(a, &moved), strip_keys(&b, &moved));
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_origins_are_reported_as_unchecked() -> TestResult {
+    let mut camp = Campaign::new(NAMES, WORDS)?;
+    let (code, _) = camp.do_cmd("check");
+    assert_eq!(code, 0);
+    let outcome = run_rival_raw(&camp.root, &camp.pin, "check");
+    assert_eq!(outcome.exit_code, 0);
+    assert!(outcome.stderr.contains("no origins recorded"));
+    label(&mut camp, &[])?;
+    let outcome = run_rival_raw(&camp.root, &camp.pin, "check");
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.stderr, "");
+    Ok(())
+}
+
+#[test]
+fn origin_used_in_two_stages_is_refused_before_any_run() -> TestResult {
+    let cases: &[&[(&str, &[&str])]] = &[
+        &[("f0", &["repo-x"]), ("f6", &["repo-x"])],
+        &[("f0", &["repo-x", "repo-f7"])],
+        &[("seen", &["repo-f3"])],
+        &[("seen", &["repo-f9"])],
+        &[("f2", &["repo-prior"])],
+        &[("f8", &["repo-prior"])],
+    ];
+    for &shared in cases {
+        let mut camp = Campaign::new(NAMES, WORDS)?;
+        // Names alone show nothing.
+        let (code, _) = camp.do_cmd("check");
+        assert_eq!(code, 0);
+        label(&mut camp, shared)?;
+        let (code, result) = camp.do_cmd("check");
+        assert_eq!(code, 2);
+        assert!(refused(result)?.contains("one origin is used in both"));
+    }
+    Ok(())
+}
+
+#[test]
+fn siblings_count_once() -> TestResult {
+    // Seven families, five sources: the big source loses, and siblings
+    // cannot vote it up or down.
+    let cases = [
+        (&["a"][..], &["a", "b"][..], &["b"][..]),
+        (&["a"][..], &["b"][..], &["a", "b"][..]),
+    ];
+    for (a, b, c) in cases {
+        let mut camp = Campaign::new(NAMES, WORDS)?;
+        camp.edit(
+            |plan| add_family(plan, "f12", "t12"),
+            &["confirm"],
+            &["alpha", "beta"],
+        )?;
+        label(&mut camp, &[("f6", a), ("f7", b), ("f8", c)])?;
+        if let Some(origins) = camp.origins.as_mut() {
+            origins["families"]["f12"] = json!(["repo-f12"]);
+        }
+        camp.seal()?;
+        let (_, got) = camp.do_cmd("check");
+        assert_eq!(
+            got.map_err(failure)?["independent_units"],
+            json!({"select": 6, "confirm": 5})
+        );
+        camp.screen(3, 6)?;
+        let (_, res) = camp.do_cmd("select");
+        res.map_err(failure)?;
+        for arm in ARMS {
+            for index in CONFIRM.iter().copied().chain([12_u64]) {
+                let won = arm == "learned" && !matches!(index, 6 | 9);
+                assert_eq!(
+                    camp.launch("beta", "confirm", arm, &format!("t{index}"), won, "ok")?,
+                    0
+                );
+            }
+        }
+        let (code, got) = camp.do_cmd("confirm");
+        let got = got.map_err(failure)?;
+        // Units: (0+1+1)/3, 0, 1, 1, 1. By family it would be 5/7 with
+        // p = 1/32.
+        assert_eq!(
+            got["against"]["absent"],
+            json!({"gain_points": 73.33, "p_value": 0.0625, "shown": false})
+        );
+        assert_eq!(code, 1);
+        assert_eq!(got["decision"], json!("hold"));
+        assert_eq!(got["families"], json!(7));
+        assert_eq!(got["independent_units"], json!(5));
+        let (_, old) = camp.old_scorer("beta", "confirm", None)?;
+        assert_eq!(
+            old.map_err(failure)?["against"]["absent"],
+            json!({"gain_points": 71.43, "p_value": 0.03125, "shown": true})
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn siblings_are_one_unit_in_the_retry_check() -> TestResult {
+    let mut camp = Campaign::new(NAMES, WORDS)?;
+    camp.edit(
+        |plan| add_family(plan, "f12", "t12"),
+        &["confirm"],
+        &["alpha", "beta"],
+    )?;
+    label(&mut camp, &[("f6", &["a"]), ("f7", &["a"])])?;
+    if let Some(origins) = camp.origins.as_mut() {
+        origins["families"]["f12"] = json!(["repo-f12"]);
+    }
+    camp.seal()?;
+    camp.screen(3, 6)?;
+    let (_, res) = camp.do_cmd("select");
+    res.map_err(failure)?;
+    camp.launch("beta", "confirm", "learned", "t8", false, "null")?;
+    camp.fill("beta", "confirm", 6, &[])?;
+    for arm in ARMS {
+        camp.launch("beta", "confirm", arm, "t12", false, "ok")?;
+    }
+    let (code, got) = camp.do_cmd("confirm");
+    let got = got.map_err(failure)?;
+    // Five winning units reach 1/32; losing the retried one leaves 1/16.
+    // Six winning families would leave 1/32.
+    assert_eq!(code, 1);
+    assert_eq!(got["decision"], json!("unknown"));
+    assert_eq!(got["independent_units"], json!(6));
+    assert_eq!(camp.old_scorer("beta", "confirm", None)?.0, 0);
+    Ok(())
+}
+
+#[test]
+fn siblings_do_not_choose_the_leader() -> TestResult {
+    let mut camp = Campaign::new(NAMES, WORDS)?;
+    camp.edit(
+        |plan| {
+            add_family(plan, "s1", "t20")?;
+            add_family(plan, "s2", "t21")
+        },
+        &["select"],
+        &["alpha", "beta"],
+    )?;
+    label(&mut camp, &[("f0", &["a"])])?;
+    if let Some(origins) = camp.origins.as_mut() {
+        origins["families"]["s1"] = json!(["a"]);
+        origins["families"]["s2"] = json!(["a"]);
+    }
+    camp.seal()?;
+    // Three siblings against two sources.
+    for (name, wins) in [("alpha", &[0_u64, 20, 21][..]), ("beta", &[1_u64, 2][..])] {
+        assert_eq!(camp.ledger("new", name, "select", &[]).exit_code, 0);
+        for arm in ARMS {
+            for index in SELECT.iter().copied().chain([20, 21]) {
+                let won = arm == "learned" && wins.contains(&index);
+                camp.launch(name, "select", arm, &format!("t{index}"), won, "ok")?;
+            }
+        }
+    }
+    let (_, got) = camp.do_cmd("select");
+    let got = got.map_err(failure)?;
+    assert_eq!(got["winner"], json!("beta"));
+    assert_eq!(got["gain_points"], json!({"alpha": 16.67, "beta": 33.33}));
+    assert_eq!(got["independent_units"], json!(6));
+    Ok(())
+}
+
+#[test]
+fn too_few_independent_origins_is_refused() -> TestResult {
+    let mut camp = Campaign::new(NAMES, WORDS)?;
+    label(
+        &mut camp,
+        &[("f6", &["a"]), ("f7", &["a", "b"]), ("f8", &["b"])],
+    )?;
+    let (code, result) = camp.do_cmd("check");
+    assert_eq!(code, 2);
+    assert!(refused(result)?.contains("confirm: 4 independent origin groups"));
+    Ok(())
+}
+
+#[test]
+fn incomplete_origins_are_refused() -> TestResult {
+    for (change, why) in incomplete_origin_changes() {
+        let mut camp = Campaign::new(NAMES, WORDS)?;
+        label(&mut camp, &[])?;
+        let Some(origins) = camp.origins.as_mut() else {
+            return Err(failure("missing origins"));
+        };
+        apply_origin_change(change, origins)?;
+        camp.seal()?;
+        let (code, result) = camp.do_cmd("check");
+        assert_eq!(code, 2, "{change}");
+        let error = refused(result)?;
+        assert!(
+            error.contains(why),
+            "{change}: {error} does not contain {why}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn null_origins_do_not_count_as_absent() -> TestResult {
+    let mut camp = Campaign::new(NAMES, WORDS)?;
+    let path = camp.root.join("campaign.json");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+    if let Some(object) = doc.as_object_mut() {
+        object.insert("origins".to_owned(), Value::Null);
+    }
+    fs::write(&path, serde_json::to_string(&doc)?)?;
+    camp.pin = pin(&path)?;
+    let (code, result) = camp.do_cmd("check");
+    assert_eq!(code, 2);
+    assert!(refused(result)?.contains("must label"));
+    Ok(())
+}
+
+#[test]
+fn origins_cannot_change_after_the_campaign_is_pinned() -> TestResult {
+    let mut camp = Campaign::new(NAMES, WORDS)?;
+    label(&mut camp, &[])?;
+    let old = camp.pin.clone();
+    label(&mut camp, &[("f6", &["a"]), ("f7", &["a"])])?;
+    camp.pin = old;
+    let (code, result) = camp.do_cmd("check");
+    assert_eq!(code, 2);
+    assert!(refused(result)?.contains("campaign digest"));
     Ok(())
 }

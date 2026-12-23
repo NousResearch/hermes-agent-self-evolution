@@ -4,13 +4,32 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 69 | 0 | 0 | 1 | 70 |
+| 70 | 0 | 0 | 1 | 71 |
 
-Scope: PAR-01 through PAR-70.
+Scope: PAR-01 through PAR-71.
 
-Upstream reference: `f60cf0c3ed1a`.
+Upstream reference: `d87b23c3799`.
 
-Current delta: `56eeb76..f60cf0c3` is **verified** with PR #562:
+Current delta: `f60cf0c..d87b23c3` is **verified** with PR #563:
+declared origin grouping of related skill families (`PAR-71`). The placebo
+comparison can score the gain and its sign-flip test over equally weighted
+units of one or more families instead of single families, applying the same
+grouping to the retry worst-case check and reporting the `independent_units`
+count (`content_placebo::compare_gains`). The campaign command reads an
+optional `origins` object from the pinned `campaign.json`, refuses it unless
+it labels exactly every family of both stage panels, every family any rival
+learned from and every matched task with distinct lowercase origin names,
+refuses an origin shared between learning or matched baselines, selection
+and confirmation, groups families that share an origin directly or through
+another family into one unit, and refuses a stage with fewer than five
+units. Every subcommand notes on standard error when no origins are
+recorded, `check` reports the per-stage unit counts, and the selection and
+confirmation reports carry the unit count behind their scores. Contract
+tests port every upstream case plus both sibling-grouping shapes, the
+per-stage sharing refusals, incomplete origins, null origins, repinned
+campaigns, and the unchanged-score and leader-flip outcomes.
+
+Previous delta: `56eeb76..f60cf0c3` is **verified** with PR #562:
 learned-rival selection separated from fresh-family confirmation (`PAR-70`).
 The placebo comparison now carries the exact unrounded rational gain over
 each control out of its report (`content_placebo::compare_gains`), so
@@ -197,3 +216,4 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-68 | verification | learned-text placebo comparison against reminder and plain-text controls | verified | PR #560 (`4925ece`); `verification::content_placebo` and `evolve verify content-placebo` enforce stripped digest-pinned texts, 2% byte and word matching, key-term presence and absence, eight-word overlap, one-line reminder bounds, matched task-set and run non-reuse, per-arm request and retry accounting, and one-sided family-permutation contrasts at `min_gain_points` with p < 0.05, counting retried rows against the learned text; `content_placebo_contracts` covers the supported decision, every control hold, small significant gains, family-unit evidence, repeat scoring, matched holds, retry worst cases, unscored rows, all 49 refusal faults, plan pinning, and plans without the ledger key; `docs/content-placebo.md` records rules and limits |
 | PAR-69 | verification | pre-launch attempt recording and retry reconciliation for placebo panels | verified | PR #561 (`56eeb76`); `verification::attempt_ledger` and `evolve verify attempt-ledger new|run|results` keep an append-only newline-acknowledged JSONL ledger with an exclusive-create header, per-cell advisory locks through std `File::lock`/`try_lock`, crash-safe truncation of half-written lines, a start line on disk before launch, scored-run and attempt-limit refusals before launch, and unfinished `{"run", "passed": null}` attempts that consume the limit; `content-placebo --attempts` requires the ledger exactly when the plan sets `attempt_ledger`, refuses results that omit, add, move or change recorded runs, and reports `unfinished_attempts` with lower-bound request totals; `attempt_ledger_contracts` covers live overlap refusal, nonzero-exit failures, complete panels, lost runs, start-line durability, refusals leaving no line, half-written lines, and all four results-vs-ledger faults |
 | PAR-70 | verification | learned-rival selection and fresh-family confirmation | verified | PR #562 (`f60cf0c3ed1a`); `verification::content_placebo::compare_gains` carries the exact unrounded rational gain over each control out of the report while display values round to two decimals; `verification::rival_confirmation` and `evolve verify rival-confirmation check, select and confirm DIR --campaign-sha256 DIGEST` pin `campaign.json` by digest, validate strict lowercase rival folder names, refuse symlinked rival folders and oversized or symlinked files, replay every outcome-free check on an all-unfinished panel before anything is spent, require pinned stage plans that set `attempt_ledger` and whose matched report cleared, enforce shared stage panels, settings and limits, require distinct learned skills and disjoint stage families, tasks and task-set digests, refuse run IDs recorded in two ledgers, write `selection.json` atomically with exclusive creation, open only the winner's confirmation ledger, and require the selection record to follow from the selection ledgers on confirmation; `rival_confirmation_contracts` covers the confirmed leader, the lucky-leader hold, first-listed ties, close gains that display alike but rank exactly, smallest-gain ranking, unscored and retried selections and confirmations, unfinished stages, all unsound-plan refusals, campaign pinning, duplicate skills, failed matched reports, changed matched plans, and path-traversal, symlink-escape, oversized-file and exact tie-break hardening; `docs/content-placebo.md` records the campaign rules |
+| PAR-71 | verification | declared origin grouping of related skill families | verified | PR #563 (`d87b23c3799`); `verification::content_placebo::compare_gains` scores the gain and the paired sign-flip test over equally weighted units of one or more families, applies the same grouping to the retry worst-case check, and reports `independent_units`; `verification::rival_confirmation` reads an optional `origins` object from the pinned `campaign.json`, requires it to label exactly every family of both stage panels, every family any rival learned from and every matched task with distinct lowercase origin names, refuses an origin shared between learning or matched baselines, selection and confirmation, groups families that share an origin directly or through another family into one unit, refuses a stage with fewer than five units, notes on standard error when no origins are recorded, and reports the per-stage unit counts from `check`; `rival_confirmation_contracts` covers unchanged scores under unrelated origins, the stderr note, both sibling-grouping shapes counting once in the gain, the retry check and the leader choice, per-stage sharing refusals, too few groups, every incomplete-origins fault, null origins, and repinned campaigns; `docs/content-placebo.md` records the declaration rules |
