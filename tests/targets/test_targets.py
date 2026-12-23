@@ -768,7 +768,8 @@ def test_search_hands_over_a_complete_candidate_it_already_scored(tmp_path, caps
     monkeypatch.setattr(cli, "LexicalPolicy", ScriptedPolicy)
     monkeypatch.setattr(cli, "TermFeedbackProposer", proposer)
     searched = []
-    monkeypatch.setattr(cli, "gate", lambda *a, **k: (searched.append(len(calls)), gate(*a, **k))[1])
+    real_gate = cli._gate
+    monkeypatch.setattr(cli, "_gate", lambda *a, **k: (searched.append(len(calls)), real_gate(*a, **k))[1])
     path, out = tmp_path / "suite.json", tmp_path / "out"
     path.write_text(json.dumps(r))
     code = cli.run([str(path), "--out", str(out), "--max-metric-calls", "600"])
@@ -804,6 +805,85 @@ def test_select_complete_only_replaces_picks_the_gate_must_refuse(rows, gepa_bes
     result = SimpleNamespace(val_subscores=[dict(enumerate(map(float, r))) for r in rows], best_idx=gepa_best)
     result.candidates = [{"target_text": str(i)} for i in range(len(rows))]
     assert select_complete(result, val)[0] == expected
+
+
+@pytest.mark.parametrize("rival,expected", [
+    ((1, 1, 0, 0, 0, 0, 0, 0), 1),  # GEPA's pick clears the alternative: keep it
+    ((1, 1, 1, 1, 0, 0, 0, 0), 2),  # it completes too few; candidate 2 clears both bars
+    ((1, 1, 1, 1, 1, 0, 1, 0), 1),  # nobody clears both bars: unchanged choice
+])
+def test_rivals_apply_the_bar_the_gate_applies(rival, expected):
+    from types import SimpleNamespace
+    from evolution.targets.search import COMPONENT, _select, select_complete
+    _, splits, _ = _variant_suite([_arms(NEITHER, BOTH)] * 4)
+    rows = [(0,) * 8, (1, 1, 1, 1, 1, 0, 1, 0), (1, 1, 1, 1, 1, 1, 0, 0)]
+    result = SimpleNamespace(best_idx=1, candidates=[{COMPONENT: t} for t in ("base", "one", "two")],
+                             val_subscores=[dict(enumerate(r)) for r in rows])
+    assert select_complete(result, splits.val)[0] == 1
+    assert _select(result, splits.val, [(0,) * 8, rival])[0] == expected
+
+
+def test_unbeatable_rival_keeps_the_choice_made_against_the_baseline():
+    from types import SimpleNamespace
+    from evolution.targets.search import COMPONENT, _select, select_complete
+    _, splits, _ = _variant_suite([_arms(NEITHER, BOTH)] * 2)
+    result = SimpleNamespace(best_idx=1, candidates=[{COMPONENT: t} for t in ("base", "one", "two")],
+                             val_subscores=[dict(enumerate(r)) for r in ((0,) * 4, (1, 0, 1, 0), (1, 1, 0, 0))])
+    assert _select(result, splits.val, [(1,) * 4])[0] == select_complete(result, splits.val)[0] == 2
+
+
+@pytest.mark.parametrize("stale", [None, "alternative improves", "candidate degrades"])
+def test_cli_gate_repicks_against_alternatives_but_trusts_only_fresh_scores(tmp_path, capsys, monkeypatch, stale):
+    # GEPA prefers "wide" on rows, but it completes only what the alternative does; "deep" beats both bars.
+    r = _roster_raw()
+    r["alternatives"] = {"hand": "Hand card."}
+    target = r["target"]["label"]
+    other = next(k for k in r["labels"] if k != target)
+    base = r["target"]["text"]
+    wide, deep = base + " wide", base + " deep"
+    golds = {e["request"]: e["gold"] for e in r["examples"]}
+    calls = []
+
+    class ScriptedPolicy:
+        name = "scripted"
+
+        def decide(self, cards, request):
+            calls.append((cards[target], request))
+            _, i, v = request.split()
+            kind, changed = int(i) % 4, cards[other] == "changed"
+            hand = kind < 2 if changed and stale == "alternative improves" else kind == 0
+            ok = {wide: kind == 0 or v == "old", "Hand card.": hand,
+                  deep: kind < 2 and not (changed and stale == "candidate degrades")}.get(cards[target], False)
+            return golds[request] if ok else NO_DECISION
+
+    def proposer():
+        order = iter([wide, deep] * 500)
+        return lambda current, rows, suite: next(order)
+
+    real_search = cli._search
+
+    def search_then_edit(suite, *args, **kwargs):
+        found = real_search(suite, *args, **kwargs)
+        assert found[0]["best_text"] == wide and json.dumps(found[0])
+        if stale:
+            suite.cards[other] = "changed"  # search rows are now out of date
+        return found
+
+    monkeypatch.setattr(cli, "LexicalPolicy", ScriptedPolicy)
+    monkeypatch.setattr(cli, "TermFeedbackProposer", proposer)
+    monkeypatch.setattr(cli, "_search", search_then_edit)
+    path, out = tmp_path / "suite.json", tmp_path / "out"
+    path.write_text(json.dumps(r))
+    code = cli.run([str(path), "--max-metric-calls", "400", "--out", str(out)])
+    doc = json.loads(capsys.readouterr().out)
+    search = doc["search"]
+    after = calls[search["metric_calls"]:]
+    assert code == (NO_IMPROVEMENT if stale else IMPROVED), doc["reasons"]
+    assert (out / "candidate.txt").exists() is (not stale) and bool(doc["test"]) is (not stale)
+    # Each arm is scored exactly once per split it reaches, with no spare candidate evaluated.
+    assert len(after) == len(set(after)) == 3 * (doc["n_val"] + (0 if stale else doc["n_test"]))
+    if stale != "alternative improves":
+        assert doc["evolved_text"] == deep and search["selected_idx"] != search["gepa_best_idx"]
 
 
 def test_handover_requires_complete_scores_and_a_real_edit():
