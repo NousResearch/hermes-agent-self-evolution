@@ -2572,7 +2572,12 @@ execution logs separately, and do not use this result to skip the full suite.
 evidence plugin (SOURCE at `--base`, SOURCE as checked out, and the base bytes
 plus a comment as a control), then grades fix and control with
 `repair-outcome`. Exit 0 only when the fix is `repair_only` and the control is
-not. SOURCE and any `--overlay REL=FILE` are restored byte for byte. The child
+not. SOURCE, `--also` files and any `--overlay REL=FILE` are restored byte for byte.
+For these files and their tracked symlink aliases, local cached
+bytecode (`__pycache__/<name>.*.pyc`) is deleted before each run and at the end,
+so a subprocess cannot run another version of the file; Python rebuilds it on the
+next import. Bytecode kept elsewhere through `PYTHONPYCACHEPREFIX` is not covered:
+do not pass one shared directory with `--env`. The child
 gets an `env -i`-style environment (PATH, HOME, LANG, TERM), like Hermes's
 `scripts/run_tests.sh`, and the plugin is copied into `<checkout>/.evidence-plugin`
 for the run so suites with a home I/O guard can read it. It executes the

@@ -169,3 +169,41 @@ def test_installed_pytest_plugins_load_like_the_checkouts_own_runner(tmp_path, m
     python.chmod(0o755)
     result = grade_git_pair.grade(repo, "subject.py", ["test_subject.py"], "HEAD", str(python), out=tmp_path / "o")
     assert result["failing_before"] == ["test_subject.py::test_neg"] and result["credited"]
+
+
+@pytest.mark.parametrize("helper,scrub", [(False, False), (True, False), (False, True), (True, True), ("alias", True)])
+def test_a_subprocess_never_runs_another_versions_bytecode(tmp_path, helper, scrub):
+    # Same size and same mtime: Python cannot tell the broken file's bytecode from the fixed file's.
+    repo = tmp_path / "wt"
+    repo.mkdir()
+    code = "import sys; sys.path.insert(0, '.'); import subject; print(subject.clamp(-2))"
+    if helper == "alias":
+        (repo / "compat.py").symlink_to("subject.py")
+        code = code.replace("import subject;", "import compat as subject;")
+        helper = False
+    env = "{k: v for k, v in os.environ.items() if not k.startswith('PYTHON')}" if scrub else "None"
+    (repo / "conftest.py").write_text("import os\nfor n in ('subject.py', 'floor.py'):\n    os.utime(n, (1600000000,) * 2)\n")
+    (repo / "test_subject.py").write_text(
+        f"import os, subprocess, sys, subject\ndef test_child():\n    subject.clamp(1)\n    env = {env}\n"
+        f"    assert subprocess.check_output([sys.executable, '-c', {code!r}], env=env).strip() == b'0'\n")
+    (repo / "floor.py").write_text(f"FLOOR = {-9 if helper else 0}\n")
+    (repo / "subject.py").write_text(f"from floor import FLOOR\ndef clamp(x):\n    return max(x, FLOOR{'' if helper else ' - 9'})\n")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    base = subprocess.run(["git", "write-tree"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+    changed = repo / ("floor.py" if helper else "subject.py")
+    changed.write_text(changed.read_text().replace("-9", "-0").replace("- 9", "- 0"))
+    result = grade_git_pair.grade(repo, "subject.py", ["test_subject.py"], base, sys.executable, out=tmp_path / "o",
+                                  also=["floor.py"])
+    assert result["credited"]
+    assert not [p for p in (repo / "__pycache__").glob("*.pyc") if p.name.startswith(("subject.", "floor.", "compat."))]
+
+
+def test_dropping_bytecode_leaves_other_modules_alone(tmp_path):
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    keep = {"mod_b.cpython-314.pyc", "xmod.cpython-314.pyc", "mod.txt"}
+    for name in {"mod.cpython-314.pyc", "mod.cpython-314.opt-1.pyc", *keep}:
+        (cache / name).touch()
+    grade_git_pair._drop_bytecode(tmp_path, ["mod.py", "no_cache/there.py"])
+    assert {p.name for p in cache.iterdir()} == keep

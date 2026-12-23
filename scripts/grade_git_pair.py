@@ -25,6 +25,7 @@ Exit: 0 fix credited and control held, 1 otherwise, 2 setup error.
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import shutil
@@ -71,6 +72,29 @@ def _grade(broken, candidate, out, name):
     return dict(exit=proc.returncode, decision=decision)
 
 
+def _cache_sources(root, rels):
+    # Imports through tracked symlinks use the alias basename for their bytecode.
+    targets = {(root / rel).resolve() for rel in rels}
+    names = set(rels)
+    index = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=root)
+    for entry in index.split(b"\0"):
+        if entry.startswith(b"120000 "):
+            alias = os.fsdecode(entry.split(b"\t", 1)[1])
+            if (root / alias).resolve() in targets:
+                names.add(alias)
+    return names
+
+
+def _drop_bytecode(root, rels):
+    """Python trusts cached bytecode by size and whole second, or not at all: never keep another run's."""
+    for path in (root / rel for rel in rels):
+        cache = path.parent / "__pycache__"
+        if cache.is_symlink() or not cache.resolve().is_relative_to(root):
+            raise RuntimeError(f"cannot clear redirected bytecode directory: {cache}")
+        for cached in cache.glob(glob.escape(path.stem) + ".*.pyc"):
+            cached.unlink(missing_ok=True)
+
+
 def grade(checkout, source, tests, base, python, overlays=(), out=None, also=(), extra_env=None):
     checkout = Path(checkout).resolve()
     out = Path(out or tempfile.mkdtemp(prefix="grade-pair-"))
@@ -78,6 +102,7 @@ def grade(checkout, source, tests, base, python, overlays=(), out=None, also=(),
     old = {rel: subprocess.run(["git", "show", f"{base}:{rel}"], cwd=checkout, capture_output=True, check=True).stdout
            for rel in (source, *also)}
     saved = {rel: (checkout / rel).read_bytes() for rel in [source, *also, *(o[0] for o in overlays)]}
+    cache_sources = _cache_sources(checkout, saved)
     plugin_dir = checkout / ".evidence-plugin"
     if plugin_dir.exists():
         raise RuntimeError(f"{plugin_dir} already exists")
@@ -91,11 +116,13 @@ def grade(checkout, source, tests, base, python, overlays=(), out=None, also=(),
         for tag, files in (("broken", old), ("fixed", {rel: saved[rel] for rel in old}), ("control", control)):
             for rel, data in files.items():
                 (checkout / rel).write_bytes(data)
+            _drop_bytecode(checkout, cache_sources)
             runs[tag] = _run(checkout, python, source, tests, tag, out, also, extra_env)
     finally:
         for rel, data in saved.items():
             (checkout / rel).write_bytes(data)
         shutil.rmtree(plugin_dir, ignore_errors=True)
+        _drop_bytecode(checkout, cache_sources)
     if any((checkout / rel).read_bytes() != data for rel, data in saved.items()):
         raise RuntimeError("checkout not restored")
     result = dict(nodes=len(runs["fixed"]["report"]["execution_order"]), failing_before=runs["broken"]["report"]["failed"],
