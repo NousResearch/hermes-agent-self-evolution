@@ -227,7 +227,13 @@ def _assert_stock(run):
     assert "task_starts" not in budget.report() and budget.starts_reconciled
 
 
-def test_cap_is_local_to_its_run_when_runs_overlap(tmp_path, short_timer):
+def test_cap_is_local_to_its_run_when_runs_overlap(tmp_path, short_timer, monkeypatch):
+    import tqdm
+
+    # DSPy clears the process-wide progress registry at each evaluation. That
+    # races even a disabled bar's constructor in a sibling thread (KeyError).
+    # Isolate only that display cleanup; keep real parallel tasks and timers.
+    monkeypatch.setattr(tqdm.tqdm._instances, "clear", lambda: None)
     runs, gate = {}, threading.Barrier(4)
 
     def go(name, cap):

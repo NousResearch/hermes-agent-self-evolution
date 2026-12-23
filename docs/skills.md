@@ -107,6 +107,8 @@ By default DSPy may start a case a second time when it runs past 120 seconds, an
 spend model calls. `--cap-task-starts` starts each search case once, waits for it, and adds
 `task_starts` to `gepa_budget`. LM retries, adapter fallbacks, reflection and the holdout are
 not task starts. A stuck case then waits for its request timeout instead of a second copy.
+Run concurrent searches in separate processes: DSPy clears a shared progress-bar registry,
+which can interrupt another evaluator in the same process even with progress display disabled.
 
 | Exit code | Meaning |
 |-----------|---------|
