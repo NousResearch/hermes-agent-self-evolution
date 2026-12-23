@@ -646,6 +646,51 @@ both. `patch-union` reports the newly completed case IDs by comparator in
 in either mode. Missing builds remain ungraded. This does not license using
 an incomplete panel or skipping independent validation.
 
+## Which edits must be tested together?
+
+Before combining several edits, declare what each edit and requirement touches,
+then run `python -m evolution.verification interaction-plan edits.json`:
+
+```json
+{"sites":["opening","closing","limit"],
+ "edits":[{"id":"open","reads":[],"writes":["opening"]},
+          {"id":"close","reads":["opening"],"writes":["closing"]},
+          {"id":"wrap","reads":[],"writes":["limit"]}],
+ "requirements":[{"id":"closer","reads":["closing"]},
+                 {"id":"opener","reads":["opening"]},
+                 {"id":"size","reads":"shared-budget"}]}
+```
+
+A site is any piece of state an edit can change. `closer` must be tested with
+`open` and `close`, because the closing edit reads what the opening edit wrote.
+`opener` needs only `open`. `size` needs all three. An empty `edits` list in
+the plan means the unedited base is enough.
+
+- List edits in the order they are applied, and build every subset from the
+  same base in that order.
+- An edit's `writes` are all sites it may change. Its `reads` are everything
+  that can affect what it writes, whether it applies, or which branch it takes.
+  A site's own previous value is always assumed to matter.
+- A requirement's `reads` must cover every site that can affect its verdict on
+  **any** of these builds. A trace of the base run alone can miss a branch that
+  an edit opens.
+- Write `"unknown"` when a list may be incomplete. An unknown requirement needs
+  the full build; one unknown edit sends every requirement there.
+- Use `"shared-budget"` for size, time, token or call limits. These always need
+  the full build.
+
+For complete declarations, a build settles a requirement exactly when it
+contains every edit listed for it: leave one out and some edits with the same
+declarations give a different result. One full build therefore covers every
+requirement, and the plan never needs fewer builds than that. It helps when
+smaller builds have already been graded or are reused across combinations.
+
+The command reads declarations only. It cannot detect a missing site, does not
+apply edits or run tests, and always reports `plan_only`. Exit 0 means a plan
+was written, **not** that the combination passed; exit 2 rejects malformed
+input or undeclared site names. Grade the builds separately and use
+`patch-union` to compare the results. Requirements must be deterministic.
+
 ## Does a child keep only its own Python state?
 
 In a **fresh disposable worker** with a trusted target Hermes checkout on
