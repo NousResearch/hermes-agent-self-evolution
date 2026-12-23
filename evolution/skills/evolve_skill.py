@@ -435,8 +435,8 @@ class HoldoutRecorder:
         self.bytes = 0
         self.capped = False
         self._capture = None
-        self._stream = open(self.path, "x", encoding="utf-8",
-                            opener=lambda path, flags: os.open(path, flags, 0o600))
+        self._stream = open(self.path, "xb",
+                                    opener=lambda path, flags: os.open(path, flags, 0o600))
         header = {"record": "header", "schema": EVIDENCE_SCHEMA, "metric": metric,
                   "seed": seed, "alpha": alpha, "trial_id": trial_id, "timestamp": timestamp,
                   "skill_name": skill_name, "baseline_sha256": baseline_sha256,
@@ -453,8 +453,11 @@ class HoldoutRecorder:
         return self._capture
 
     def _write(self, line):
-        self._stream.write(line + "\n")
-        self.bytes += len(line.encode("utf-8")) + 1
+            # Binary mode: no platform newline translation, so the recorded bytes and
+            # the sha256/byte counts in metrics.json match on Windows and POSIX alike.
+            data = (line + "\n").encode("utf-8")
+            self._stream.write(data)
+            self.bytes += len(data)
 
     def record(self, example, unit, arm, first, ex, pred, score):
         if self.capped:
