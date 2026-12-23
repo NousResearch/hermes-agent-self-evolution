@@ -388,6 +388,7 @@ fn evidence_file_is_private_and_uses_the_eight_mib_cap() -> AnyResult<()> {
     assert_eq!(MAX_EVIDENCE_BYTES, 8 * 1024 * 1024);
     let run = run_heuristic(true, GOOD_OUTPUT)?;
     let metadata = fs::metadata(run.run_dir.join(EVIDENCE_FILENAME))?;
+    assert!(metadata.is_file());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

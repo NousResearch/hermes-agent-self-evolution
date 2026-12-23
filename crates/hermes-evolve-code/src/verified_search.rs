@@ -1683,9 +1683,14 @@ fn set_private_mode(options: &mut OpenOptions) {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
+    #[cfg(not(unix))]
+    {
+        let _ = options;
+    }
 }
 
 /// Restrict a receipt store directory to the owner on Unix.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn restrict_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
