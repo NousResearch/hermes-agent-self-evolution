@@ -19,9 +19,9 @@ import sys
 from pathlib import Path
 
 from evolution.targets.contract import ContractError, load_suite, make_splits
-from evolution.targets.gate import INVALID, gate
+from evolution.targets.gate import INVALID, _gate
 from evolution.targets.policy import LexicalPolicy, PolicyError
-from evolution.targets.search import LMProposer, TermFeedbackProposer, iteration_reserve, run_gepa
+from evolution.targets.search import COMPONENT, LMProposer, TermFeedbackProposer, _search, _select, iteration_reserve
 from evolution.targets.source import SourceError, extract_text
 
 
@@ -123,10 +123,16 @@ def run(argv: list[str] | None = None) -> int:
     try:
         if out:
             out.mkdir(parents=True, exist_ok=False)
-        search = run_gepa(suite, policy, proposer, splits.train, splits.val,
-                          max_metric_calls=args.max_metric_calls, seed=suite.seed,
-                          run_dir=(out / "gepa") if out else None)
-        report = gate(suite, splits, policy, search["best_text"], alpha=args.alpha)
+        search, result = _search(suite, policy, proposer, splits.train, splits.val,
+                                 max_metric_calls=args.max_metric_calls, seed=suite.seed,
+                                 run_dir=(out / "gepa") if out else None)
+
+        def repick(rivals):
+            search["selected_idx"] = idx = _select(result, splits.val, rivals)[0]
+            return result.candidates[idx][COMPONENT]
+
+        report = _gate(suite, splits, policy, search["best_text"], alpha=args.alpha,
+                       repick=repick if suite.required_variants is not None else None)
     except (PolicyError, OSError, ContractError) as exc:
         print(json.dumps({"decision": "incomplete", "error": str(exc)}))
         return INVALID

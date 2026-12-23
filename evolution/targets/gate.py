@@ -185,6 +185,15 @@ def gate(
     *,
     alpha: float = 0.05,
 ) -> GateReport:
+    return _gate(suite, splits, policy, evolved_text, alpha=alpha)
+
+
+def _gate(suite, splits, policy, evolved_text, *, alpha=0.05, repick=None) -> GateReport:
+    """``gate``; ``repick`` may swap the text once this run has scored the alternatives on val.
+
+    It only names a text. Whatever it returns is constraint-checked and scored here like
+    any other, so outdated search scores can cost a promotion but never supply evidence.
+    """
     if not 0 < alpha < 1:
         raise ContractError('alpha must be in (0, 1)')
     assert_disjoint(splits)
@@ -197,16 +206,19 @@ def gate(
     rep = GateReport("no_improvement", NO_IMPROVEMENT, n_train=len(splits.train),
                      n_val=len(splits.val), n_test=len(splits.test), evolved_text=evolved_text)
     baseline = suite.target.text
+    contenders = {"baseline": baseline, **{f"alt:{k}": v for k, v in suite.alternatives.items()}}
+    val = {name: score_text(policy, suite, text, splits.val) for name, text in contenders.items()}
+    if repick is not None:
+        evolved_text = rep.evolved_text = repick([val[f"alt:{k}"].scores for k in suite.alternatives])
     problems = target_problems(evolved_text, suite)
     if " ".join(evolved_text.split()) == " ".join(baseline.split()):
         problems.append("evolved text equals baseline")
-    contenders = {"baseline": baseline, **{f"alt:{k}": v for k, v in suite.alternatives.items()}}
     if not problems:
         contenders["evolved"] = evolved_text
+        val["evolved"] = score_text(policy, suite, evolved_text, splits.val)
     else:
         rep.reasons += [f"evolved rejected: {p}" for p in problems]
 
-    val = {name: score_text(policy, suite, text, splits.val) for name, text in contenders.items()}
     if suite.required_variants is not None:
         val_done = {k: complete_scenarios(splits.val, v.scores) for k, v in val.items()}
         rep.complete = {"required_variants": list(suite.required_variants),

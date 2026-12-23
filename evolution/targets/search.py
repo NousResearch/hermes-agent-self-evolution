@@ -236,6 +236,11 @@ def select_complete(result, val: list[DecisionExample]) -> tuple[int, list[int]]
     complete scenarios, so prefer the best mean among candidates that do. Keep
     GEPA's choice when none does; the gate then reports why it fails.
     """
+    return _select(result, val)
+
+
+def _select(result, val: list[DecisionExample], rivals=()) -> tuple[int, list[int]]:
+    """``select_complete``, preferring candidates that also beat each rival's row scores."""
     expected = set(range(len(val)))
     if len(result.val_subscores) != len(result.candidates) or any(
         set(sub) != expected for sub in result.val_subscores
@@ -249,6 +254,9 @@ def select_complete(result, val: list[DecisionExample]) -> tuple[int, list[int]]
     eligible = [i for i, (total, c) in enumerate(keys)
                 if total > keys[0][0] and c > keys[0][1]
                 and result.candidates[i][COMPONENT].split() != baseline]
+    bars = [(sum(r), sum(complete_scenarios(val, r).values())) for r in rivals]
+    # If nobody clears the rivals, keep the choice made against the baseline alone.
+    eligible = [i for i in eligible if all(keys[i][0] > t and keys[i][1] > c for t, c in bars)] or eligible
     if result.best_idx in eligible:
         return result.best_idx, complete  # Never replace a potentially deployable winner on a tie.
     return max(eligible, key=keys.__getitem__, default=result.best_idx), complete
@@ -274,6 +282,13 @@ def run_gepa(
     run_dir: Path | None,
     minibatch: int = DEFAULT_MINIBATCH,
 ) -> dict:
+    return _search(suite, policy, proposer, train, val, max_metric_calls=max_metric_calls,
+                   seed=seed, run_dir=run_dir, minibatch=minibatch)[0]
+
+
+def _search(suite, policy, proposer, train, val, *, max_metric_calls, seed, run_dir,
+            minibatch=DEFAULT_MINIBATCH) -> tuple[dict, Any]:
+    """``run_gepa`` plus GEPA's own result, which the CLI needs to choose again in the gate."""
     import gepa
 
     if run_dir:
@@ -320,4 +335,4 @@ def run_gepa(
         "metric_limit": max_metric_calls,
         "proposer_rejections": getattr(proposer, "rejected", 0),
         **extra,
-    }
+    }, result
