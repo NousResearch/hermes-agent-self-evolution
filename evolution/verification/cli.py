@@ -91,6 +91,8 @@ def main(argv=None) -> int:
     pay.add_argument("--sweeps", type=int, required=True)
     budget = sub.add_parser("generation-budget", help="screen artifact generation before spending")
     budget.add_argument("panel")
+    order3 = sub.add_parser("three-arm-order", help="check direct contrasts under pair-specific carryover")
+    order3.add_argument("panel")
     cache = sub.add_parser("cache-sensitivity", help="stress-test a cost comparison for cache carryover")
     cache.add_argument("panel")
     paired = sub.add_parser("paired-requests", help="check matched tool-result prompt measurements")
@@ -170,6 +172,11 @@ def main(argv=None) -> int:
     sub.add_parser("page-coverage", help="reconcile read-only page receipts").add_argument("panel")
     a = p.parse_args(argv)
     try:
+        if a.cmd == "three-arm-order":
+            from .three_arm_order import audit
+            report = audit(_read(a.panel))
+            print(json.dumps(report, sort_keys=True))
+            return 0 if report["robust"] else 1
         if a.cmd == "instruction-delivery":
             from hashlib import sha256
             from .instruction_delivery import verify
