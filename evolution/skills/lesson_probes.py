@@ -597,7 +597,10 @@ def run_probes(baseline: str, candidate: str, probes: list[LessonProbe], respond
             else:
                 o.diagnostic = f"candidate passed {sum(cand)}/{samples} diagnostic samples; inconclusive"
 
-    report.unguarded = unguarded_lessons(baseline, probes)
+    # An anchor alone does not protect a passage. Another probe for the same
+    # passage can still gate it even when one check is broken or insensitive.
+    gating = [p for p, o in zip(probes, report.outcomes) if o.status == "discriminating"]
+    report.unguarded = unguarded_lessons(baseline, gating)
     return report
 
 
@@ -912,6 +915,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     for o in report.outcomes:
         note = f" [{o.diagnostic}]" if o.diagnostic else ""
         print(f"  {o.status:15} {o.lesson_id}: {o.detail}{note}")
+    for line in report.unguarded:
+        print(f"  unguarded: {line}")
     print(("PASS " if report.passed else "FAIL ") + report.summary())
     if a.report:
         a.report.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
