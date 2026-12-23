@@ -1,4 +1,7 @@
 import shutil
+import sys
+
+import pytest
 
 from evolution.verification import repair_edits
 
@@ -49,7 +52,8 @@ def test_partial_repair_never_leaves_a_refused_workspace(tmp_path):
         "rejected": {"deleted": 1, "new": 1, "link": 1, "outside": 1},
     }
 
-def test_final_tree_not_git_state_and_invalid_content_is_counted(tmp_path):
+@pytest.mark.skipif(sys.platform == "win32", reason="asserts POSIX mode bits; Windows files are 0o666 regardless")
+def test_final_tree_not_git_state_and_invalid_content_is_counted(tmp_path, monkeypatch):
     base = tmp_path / "base"
     work = tmp_path / "work"
     (base / "agent").mkdir(parents=True)

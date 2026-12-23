@@ -90,6 +90,7 @@ def test_boilerplate_shingles_do_not_make_pairs_quadratic(tmp_path):
     assert d["candidate_pairs"] == 0
 
 
+@pytest.mark.skipif(os.name == "nt", reason="symlink creation needs Developer Mode/admin on Windows")
 def test_symlinks_never_escape_root(tmp_path):
     root = tmp_path / "skills"
     outside = tmp_path / "outside"
