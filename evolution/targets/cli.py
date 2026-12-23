@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 from evolution.targets.contract import ContractError, load_suite, make_splits
@@ -149,10 +150,17 @@ def run(argv: list[str] | None = None) -> int:
         doc["direct_max_tokens"] = args.direct_max_tokens or 24
     if out:
         try:
-            # The report goes last, so a saved win always has its candidate.
-            if report.decision == "improved":
-                (out / "candidate.txt").write_text(report.evolved_text + "\n", encoding="utf-8")
-            (out / "report.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+            # Publish only complete files. The report is the final commit marker.
+            with tempfile.TemporaryDirectory(dir=out) as tmp:
+                staged = Path(tmp)
+                candidate = staged / "candidate.txt"
+                if report.decision == "improved":
+                    candidate.write_text(report.evolved_text + "\n", encoding="utf-8")
+                result = staged / "report.json"
+                result.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+                if report.decision == "improved":
+                    candidate.replace(out / candidate.name)
+                result.replace(out / result.name)
         except (OSError, UnicodeError) as exc:
             print(json.dumps({"decision": "incomplete", "error": f"could not save results: {exc}"}))
             return INVALID
