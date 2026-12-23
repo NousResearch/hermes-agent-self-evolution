@@ -1317,6 +1317,279 @@ fn scope_and_repair_outcome_contracts() -> TestResult {
     Ok(())
 }
 
+fn git_pair_run(
+    source: char,
+    collection: &[&str],
+    execution: &[&str],
+    outcomes: &[(&str, &str, &str)],
+) -> Value {
+    let mut nodes = serde_json::Map::new();
+    let mut failed = Vec::new();
+    for &(node, phase, outcome) in outcomes {
+        nodes.insert(node.to_owned(), json!([[phase, outcome]]));
+        if phase == "call" && outcome == "failed" {
+            failed.push(Value::String(node.to_owned()));
+        }
+    }
+    let mut test_files = serde_json::Map::new();
+    for node in collection {
+        test_files.insert((*node).to_owned(), Value::String(digest('d')));
+    }
+    let exit = i64::from(!failed.is_empty());
+    json!({
+        "report": {
+            "source_unchanged": true,
+            "source_sha256": digest(source),
+            "exit": exit,
+            "nodes": Value::Object(nodes),
+            "covered": execution,
+            "failed": failed,
+            "collection_order": collection,
+            "execution_order": execution,
+            "test_files": Value::Object(test_files),
+            "runtime": {
+                "implementation": "cpython", "python": "3.14", "platform": "linux",
+                "machine": "x", "pytest": "9"
+            }
+        },
+        "stages": [exit],
+        "shell_exit": exit,
+    })
+}
+
+fn git_pair_run_with_stages(
+    source: char,
+    collection: &[&str],
+    execution: &[&str],
+    outcomes: &[(&str, &str, &str)],
+    stages: &[i64],
+    shell_exit: i64,
+) -> Value {
+    let mut run = git_pair_run(source, collection, execution, outcomes);
+    if let Some(object) = run.as_object_mut() {
+        object.insert("stages".to_owned(), json!(stages));
+        object.insert("shell_exit".to_owned(), json!(shell_exit));
+    }
+    run
+}
+
+#[test]
+fn git_pair_rejects_abnormal_control_runs() -> TestResult {
+    let inventory = ["a", "b", "c"];
+    let broken = git_pair_run(
+        '1',
+        &inventory,
+        &inventory,
+        &[
+            ("a", "call", "failed"),
+            ("b", "call", "passed"),
+            ("c", "setup", "skipped"),
+        ],
+    );
+    let fixed = git_pair_run(
+        '2',
+        &inventory,
+        &inventory,
+        &[
+            ("a", "call", "passed"),
+            ("b", "call", "passed"),
+            ("c", "setup", "skipped"),
+        ],
+    );
+    for (phase, outcome, control_exit) in [
+        ("setup", "skipped", 2),
+        ("call", "skipped", 2),
+        ("call", "xfailed", 2),
+        ("setup", "failed", 2),
+        ("teardown", "failed", 2),
+        ("call", "failed", 1),
+    ] {
+        let control = git_pair_run(
+            '3',
+            &inventory,
+            &inventory,
+            &[
+                ("a", "call", "failed"),
+                ("b", phase, outcome),
+                ("c", "setup", "skipped"),
+            ],
+        );
+        let result = repair_outcome::grade_git_pair(&broken, &fixed, &control)?;
+        assert_eq!(
+            result.get("fix"),
+            Some(&json!({"exit": 0, "decision": "repair_only"}))
+        );
+        assert_eq!(
+            result
+                .get("control")
+                .and_then(|grade| grade.get("exit"))
+                .and_then(Value::as_i64),
+            Some(control_exit)
+        );
+        assert_eq!(
+            result.get("control_reproduced").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(result.get("credited").and_then(Value::as_bool), Some(false));
+    }
+    Ok(())
+}
+
+#[test]
+fn git_pair_rejects_failed_downstream_control_stage() -> TestResult {
+    let inventory = ["a", "b"];
+    let outcomes = [("a", "call", "failed"), ("b", "call", "passed")];
+    let broken = git_pair_run('1', &inventory, &inventory, &outcomes);
+    let fixed = git_pair_run(
+        '2',
+        &inventory,
+        &inventory,
+        &[("a", "call", "passed"), ("b", "call", "passed")],
+    );
+    let control = git_pair_run_with_stages('3', &inventory, &inventory, &outcomes, &[1, 2], 2);
+    assert_eq!(control.get("stages"), Some(&json!([1, 2])));
+    assert_eq!(control.get("shell_exit").and_then(Value::as_i64), Some(2));
+    assert_eq!(
+        control.get("report").and_then(|report| report.get("nodes")),
+        broken.get("report").and_then(|report| report.get("nodes"))
+    );
+    let result = repair_outcome::grade_git_pair(&broken, &fixed, &control)?;
+    assert_eq!(
+        result.get("fix"),
+        Some(&json!({"exit": 0, "decision": "repair_only"}))
+    );
+    assert_eq!(
+        result
+            .get("control")
+            .and_then(|grade| grade.get("exit"))
+            .and_then(Value::as_i64),
+        Some(2)
+    );
+    assert_eq!(
+        result.get("control_reproduced").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(result.get("credited").and_then(Value::as_bool), Some(false));
+    Ok(())
+}
+
+#[test]
+fn git_pair_rejects_early_exit() -> TestResult {
+    let inventory = ["a", "b", "c"];
+    let broken = git_pair_run('1', &inventory, &["a"], &[("a", "call", "failed")]);
+    let control = git_pair_run('3', &inventory, &["a"], &[("a", "call", "failed")]);
+    let stopped = git_pair_run(
+        '2',
+        &inventory,
+        &["a", "b"],
+        &[("a", "call", "passed"), ("b", "call", "passed")],
+    );
+    let early = repair_outcome::grade_git_pair(&broken, &stopped, &control)?;
+    assert_eq!(
+        early.get("exits"),
+        Some(&json!({"broken": 1, "fixed": 0, "control": 1}))
+    );
+    assert_eq!(early.get("credited").and_then(Value::as_bool), Some(false));
+    Ok(())
+}
+
+#[test]
+fn git_pair_rejects_candidate_inventory_hidden_by_fail_fast() -> TestResult {
+    let inventory = ["a", "b"];
+    let broken = git_pair_run('1', &inventory, &["a"], &[("a", "call", "failed")]);
+    let control = git_pair_run('3', &inventory, &["a"], &[("a", "call", "failed")]);
+    let dropped = git_pair_run('2', &["a"], &["a"], &[("a", "call", "passed")]);
+    let changed = repair_outcome::grade_git_pair(&broken, &dropped, &control)?;
+    assert_eq!(
+        changed.get("fix"),
+        Some(&json!({"exit": 0, "decision": "repair_only"}))
+    );
+    assert_eq!(
+        changed.get("credited").and_then(Value::as_bool),
+        Some(false)
+    );
+    Ok(())
+}
+
+#[test]
+fn git_pair_only_complete_inventory_rejects_collection_mismatch() -> TestResult {
+    let inventory = ["a", "b"];
+    let outcomes = [("a", "call", "failed"), ("b", "setup", "skipped")];
+    let broken = git_pair_run('1', &inventory, &inventory, &outcomes);
+    let control = git_pair_run('3', &inventory, &inventory, &outcomes);
+    let fixed = git_pair_run(
+        '2',
+        &["a", "b", "b"],
+        &inventory,
+        &[("a", "call", "passed"), ("b", "setup", "skipped")],
+    );
+    let result = repair_outcome::grade_git_pair(&broken, &fixed, &control)?;
+    assert_eq!(
+        result.get("fix"),
+        Some(&json!({"exit": 0, "decision": "repair_only"}))
+    );
+    assert_eq!(
+        result.get("control"),
+        Some(&json!({"exit": 1, "decision": "hold"}))
+    );
+    assert_eq!(
+        result.get("control_reproduced").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(result.get("credited").and_then(Value::as_bool), Some(false));
+    Ok(())
+}
+
+#[test]
+fn git_pair_credits_repair_with_reproduced_control() -> TestResult {
+    let inventory = ["a", "b", "c"];
+    let broken = git_pair_run(
+        '1',
+        &inventory,
+        &inventory,
+        &[
+            ("a", "call", "failed"),
+            ("b", "call", "passed"),
+            ("c", "setup", "skipped"),
+        ],
+    );
+    let fixed = git_pair_run(
+        '2',
+        &inventory,
+        &inventory,
+        &[
+            ("a", "call", "passed"),
+            ("b", "call", "passed"),
+            ("c", "setup", "skipped"),
+        ],
+    );
+    let control = git_pair_run(
+        '3',
+        &inventory,
+        &inventory,
+        &[
+            ("a", "call", "failed"),
+            ("b", "call", "passed"),
+            ("c", "setup", "skipped"),
+        ],
+    );
+    let result = repair_outcome::grade_git_pair(&broken, &fixed, &control)?;
+    assert_eq!(
+        result.get("fix"),
+        Some(&json!({"exit": 0, "decision": "repair_only"}))
+    );
+    assert_eq!(
+        result.get("control"),
+        Some(&json!({"exit": 1, "decision": "hold"}))
+    );
+    assert_eq!(
+        result.get("control_reproduced").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(result.get("credited").and_then(Value::as_bool), Some(true));
+    Ok(())
+}
+
 #[test]
 fn repair_edits_checkpoint_controller_and_resources_contracts() -> TestResult {
     let temp = tempdir()?;

@@ -1,11 +1,21 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`62013052c3c2` (2026-12-23). The previous recorded snapshot was
-`b104513ace9e`.
+`026ffd0624c2` (2026-12-23). The previous recorded snapshot was
+`62013052c3c2`.
 
 ## Recorded delta
 
+- `6201305..026ffd0` is **verified** as PR #558 (`026ffd0624c2`,
+  `026ffd0624c2da494c383b632d2b2c8e258fa9f8`; 2 commits):
+  - PR #558 (`53a41b8`): fail-closed three-run repair grading
+    (`docs/gates.md` updated to match upstream;
+    `hermes-evolve-verification::repair_outcome::grade_git_pair` added to grade
+    candidates against their collected inventories, require matching sorted
+    collection and execution inventories in all three runs, and require an
+    ordinary held control with identical per-node outcomes before credit;
+    Python-only `scripts/grade_git_pair.py` is not present in this pure-Rust
+    workspace).
 - `b104513..6201305` is **verified** as PR #557 (`62013052c3c2`,
   `62013052c3c23d5044c22789f0560cac4b147826`; 2 commits):
   - PR #557 (`8ed0f21`): local bytecode invalidation for repair grading

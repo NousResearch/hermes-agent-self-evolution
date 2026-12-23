@@ -2569,8 +2569,11 @@ execution logs separately, and do not use this result to skip the full suite.
 `scripts/grade_git_pair.py` runs a checkout's own tests three times under the
 evidence plugin (SOURCE at `--base`, SOURCE as checked out, and the base bytes
 plus a comment as a control), then grades fix and control with
-`repair-outcome`. Exit 0 only when the fix is `repair_only` and the control is
-not. SOURCE, `--also` files and any `--overlay REL=FILE` are restored byte for byte.
+`repair-outcome`. Exit 0 only when the fix is `repair_only` and the control
+repeats the broken run's per-test outcomes exactly (`control_reproduced`): a control
+with a new skip, xfail, fixture error, failure or missing test shows an unstable
+baseline, not a held control. Every collected test must run, so a session that
+stops early is refused. SOURCE, `--also` files and any `--overlay REL=FILE` are restored byte for byte.
 For these files and their tracked symlink aliases, local cached
 bytecode (`__pycache__/<name>.*.pyc`) is deleted before each run and at the end,
 so a subprocess cannot run another version of the file; Python rebuilds it on the

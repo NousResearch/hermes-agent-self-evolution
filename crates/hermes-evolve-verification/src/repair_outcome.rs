@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use crate::error::{Result, VerificationError};
-use crate::json::is_sha256_str;
+use crate::json::{is_sha256_str, strict_i64};
 use crate::order_equivalence::{check_fixtures, skipped_nodes};
 use crate::scope_evidence;
 use crate::util::StringList;
@@ -311,6 +311,103 @@ where
     };
     result.insert("decision".to_owned(), Value::String(decision.to_owned()));
     Ok(Value::Object(result))
+}
+
+fn report_list(run: &Value, field: &str) -> Result<Vec<String>> {
+    report_of(run, "missing report")?
+        .get(field)
+        .ok_or_else(|| VerificationError::Value(format!("missing report field {field}")))?
+        .strings()
+}
+
+fn pair_grade(broken: &Value, candidate: &Value) -> Result<Value> {
+    let required = report_list(candidate, "collection_order")?;
+    let targets = report_list(broken, "failed")?;
+    let outcome = match compare(&required, &targets, broken, candidate) {
+        Ok(result) => {
+            let decision = result
+                .get("decision")
+                .and_then(Value::as_str)
+                .ok_or_else(|| VerificationError::Value("missing grading decision".to_owned()))?;
+            let exit = i32::from(decision != "repair_only");
+            json!({"exit": exit, "decision": decision})
+        }
+        Err(error) => json!({"exit": error.exit_code(), "decision": error.to_string()}),
+    };
+    Ok(outcome)
+}
+
+fn complete_inventory(broken: &Value, fixed: &Value, control: &Value) -> Result<bool> {
+    let mut inventory = report_list(broken, "collection_order")?;
+    inventory.sort();
+    for run in [broken, fixed, control] {
+        for field in ["collection_order", "execution_order"] {
+            let mut actual = report_list(run, field)?;
+            actual.sort();
+            if actual != inventory {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn shell_exit(run: &Value) -> Result<i64> {
+    run.get("shell_exit")
+        .and_then(strict_i64)
+        .ok_or_else(|| VerificationError::Value("expected shell and pipeline statuses".to_owned()))
+}
+
+/// Grade trusted broken, fixed and unchanged-control receipts from one Git repair.
+///
+/// The caller owns checkout execution and evidence artifacts. Grading uses each
+/// candidate's collected tests, never an execution shortened by fail-fast.
+pub fn grade_git_pair(broken: &Value, fixed: &Value, control: &Value) -> Result<Value> {
+    let failing_before = report_list(broken, "failed")?;
+    let fixed_nodes = report_list(fixed, "execution_order")?.len();
+    let exits = json!({
+        "broken": shell_exit(broken)?,
+        "fixed": shell_exit(fixed)?,
+        "control": shell_exit(control)?,
+    });
+    let fix_result = pair_grade(broken, fixed)?;
+    let control_stages = control.get("stages").and_then(Value::as_array);
+    let control_stages_clean = control_stages.is_some_and(|stages| {
+        stages
+            .iter()
+            .skip(1)
+            .all(|code| strict_i64(code) == Some(0))
+    });
+    let control_pytest_exit_valid = control_stages
+        .and_then(|stages| stages.first())
+        .and_then(strict_i64)
+        .is_some_and(|code| matches!(code, 0 | 1));
+    let control_result = if control_stages_clean && control_pytest_exit_valid {
+        pair_grade(broken, control)?
+    } else {
+        json!({
+            "exit": 2,
+            "decision": "control must have pytest exit 0 or 1 and clean downstream stages",
+        })
+    };
+    let complete = complete_inventory(broken, fixed, control)?;
+    let control_reproduced = control_stages_clean
+        && control_pytest_exit_valid
+        && control_result == json!({"exit": 1, "decision": "hold"})
+        && report_of(control, "missing report")?.get("nodes")
+            == report_of(broken, "missing report")?.get("nodes");
+    let credited = complete
+        && control_reproduced
+        && fix_result == json!({"exit": 0, "decision": "repair_only"});
+    Ok(json!({
+        "nodes": fixed_nodes,
+        "failing_before": failing_before,
+        "exits": exits,
+        "fix": fix_result,
+        "control": control_result,
+        "control_reproduced": control_reproduced,
+        "credited": credited,
+    }))
 }
 
 /// Screen a proposed suite, not a proposed repair, against frozen faults.
