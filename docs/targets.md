@@ -37,7 +37,7 @@ Exit codes: `0` improved (writes `candidate.txt`), `1` no deployable improvement
    - a paired permutation test against the baseline with p < alpha
    - a test split large enough that p < alpha is attainable
 
-For up to 512 nonzero scenario-mean changes with two magnitudes in a 1:2 ratio, the target gate counts the exact one-sided sign-flip tail (ties included) for baseline and alternative comparisons. This includes half and full changes in two-condition groups. Earlier versions could sample this tail, so near-threshold decisions can change in either direction. The shared verification grader is unchanged.
+For up to 512 nonzero scenario-mean changes with two magnitudes in a 1:2 ratio, the target gate counts the exact one-sided sign-flip tail (ties included) for baseline and alternative comparisons. This includes half and full changes in two-condition groups. Earlier versions could sample this tail, so near-threshold decisions can change in either direction. For other mixed effects above the shared exact cutoff, the target gate also counts exact tails when there are at most 512 changes and the smaller of total gains and total losses, expressed in primitive integer units, times the number of changes is at most 100,000. Common rescaling and swapping arms leave this budget unchanged. Outside these limits the shared grader still applies, so sampling can remain order-sensitive. The shared verification grader is unchanged.
 
 ### Scenarios that must work in every variant
 
