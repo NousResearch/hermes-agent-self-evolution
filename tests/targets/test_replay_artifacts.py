@@ -53,3 +53,20 @@ def test_unencodable_candidate_is_incomplete(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(cli, "TermFeedbackProposer", lambda: lambda cur, rows, suite: baseline + " \ud800")
     assert cli.run([str(SUITE), "--seed", "0", "--out", str(tmp_path / "out")]) == 2
     assert json.loads(capsys.readouterr().out)["decision"] == "incomplete"
+
+
+@pytest.mark.parametrize("ending", [" Covers: grep, listing.", " Covers: grep,listing.\n", " Covers: grep", " \n"])
+def test_term_edits_keep_a_baseline_covers_line(ending):
+    from dataclasses import replace
+    from evolution.targets.search import TermFeedbackProposer
+
+    suite = load_suite(SUITE)
+    text = suite.target.text + ending
+    suite = replace(suite, target=replace(suite.target, text=text))
+    propose = TermFeedbackProposer()
+    missed = [dict(Inputs=f"bravo carbon {i}", Feedback="missed: x") for i in (1, 2)]
+    added = propose(text, missed, suite)
+    assert added == text + " Covers: bravo, carbon."
+    # Terms we added can still be dropped; the author's cannot.
+    harmful = [dict(Inputs="grep listing carbon", Feedback="false positive: x")]
+    assert propose(added, harmful, suite) == text + " Covers: bravo."
