@@ -168,6 +168,7 @@ def main(argv=None) -> int:
         comparison.add_argument("--require-complete-gain", action="store_true",
                             help="also require additional fully passing cases over each comparator")
     sub.add_parser("interaction-plan", help="plan which edits to test together from declared footprints").add_argument("panel")
+    sub.add_parser("replace-plan", help="plan which search-replace edits to test together").add_argument("panel")
     collisions = sub.add_parser("outcome-collisions", help="compare lost outcome distinctions on paired cases")
     collisions.add_argument("panel")
     lifecycle = sub.add_parser("kernel-lifecycle", help="check child state, isolation and disposal")
@@ -293,8 +294,11 @@ def main(argv=None) -> int:
             result = compare(json.loads(raw, object_pairs_hook=_unique), _read(a.evidence), a.sha256)
             print(json.dumps(result, sort_keys=True))
             return int(result["hold"])
-        if a.cmd == "interaction-plan":
-            from .interaction_plan import plan
+        if a.cmd in {"interaction-plan", "replace-plan"}:
+            if a.cmd == "interaction-plan":
+                from .interaction_plan import plan
+            else:
+                from .replace_plan import replace_plan as plan
             try:
                 panel = _read(a.panel)
             except RecursionError as exc:
