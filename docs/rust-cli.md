@@ -10,6 +10,7 @@ skill flags and execution safety rules. Rows were checked against
 | Upstream entry point | `evolve` command |
 | --- | --- |
 | `python -m evolution.skills.evolve_skill` | `evolve skill` — offline preflight with `--dry-run`, or live OpenAI-compatible HTTP evolution with an explicit endpoint and model IDs; test subprocesses are always refused |
+| `python -m evolution.skills.lesson_probes` | `evolve lesson-probes --baseline A/SKILL.md --candidate B.md [--probes F] [--report R.json] [--responder extractive]` — offline extractive probes; prints each `unguarded:` passage before the `PASS`/`FAIL` summary and exits 2 on failure |
 | `./evolve.sh <skill> [N]` | forwards to `evolve skill`; supply the required live configuration or use `--dry-run` for offline preflight |
 | `python -m evolution.routing {catalog,check,eval,compare,benchmark}` | `evolve routing {catalog,evaluate,order,shortlist,benchmark}` — catalog inspection, lexical evaluation, order planning or replay, shortlist reachability, and the offline benchmark |
 | `python -m evolution.targets.cli` | `evolve targets [args...]` — offline or guarded live HTTP target execution, preserving the JSON report and exit status |

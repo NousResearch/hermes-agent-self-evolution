@@ -4,13 +4,23 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 56 | 0 | 0 | 1 | 57 |
+| 57 | 0 | 0 | 1 | 58 |
 
-Scope: PAR-01 through PAR-57.
+Scope: PAR-01 through PAR-58.
 
-Upstream reference: `ac1f24417d86`.
+Upstream reference: `4ad5bb0383a6`.
 
-Current delta: `36bac1f..ac1f244` is **verified** with PR #533 (`paired-gain`)
+Current delta: `ac1f244..4ad5bb0` is **verified** with PR #535. Lesson-probe
+`unguarded` coverage now considers only probes whose outcome status is
+`discriminating`: broken, unstable, dead, and errored anchors no longer count as
+protection, while a second discriminating probe for the same baseline passage
+still covers it. The standalone `evolve lesson-probes` command prints one
+`  unguarded: ...` line for each entry in `report.unguarded` before the
+`PASS`/`FAIL` summary, and saved reports carry the same list. Library and
+command contracts cover `to_dict()`/JSON and CLI stdout for non-discriminating
+probes and their discriminating replacement.
+
+Previous delta: `36bac1f..ac1f244` is **verified** with PR #533 (`paired-gain`)
 and PR #534 (`gepa_budget`). Paired-gain validation pins the pre-run plan by
 digest and keeps every unscored arm when computing tight total and per-model
 bounds. The GEPA ledger enforces the declared logical evaluation allowance,
@@ -20,14 +30,14 @@ library, optimizer, pipeline and command contracts cover all upstream cases,
 including exhaustive paired bounds, split and minimum combinations, metric and
 task failures, early-stop metrics, and refusal before HTTP.
 
-Previous delta: `d60b1f2..36bac1f` is **verified** with PR #532. Three-arm order
+Earlier delta: `d60b1f2..36bac1f` is **verified** with PR #532. Three-arm order
 screening checks consecutive blocks on every route, requires a shared case
 roster and arm set, and reports deletion distances for direct pairwise contrasts
 under pair-specific carryover. Dedicated library and command contracts cover
 all 1,296 four-block designs, route scope and malformed inputs, deterministic
 JSON, and exit statuses.
 
-Earlier delta: `e0cc910..d60b1f2` is **verified** with PR #531. Lesson-smoke
+Prior delta: `e0cc910..d60b1f2` is **verified** with PR #531. Lesson-smoke
 plans reserve at the higher listed input price, including cache writes, and
 record `reserve_basis: max-input-price`. Replay uses the former formula only
 when that field is absent; null, unknown, or mismatched basis values are
@@ -120,3 +130,4 @@ Evidence cells name the implementing module and its dedicated regression coverag
 
 | PAR-56 | verification | paired development-pilot gain bounds with missing outcomes | verified | PR #533 (`ded6061a056e`, `7b7f5e89c797`); `verification::paired_gain` and `evolve verify paired-gain`; `paired_gain_contracts`: `bounds_are_exactly_the_possible_totals`, `models_keep_their_pairs_and_labels_do_not_matter`, `limits_and_refused_edits_are_failures`, `refusals_match_every_upstream_case`, `cli_needs_the_recorded_plan`, and `cli_rejects_duplicate_keys_numeric_booleans_and_bad_arguments` cover every upstream case, all 819 one-to-three-pair outcome combinations, deterministic per-model bounds, plan and verdict digests, malformed episodes, strict JSON types, depth and duplicate-key refusal, and exit statuses 0 and 2; `docs/paired-gain.md` records scope and limitations |
 | PAR-57 | skills | declared GEPA logical evaluation allowance and accounting | verified | PR #534 (`ac1f24417d86`, `c5f712a74681`, `4801f905fc0a`); `optimize::gepa_budget`, `pipeline::reflective`, `pipeline::pipeline`, and CLI `--iterations`; budget-unit and `gepa_budget` integration contracts cover every split/iteration combination, exact baseline-plus-one-edit minima, merge reserve boundaries, failed tasks charged without scoring, raised metric calls, empty-validation fallback, initial null reports, and 24 physical attempts producing only 8 logical charges; `gepa_budget_preflight` covers the exact 4+4 split refusal text, GEPA versus MIPRO behavior, and no-file refusal; `optimization_failures_preserve_the_budget_and_null_scores` covers early metrics, and `live_skill_gepa_budget_matches_actual_scoring_and_declared_limit` plus `live_skill_gepa_refuses_insufficient_allowance_before_http` cover live accounting and zero-dispatch refusal; `docs/skills.md` documents logical slots, physical retries and metric snapshots |
+| PAR-58 | probes | discriminating-only unguarded lesson passages | verified | PR #535 (`4ad5bb0383a6`, `9105955`); `optimize::lesson_probes::run_probes` filters `unguarded` to probes whose outcome status is `discriminating`; `optimize_contracts`: `required_lesson_needs_coverage_even_when_another_probe_gates`, `second_discriminating_probe_covers_a_broken_anchor`, and `errored_probe_does_not_protect_its_anchor` cover broken, dead, unstable, and errored anchors retained in `unguarded`, exact `to_dict()` equality against a discriminating-only roster, and coverage by a second discriminating probe; `cli_contracts`: `lesson_probes_cli_prints_unguarded_passages_before_the_verdict` and `lesson_probes_cli_second_discriminating_probe_covers_the_passage` cover `evolve lesson-probes` stdout ordering, the JSON report `unguarded` list, exit statuses 0 and 2, and the covered-passage case; `docs/probes.md` records the paragraph-level heuristic and the standalone command |

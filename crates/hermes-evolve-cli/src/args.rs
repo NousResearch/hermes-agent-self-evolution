@@ -46,6 +46,8 @@ pub enum Command {
     Verify(VerifyArgs),
     /// Run one metered lesson smoke or replay its saved evidence offline.
     LessonSmoke(LessonSmokeArgs),
+    /// Run lesion-validated lesson probes against a candidate skill.
+    LessonProbes(LessonProbesArgs),
     /// Freeze or score a paired performance confirmation plan.
     PairGate(PairGateArgs),
     /// Forward arguments to the target-suite command surface.
@@ -359,6 +361,26 @@ pub struct LessonSmokeVerifyArgs {
     /// Result path written by `run`.
     #[arg(value_name = "PATH")]
     pub out: PathBuf,
+}
+
+/// Arguments for `evolve lesson-probes`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct LessonProbesArgs {
+    /// Baseline `SKILL.md` path.
+    #[arg(long, value_name = "PATH")]
+    pub baseline: PathBuf,
+    /// Candidate `SKILL.md` path.
+    #[arg(long, value_name = "PATH")]
+    pub candidate: PathBuf,
+    /// Probe sidecar path; defaults to `SKILL.probes.jsonl` next to the baseline.
+    #[arg(long, value_name = "PATH")]
+    pub probes: Option<PathBuf>,
+    /// Probe responder; only the offline `extractive` responder is available.
+    #[arg(long, value_name = "RESPONDER", default_value = "extractive")]
+    pub responder: String,
+    /// Write the JSON report here.
+    #[arg(long, value_name = "PATH")]
+    pub report: Option<PathBuf>,
 }
 
 /// Arguments for `evolve routing`.

@@ -2429,6 +2429,17 @@ fn required_lesson_needs_coverage_even_when_another_probe_gates() {
         let optional = check(&rows);
         assert!(optional.passed());
         assert_eq!(optional.count(status), 1);
+        let first_only = sidecar_probes(dir.path(), &rows[..1]);
+        assert_eq!(
+            optional.to_dict()["unguarded"],
+            json!(unguarded_lessons(&base, &first_only.probes))
+        );
+        assert!(
+            optional
+                .unguarded
+                .iter()
+                .any(|line| line.as_str() == fixture("force-push").lesson)
+        );
         rows[1]["required"] = json!(true);
         let required = check(&rows);
         assert_eq!(required.verdict(), "inconclusive");
@@ -2444,6 +2455,71 @@ fn required_lesson_needs_coverage_even_when_another_probe_gates() {
                 .contains(rows[1]["lesson_id"].as_str().unwrap())
         );
     }
+}
+
+#[test]
+fn second_discriminating_probe_covers_a_broken_anchor() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let mut rows = probe_dicts(Some(&["force-push"][..]));
+    let mut covered = rows[0].clone();
+    covered["lesson_id"] = json!("force-push-echo");
+    covered["scenario"] = json!("Undo the bad commit on my shared branch safely.");
+    rows.push(covered);
+    let probes = sidecar_probes(dir.path(), &rows);
+    let broken_scenario = rows[0]["scenario"].as_str().unwrap().to_owned();
+    let lesson = fixture("force-push").lesson;
+    let mut respond = move |skill: &str, prompt: &str| -> Result<String, ResponderError> {
+        if prompt == broken_scenario.as_str() {
+            return Ok("no match".to_owned());
+        }
+        if skill.contains(lesson) {
+            Ok("revert commit".to_owned())
+        } else {
+            Ok("no match".to_owned())
+        }
+    };
+    let report = run_probes(&base, &base, &probes, &mut respond).unwrap();
+    assert_eq!(report.outcomes[0].status, "broken");
+    assert_eq!(report.outcomes[1].status, "discriminating");
+    assert!(!report.unguarded.iter().any(|line| line.as_str() == lesson));
+    let only_second = ProbeSet::with_limits(vec![probes.probes[1].clone()], 2, 12);
+    assert_eq!(
+        report.to_dict()["unguarded"],
+        json!(unguarded_lessons(&base, &only_second.probes))
+    );
+}
+
+#[test]
+fn errored_probe_does_not_protect_its_anchor() {
+    let base = baseline_body();
+    let dir = tempdir().unwrap();
+    let rows = probe_dicts(Some(&["exit-code", "force-push"][..]));
+    let probes = sidecar_probes(dir.path(), &rows);
+    let error_scenario = rows[1]["scenario"].as_str().unwrap().to_owned();
+    let mut respond = move |skill: &str, prompt: &str| -> Result<String, ResponderError> {
+        if prompt == error_scenario.as_str() {
+            return Err(ResponderError::with_message(
+                "ValueError",
+                "synthetic failure",
+            ));
+        }
+        Ok(extractive_responder(skill, prompt))
+    };
+    let report = run_probes(&base, &base, &probes, &mut respond).unwrap();
+    assert_eq!(report.outcomes[0].status, "discriminating");
+    assert_eq!(report.outcomes[1].status, "error");
+    assert!(
+        report
+            .unguarded
+            .iter()
+            .any(|line| line.as_str() == fixture("force-push").lesson)
+    );
+    let first_only = sidecar_probes(dir.path(), &rows[..1]);
+    assert_eq!(
+        report.to_dict()["unguarded"],
+        json!(unguarded_lessons(&base, &first_only.probes))
+    );
 }
 
 #[test]

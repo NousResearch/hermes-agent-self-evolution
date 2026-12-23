@@ -2319,7 +2319,16 @@ pub fn run_probes_with_identity_and_run_id(
         }
     }
     let responder_calls = state.calls;
-    let unguarded = unguarded_lessons(baseline, probes);
+    // An anchor alone does not protect a passage. Another probe for the same
+    // passage can still gate it even when one check is broken or insensitive.
+    let gating: Vec<LessonProbe> = probes
+        .iter()
+        .zip(&outcomes)
+        .filter(|(_, outcome)| outcome.status == "discriminating")
+        .map(|(probe, _)| probe)
+        .cloned()
+        .collect();
+    let unguarded = unguarded_lessons(baseline, &gating);
     Ok(ProbeReport {
         outcomes,
         responder_calls,

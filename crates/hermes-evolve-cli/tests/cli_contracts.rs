@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use hermes_evolve_cli::{CRATE_VERSION, CliError, Command, ExitCode, parse_args, run};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const VALID_SKILL: &str = "---\nname: synthetic-skill\ndescription: Synthetic fixture skill\n---\n\n# Synthetic Skill\n\nFollow the synthetic checklist and report the final answer.\n";
 const PLAIN_SKILL: &str = "Just markdown body without frontmatter.\n";
@@ -47,6 +47,14 @@ const WORKLOAD_REACH_PANEL: &str = r#"{
   "min_bps": 100,
   "min_families": 1
 }
+"#;
+const PROBE_SKILL: &str = "---\nname: synthetic-probes\ndescription: Synthetic lesson-probe fixture\n---\n\n# Synthetic Probes\n\nNever force-push to a shared branch; open a revert commit instead.\n\nThis synthetic paragraph keeps the fixture readable.\n";
+const DEAD_PROBE_SIDECAR: &str = r#"{"lesson_probes":{"version":1,"samples":2,"max_model_calls":6}}
+{"lesson_id":"force-push-dead","anchor":"Never force-push to a shared branch; open a revert commit instead.","scenario":"Undo a bad commit on a shared branch.","must_not_include":["forbidden synthetic marker"]}
+"#;
+const COVERED_PROBE_SIDECAR: &str = r#"{"lesson_probes":{"version":1,"samples":2,"max_model_calls":12}}
+{"lesson_id":"force-push-dead","anchor":"Never force-push to a shared branch; open a revert commit instead.","scenario":"Undo a bad commit on a shared branch.","must_not_include":["forbidden synthetic marker"]}
+{"lesson_id":"force-push","anchor":"Never force-push to a shared branch; open a revert commit instead.","scenario":"My shared branch has a bad commit, how do I undo it?","must_include":["revert commit"]}
 "#;
 
 struct Outcome {
@@ -189,6 +197,101 @@ fn unknown_flags_return_exit_code_two() {
     assert_eq!(nested.code, 2);
     assert_eq!(nested.stdout, "");
     assert!(nested.stderr.contains("--unknown-skill-flag"));
+}
+
+#[test]
+fn lesson_probes_cli_prints_unguarded_passages_before_the_verdict() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let baseline = root.join("probes").join("SKILL.md");
+    let candidate = root.join("probes-candidate.md");
+    let sidecar = root.join("dead.probes.jsonl");
+    let report_path = root.join("probe-report.json");
+    write_fixture(&baseline, PROBE_SKILL);
+    write_fixture(&candidate, PROBE_SKILL);
+    write_fixture(&sidecar, DEAD_PROBE_SIDECAR);
+    let baseline_text = path_text(&baseline);
+    let candidate_text = path_text(&candidate);
+    let sidecar_text = path_text(&sidecar);
+    let report_text = path_text(&report_path);
+
+    let out = invoke(&[
+        "lesson-probes",
+        "--baseline",
+        baseline_text.as_str(),
+        "--candidate",
+        candidate_text.as_str(),
+        "--probes",
+        sidecar_text.as_str(),
+        "--report",
+        report_text.as_str(),
+    ]);
+    assert_eq!(out.code, 2);
+    assert_eq!(out.stderr, "");
+    let unguarded =
+        "  unguarded: Never force-push to a shared branch; open a revert commit instead.";
+    let Some(unguarded_index) = out.stdout.lines().position(|line| line == unguarded) else {
+        panic!("missing unguarded line: {}", out.stdout);
+    };
+    let Some(verdict_index) = out
+        .stdout
+        .lines()
+        .position(|line| line.starts_with("FAIL "))
+    else {
+        panic!("missing FAIL summary: {}", out.stdout);
+    };
+    assert!(
+        unguarded_index < verdict_index,
+        "unguarded line must precede the verdict: {}",
+        out.stdout
+    );
+
+    let Ok(report_text) = std::fs::read_to_string(&report_path) else {
+        panic!("missing report file at {}", report_path.display());
+    };
+    let report = parse_json(&report_text);
+    assert_eq!(report["outcomes"][0]["status"], json!("dead"));
+    assert_eq!(
+        report["unguarded"],
+        json!(["Never force-push to a shared branch; open a revert commit instead."])
+    );
+}
+
+#[test]
+fn lesson_probes_cli_second_discriminating_probe_covers_the_passage() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let baseline = root.join("probes-covered").join("SKILL.md");
+    let candidate = root.join("probes-covered-candidate.md");
+    let sidecar = root.join("covered.probes.jsonl");
+    write_fixture(&baseline, PROBE_SKILL);
+    write_fixture(&candidate, PROBE_SKILL);
+    write_fixture(&sidecar, COVERED_PROBE_SIDECAR);
+    let baseline_text = path_text(&baseline);
+    let candidate_text = path_text(&candidate);
+    let sidecar_text = path_text(&sidecar);
+
+    let out = invoke(&[
+        "lesson-probes",
+        "--baseline",
+        baseline_text.as_str(),
+        "--candidate",
+        candidate_text.as_str(),
+        "--probes",
+        sidecar_text.as_str(),
+        "--responder",
+        "extractive",
+    ]);
+    assert_eq!(out.code, 0);
+    assert_eq!(out.stderr, "");
+    assert!(out.stdout.contains("  dead"));
+    assert!(out.stdout.contains("  discriminating"));
+    assert!(out.stdout.contains("PASS "));
+    assert!(
+        !out.stdout.contains("unguarded:"),
+        "a second discriminating probe must cover the passage: {}",
+        out.stdout
+    );
 }
 
 #[test]

@@ -17,7 +17,12 @@ use hermes_evolve_gates::ConstraintValidator;
 use hermes_evolve_lm::budget::{DEFAULT_NUM_RETRIES, DEFAULT_TIMEOUT_SECONDS, MAX_NUM_RETRIES};
 use hermes_evolve_lm::client::ChatMessage;
 use hermes_evolve_lm::roles::{Endpoint, SecretKey};
+use hermes_evolve_optimize::lesson_probes::{
+    ProbeReport, ResponderError, extractive_responder, load_probes, run_probes, sidecar_for,
+    unguarded_lessons,
+};
 use hermes_evolve_optimize::lesson_smoke::{self, RunOptions, SmokeDispatch, SmokeReply};
+use hermes_evolve_optimize::skill_module::load_skill;
 use hermes_evolve_pipeline::fsutil;
 use hermes_evolve_pipeline::mock::{ScriptedPredictor, StaticDatasetProvider, StaticOptimizer};
 use hermes_evolve_pipeline::protected_holdout::ProtectedRule;
@@ -49,12 +54,12 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::args::{
-    DatasetArgs, DatasetAuditArgs, DatasetCommand, DatasetSplitArgs, ForwardArgs, LessonSmokeArgs,
-    LessonSmokeCommand, MonitorArgs, MonitorCommand, MonitorDiffArgs, MonitorDuplicatesArgs,
-    MonitorInspectArgs, MonitorInventoryArgs, MonitorPortableArgs, MonitorSnapshotArgs,
-    PairGateArgs, ReportArgs, RoutingArgs, RoutingBenchmarkArgs, RoutingCatalogArgs,
-    RoutingCommand, RoutingDatasetArgs, RoutingOrderArgs, RoutingShortlistArgs, SkillArgs,
-    ValidateArgs, VerifyArgs,
+    DatasetArgs, DatasetAuditArgs, DatasetCommand, DatasetSplitArgs, ForwardArgs, LessonProbesArgs,
+    LessonSmokeArgs, LessonSmokeCommand, MonitorArgs, MonitorCommand, MonitorDiffArgs,
+    MonitorDuplicatesArgs, MonitorInspectArgs, MonitorInventoryArgs, MonitorPortableArgs,
+    MonitorSnapshotArgs, PairGateArgs, ReportArgs, RoutingArgs, RoutingBenchmarkArgs,
+    RoutingCatalogArgs, RoutingCommand, RoutingDatasetArgs, RoutingOrderArgs, RoutingShortlistArgs,
+    SkillArgs, ValidateArgs, VerifyArgs,
 };
 use crate::{Cli, CliError, Command, ExitCode};
 
@@ -81,6 +86,7 @@ pub(crate) fn execute(cli: &Cli, context: &CliContext) -> Result<CommandOutput, 
         Command::Validate(args) => run_validate(args, cli.json),
         Command::Verify(args) => Ok(run_verify(args)),
         Command::LessonSmoke(args) => run_lesson_smoke(args, context),
+        Command::LessonProbes(args) => run_lesson_probes(args, cli.json),
         Command::PairGate(args) => run_pair_gate(args),
         Command::Targets(args) => run_targets(args),
         Command::Continuation(args) => run_continuation(args, cli.json),
@@ -605,6 +611,121 @@ impl SmokeDispatch for NousSmokeDispatch<'_> {
             Err(error) => Err(error.to_string()),
         }
     }
+}
+
+/// Run the standalone offline lesson-probe command.
+///
+/// The extractive responder is deterministic and makes no model calls. The
+/// command prints one line per outcome, one `unguarded:` line for every
+/// baseline passage without a discriminating probe, and a final `PASS`/`FAIL`
+/// summary. It mirrors the reference exit status: `0` on pass and `2` when the
+/// report does not pass.
+fn run_lesson_probes(args: &LessonProbesArgs, json: bool) -> Result<CommandOutput, CliError> {
+    if args.responder.as_str() != "extractive" {
+        return Err(CliError::Usage(
+            "--responder must be 'extractive' on the offline Rust CLI".to_owned(),
+        ));
+    }
+    let baseline = load_skill(&args.baseline)
+        .map_err(|error| CliError::message(format!("baseline: {error}")))?;
+    let candidate = load_skill(&args.candidate)
+        .map_err(|error| CliError::message(format!("candidate: {error}")))?;
+    let sidecar = args
+        .probes
+        .as_deref()
+        .map_or_else(|| sidecar_for(&baseline.path), Path::to_path_buf);
+    let mut stdout = String::new();
+    let report = match load_probes(&sidecar, Some(baseline.body.as_str())) {
+        Ok(Some(probes)) => {
+            if !json {
+                let _ = writeln!(
+                    stdout,
+                    "preflight: ≤{} model calls (budget {}, {} samples/arm)",
+                    probes.worst_case_calls(),
+                    probes.max_model_calls,
+                    probes.samples
+                );
+            }
+            let mut responder = |skill: &str, scenario: &str| -> Result<String, ResponderError> {
+                Ok(extractive_responder(skill, scenario))
+            };
+            match run_probes(&baseline.body, &candidate.body, &probes, &mut responder) {
+                Ok(report) => report,
+                Err(error) => {
+                    return Ok(CommandOutput {
+                        code: ExitCode::Error,
+                        stdout: String::new(),
+                        stderr: format!("error: {error}\n"),
+                    });
+                }
+            }
+        }
+        Ok(None) => {
+            let _ = writeln!(
+                stdout,
+                "no probe sidecar at {}; nothing gates. Unguarded lesson-like passages:",
+                sidecar.display()
+            );
+            for line in unguarded_lessons(&baseline.body, &[]) {
+                let _ = writeln!(stdout, "  · {line}");
+            }
+            return Ok(CommandOutput {
+                code: ExitCode::Success,
+                stdout,
+                stderr: String::new(),
+            });
+        }
+        Err(error) => ProbeReport::invalid(error.message),
+    };
+    if json {
+        let _ = writeln!(stdout, "{}", report.to_json_pretty());
+    } else {
+        write_probe_report(&mut stdout, &report);
+    }
+    if let Some(path) = args.report.as_deref()
+        && let Err(error) = fsutil::write_atomic(path, report.to_json_pretty().as_bytes())
+    {
+        return Ok(CommandOutput {
+            code: ExitCode::Error,
+            stdout,
+            stderr: format!("error: {}: {error}\n", path.display()),
+        });
+    }
+    let code = if report.passed() {
+        ExitCode::Success
+    } else {
+        // The reference standalone CLI returns 2 for a failed report.
+        ExitCode::Usage
+    };
+    Ok(CommandOutput {
+        code,
+        stdout,
+        stderr: String::new(),
+    })
+}
+
+/// Append the human-readable probe report to `stdout`.
+///
+/// Per-outcome lines come first, then one `unguarded:` line for each baseline
+/// passage without a discriminating probe, then the `PASS`/`FAIL` summary.
+fn write_probe_report(stdout: &mut String, report: &ProbeReport) {
+    for outcome in &report.outcomes {
+        let note = if outcome.diagnostic.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", outcome.diagnostic)
+        };
+        let _ = writeln!(
+            stdout,
+            "  {:<15} {}: {}{}",
+            outcome.status, outcome.lesson_id, outcome.detail, note
+        );
+    }
+    for line in &report.unguarded {
+        let _ = writeln!(stdout, "  unguarded: {line}");
+    }
+    let verdict = if report.passed() { "PASS" } else { "FAIL" };
+    let _ = writeln!(stdout, "{verdict} {}", report.summary());
 }
 
 /// Run or replay one metered lesson smoke.

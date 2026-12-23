@@ -61,12 +61,12 @@ By default the source stays untouched. `--apply` can replace the local skill aft
 
 The `evolve` binary is the command surface of a Rust port of the Python toolkit:
 
-Synchronization through `ac1f24417d86` (PR #533 + PR #534) adds paired-gain bounds that keep unscored pilot arms and enforces the declared GEPA logical evaluation allowance separately from physical task retries, with scoring, feedback, and failure counters in run metrics.
+Synchronization through `4ad5bb0383a6` (PR #535) makes `unguarded` list only baseline lesson-like passages without a discriminating probe, so broken, unstable, dead, or errored anchors no longer count as protection; the standalone `evolve lesson-probes` command prints each unguarded passage before its `PASS`/`FAIL` summary.
 
 - `evolve skill` supports offline preflight with `--dry-run` and live OpenAI-compatible HTTP evolution using `--api-base`, `--eval-model` and `--optimizer-model`. Public remote HTTPS endpoints also require `--allow-remote-endpoint`; `--run-tests` and `--test-cmd` are always refused.
 - Offline commands and `evolve skill --dry-run` make no network calls. Guarded live HTTP permits plain HTTP for loopback and private LAN endpoints by default; public remote endpoints require HTTPS and `--allow-remote-endpoint`. Link-local and metadata endpoints are refused, proxies and redirects are disabled, and API keys are read only from environment variables named by key flags, never directly from flag values. `evolve continuation run --provider nous` likewise requires `--allow-remote-endpoint`; its built-in transport cannot service HTTPS, so an embedding caller must also supply an HTTPS transport.
 - `evolve verify` serves all 50 verification subcommands, with the same names as the Python module.
-- `evolve routing {catalog,evaluate,order,shortlist,benchmark}`, `evolve targets [args...]`, `evolve continuation [args...]`, `evolve monitor {inventory,duplicates,inspect,snapshot,diff-snapshots,portable}` and `evolve dataset {audit,split}` are exposed; code-evolution commands are not exposed yet.
+- `evolve lesson-probes`, `evolve routing {catalog,evaluate,order,shortlist,benchmark}`, `evolve targets [args...]`, `evolve continuation [args...]`, `evolve monitor {inventory,duplicates,inspect,snapshot,diff-snapshots,portable}` and `evolve dataset {audit,split}` are exposed; code-evolution commands are not exposed yet.
 - One crate, `hermes-evolve-code`, runs `python3` for its differential tests and is not linked into the binary.
 
 `evolve report --run-dir` inspects a saved run directory, `evolve validate --file` checks a skill document or target suite JSON file, and `evolve version` prints the binary version and workspace crate status. `evolve continuation` without arguments verifies and summarizes the embedded continuation manifest; arguments are forwarded to its `freeze`, `verify`, `run` and `report` command surface.
