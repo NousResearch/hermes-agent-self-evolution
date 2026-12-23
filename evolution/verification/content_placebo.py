@@ -108,18 +108,18 @@ def _cell(plan, row, seen):
     return attempts[-1]["passed"], len(attempts) > 1
 
 
-def _contrast(plan, score, control):
+def _contrast(plan, score, control, *, exact=False):
     """Mean gain over equally weighted families, tested by flipping whole families."""
     means = {arm: [sum(Fraction(sum(all(score[arm, t, v, r] for v in vs) for r in range(plan["repeats"])),
                                 plan["repeats"]) for t, vs in members.items()) / len(members)
                    for members in plan["families"].values()] for arm in ("learned", control)}
     gain = (sum(means["learned"]) - sum(means[control])) / len(plan["families"])
     p = paired_permutation_pvalue(means[control], means["learned"], exact_max_n=24)
-    return {"gain_points": round(float(gain * 100), 2), "p_value": p,
+    return {"gain_points": gain * 100 if exact else round(float(gain * 100), 2), "p_value": p,
             "shown": gain * 100 >= plan["min_gain_points"] and p < ALPHA}
 
 
-def compare(plan, texts, results, matched_plan, matched, recorded=None):
+def compare(plan, texts, results, matched_plan, matched, recorded=None, *, exact_gains=False):
     tasks = check_placebo_plan(plan)
     need(("attempt_ledger" in plan) == (recorded is not None), "plan and command disagree about an attempt ledger")
     size = check_texts(plan, texts)
@@ -162,7 +162,7 @@ def compare(plan, texts, results, matched_plan, matched, recorded=None):
     if any(unscored.values()):
         return {**report, "decision": "hold" if reasons else "unknown",
                 "reasons": [*reasons, "unscored rows"], "against": None}
-    against = {c: _contrast(plan, score, c) for c in ARMS[1:]}
+    against = {c: _contrast(plan, score, c, exact=exact_gains) for c in ARMS[1:]}
     reasons += [f"gain over {c} not shown" for c in ARMS[1:] if not against[c]["shown"]]
     decision = "hold" if reasons else "content_supported"
     if retried and not reasons:
