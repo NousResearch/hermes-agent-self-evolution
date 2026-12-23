@@ -85,6 +85,34 @@ def group_scores(examples, scores) -> list[Fraction]:
     return [_mean(values) for values in groups.values()]
 
 
+def _mean_tail(before: list[Fraction], after: list[Fraction]) -> float:
+    """Use the exact two-magnitude law for bounded panels of paired scenario means."""
+    changes = [y - x for x, y in zip(before, after, strict=True) if y != x]
+    if 1 < len(changes) <= 512:
+        counts = Counter(map(abs, changes))
+        if len(counts) == 2:
+            small, large = sorted(counts)
+            if large == 2 * small:
+                wins = sum(1 if d == small else 2 for d in changes if d > 0)
+                return _two_condition_tail(counts[small], counts[large], wins)
+    return paired_permutation_pvalue(before, after)
+
+
+def _two_condition_tail(partial: int, full: int, observed_wins: int) -> float:
+    """Exact P(X + 2Y >= observed_wins) for independent fair binomial win counts."""
+    tails = [1 << partial]
+    term = 1
+    for k in range(partial + 1):
+        tails.append(tails[-1] - term)
+        term = term * (partial - k) // (k + 1)
+    hits, term = 0, 1
+    for y in range(full + 1):
+        needed = min(partial + 1, max(0, observed_wins - 2 * y))
+        hits += term * tails[needed]
+        term = term * (full - y) // (y + 1)
+    return hits / (1 << (partial + full))
+
+
 def complete_scenarios(examples, scores) -> dict[str, bool]:
     """Whether every row of each scenario is correct; callers validate the roster first."""
     done: dict[str, bool] = {}
@@ -203,10 +231,10 @@ def gate(
     rep.test["control:group_majority"] = float(group_majority)
     ev = test["evolved"]
     ev_mean = test_means["evolved"]
-    rep.p_vs_baseline = paired_permutation_pvalue(test["baseline"].scores, ev.scores)
+    rep.p_vs_baseline = _mean_tail(test["baseline"].scores, ev.scores)
     for name in contenders:
         if name.startswith("alt:"):
-            rep.p_vs_alternatives[name] = paired_permutation_pvalue(test[name].scores, ev.scores)
+            rep.p_vs_alternatives[name] = _mean_tail(test[name].scores, ev.scores)
             if ev_mean <= test_means[name]:
                 rep.reasons.append(f"test: evolved {ev.mean:.3f} does not beat {name} {test[name].mean:.3f}")
     if ev_mean <= majority:

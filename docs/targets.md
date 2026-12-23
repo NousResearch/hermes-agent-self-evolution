@@ -37,6 +37,8 @@ Exit codes: `0` improved (writes `candidate.txt`), `1` no deployable improvement
    - a paired permutation test against the baseline with p < alpha
    - a test split large enough that p < alpha is attainable
 
+For up to 512 nonzero scenario-mean changes with two magnitudes in a 1:2 ratio, the target gate counts the exact one-sided sign-flip tail (ties included) for baseline and alternative comparisons. This includes half and full changes in two-condition groups. Earlier versions could sample this tail, so near-threshold decisions can change in either direction. The shared verification grader is unchanged.
+
 ### Scenarios that must work in every variant
 
 `group` marks related rows; it does not say that every row must pass. If each scenario must work in several conditions, such as an old and a new environment, declare them:
