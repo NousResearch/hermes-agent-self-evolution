@@ -351,4 +351,8 @@ fn set_private_mode(options: &mut OpenOptions) {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
+    #[cfg(not(unix))]
+    {
+        let _ = options;
+    }
 }
