@@ -24,6 +24,9 @@ def plan(*, sites, edits, requirements):
 
     Edits are listed in application order. An edit matters if it may write
     something the requirement reads, or something a later edit that matters reads.
+    An edit's optional ``guard`` lists the sites deciding whether it applies; when it
+    refuses, it changes nothing. Each guarded edit also gets the earlier edits needed
+    to find out whether it applies in the full build.
     """
     known = set(_names(sites, "sites"))
 
@@ -35,11 +38,32 @@ def plan(*, sites, edits, requirements):
             raise ValueError(f"{what} names a site missing from sites")
         return found
 
-    steps = [(row["id"], footprint(row["reads"], "edit reads", ("unknown",), empty=True),
-              footprint(row["writes"], "edit writes", ("unknown",)))
-             for row in _rows(edits, {"id", "reads", "writes"}, "edits")]
+    if not isinstance(edits, list):
+        raise ValueError("expected a nonempty list of edits")
+    guards = {}
+    steps = []
+    plain = [{k: v for k, v in row.items() if k != "guard"} if isinstance(row, dict) else row for row in edits]
+    for row, given in zip(_rows(plain, {"id", "reads", "writes"}, "edits"), edits):
+        reads = footprint(row["reads"], "edit reads", ("unknown",), empty=True)
+        if "guard" in given:
+            guard = guards[row["id"]] = footprint(given["guard"], "edit guard", ("unknown",), empty=True)
+            reads = None if reads is None or guard is None else reads | guard
+        # Only a guarded edit may write nothing: it can be one that never applies.
+        writes = footprint(row["writes"], "edit writes", ("unknown",), empty="guard" in given)
+        steps.append((row["id"], reads, writes))
     order = [name for name, _, _ in steps]
     unknown = [name for name, reads, writes in steps if reads is None or writes is None]
+
+    def project(earlier, live):
+        """Edits of ``earlier`` that can influence ``live``, or all of them when that is unknown."""
+        if live is None or any(reads is None or writes is None for _, reads, writes in earlier):
+            return [name for name, _, _ in earlier]
+        needed, live = [], set(live)
+        for name, reads, writes in reversed(earlier):
+            if writes & live:
+                needed.append(name)
+                live |= reads
+        return needed[::-1]
 
     builds = {}
     forced = {}
@@ -47,16 +71,9 @@ def plan(*, sites, edits, requirements):
         live = footprint(row["reads"], "requirement reads", ("unknown", "shared-budget"))
         if live is None or unknown:
             forced[row["id"]] = row["reads"] if live is None else "unknown-edit"
-            needed = order
-        else:
-            needed = []
-            for name, reads, writes in reversed(steps):
-                if writes & live:
-                    needed.append(name)
-                    live |= reads
-            needed.reverse()
+        needed = project(steps, live)
         builds.setdefault(tuple(needed), []).append(row["id"])
-    return {
+    result = {
         "decision": "plan_only",
         "builds": [{"edits": list(needed), "requirements": ids} for needed, ids in builds.items()],
         "full_build": order,
@@ -64,3 +81,7 @@ def plan(*, sites, edits, requirements):
         "forced_full": forced,
         "unknown_edits": unknown,
     }
+    if guards:
+        result["applicability"] = [{"edit": name, "after": project(steps[:i], guards[name])}
+                                   for i, name in enumerate(order) if name in guards]
+    return result
