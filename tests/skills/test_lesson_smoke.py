@@ -739,3 +739,30 @@ def test_verify_requires_a_finish_on_a_completed_stream(tmp_path, monkeypatch):
     path.write_text(json.dumps(edited) + "\n")
     out.write_text(json.dumps(dict(json.loads(out.read_text()), receipt_sha256=nous._receipt_hash(edited))))
     assert lesson_smoke.main(["verify", str(out)]) == 2
+
+
+@pytest.mark.parametrize("model, price_in, price_out", [(APPROVED[2], 8.00, 32.00), (APPROVED[3], 5.00, 20.00)])
+def test_reserve_covers_an_all_cache_write_prompt(tmp_path, monkeypatch, model, price_in, price_out):
+    sent = []
+    _wire(monkeypatch, sent)
+    body = nous.request_body(model, 64, lesson_smoke.messages(lesson_smoke.PROBES["exit-code"]))
+    charge = ((len(body.encode()) + lesson_smoke.TEMPLATE_TOKENS) * price_in + 64 * price_out) / 1e6
+    assert lesson_smoke.worst_case_usd(model, body, 64) == pytest.approx(charge)
+    old = lesson_smoke.worst_case_usd(model, body, 64, basis=None)
+    with pytest.raises(SystemExit):  # the plain-input reserve is no longer enough to dispatch
+        lesson_smoke.main(_args(tmp_path / "s.json", **{"--model": model, "--max-tokens": "64", "--max-usd": repr(old)}))
+    assert old < charge and sent == [] and not list(tmp_path.iterdir())
+
+
+def test_plans_saved_before_cache_write_pricing_still_verify(tmp_path, monkeypatch):
+    _wire(monkeypatch, [])
+    out = tmp_path / "smoke.json"
+    assert lesson_smoke.main(_args(out, **{"--model": APPROVED[3]})) == 0
+    plan_path = out.with_suffix(".plan.json")
+    plan = json.loads(plan_path.read_text())
+    legacy = {k: v for k, v in plan.items() if k != "reserve_basis"}
+    literal = 0.014912  # amount e0cc910d wrote for this exact plan
+    for change, code in ((legacy, 2), (dict(legacy, worst_case_usd=literal), 0), (dict(plan, worst_case_usd=literal), 2),
+                         (dict(plan, reserve_basis=None), 2), (dict(plan, reserve_basis="plain"), 2), (plan, 0)):
+        plan_path.write_text(json.dumps(change))
+        assert lesson_smoke.main(["verify", str(out)]) == code

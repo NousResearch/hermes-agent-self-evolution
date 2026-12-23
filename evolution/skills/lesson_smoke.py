@@ -51,6 +51,13 @@ PRICES = {
     "openai/gpt-6.3-astra": (6.40, 32.00),
     "anthropic/claude-opus-5.5": (4.00, 20.00),
 }
+# $/M cache-write tokens in the same snapshot, where it lists one above plain input. Writes are part of
+# the inclusive prompt count, so the whole input may bill at this price.
+CACHE_WRITE_PRICES = {
+    "openai/gpt-6.3-astra": 8.00,
+    "anthropic/claude-opus-5.5": 5.00,
+}
+RESERVE_BASIS = "max-input-price"
 # Chat-template allowance on top of the body's UTF-8 byte count (bytes >= tokens).
 TEMPLATE_TOKENS = 512
 
@@ -82,8 +89,11 @@ def messages(probe):
     return [dict(role="system", content=PUBLIC_SKILL), dict(role="user", content=probe.prompt)]
 
 
-def worst_case_usd(model, body, max_tokens):
+def worst_case_usd(model, body, max_tokens, basis=RESERVE_BASIS):
+    """Reserve at the dearest listed input price. ``basis=None`` replays plans saved before cache writes were priced."""
     price_in, price_out = PRICES[model]
+    if basis is not None:
+        price_in = max(price_in, CACHE_WRITE_PRICES.get(model, 0.0))
     return ((len(body.encode("utf-8")) + TEMPLATE_TOKENS) * price_in + max_tokens * price_out) / 1e6
 
 
@@ -152,14 +162,15 @@ def _receipt_shape_error(receipt, ok):
     return None
 
 
-def _plan(model, max_tokens, max_usd, lesson_id):
+def _plan(model, max_tokens, max_usd, lesson_id, basis=RESERVE_BASIS):
     probe = PROBES[lesson_id]
     body = nous.request_body(model, max_tokens, messages(probe))
+    tag = {} if basis is None else dict(reserve_basis=basis)
     return dict(mode="smoke", provider="nous", model=model, max_tokens=max_tokens, max_requests=1, retries=0,
                 fallback=None, lesson_id=lesson_id, arm="baseline", samples=1, gate_min_samples=MIN_SAMPLES,
                 gate_eligible=False, skill_sha256=_sha(PUBLIC_SKILL), prompt_sha256=_sha(probe.prompt),
                 expected_request_sha256=_sha(body), price_source=PRICE_SOURCE, max_usd=max_usd,
-                worst_case_usd=worst_case_usd(model, body, max_tokens))
+                worst_case_usd=worst_case_usd(model, body, max_tokens, basis), **tag)
 
 
 def _billing(receipt):
@@ -273,7 +284,9 @@ def verify(out):
     validate_num_predict(plan["max_tokens"])
     if cap_error(plan.get("max_usd"), plan.get("worst_case_usd")):
         raise ValueError("plan charge cap is not a usable reservation: " + cap_error(plan.get("max_usd"), plan.get("worst_case_usd")))
-    if not _same(plan, _plan(plan["model"], plan["max_tokens"], plan["max_usd"], plan["lesson_id"])):
+    # Plans without the field predate cache-write pricing and replay under their own formula.
+    basis = RESERVE_BASIS if "reserve_basis" in plan else None
+    if not _same(plan, _plan(plan["model"], plan["max_tokens"], plan["max_usd"], plan["lesson_id"], basis)):
         raise ValueError("plan does not match the pinned public probe, prices or request")
     records = [nous.load_record(line) for line in receipts.read_text().splitlines()]
     if len(records) > 1 or any(r.get("request_sha256") != plan["expected_request_sha256"] for r in records):
