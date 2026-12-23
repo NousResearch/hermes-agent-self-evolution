@@ -61,6 +61,8 @@ By default the source stays untouched. `--apply` can replace the local skill aft
 
 The `evolve` binary is the command surface of a Rust port of the Python toolkit:
 
+Synchronization through `d60b1f23f49399f0290133dc4e0efecf41817eca` (PR #531) reserves the higher listed input price for lesson probes, including cache writes. New plans identify their reserve formula, while plans saved without that marker replay with the former formula.
+
 - `evolve skill` supports offline preflight with `--dry-run` and live OpenAI-compatible HTTP evolution using `--api-base`, `--eval-model` and `--optimizer-model`. Public remote HTTPS endpoints also require `--allow-remote-endpoint`; `--run-tests` and `--test-cmd` are always refused.
 - Offline commands and `evolve skill --dry-run` make no network calls. Guarded live HTTP permits plain HTTP for loopback and private LAN endpoints by default; public remote endpoints require HTTPS and `--allow-remote-endpoint`. Link-local and metadata endpoints are refused, proxies and redirects are disabled, and API keys are read only from environment variables named by key flags, never directly from flag values. `evolve continuation run --provider nous` likewise requires `--allow-remote-endpoint`; its built-in transport cannot service HTTPS, so an embedding caller must also supply an HTTPS transport.
 - `evolve verify` serves all 48 verification subcommands, with the same names as the Python module.

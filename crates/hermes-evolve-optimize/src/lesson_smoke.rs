@@ -49,6 +49,13 @@ pub const PRICES: [(&str, f64, f64); 4] = [
     ("openai/gpt-6.3-astra", 6.40, 32.00),
     ("anthropic/claude-opus-5.5", 4.00, 20.00),
 ];
+/// Per-million cache-write prices where they exceed plain input prices.
+pub const CACHE_WRITE_PRICES: [(&str, f64); 2] = [
+    ("openai/gpt-6.3-astra", 8.00),
+    ("anthropic/claude-opus-5.5", 5.00),
+];
+/// Reserve formula recorded in newly written plans.
+pub const RESERVE_BASIS: &str = "max-input-price";
 /// Chat-template allowance on top of the body's UTF-8 byte count.
 pub const TEMPLATE_TOKENS: usize = 512;
 /// Pinned public skill text sent as the system message.
@@ -255,9 +262,27 @@ pub fn price(model: &str) -> Option<(f64, f64)> {
         .map(|entry| (entry.1, entry.2))
 }
 
-/// Return the worst-case reservation for one planned body.
+/// Return the worst-case reservation at the highest listed input price.
 pub fn worst_case_usd(model: &str, body: &str, max_tokens: u32) -> Option<f64> {
-    let (input, output) = price(model)?;
+    worst_case_usd_with_basis(model, body, max_tokens, Some(RESERVE_BASIS))
+}
+
+/// Return a reservation using the current or pre-cache-write input-price basis.
+pub fn worst_case_usd_with_basis(
+    model: &str,
+    body: &str,
+    max_tokens: u32,
+    basis: Option<&str>,
+) -> Option<f64> {
+    let (plain_input, output) = price(model)?;
+    let input = if basis.is_some() {
+        CACHE_WRITE_PRICES
+            .iter()
+            .find(|entry| entry.0 == model)
+            .map_or(plain_input, |entry| plain_input.max(entry.1))
+    } else {
+        plain_input
+    };
     let bytes = u64::try_from(body.len()).ok()?;
     let template = u64::try_from(TEMPLATE_TOKENS).ok()?;
     let prompt = f64::from(u32::try_from(bytes.checked_add(template)?).ok()?);
@@ -322,6 +347,7 @@ pub fn plan_smoke(options: &RunOptions) -> std::result::Result<SmokePlan, SmokeE
         max_tokens,
         options.max_usd,
         &options.lesson_id,
+        Some(RESERVE_BASIS),
     )?;
     let worst_case_usd = expected
         .get("worst_case_usd")
@@ -364,6 +390,7 @@ fn expected_plan(
     max_tokens: u32,
     max_usd: f64,
     lesson_id: &str,
+    basis: Option<&str>,
 ) -> std::result::Result<Value, SmokeError> {
     let Some(probe) = probe_for(lesson_id) else {
         return Err(SmokeError::Usage(format!(
@@ -372,9 +399,10 @@ fn expected_plan(
     };
     let budget = messages(&probe);
     let body = request_body(model, max_tokens, &budget);
-    let worst_case_usd = worst_case_usd(model, &body, max_tokens).ok_or_else(|| {
-        SmokeError::Usage("--model must be one exact ID of the pinned public probes".to_owned())
-    })?;
+    let worst_case_usd =
+        worst_case_usd_with_basis(model, &body, max_tokens, basis).ok_or_else(|| {
+            SmokeError::Usage("--model must be one exact ID of the pinned public probes".to_owned())
+        })?;
     let mut plan = Map::new();
     plan.insert("mode".to_owned(), Value::String(MODES[0].to_owned()));
     plan.insert("provider".to_owned(), Value::String(PROVIDER.to_owned()));
@@ -409,6 +437,9 @@ fn expected_plan(
     );
     plan.insert("max_usd".to_owned(), Value::from(max_usd));
     plan.insert("worst_case_usd".to_owned(), Value::from(worst_case_usd));
+    if let Some(basis) = basis {
+        plan.insert("reserve_basis".to_owned(), Value::String(basis.to_owned()));
+    }
     Ok(Value::Object(plan))
 }
 
@@ -735,7 +766,8 @@ pub fn verify(out: &Path) -> std::result::Result<VerifyOutcome, SmokeError> {
             "plan charge cap is not a usable reservation: {error}"
         )));
     }
-    let expected = expected_plan(model, max_tokens, max_usd, PROBE_ID)?;
+    let basis = plan.get("reserve_basis").map(|_| RESERVE_BASIS);
+    let expected = expected_plan(model, max_tokens, max_usd, PROBE_ID, basis)?;
     if !same(&plan, &expected) {
         return Err(SmokeError::Usage(
             "plan does not match the pinned public probe, prices or request".to_owned(),
@@ -1898,6 +1930,103 @@ mod tests {
         assert!(write_json(&receipts_path, &edited));
         assert!(write_json(&out, &edited_row));
         assert_eq!(verify_code(&out), 2);
+    }
+
+    #[test]
+    fn reserve_covers_an_all_cache_write_prompt() {
+        for (model, price_in, price_out) in [
+            ("openai/gpt-6.3-astra", 8.00, 32.00),
+            ("anthropic/claude-opus-5.5", 5.00, 20.00),
+        ] {
+            let Ok(temp) = tempfile::tempdir() else {
+                return;
+            };
+            let out = temp.path().join("smoke.json");
+            let body = request_body(model, 64, &messages(&probe()));
+            let prompt =
+                u32::try_from(body.len().saturating_add(TEMPLATE_TOKENS)).map_or(0.0, f64::from);
+            let charge = (prompt * price_in + 64.0 * price_out) / 1e6;
+            assert_eq!(worst_case_usd(model, &body, 64), Some(charge));
+            let old = worst_case_usd_with_basis(model, &body, 64, None).unwrap_or_default();
+            let mut candidate = options(&out);
+            candidate.model = model.to_owned();
+            candidate.max_tokens = 64;
+            candidate.max_usd = old;
+            let dispatch = FixtureDispatch::new(&out, "ok");
+            assert!(matches!(
+                run(&candidate, &dispatch),
+                Err(SmokeError::Usage(_))
+            ));
+            assert!(old < charge);
+            assert_eq!(dispatch.calls.get(), 0);
+            assert!(
+                fs::read_dir(temp.path()).is_ok_and(|mut entries| entries.next().is_none()),
+                "a refused reservation created files for {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn plans_saved_before_cache_write_pricing_still_verify() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let out = temp.path().join("smoke.json");
+        let model = "anthropic/claude-opus-5.5";
+        let mut candidate = options(&out);
+        candidate.model = model.to_owned();
+        let mut dispatch = FixtureDispatch::new(&out, "ok");
+        dispatch.model = model.to_owned();
+        let Ok(outcome) = run(&candidate, &dispatch) else {
+            return;
+        };
+        assert_eq!(outcome.code, 0);
+        let plan_path = out.with_extension("plan.json");
+        let plan = read_json(&plan_path).unwrap_or(Value::Null);
+        assert_eq!(
+            plan.get("reserve_basis").and_then(Value::as_str),
+            Some(RESERVE_BASIS)
+        );
+        let mut legacy = plan.clone();
+        if let Some(object) = legacy.as_object_mut() {
+            object.remove("reserve_basis");
+        }
+        let with_field = |source: &Value, key: &str, value: Value| {
+            let mut changed = source.clone();
+            if let Some(object) = changed.as_object_mut() {
+                object.insert(key.to_owned(), value);
+            }
+            changed
+        };
+        let literal = 0.014_912;
+        let changes = [
+            ("legacy current reserve", legacy.clone(), 2),
+            (
+                "legacy literal reserve",
+                with_field(&legacy, "worst_case_usd", serde_json::json!(literal)),
+                0,
+            ),
+            (
+                "current legacy reserve",
+                with_field(&plan, "worst_case_usd", serde_json::json!(literal)),
+                2,
+            ),
+            (
+                "null basis",
+                with_field(&plan, "reserve_basis", Value::Null),
+                2,
+            ),
+            (
+                "unknown basis",
+                with_field(&plan, "reserve_basis", serde_json::json!("plain")),
+                2,
+            ),
+            ("current plan", plan, 0),
+        ];
+        for (name, change, code) in changes {
+            assert!(write_json(&plan_path, &change), "{name}");
+            assert_eq!(verify_code(&out), code, "{name}");
+        }
     }
 
     #[test]
