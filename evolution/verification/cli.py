@@ -109,6 +109,11 @@ def main(argv=None) -> int:
     matched.add_argument("--plan", required=True, help="arms and roster fixed before scoring")
     matched.add_argument("--plan-sha256", required=True, help="plan digest recorded before scoring")
     matched.add_argument("--gate", required=True, help="metrics.json from the evolve_skill run")
+    queue = sub.add_parser("queue-outcome", help="compare what two gates ship from the same ordered queues")
+    queue.add_argument("traces", help="recorded decisions of both gates")
+    queue.add_argument("--labels", required=True, help="independent outcome of every proposal")
+    queue.add_argument("--plan", required=True, help="queues, budget and thresholds fixed before the run")
+    queue.add_argument("--plan-sha256", required=True, help="plan digest recorded before the run")
     cache = sub.add_parser("cache-sensitivity", help="stress-test a cost comparison for cache carryover")
     cache.add_argument("panel")
     paired = sub.add_parser("paired-requests", help="check matched tool-result prompt measurements")
@@ -222,6 +227,22 @@ def main(argv=None) -> int:
                 raise ValueError("gate report digest mismatch")
             print(json.dumps({**result, **digests}, sort_keys=True))
             return int(result["decision"] != "clears")
+        if a.cmd == "queue-outcome":
+            from hashlib import sha256
+            from .queue_outcome import evaluate
+            raw = {k: Path(getattr(a, k)).read_bytes() for k in ("plan", "traces", "labels")}
+            digests = {f"{k}_sha256": sha256(v).hexdigest() for k, v in raw.items()}
+            if digests["plan_sha256"] != a.plan_sha256:
+                raise ValueError("plan digest mismatch")
+            try:
+                data = {k: json.loads(v, object_pairs_hook=_unique, parse_constant=_finite, parse_float=_finite) for k, v in raw.items()}
+            except RecursionError as exc:
+                raise ValueError("JSON is nested too deeply") from exc
+            result = evaluate(**data)
+            if digests["labels_sha256"] != data["plan"]["labels_sha256"]:
+                raise ValueError("outcome labels digest mismatch")
+            print(json.dumps({**result, **digests}, sort_keys=True, allow_nan=False))
+            return 1  # Descriptive replay never grants promotion.
         if a.cmd == "instruction-delivery":
             from hashlib import sha256
             from .instruction_delivery import verify
