@@ -93,6 +93,10 @@ def main(argv=None) -> int:
     budget.add_argument("panel")
     order3 = sub.add_parser("three-arm-order", help="check direct contrasts under pair-specific carryover")
     order3.add_argument("panel")
+    gain = sub.add_parser("paired-gain", help="bound a development pilot's paired gain, keeping unscored arms")
+    gain.add_argument("verdict", help="output of the blinded pilot gate")
+    gain.add_argument("--plan", required=True, help="roster and contrast fixed before the run")
+    gain.add_argument("--plan-sha256", required=True, help="plan digest recorded before the run")
     cache = sub.add_parser("cache-sensitivity", help="stress-test a cost comparison for cache carryover")
     cache.add_argument("panel")
     paired = sub.add_parser("paired-requests", help="check matched tool-result prompt measurements")
@@ -177,6 +181,19 @@ def main(argv=None) -> int:
             report = audit(_read(a.panel))
             print(json.dumps(report, sort_keys=True))
             return 0 if report["robust"] else 1
+        if a.cmd == "paired-gain":
+            from hashlib import sha256
+            from .paired_gain import bound
+            raw = {"plan": Path(a.plan).read_bytes(), "verdict": Path(a.verdict).read_bytes()}
+            digests = {f"{k}_sha256": sha256(v).hexdigest() for k, v in raw.items()}
+            if digests["plan_sha256"] != a.plan_sha256:
+                raise ValueError("plan digest mismatch")
+            try:
+                data = {k: json.loads(v, object_pairs_hook=_unique) for k, v in raw.items()}
+            except RecursionError as exc:
+                raise ValueError("JSON is nested too deeply") from exc
+            print(json.dumps({**bound(**data), **digests}, sort_keys=True))
+            return 0
         if a.cmd == "instruction-delivery":
             from hashlib import sha256
             from .instruction_delivery import verify
