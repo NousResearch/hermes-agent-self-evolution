@@ -1,12 +1,19 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`cb7d94cda0b0` (2026-12-23). The previous recorded snapshot was
-`3bbd448f23ba`.
+`5fb6294e27a4` (2026-12-23). The previous recorded snapshot was
+`cb7d94cda0b0`.
 
 ## Recorded delta
 
-- `3bbd448..cb7d94c` is **verified** as PRs #537–#544 (`cb7d94cda0b0`,
+- `cb7d94c..5fb6294` is **verified** as PR #545 (`5fb6294e27a4`,
+  `5fb6294e27a40bba2cfc45192a57cda75c165b0e`; 2 commits, 0 Python files added):
+  - PR #545 (`f0f2d77`): matched-baseline four-arm skill outcome comparison
+    (`candidate`, `current`, `handwritten`, `absent`) against pinned plans and
+    verified `metrics.json` skill gate reports (`matched_baselines`,
+    `skill_gate_report`, `matched-baselines` CLI subcommand, and
+    `docs/matched-baselines.md`) in `hermes-evolve-verification`.
+- Previous delta `3bbd448..cb7d94c` is **verified** as PRs #537–#544 (`cb7d94cda0b0`,
   `cb7d94cda0b0e7cb1ad095a45f8ef166880b7172`; 14 commits, 0 Python files added):
   - PR #537 (`83e400b`): required variant rosters, per-row `variant`, strict
     parsing, split roster multiset revalidation, complete-scenario tracking,

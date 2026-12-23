@@ -22,6 +22,8 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+hermes-evolve-gates.workspace = true
+hermes-evolve-pipeline.workspace = true
 tempfile.workspace = true
 
 [lints]

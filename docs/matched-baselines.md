@@ -1,0 +1,54 @@
+# Is the edited skill better than no skill at all?
+
+A large gain over a weak skill can still finish below no skill or a handwritten one. This optional check compares the final results of all four. It changes nothing in the skill evolution command; applying an edit does not call it.
+
+```bash
+evolve verify matched-baselines results.json --plan plan.json --plan-sha256 DIGEST --gate metrics.json
+```
+
+1. Run skill evolution **without** applying its edit. Keep its `metrics.json`.
+2. Choose fresh tasks and write `plan.json`. Record its SHA-256 before scoring.
+3. Score every arm on every task and variant with the same runner, settings and grader. This costs four passes. The command makes no external calls.
+4. Run the command above with the digest recorded in step 2.
+
+```json
+{"tasks_sha256": "<64 hex>", "grader_sha256": "<64 hex>", "settings_sha256": "<64 hex>", "gate_sha256": "<64 hex of metrics.json>",
+ "arms": {"candidate": "<evolved_sha256>", "current": "<baseline_sha256>", "handwritten": "<64 hex>", "absent": null},
+ "scenarios": {"rename-file": ["short", "long"], "undo": ["only"]}}
+```
+
+`results.json` holds `tasks_sha256`, `grader_sha256` and `rows`, one per arm, task and variant in any order:
+
+```json
+{"task": "undo", "variant": "only", "arm": "absent", "artifact_sha256": null, "settings_sha256": "<64 hex>", "passed": true}
+```
+
+Skill digests cover the stripped body, as in `metrics.json`. The handwritten skill must differ from the other two. `absent` means no skill was loaded, not an empty or neutral one. Use `passed: null` when a run gave no score.
+
+A scenario counts only when all its variants pass. The candidate must complete strictly more scenarios than **each** other arm. The report lists scenarios gained and lost, plus `plan_sha256`, `results_sha256` and `gate_sha256`.
+
+| Exit | Decision | Meaning |
+|---|---|---|
+| 0 | `clears` | Beats all three, and the existing gate said `improved` |
+| 1 | `hold` | Ties or loses to an arm, or the existing gate refused it. A refusal comes first, even with unscored rows |
+| 1 | `unknown` | Some row has no score, and the existing gate said `improved` |
+| 2 | none | Dropped, repeated or extra rows; another skill, settings, grader or gate report; malformed, non-finite or contradictory input |
+
+Duplicate JSON keys and non-finite numbers (`NaN`, `Infinity`, overflowing decimals) are refused even in fields this command does not read.
+
+## What the existing gate must show
+
+A recorded refusal always stands, including one from a run that stopped before it had a candidate. A `no_change` run has no edit to compare, so its plan is refused.
+
+`improved` needs support from the same `metrics.json`, or the command exits 2:
+
+- `judge` or `exact` fitness, and no recorded failure.
+- All five standard constraints present, and every listed constraint passed.
+- Means and p-value that match the saved scores when recomputed, with a gain and p < 0.05.
+- If protected rows were requested: no lost row, enough coverage, and rows and counts that agree with the scores.
+
+Use the same revision of this repository for both commands, since the p-value is recomputed with the shared exact paired permutation test.
+
+## Limits
+
+Clearing is not a significance test: one extra scenario is enough. It is also not permission to apply. Digests show that the files agree, not that the runs happened as declared. Someone who edits `metrics.json` consistently before pinning it can still pass. Deleting the whole `protected_holdout` block looks the same as a run that never requested it, and grouped rows do not record which unit they belong to. Pin the file as soon as the run ends.

@@ -31,6 +31,8 @@ pub mod harness;
 pub mod instruction_delivery;
 /// Strict JSON parsing and Python-compatible JSON formatting.
 pub mod json;
+/// Whole-scenario comparison against three matched alternatives.
+pub mod matched_baselines;
 /// Order-equivalence checks across pytest reports.
 pub mod order_equivalence;
 /// Order selection and payback calculations.
@@ -71,6 +73,8 @@ pub mod scope_evidence;
 pub mod selection_bounds;
 /// Selector ceiling screening with cost and time feasibility.
 pub mod selector_ceiling;
+/// Promotion-verdict verification over `metrics.json`.
+pub mod skill_gate_report;
 /// Three-arm execution-order checks under pair-specific carryover.
 pub mod three_arm_order;
 /// Restricted Unicode normalization helpers.

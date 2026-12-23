@@ -611,7 +611,9 @@ name = "hermes-evolve-verification"
 version = "0.1.0"
 dependencies = [
  "hermes-evolve-core",
+ "hermes-evolve-gates",
  "hermes-evolve-instruments",
+ "hermes-evolve-pipeline",
  "hermes-evolve-stats",
  "hex",
  "num-bigint",

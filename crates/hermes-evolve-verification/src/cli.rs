@@ -758,6 +758,52 @@ fn run_paired_gain(transport: &dyn CliTransport, args: &Args) -> Result<CliOutco
     })
 }
 
+fn run_matched_baselines(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
+    let results_path = positional(args, 0, 1)?;
+    let plan_path = required(args, "--plan")?;
+    let expected = required(args, "--plan-sha256")?;
+    let gate_path = required(args, "--gate")?;
+    let plan_raw = transport.read_bytes(plan_path)?;
+    let results_raw = transport.read_bytes(results_path)?;
+    let gate_raw = transport.read_bytes(gate_path)?;
+    let plan_sha256 = sha256(&plan_raw);
+    let results_sha256 = sha256(&results_raw);
+    let gate_sha256 = sha256(&gate_raw);
+    if plan_sha256 != expected {
+        return Err(VerificationError::Value("plan digest mismatch".to_owned()));
+    }
+    let parse = |raw: &[u8]| -> Result<Value> {
+        let text = std::str::from_utf8(raw)
+            .map_err(|error| VerificationError::Value(format!("invalid utf-8: {error}")))?;
+        parse_unique(text)
+    };
+    let plan = parse(&plan_raw)?;
+    let results = parse(&results_raw)?;
+    let gate = parse(&gate_raw)?;
+    let mut result = crate::matched_baselines::compare(&plan, &results, &gate)?;
+    let plan_gate_sha256 = plan
+        .get("gate_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| VerificationError::Value("gate report digest mismatch".to_owned()))?;
+    if gate_sha256 != plan_gate_sha256 {
+        return Err(VerificationError::Value(
+            "gate report digest mismatch".to_owned(),
+        ));
+    }
+    let object = result.as_object_mut().ok_or_else(|| {
+        VerificationError::Value("matched baselines report is malformed".to_owned())
+    })?;
+    object.insert("plan_sha256".to_owned(), Value::from(plan_sha256));
+    object.insert("results_sha256".to_owned(), Value::from(results_sha256));
+    object.insert("gate_sha256".to_owned(), Value::from(gate_sha256));
+    let clears = result.get("decision").and_then(Value::as_str) == Some("clears");
+    Ok(CliOutcome {
+        exit_code: exit_flag(!clears),
+        stdout: pretty_line(&result)?,
+        stderr: String::new(),
+    })
+}
+
 fn run_cache_sensitivity(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
     let panel = read_doc(transport, positional(args, 0, 1)?, false)?;
     let object = doc_object(&panel, "expected a panel object")?;
@@ -1316,6 +1362,10 @@ fn dispatch_analysis(
         "paired-gain" => {
             let args = parse_args(rest, &["--plan", "--plan-sha256"], &[])?;
             run_paired_gain(transport, &args)?
+        }
+        "matched-baselines" => {
+            let args = parse_args(rest, &["--plan", "--plan-sha256", "--gate"], &[])?;
+            run_matched_baselines(transport, &args)?
         }
         "cache-sensitivity" => plain(run_cache_sensitivity)?,
         "evidence-stop" => plain(run_evidence_stop)?,
