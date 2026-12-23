@@ -35,7 +35,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN = REPO / "evolution/verification/pytest_evidence.py"
-CHILD_ENV = ("PATH", "HOME", "TERM") + (("SystemRoot",) if os.name == "nt" else ())
+CHILD_ENV = ("PATH", "HOME", "TERM") + (("SystemRoot", "USERPROFILE", "TEMP", "TMP") if os.name == "nt" else ())
 DETERMINISTIC = dict(TZ="UTC", LANG="C.UTF-8", PYTHONHASHSEED="0")
 
 
