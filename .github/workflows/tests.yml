@@ -9,7 +9,7 @@ on:
       macos_runner:
         description: macOS runner image for the Rust (macos-latest) job
         type: choice
-        default: macos-26-intel
+        default: macos-26
         options:
           - macos-15
           - macos-15-intel
@@ -68,11 +68,11 @@ jobs:
   # The arm64 macos-latest pool is chronically oversubscribed, so runs time out
   # or get cancelled. The macOS leg therefore runs on an explicit image chosen
   # by, in order: the workflow_dispatch macos_runner input, the MACOS_RUNNER
-  # repository variable, or macos-26-intel. The display name stays Rust (macos-latest)
+  # repository variable, or macos-26. The display name stays Rust (macos-latest)
   # so required checks in branch protection keep matching.
   rust-macos:
     name: Rust (macos-latest)
-    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-26-intel' }}
+    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - name: Check out repository
@@ -166,7 +166,11 @@ jobs:
           elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "${zero}" ] && [ -n "${PUSH_SHA}" ]; then
               range="${PUSH_BEFORE}..${PUSH_SHA}"
           else
-              range="HEAD"
+              # workflow_dispatch and initial branch pushes have no commit
+              # range to diff, so scan just the current commit instead of
+              # walking the entire history; the working tree is already
+              # scanned by the step above.
+              range="-1 HEAD"
           fi
           docker run --rm \
             --volume "${PWD}:/repo" \
