@@ -142,6 +142,7 @@ def test_setup_skips_must_be_identical_on_both_sides(tmp_path, fixed_skip, credi
         assert "skipped nodes differ" in result["fix"]["decision"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="uses a /bin/sh shim as the interpreter, which Windows cannot exec")
 def test_installed_pytest_plugins_load_like_the_checkouts_own_runner(tmp_path, monkeypatch):
     # Real Hermes fix 1bb26c5debf4: its async tests need pytest-asyncio, an autoloaded plugin.
     site = tmp_path / "site"

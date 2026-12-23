@@ -161,7 +161,7 @@ def inventory(roots: Iterable[Path], datasets_root: Optional[Path] = None, *, vi
             entry = {
                 "root": str(root),
                 "root_order": order,
-                "rel_path": str(path.relative_to(root)),
+                "rel_path": path.relative_to(root).as_posix(),
                 "path": str(path),
                 "dir_name": path.parent.name,
                 "symlink": is_link,
