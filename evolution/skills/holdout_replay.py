@@ -38,6 +38,7 @@ from evolution.skills.evolve_skill import (
     EVIDENCE_SCHEMA,
     EvolutionError,
     _holdout_order,
+    _holdout_units,
     _holdout_verdict,
     _score_holdout,
     _sha256,
@@ -284,7 +285,7 @@ def replay(run_dir: Path) -> dict:
         for row in pair:
             _check_row(row, header, metric)
         a, b = pair
-        if type(a["unit"]) is not int or a["unit"] != b["unit"]:
+        if type(a.get("unit")) is not int or type(b.get("unit")) is not int or a["unit"] != b["unit"]:
             raise ReplayError(f"Example {i}: arms disagree on the inference unit")
         if a["task_input"] != b["task_input"] or a["expected_behavior"] != b["expected_behavior"]:
             raise ReplayError(f"Example {i}: arms disagree on the task or rubric")
@@ -296,8 +297,21 @@ def replay(run_dir: Path) -> dict:
         order.append(0 if a["first"] else 1)
         for arm, row in enumerate(pair):
             scores[arm].append(_recompute(row, metric))
-    if list(dict.fromkeys(unit_ids)) != list(range(len(set(unit_ids)))):
-        raise ReplayError("Inference unit IDs are not dense first-appearance indices")
+    # Reconstruct the producer's independent votes, not just their numbering.
+    examples = []
+    for i in range(n):
+        fields = by_example[(i, 0)]["example_fields"]
+        if not isinstance(fields.get("group", ""), str):
+            raise ReplayError("Invalid conversation group for inference unit")
+        examples.append(EvalExample(fields["task_input"], fields["expected_behavior"],
+                                    group=fields.get("group", "")))
+    try:
+        keys = _holdout_units(SimpleNamespace(train=[], val=[], holdout=examples))
+    except EvolutionError as exc:
+        raise ReplayError(str(exc)) from exc
+    indices = {}
+    if unit_ids != [indices.setdefault(key, len(indices)) for key in keys]:
+        raise ReplayError("Inference units do not match the recorded conversation groups")
     expected_order = _holdout_order(unit_ids, header["seed"])
     if order != [expected_order[u] for u in unit_ids] or order != metrics.get("holdout_first_arm"):
         if "holdout_first_arm" not in metrics:

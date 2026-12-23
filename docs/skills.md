@@ -246,7 +246,10 @@ one fixed dataset does not establish generalization.
 
 `metrics.json` records per-example scores, unit ratios and p-values, but not
 the responses or judge feedback behind them. `--record-holdout` (default off)
-additionally writes `holdout_evidence.jsonl` next to `metrics.json`: one row
+additionally writes `holdout_evidence.jsonl` next to `metrics.json` (owner-only
+on POSIX). Python callers must opt in by keyword with `record_holdout=True`.
+Replay reconstructs independent votes from conversation groups and rejects
+inconsistent vote assignments. The evidence contains one row
 per holdout example and arm with the task reference and text, the rubric, the
 full example fields (category, difficulty, source and any case ID), the
 full agent response, the judge dimensions and feedback (or the heuristic/exact

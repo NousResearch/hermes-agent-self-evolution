@@ -88,6 +88,39 @@ def _replay(run_dir):
     return CliRunner().invoke(replay_cli.main, [str(run_dir), "--json"], catch_exceptions=False)
 
 
+def test_recording_requires_explicit_keyword():
+    import inspect
+
+    sig = inspect.signature(cli.evolve)
+    args = sig.bind_partial(*([None] * 15 + [True]))
+    assert args.arguments.get("claude_projects") is True
+    assert sig.parameters["record_holdout"].kind == inspect.Parameter.KEYWORD_ONLY
+
+
+def test_private_holdout_file(tmp_path, monkeypatch):
+    import os
+
+    if os.name != "posix":
+        pytest.skip("POSIX permission bits")
+    old = os.umask(0o002)
+    try:
+        _, run_dir, _ = _run(tmp_path, monkeypatch)
+    finally:
+        os.umask(old)
+    assert (run_dir / cli.EVIDENCE_FILENAME).stat().st_mode & 0o077 == 0
+
+
+def test_protected_replay_rejects_split_conversation(tmp_path, monkeypatch):
+    _, run_dir, _ = _protected_run(tmp_path, monkeypatch, break_safety=False)
+    _, rows = _evidence(run_dir)
+    for row in rows:
+        row["example_fields"]["group"] = "one-conversation"
+    _rewrite_rows(run_dir, rows)
+    _reseal(run_dir)
+    result = _replay(run_dir)
+    assert result.exit_code != 0 and "unit" in result.output.lower()
+
+
 def test_default_off_records_nothing_and_replay_refuses(tmp_path, monkeypatch):
     run, run_dir, metrics = _run(tmp_path, monkeypatch, record=False)
     assert run.exit_code == 3 and metrics["status"] == "proxy_gain"

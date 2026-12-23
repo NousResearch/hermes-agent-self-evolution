@@ -19,6 +19,7 @@ import difflib
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import sys
@@ -434,7 +435,8 @@ class HoldoutRecorder:
         self.bytes = 0
         self.capped = False
         self._capture = None
-        self._stream = self.path.open("w", encoding="utf-8")
+        self._stream = open(self.path, "x", encoding="utf-8",
+                            opener=lambda path, flags: os.open(path, flags, 0o600))
         header = {"record": "header", "schema": EVIDENCE_SCHEMA, "metric": metric,
                   "seed": seed, "alpha": alpha, "trial_id": trial_id, "timestamp": timestamp,
                   "skill_name": skill_name, "baseline_sha256": baseline_sha256,
@@ -510,7 +512,6 @@ def evolve(
     output_dir: Optional[str] = None,
     allow_session_data: bool = False,
     lesson_probes: bool = True,
-    record_holdout: bool = False,
     claude_projects: bool = False,
     judge_model: Optional[str] = None,
     api_base: Optional[str] = None,
@@ -536,6 +537,8 @@ def evolve(
     protected_pass_threshold: Optional[float] = None,
     protected_min_units: Optional[int] = None,
     cap_task_starts: bool = False,
+    *,
+    record_holdout: bool = False,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
