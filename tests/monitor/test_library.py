@@ -68,6 +68,15 @@ def test_resolution_matches_find_skill(tmp_path):
     assert "other" not in report and "helper" not in report
 
 
+def test_resolution_order_matches_find_skill_for_prefixed_folders(tmp_path):
+    # As plain strings, "research-tools/" sorts before "research/".
+    first = _skill(tmp_path, "research/summarize", "summarize", "one")
+    other = _skill(tmp_path, "research-tools/summarize", "summarize", "two")
+    assert find_skill("summarize", search_dirs=[tmp_path]) == first
+    [row] = lib.resolution_report(lib.inventory([tmp_path])["skills"])
+    assert row["resolves_to"] == str(first) and row["shadowed"] == [str(other)]
+
+
 def test_duplicates_exact_name_and_near(tmp_path):
     root = tmp_path / "s"
     _skill(root, "x/one", "one", BODY_A)

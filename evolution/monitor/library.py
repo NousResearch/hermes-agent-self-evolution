@@ -203,7 +203,8 @@ def resolution_report(skills: list[dict]) -> list[dict]:
     match first, then for a frontmatter-name match. So a frontmatter name can be
     hijacked by an unrelated skill whose *directory* has that name.
     """
-    ordered = sorted(skills, key=lambda s: (s["root_order"], s["path"]))
+    # Compare paths like find_skill does: as strings, "a-b/x" sorts before "a/x".
+    ordered = sorted(skills, key=lambda s: (s["root_order"], Path(s["path"])))
     by_dir: dict[str, list[dict]] = defaultdict(list)
     by_name: dict[str, list[dict]] = defaultdict(list)
     for s in ordered:
