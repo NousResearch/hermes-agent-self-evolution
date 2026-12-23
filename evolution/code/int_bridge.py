@@ -379,9 +379,16 @@ def translate(src: str, lean_name: str, consts: dict[str, int] | None = None) ->
 _RUNNER = r'''
 # compile() inherits this flag: validated type names need not be sandbox builtins.
 from __future__ import annotations
-import json, resource, sys
-resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
-resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+import json, sys
+
+try:  # POSIX only; Windows has no `resource` module.
+    import resource
+except ImportError:  # pragma: no cover - Windows
+    resource = None
+
+if resource is not None:
+    resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
+    resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
 job = json.load(sys.stdin)
 out = {}
 for key, (src, name, consts) in job["fns"].items():
