@@ -23,6 +23,13 @@ def _unique(pairs):
     return obj
 
 
+def _finite(text):
+    value = float(text)
+    if value - value:  # NaN, Infinity or an overflowing number
+        raise ValueError("non-finite JSON number")
+    return value
+
+
 def _read(path) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique)
 
@@ -97,6 +104,11 @@ def main(argv=None) -> int:
     gain.add_argument("verdict", help="output of the blinded pilot gate")
     gain.add_argument("--plan", required=True, help="roster and contrast fixed before the run")
     gain.add_argument("--plan-sha256", required=True, help="plan digest recorded before the run")
+    matched = sub.add_parser("matched-baselines", help="hold an edit that does not beat no skill, current and handwritten")
+    matched.add_argument("results", help="scored rows for all four arms")
+    matched.add_argument("--plan", required=True, help="arms and roster fixed before scoring")
+    matched.add_argument("--plan-sha256", required=True, help="plan digest recorded before scoring")
+    matched.add_argument("--gate", required=True, help="metrics.json from the evolve_skill run")
     cache = sub.add_parser("cache-sensitivity", help="stress-test a cost comparison for cache carryover")
     cache.add_argument("panel")
     paired = sub.add_parser("paired-requests", help="check matched tool-result prompt measurements")
@@ -194,6 +206,22 @@ def main(argv=None) -> int:
                 raise ValueError("JSON is nested too deeply") from exc
             print(json.dumps({**bound(**data), **digests}, sort_keys=True))
             return 0
+        if a.cmd == "matched-baselines":
+            from hashlib import sha256
+            from .matched_baselines import compare
+            raw = {k: Path(getattr(a, k)).read_bytes() for k in ("plan", "results", "gate")}
+            digests = {f"{k}_sha256": sha256(v).hexdigest() for k, v in raw.items()}
+            if digests["plan_sha256"] != a.plan_sha256:
+                raise ValueError("plan digest mismatch")
+            try:
+                data = {k: json.loads(v, object_pairs_hook=_unique, parse_constant=_finite, parse_float=_finite) for k, v in raw.items()}
+            except RecursionError as exc:
+                raise ValueError("JSON is nested too deeply") from exc
+            result = compare(**data)
+            if digests["gate_sha256"] != data["plan"]["gate_sha256"]:
+                raise ValueError("gate report digest mismatch")
+            print(json.dumps({**result, **digests}, sort_keys=True))
+            return int(result["decision"] != "clears")
         if a.cmd == "instruction-delivery":
             from hashlib import sha256
             from .instruction_delivery import verify
