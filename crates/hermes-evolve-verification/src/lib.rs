@@ -29,6 +29,8 @@ pub mod futility;
 pub mod harness;
 /// Per-decision skill delivery evidence checks.
 pub mod instruction_delivery;
+/// Minimal sufficient edit builds for declared footprints.
+pub mod interaction_plan;
 /// Strict JSON parsing and Python-compatible JSON formatting.
 pub mod json;
 /// Whole-scenario comparison against three matched alternatives.
@@ -71,6 +73,8 @@ pub mod repair_resources;
 pub mod repair_sources;
 /// Content transitions across one trusted capture stream.
 pub mod repair_transitions;
+/// Search-replace edit footprints and their interaction plans.
+pub mod replace_plan;
 /// Required scope evidence validation against pipeline runs.
 pub mod scope_evidence;
 /// Exact rational selection bounds and suggestions.

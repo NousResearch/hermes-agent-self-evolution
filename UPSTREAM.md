@@ -1,11 +1,30 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`60405efee539` (2026-12-23). The previous recorded snapshot was
-`21e46df2318c`.
+`b104513ace9e` (2026-12-23). The previous recorded snapshot was
+`60405efee539`.
 
 ## Recorded delta
 
+- `60405ef..b104513` is **verified** as PRs #553-#554 (`b104513ace9e`,
+  `b104513ace9e59cf4fd897c9d1aa099581ac21c6`; 4 commits, 2 upstream Python
+  modules ported in Rust):
+  - PR #553 (`f32b7ce`): declared edit interaction planning
+    (`interaction_plan`, `evolve verify interaction-plan`, and the
+    "Which edits must be tested together?" section of `docs/gates.md`)
+    computing each requirement's smallest sufficient build by backward
+    dependency projection over declared footprints, with `"unknown"` and
+    `"shared-budget"` full-build forcing, optional `guard` applicability
+    checks, minimal build subsets grouped in first-appearance order, and
+    strict exit-2 rejection of malformed or undeclared declarations in
+    `hermes-evolve-verification`.
+  - PR #554 (`ba3b969`): single-line search-replace planning (`replace_plan`,
+    `evolve verify replace-plan`) deriving conservative line-numbered
+    footprints for exact, unique anchors with a per-line 64-text bound, a
+    `.txt`/`.md`-only whole-file-validation opt-in that refuses `\r`, `\n`
+    and `\\`, guard sites and write sites from exact single-anchor counts,
+    and unknown edits cascading into `interaction_plan` in
+    `hermes-evolve-verification`.
 - `21e46df..60405ef` is **verified** as PRs #550-#552 (`60405efee539`,
   `60405efee539e99edd97c68655c4d38ddca25023`; 7 commits, 0 Python files added):
   - PR #550 (`ff6bf3e`, `7c531f7`): selector-transcript hindsight ceiling

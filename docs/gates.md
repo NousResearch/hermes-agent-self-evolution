@@ -646,6 +646,78 @@ both. `patch-union` reports the newly completed case IDs by comparator in
 in either mode. Missing builds remain ungraded. This does not license using
 an incomplete panel or skipping independent validation.
 
+## Which edits must be tested together?
+
+Before combining several edits, declare what each edit and requirement touches,
+then run `evolve verify interaction-plan edits.json`:
+
+```json
+{"sites":["opening","closing","limit"],
+ "edits":[{"id":"open","reads":[],"writes":["opening"]},
+          {"id":"close","reads":["opening"],"writes":["closing"]},
+          {"id":"wrap","reads":[],"writes":["limit"]}],
+ "requirements":[{"id":"closer","reads":["closing"]},
+                 {"id":"opener","reads":["opening"]},
+                 {"id":"size","reads":"shared-budget"}]}
+```
+
+A site is any piece of state an edit can change. `closer` must be tested with
+`open` and `close`, because the closing edit reads what the opening edit wrote.
+`opener` needs only `open`. `size` needs all three. An empty `edits` list in
+the plan means the unedited base is enough.
+
+- List edits in the order they are applied, and build every subset from the
+  same base in that order.
+- An edit's `writes` are all sites it may change. Its `reads` are everything
+  that can affect what it writes, whether it applies, or which branch it takes.
+  A site's own previous value is always assumed to matter.
+- A requirement's `reads` must cover every site that can affect its verdict on
+  **any** of these builds. A trace of the base run alone can miss a branch that
+  an edit opens.
+- Write `"unknown"` when a list may be incomplete. An unknown requirement needs
+  the full build; one unknown edit sends every requirement there.
+- Use `"shared-budget"` for size, time, token or call limits. These always need
+  the full build.
+- Optionally supply `guard` on each edit: all sites that decide whether it
+  applies, or `"unknown"`. The planner includes guard dependencies in builds.
+  To test applicability, apply the `after` subset from the original base, in
+  order, then check the named edit. No guard means no separate applicability
+  check. `full_build_required` describes requirements, not whether edits apply.
+
+For single-line replacements in one file, `evolve verify replace-plan
+edits.json` derives conservative dependencies without editing disk:
+
+```json
+{"filename":"example.txt","text":"alpha\nbeta\nnotes",
+ "edits":[{"id":"rename","old":"alpha","new":"beta"},
+          {"id":"revise","old":"beta","new":"gamma"},
+          {"id":"annotate","old":"notes","new":"footer"}],
+ "requirements":[{"id":"line-two","reads":["2"]}]}
+```
+
+`rename` makes `beta` ambiguous, so testing `revise` alone is misleading.
+The plan includes both edits for line 2 and checks `revise` after `rename`.
+Line numbers are one-based strings. Supply the actual target `filename`.
+Only `.txt` and `.md` allow smaller builds: whole-file validation can reject
+otherwise independent edits, for example when TOML keys collide. For every
+other extension the plan requires all edits and checks each after its full
+prefix. If an anchor might disappear, looser matching could change other
+lines. That edit and subsequent edits are then unknown. Check the full build
+in that case. This command does not validate patches, handle `replace_all`,
+or prove that smaller builds will save time.
+
+For complete unguarded declarations, a build settles a requirement exactly
+when it contains every edit listed for it: leave one out and some edits with
+the same declarations give a different result. One full build therefore covers
+every requirement, and the plan never needs fewer builds than that. It helps
+when smaller builds have already been graded or are reused across combinations.
+
+The command reads declarations only. It cannot detect a missing site, does not
+apply edits or run tests, and always reports `plan_only`. Exit 0 means a plan
+was written, **not** that the combination passed; exit 2 rejects malformed
+input or undeclared site names. Grade the builds separately and use
+`patch-union` to compare the results. Requirements must be deterministic.
+
 ## Does a child keep only its own Python state?
 
 In a **fresh disposable worker** with a trusted target Hermes checkout on

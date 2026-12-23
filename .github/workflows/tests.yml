@@ -9,7 +9,7 @@ on:
       macos_runner:
         description: macOS runner image for the Rust (macos-latest) job
         type: choice
-        default: macos-15-intel
+        default: macos-26-intel
         options:
           - macos-15
           - macos-15-intel
@@ -68,11 +68,11 @@ jobs:
   # The arm64 macos-latest pool is chronically oversubscribed, so runs time out
   # or get cancelled. The macOS leg therefore runs on an explicit image chosen
   # by, in order: the workflow_dispatch macos_runner input, the MACOS_RUNNER
-  # repository variable, or macos-15-intel. The display name stays Rust (macos-latest)
+  # repository variable, or macos-26-intel. The display name stays Rust (macos-latest)
   # so required checks in branch protection keep matching.
   rust-macos:
     name: Rust (macos-latest)
-    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-15-intel' }}
+    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-26-intel' }}
     timeout-minutes: 45
     steps:
       - name: Check out repository

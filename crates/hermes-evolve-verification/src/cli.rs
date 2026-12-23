@@ -1304,6 +1304,60 @@ fn run_workload_preflight(transport: &dyn CliTransport, args: &Args) -> Result<C
     })
 }
 
+fn run_interaction_plan(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
+    let panel = read_doc(transport, positional(args, 0, 1)?, false)?;
+    let object = doc_object(&panel, "expected a panel object")?;
+    require_fields(
+        object,
+        &["sites", "edits", "requirements"],
+        "expected sites, edits and requirements",
+    )?;
+    let result = crate::interaction_plan::plan(
+        &value_field(object, "sites")?,
+        &value_field(object, "edits")?,
+        &value_field(object, "requirements")?,
+    )?;
+    Ok(CliOutcome {
+        exit_code: 0,
+        stdout: pretty_line(&result)?,
+        stderr: String::new(),
+    })
+}
+
+fn run_replace_plan(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
+    let panel = read_doc(transport, positional(args, 0, 1)?, false)?;
+    let object = doc_object(&panel, "expected a panel object")?;
+    require_fields(
+        object,
+        &["filename", "text", "edits", "requirements"],
+        "expected filename, text, edits and requirements",
+    )?;
+    let result = crate::replace_plan::replace_plan(
+        &value_field(object, "filename")?,
+        &value_field(object, "text")?,
+        &value_field(object, "edits")?,
+        &value_field(object, "requirements")?,
+    )?;
+    Ok(CliOutcome {
+        exit_code: 0,
+        stdout: pretty_line(&result)?,
+        stderr: String::new(),
+    })
+}
+
+fn dispatch_plan_command(
+    transport: &dyn CliTransport,
+    command: &str,
+    rest: &[String],
+) -> Result<CliOutcome> {
+    let args = parse_args(rest, &[], &[])?;
+    if command == "interaction-plan" {
+        run_interaction_plan(transport, &args)
+    } else {
+        run_replace_plan(transport, &args)
+    }
+}
+
 fn dispatch_harness(
     transport: &dyn CliTransport,
     command: &str,
@@ -1701,6 +1755,7 @@ fn dispatch_instruments_extra(
             |result| result.get("hold").and_then(Value::as_bool) == Some(true),
             &["revisions", "reference", "candidate"],
         )?,
+        "interaction-plan" | "replace-plan" => dispatch_plan_command(transport, command, rest)?,
         "union-grades" => {
             let args = parse_args(rest, &[], &["--require-complete-gain"])?;
             let plan_path = positional(&args, 0, 2)?;

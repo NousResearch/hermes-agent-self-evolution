@@ -19,12 +19,18 @@ skill flags and execution safety rules. Rows were checked against
 | `python -m evolution.monitor.library {pick,skills,runs,show}` | `evolve monitor {inventory,duplicates,inspect,snapshot,diff-snapshots,portable}` — bounded library inventory, duplicate findings, one-run inspection, snapshots, diffs, and portable summaries; whole-output run listing and interactive picking remain library calls, and `evolve report --run-dir` remains a one-run summary |
 | `python -m evolution.core.dataset_builder {audit,compare-sampling}` | `evolve dataset {audit,split}` — bounded JSONL audit and deterministic group-aware train/val/holdout writing |
 | `python -m evolution.core.pair_gate request.json [rows.json]` | `evolve pair-gate request.json [rows.json]` — freeze a commitment or score a scheduled prefix, optionally declaring earlier runs with repeatable `--prior` |
-| `python -m evolution.verification <subcommand>` | `evolve verify <subcommand> [args...]` — all 51 subcommands, with the same names as the Python module |
+| `python -m evolution.verification <subcommand>` | `evolve verify <subcommand> [args...]` — all 54 subcommands, with the same names as the Python module |
 
 `evolve verify queue-outcome` replays matched proposal queues under a shared
 check budget and a pinned plan. Optional exact order sensitivity is documented in
 [queue outcomes and arrival orders](queue-outcome.md). Every valid report exits
 `1`; malformed or changed evidence exits `2`.
+
+`evolve verify interaction-plan` and `evolve verify replace-plan` write a
+`plan_only` build plan for edits declared by footprint or derived from
+single-line search-replace anchors; they never apply edits, run tests, or grant
+promotion, exiting `0` once a plan is written and `2` on malformed or undeclared
+input. See [verification gates](gates.md#which-edits-must-be-tested-together).
 
 ## `evolve pair-gate`
 
