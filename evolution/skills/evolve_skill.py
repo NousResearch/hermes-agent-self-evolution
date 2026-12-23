@@ -60,6 +60,7 @@ from evolution.skills import protected_holdout as ph
 from evolution.skills.gepa_budget import MINIBATCH, GepaBudget
 from evolution.skills.proposer import SkillEditProposer
 from evolution.skills.skill_module import (
+    CountedSkillModule,
     SkillModule,
     find_skill,
     load_skill,
@@ -375,12 +376,16 @@ def evolve(
     protected_categories: Optional[Sequence[str]] = None,
     protected_pass_threshold: Optional[float] = None,
     protected_min_units: Optional[int] = None,
+    cap_task_starts: bool = False,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
     The three ``protected_*`` arguments go together. They veto a promotion when a
     holdout row in a named category passes before the edit and fails after it, or
     when too few independent units pass before it. They add no model calls.
+
+    ``cap_task_starts`` (GEPA only) starts each search case once instead of letting
+    DSPy repeat slow ones.
 
     Raises EvolutionError for fatal, user-facing problems.
     """
@@ -443,6 +448,8 @@ def evolve(
         raise EvolutionError("Invalid baseline skill; repair it before optimization")
     if iterations < 1:
         raise EvolutionError("Iterations must be positive")
+    if cap_task_starts and optimizer != "gepa":
+        raise EvolutionError("--cap-task-starts requires --optimizer gepa")
     if score_saved_task and (eval_source != "sessiondb" or not allow_session_data):
         raise EvolutionError("--score-saved-task requires --eval-source sessiondb and --allow-session-data")
     if claude_projects and (eval_source != "sessiondb" or not allow_session_data):
@@ -691,12 +698,19 @@ def evolve(
     compile_kwargs = {"trainset": trainset, "valset": valset}
     if optimizer == "mipro":
         compile_kwargs["requires_permission_to_run"] = False
+    student, scope = baseline_module, {"lm": task_lm}
+    if cap_task_starts:
+        starts = gepa_budget.cap_starts()
+        student = CountedSkillModule(skill["body"], starts)
+        scope["callbacks"] = [*dspy.settings.callbacks, starts]
     # Scoped, not dspy.configure(): the task LM is the default only for this run.
     try:
-        with dspy.context(lm=task_lm):
-            optimized_module = opt.compile(baseline_module, **compile_kwargs)
+        with dspy.context(**scope):
+            optimized_module = opt.compile(student, **compile_kwargs)
     except (InvalidJudgeScore, BudgetExhausted, IncompleteGeneration, ModelIdentityError, dspy.LMError, dspy.AdapterParseError) as exc:
         return early_stop("optimization", exc)
+    if cap_task_starts:
+        optimized_module = SkillModule(optimized_module.skill_text)  # the holdout is not capped
     optimization_seconds = time.monotonic() - optimization_start
     console.print(f"\n  Optimization completed in {optimization_seconds:.1f}s")
     if gepa_budget:
@@ -778,6 +792,11 @@ def evolve(
 
     if factory.budget.failures or (judge is not None and judge.failed):
         console.print("[red]Incomplete optimization: model or judge failure. No holdout verdict.[/red]")
+        return finish("evaluation_failed", failure_stage="optimization", baseline_score=None,
+                      evolved_score=None, improvement=None, p_value=None)
+
+    if gepa_budget and not gepa_budget.starts_reconciled:
+        console.print("[red]Task starts do not match the GEPA cases charged. No holdout verdict.[/red]")
         return finish("evaluation_failed", failure_stage="optimization", baseline_score=None,
                       evolved_score=None, improvement=None, p_value=None)
 
@@ -1018,6 +1037,9 @@ def evolve(
               help="Row score that counts as a pass for protected categories (above 0, at most 1)")
 @click.option("--protect-min-units", "protected_min_units", default=None, type=int,
               help="Independent holdout units per protected category that must pass before the edit")
+@click.option("--cap-task-starts", is_flag=True,
+              help="GEPA only: start each search case once and count it. By default DSPy may repeat cases "
+                   "that run past 120s. LM retries, reflection and the holdout are extra")
 @click.option("--no-lesson-probes", is_flag=True, help="Skip the SKILL.probes.jsonl behavioral gate")
 def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimizer_model, eval_model,
          judge_model, dataset_model, api_base, api_key_env, reflection_api_base, reflection_api_key_env,
@@ -1026,7 +1048,7 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
          hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes, claude_projects,
          score_saved_task, trial_id, served_task_model, served_judge_model, served_dataset_model,
          served_relevance_model, served_reflection_model, protected_categories, protected_pass_threshold,
-         protected_min_units):
+         protected_min_units, cap_task_starts):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     try:
         result = evolve(
@@ -1068,6 +1090,7 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             protected_categories=protected_categories,
             protected_pass_threshold=protected_pass_threshold,
             protected_min_units=protected_min_units,
+            cap_task_starts=cap_task_starts,
         )
     except GoldenCaseError as e:
         console.print(f"✗ {e}", style="red", markup=False)
