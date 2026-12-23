@@ -17,7 +17,7 @@ skill flags and execution safety rules. Rows were checked against
 | `python -m evolution.monitor.library {pick,skills,runs,show}` | `evolve monitor {inventory,duplicates,inspect,snapshot,diff-snapshots,portable}` — bounded library inventory, duplicate findings, one-run inspection, snapshots, diffs, and portable summaries; whole-output run listing and interactive picking remain library calls, and `evolve report --run-dir` remains a one-run summary |
 | `python -m evolution.core.dataset_builder {audit,compare-sampling}` | `evolve dataset {audit,split}` — bounded JSONL audit and deterministic group-aware train/val/holdout writing |
 | `python -m evolution.core.pair_gate request.json [rows.json]` | `evolve pair-gate request.json [rows.json]` — freeze a commitment or score a scheduled prefix, optionally declaring earlier runs with repeatable `--prior` |
-| `python -m evolution.verification <subcommand>` | `evolve verify <subcommand> [args...]` — all 48 subcommands, with the same names as the Python module |
+| `python -m evolution.verification <subcommand>` | `evolve verify <subcommand> [args...]` — all 49 subcommands, with the same names as the Python module |
 
 ## `evolve pair-gate`
 

@@ -717,6 +717,17 @@ fn run_generation_budget(transport: &dyn CliTransport, args: &Args) -> Result<Cl
     })
 }
 
+fn run_three_arm_order(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
+    let panel = read_doc(transport, positional(args, 0, 1)?, false)?;
+    let result = crate::three_arm_order::audit(&panel)?;
+    let code = exit_flag(result.get("robust").and_then(Value::as_bool) != Some(true));
+    Ok(CliOutcome {
+        exit_code: code,
+        stdout: pretty_line(&result)?,
+        stderr: String::new(),
+    })
+}
+
 fn run_cache_sensitivity(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
     let panel = read_doc(transport, positional(args, 0, 1)?, false)?;
     let object = doc_object(&panel, "expected a panel object")?;
@@ -1271,6 +1282,7 @@ fn dispatch_analysis(
             run_order_payback(transport, &args)?
         }
         "generation-budget" => plain(run_generation_budget)?,
+        "three-arm-order" => plain(run_three_arm_order)?,
         "cache-sensitivity" => plain(run_cache_sensitivity)?,
         "evidence-stop" => plain(run_evidence_stop)?,
         "budget-frontier" => plain(run_budget_frontier)?,

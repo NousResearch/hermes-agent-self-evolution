@@ -69,6 +69,8 @@ pub mod scope_evidence;
 pub mod selection_bounds;
 /// Selector ceiling screening with cost and time feasibility.
 pub mod selector_ceiling;
+/// Three-arm execution-order checks under pair-specific carryover.
+pub mod three_arm_order;
 /// Restricted Unicode normalization helpers.
 pub mod unicode;
 /// Bounded file access and numeric helpers.
