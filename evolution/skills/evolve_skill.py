@@ -19,6 +19,7 @@ import difflib
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import sys
@@ -92,6 +93,12 @@ STATUS_EXIT_CODES = {
 # to reflect on, and the holdout must be non-empty to verify anything.
 MIN_TRAIN_EXAMPLES = 2
 MIN_HOLDOUT_EXAMPLES = 1
+
+EVIDENCE_FILENAME = "holdout_evidence.jsonl"
+EVIDENCE_SCHEMA = 2
+# Responses and judge feedback can be long; bound the local artifact and flag
+# truncation instead of growing without limit. Incomplete evidence never replays.
+MAX_EVIDENCE_BYTES = 8 * 1024 * 1024
 
 
 class EvolutionError(Exception):
@@ -298,7 +305,7 @@ def _is_timeout(exc: BaseException) -> bool:
     return False
 
 
-def _score_holdout(module, examples, metric, at: Optional[dict] = None) -> list[float | Fraction]:
+def _score_holdout(module, examples, metric, record=None, at: Optional[dict] = None) -> list[float | Fraction]:
     at = {} if at is None else at
     scores = []
     for ex in examples:
@@ -311,29 +318,182 @@ def _score_holdout(module, examples, metric, at: Optional[dict] = None) -> list[
         score = metric(ex, pred)
         if not 0 <= score <= 1:
             raise EvolutionError("Invalid holdout score")
+        if record is not None:
+            record(ex, pred, score)
         scores.append(score)
     return scores
 
 
-def _score_pairs(baseline, candidate, examples, metric, units, seed, at: Optional[dict] = None):
+def _holdout_order(units, seed):
+    """One independent order draw per inference unit, shared with offline replay."""
+    rng = random.Random(f"holdout-order:{seed}")
+    return {unit: rng.getrandbits(1) for unit in dict.fromkeys(units)}
+
+
+def _holdout_verdict(units, baseline_scores, evolved_scores, *, seed, alpha, metric):
+    """Aggregate per-turn scores into the paired verdict.
+
+    Evolution and offline replay both call this so the reported score, ranking
+    and p-value cannot drift between the live run and its replay.
+    """
+    base_units = _means(units, baseline_scores)
+    new_units = _means(units, evolved_scores)
+    avg_baseline = sum(base_units) / len(base_units)
+    avg_evolved = sum(new_units) / len(new_units)
+    improvement = avg_evolved - avg_baseline
+    histogram = None
+    if metric == "heuristic":
+        # Use the full bounded meet-in-the-middle range for keyword scores.
+        # Above 24, requesting enumeration would trigger an exponential walk.
+        bounds = {"max_n": 512, "max_states": 20_000}
+        p_value = _keyword_tail(base_units, new_units, **bounds)
+        # Reports without this field used the shared test alone.
+        histogram = {**bounds, "used": p_value is not None}
+        if p_value is None:
+            p_value = paired_permutation_pvalue(base_units, new_units, seed=seed, exact_max_n=24)
+    else:
+        p_value = paired_permutation_pvalue(base_units, new_units, seed=seed)
+    significant = improvement > 0 and p_value < alpha
+    ratios = keyword_ratios = None
+    if metric == "judge":
+        ratios = {"baseline": [str(v) for v in base_units], "evolved": [str(v) for v in new_units]}
+    if metric == "heuristic":
+        keyword_ratios = {"baseline": [str(v) for v in base_units], "evolved": [str(v) for v in new_units]}
+    # Only reporting needs floats. Rounding before unit means or paired
+    # subtraction can turn an exact tie into a deciding extra win.
+    avg_baseline, avg_evolved, improvement = map(float, (avg_baseline, avg_evolved, improvement))
+    base_units, new_units = list(map(float, base_units)), list(map(float, new_units))
+    baseline_scores, evolved_scores = list(map(float, baseline_scores)), list(map(float, evolved_scores))
+    return {
+        "baseline_unit_scores": base_units, "evolved_unit_scores": new_units,
+        "baseline_scores": baseline_scores, "evolved_scores": evolved_scores,
+        "baseline_score": avg_baseline, "evolved_score": avg_evolved,
+        "improvement": improvement, "p_value": p_value, "significant": significant,
+        "judge_unit_ratios": ratios, "heuristic_unit_ratios": keyword_ratios,
+        "heuristic_exact_max_n": 24, "heuristic_histogram": histogram,
+    }
+
+
+def _score_pairs(baseline, candidate, examples, metric, units, seed, recorder=None, at: Optional[dict] = None):
     """One independent order draw per inference unit, not per turn.
 
     ``at`` tracks the measurement in progress, so a caller can attribute an
     exception without wrapping it or reading its message.
     """
     at = {} if at is None else at
-    rng = random.Random(f"holdout-order:{seed}")
-    first = {unit: rng.getrandbits(1) for unit in dict.fromkeys(units)}
+    first = _holdout_order(units, seed)
     modules = (baseline, candidate)
     scores = ([], [])
     order = []
+    unit_ids = {}
     for case, (ex, unit) in enumerate(zip(examples, units, strict=True), 1):
         start = first[unit]
         order.append(start)
+        uid = unit_ids.setdefault(unit, len(unit_ids))
         for position, arm in enumerate((start, 1 - start), 1):
             at.update(arm=("baseline", "evolved")[arm], case=case, arm_position=position)
-            scores[arm].extend(_score_holdout(modules[arm], [ex], metric, at))
+            def record(ex, pred, score, _i=case - 1, _unit=uid, _arm=arm, _first=arm == start):
+                recorder.record(_i, _unit, _arm, _first, ex, pred, score)
+            scores[arm].extend(_score_holdout(modules[arm], [ex], metric,
+                                              record=record if recorder is not None else None, at=at))
     return scores[0], scores[1], order
+
+
+class _CaptureJudge:
+    """Forward scoring to the real judge, keeping the last FitnessScore for evidence."""
+
+    def __init__(self, judge):
+        self._judge = judge
+        self.last = None
+
+    @property
+    def failed(self):
+        return self._judge.failed
+
+    def score(self, **kwargs):
+        self.last = self._judge.score(**kwargs)
+        return self.last
+
+
+class HoldoutRecorder:
+    """Opt-in local record of holdout responses and scores for offline replay.
+
+    Rows hold task text, full responses and judge feedback. This can be
+    sensitive data: it stays in the run directory and is never uploaded.
+    """
+
+    def __init__(self, run_dir, *, metric, models, seed, alpha, trial_id, timestamp,
+                 skill_name, baseline_sha256, evolved_sha256, examples, holdout_rows,
+                 protected_rule=None, dataset_digest=None, max_bytes=None):
+        self.path = run_dir / EVIDENCE_FILENAME
+        self.metric = metric
+        self.models = models
+        self.holdout_rows = holdout_rows
+        self.max_bytes = MAX_EVIDENCE_BYTES if max_bytes is None else max_bytes
+        self.expected_rows = 2 * examples
+        self.rows = 0
+        self.bytes = 0
+        self.capped = False
+        self._capture = None
+        self._stream = open(self.path, "x", encoding="utf-8",
+                            opener=lambda path, flags: os.open(path, flags, 0o600))
+        header = {"record": "header", "schema": EVIDENCE_SCHEMA, "metric": metric,
+                  "seed": seed, "alpha": alpha, "trial_id": trial_id, "timestamp": timestamp,
+                  "skill_name": skill_name, "baseline_sha256": baseline_sha256,
+                  "evolved_sha256": evolved_sha256, "holdout_examples": examples,
+                  "models": models, "max_bytes": max_bytes,
+                  "protected": {"categories": list(protected_rule.categories),
+                                "pass_threshold": protected_rule.pass_threshold,
+                                "min_units": protected_rule.min_units} if protected_rule is not None else None,
+                  "protected_dataset_digest": dataset_digest}
+        self._write(json.dumps(header, ensure_ascii=False))
+
+    def capture_judge(self, judge):
+        self._capture = _CaptureJudge(judge)
+        return self._capture
+
+    def _write(self, line):
+        self._stream.write(line + "\n")
+        self.bytes += len(line.encode("utf-8")) + 1
+
+    def record(self, example, unit, arm, first, ex, pred, score):
+        if self.capped:
+            return
+        response = pred.output
+        judge_block = detail = None
+        if self.metric == "judge":
+            fs = self._capture.last
+            judge_block = {"correctness": fs.correctness, "procedure_following": fs.procedure_following,
+                           "conciseness": fs.conciseness, "length_penalty": fs.length_penalty,
+                           "feedback": fs.feedback}
+        else:
+            feedback = make_skill_metric(None, exact=self.metric == "exact")(ex, pred, pred_name="evidence").feedback
+            detail = {"feedback": feedback}
+        row = {"example": example, "unit": unit, "arm": arm, "first": first,
+               "task_key": task_vote_key(ex.task_input), "task_input": ex.task_input,
+               "expected_behavior": ex.expected_behavior,
+               "example_fields": self.holdout_rows[example].to_dict(),
+               "response": response,
+               "response_sha256": _sha256(response), "score": str(score),
+               "judge": judge_block, "detail": detail,
+               "models": {"task": self.models["roles"]["task"]["model"],
+                          "judge": self.models["roles"]["judge"]["model"] if self.metric == "judge" else None}}
+        line = json.dumps(row, ensure_ascii=False)
+        if self.bytes + len(line.encode("utf-8")) + 1 > self.max_bytes:
+            self.capped = True
+            console.print(f"[yellow]⚠ Holdout evidence reached the {self.max_bytes:,}-byte cap; recording stopped. "
+                          "The incomplete file will not replay.[/yellow]")
+            return
+        self._write(line)
+        self.rows += 1
+
+    def finalize(self) -> dict:
+        self._stream.close()
+        return {"file": EVIDENCE_FILENAME,
+                "sha256": hashlib.sha256(self.path.read_bytes()).hexdigest(),
+                "rows": self.rows, "bytes": self.bytes,
+                "complete": self.rows == self.expected_rows and not self.capped,
+                "max_bytes": self.max_bytes}
 
 
 def evolve(
@@ -377,6 +537,8 @@ def evolve(
     protected_pass_threshold: Optional[float] = None,
     protected_min_units: Optional[int] = None,
     cap_task_starts: bool = False,
+    *,
+    record_holdout: bool = False,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
@@ -757,6 +919,7 @@ def evolve(
         **protected_report,
         **({"gepa_budget": gepa_budget.report()} if gepa_budget else {}),
     }
+    recorder = None
 
     def finish(status: str, **extra) -> dict:
         # An incomplete evaluation has no reviewable change. Preserve the
@@ -775,6 +938,8 @@ def evolve(
         metrics["elapsed_seconds"] = time.monotonic() - run_start
         metrics["status"] = status
         record_stages(metrics["lm_budget"])
+        if recorder is not None:
+            metrics["holdout_evidence"] = recorder.finalize()
         (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
         console.print(f"\n  Output saved to {run_dir}/")
         return {**metrics, "output_dir": str(run_dir)}
@@ -842,12 +1007,24 @@ def evolve(
     # ── 8. Evaluate on holdout set ──────────────────────────────────────
     start_stage("holdout")
     console.print(f"\n[bold]Evaluating on holdout set ({len(holdout)} examples)[/bold]")
+    if record_holdout:
+        recorder = HoldoutRecorder(
+            run_dir, metric=metric, models=factory.describe(), seed=config.seed,
+            alpha=config.significance_alpha, trial_id=effective_trial, timestamp=timestamp,
+            skill_name=skill["name"], baseline_sha256=metrics["baseline_sha256"],
+            evolved_sha256=metrics["evolved_sha256"], examples=len(holdout),
+            holdout_rows=dataset.holdout,
+            protected_rule=protected,
+            dataset_digest=ph.dataset_digest(dataset) if protected is not None else None)
+        console.print(f"  Recording holdout evidence to {recorder.path} (local only; may contain sensitive text)")
+    holdout_judge = recorder.capture_judge(judge) if recorder is not None and judge is not None else judge
     at, failed = {}, None
     try:
         with dspy.context(lm=task_lm):
             baseline_scores, evolved_scores, order = _score_pairs(
                 baseline_module, optimized_module, holdout,
-                make_skill_metric(judge, exact=metric == "exact", holdout=True), units, config.seed, at=at)
+                make_skill_metric(holdout_judge, exact=metric == "exact", holdout=True),
+                units, config.seed, recorder=recorder, at=at)
     except Exception as exc:
         failed = (type(exc).__name__, isinstance(exc, BudgetExhausted))
         metrics["holdout_failure"] = {**at, "timed_out": _is_timeout(exc)}
@@ -861,46 +1038,25 @@ def evolve(
                baseline_score=None, evolved_score=None, improvement=None, p_value=None)
         where = f"{at['arm']} arm, case {at['case']}, {at['phase']}" if at else "before the first case"
         raise EvolutionError(f"Incomplete holdout ({kind}): {where}; no verdict")
-    base_units = _means(units, baseline_scores)
-    new_units = _means(units, evolved_scores)
-    avg_baseline = sum(base_units) / len(base_units)
-    avg_evolved = sum(new_units) / len(new_units)
-    improvement = avg_evolved - avg_baseline
-    if metric == "heuristic":
-        # Use the full bounded meet-in-the-middle range for keyword scores.
-        # Above 24, requesting enumeration would trigger an exponential walk.
-        metrics["heuristic_exact_max_n"] = 24
-        bounds = {"max_n": 512, "max_states": 20_000}
-        p_value = _keyword_tail(base_units, new_units, **bounds)
-        # Reports without this field used the shared test alone.
-        metrics["heuristic_histogram"] = {**bounds, "used": p_value is not None}
-        if p_value is None:
-            p_value = paired_permutation_pvalue(
-                base_units, new_units, seed=config.seed, exact_max_n=metrics["heuristic_exact_max_n"])
-    else:
-        p_value = paired_permutation_pvalue(base_units, new_units, seed=config.seed)
-    significant = improvement > 0 and p_value < config.significance_alpha
     vetoed = False
     if protected is not None:
-        # Exact scores, before the float conversion below. Statistics stay as computed.
+        # Exact scores, before the verdict's float conversion. Statistics stay as computed.
         audit = protected.evaluate(dataset, units, baseline_scores, evolved_scores)
         metrics["protected_holdout"] = audit
         vetoed = audit["verdict"] != ph.PASSED
-
-    # Only reporting needs floats. Rounding before unit means or paired
-    # subtraction can turn an exact tie into a deciding extra win.
+    verdict = _holdout_verdict(units, baseline_scores, evolved_scores, seed=config.seed,
+                               alpha=config.significance_alpha, metric=metric)
     if judge is not None:
         # Keep the exact inputs alongside the existing numeric JSON fields for replay.
-        metrics["judge_unit_ratios"] = {
-            "baseline": [str(v) for v in base_units], "evolved": [str(v) for v in new_units],
-        }
+        metrics["judge_unit_ratios"] = verdict["judge_unit_ratios"]
     if metric == "heuristic":
-        metrics["heuristic_unit_ratios"] = {
-            "baseline": [str(v) for v in base_units], "evolved": [str(v) for v in new_units],
-        }
-    avg_baseline, avg_evolved, improvement = map(float, (avg_baseline, avg_evolved, improvement))
-    base_units, new_units = list(map(float, base_units)), list(map(float, new_units))
-    baseline_scores, evolved_scores = list(map(float, baseline_scores)), list(map(float, evolved_scores))
+        metrics["heuristic_exact_max_n"] = verdict["heuristic_exact_max_n"]
+        metrics["heuristic_histogram"] = verdict["heuristic_histogram"]
+        metrics["heuristic_unit_ratios"] = verdict["heuristic_unit_ratios"]
+    avg_baseline, avg_evolved = verdict["baseline_score"], verdict["evolved_score"]
+    improvement, p_value, significant = verdict["improvement"], verdict["p_value"], verdict["significant"]
+    base_units, new_units = verdict["baseline_unit_scores"], verdict["evolved_unit_scores"]
+    baseline_scores, evolved_scores = verdict["baseline_scores"], verdict["evolved_scores"]
 
     # ── 9. Report results ───────────────────────────────────────────────
     table = Table(title="Evolution Results")
@@ -1041,6 +1197,9 @@ def evolve(
               help="GEPA only: start each search case once and count it. By default DSPy may repeat cases "
                    "that run past 120s. LM retries, reflection and the holdout are extra")
 @click.option("--no-lesson-probes", is_flag=True, help="Skip the SKILL.probes.jsonl behavioral gate")
+@click.option("--record-holdout", is_flag=True,
+              help="Write holdout_evidence.jsonl (responses, judge feedback, scores) for offline verdict replay. "
+                   "Local only; may contain sensitive text. Capped at 8 MiB.")
 def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimizer_model, eval_model,
          judge_model, dataset_model, api_base, api_key_env, reflection_api_base, reflection_api_key_env,
          allow_remote_endpoint,
@@ -1048,7 +1207,7 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
          hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes, claude_projects,
          score_saved_task, trial_id, served_task_model, served_judge_model, served_dataset_model,
          served_relevance_model, served_reflection_model, protected_categories, protected_pass_threshold,
-         protected_min_units, cap_task_starts):
+         protected_min_units, cap_task_starts, record_holdout):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     try:
         result = evolve(
@@ -1067,6 +1226,7 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             output_dir=output_dir,
             allow_session_data=allow_session_data,
             lesson_probes=not no_lesson_probes,
+            record_holdout=record_holdout,
             claude_projects=claude_projects,
             score_saved_task=score_saved_task,
             judge_model=judge_model,
