@@ -150,8 +150,10 @@ class TermFeedbackProposer:
                 harmful.update(t for t in set(tokens(r["Inputs"])) if t in have)
         missed = Counter(t for toks in self.missed_seen.values() for t in toks if t not in have)
         text = current
-        # Drop harmful terms only from the "Covers:" line we added, never baseline prose.
-        m = re.search(r"\s*Covers: ([^.]*)\.$", text)
+        # Edit only the "Covers:" line we added; the baseline may end with one of its own.
+        baseline = suite.target.text
+        start = len(baseline) if text.startswith(baseline) else 0
+        m = re.compile(r"\s*Covers: ([^.]*)\.$").search(text, start)
         added = [w.strip() for w in m.group(1).split(",")] if m else []
         added = [w for w in added if w and w not in harmful]
         # Set iteration order varies between processes, so break count ties by name.
