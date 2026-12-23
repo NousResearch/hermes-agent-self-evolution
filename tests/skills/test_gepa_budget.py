@@ -157,5 +157,5 @@ def test_cli_refuses_a_limit_without_room_for_one_edit(tmp_path, monkeypatch, op
     text = " ".join(result.output.split())
     assert result.exit_code == cli.EXIT_ERROR and not (tmp_path / "out").exists()
     assert roles == ([] if refused else ["task"])
-    assert ("allows 8 case evaluations, but GEPA needs 14" in text) == refused
+    assert ("allows 8 logical GEPA slots, but GEPA needs 14" in text) == refused
     assert ("Use --iterations 2 or more" in text) == refused

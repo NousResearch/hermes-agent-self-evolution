@@ -1,6 +1,6 @@
 """Keep skill GEPA runs inside their evaluation limit and report what was spent.
 
-GEPA charges one evaluation per attempted case, including cases whose task call
+GEPA charges one evaluation per logical case, including cases whose task call
 fails before scoring. It checks the limit only between iterations, so this stops
 the search unless one whole iteration still fits. The limit itself is unchanged.
 """

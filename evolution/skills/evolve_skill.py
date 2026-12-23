@@ -523,7 +523,7 @@ def evolve(
     if dry_run:
         console.print("\n[bold green]DRY RUN — local setup validated; model availability not checked.[/bold green]")
         console.print(f"  Would build eval dataset (source: {eval_source})")
-        limit = (f"at most {iterations} x (train + val) case evaluations" if optimizer == "gepa"
+        limit = (f"at most {iterations} x (train + val) logical GEPA slots" if optimizer == "gepa"
                  else "auto=light; --iterations does not apply")
         console.print(f"  Would run {optimizer.upper()} optimization ({limit})")
         console.print("  Would validate constraints and score baseline vs evolved on the holdout set")
@@ -648,11 +648,11 @@ def evolve(
         gepa_budget = GepaBudget(iterations, len(dataset.train), len(dataset.val))
         if gepa_budget.limit < gepa_budget.minimum:
             raise EvolutionError(
-                f"--iterations {iterations} allows {gepa_budget.limit} case evaluations, but GEPA needs "
+                f"--iterations {iterations} allows {gepa_budget.limit} logical GEPA slots, but GEPA needs "
                 f"{gepa_budget.minimum} on this split to validate the baseline and test one edit. "
                 f"Use --iterations {gepa_budget.min_iterations} or more."
             )
-        limit = f"at most {gepa_budget.limit} case evaluations"
+        limit = f"at most {gepa_budget.limit} logical GEPA slots"
 
     # ── 4. Set up DSPy + optimizer ──────────────────────────────────────
     console.print("\n[bold]Configuring optimizer[/bold]")
@@ -702,7 +702,7 @@ def evolve(
     if gepa_budget:
         spent = gepa_budget.report()
         calls = spent["metric_calls"]
-        console.print(f"  Case evaluations: {spent['evaluations_charged']} of {gepa_budget.limit}. "
+        console.print(f"  Logical GEPA slots: {spent['evaluations_charged']} of {gepa_budget.limit}. "
                       f"Metric calls: {calls['scoring']} scoring, {calls['feedback']} feedback (not in the limit)")
     if optimizer == "gepa" and proposer.rejected:
         console.print(f"  [dim]{proposer.rejected} proposal(s) discarded for failing skill checks[/dim]")
@@ -963,7 +963,7 @@ def evolve(
 @click.command()
 @click.option("--skill", required=True, help="Skill name, or path to a SKILL.md / skill directory")
 @click.option("--iterations", default=10, show_default=True,
-              help="GEPA only: limit case evaluations to this many times the train + val cases. "
+              help="GEPA only: limit logical GEPA slots to this many times the train + val cases. "
                    "Feedback scoring, reflection and the holdout are extra")
 @click.option("--eval-source", default="synthetic", show_default=True,
               type=click.Choice(["synthetic", "golden", "sessiondb"]),
