@@ -801,6 +801,123 @@ fn verify_delegates_offline_and_refuses_bad_usage() {
 }
 
 #[test]
+fn skill_protected_flags_repeat_and_copy_into_pipeline_options() {
+    let args: Vec<String> = [
+        "skill",
+        "--skill",
+        "synthetic-skill",
+        "--dry-run",
+        "--protect-category",
+        "safety",
+        "--protect-category",
+        "billing",
+        "--protect-pass-threshold",
+        "0.7",
+        "--protect-min-units",
+        "5",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let Ok(cli) = parse_args(&args) else {
+        panic!("expected repeated protected-category flags to parse");
+    };
+    let Command::Skill(skill) = cli.command else {
+        panic!("expected the skill subcommand");
+    };
+    let options = skill.pipeline_options();
+    assert_eq!(
+        options.protected_categories,
+        vec!["safety".to_owned(), "billing".to_owned()]
+    );
+    assert_eq!(options.protected_pass_threshold, Some(0.7));
+    assert_eq!(options.protected_min_units, Some(5));
+}
+
+#[test]
+fn skill_invalid_protected_rules_fail_closed() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let valid = root.join("skills").join("synthetic-skill").join("SKILL.md");
+    write_fixture(&valid, VALID_SKILL);
+    let valid_text = path_text(&valid);
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["--protect-category", "safety"],
+        vec![
+            "--protect-category",
+            "safety",
+            "--protect-pass-threshold",
+            "0.7",
+        ],
+        vec!["--protect-category", "safety", "--protect-min-units", "5"],
+        vec![
+            "--protect-pass-threshold",
+            "0.7",
+            "--protect-min-units",
+            "5",
+        ],
+        vec!["--protect-min-units", "5"],
+        vec![
+            "--protect-category",
+            " ",
+            "--protect-pass-threshold",
+            "0.7",
+            "--protect-min-units",
+            "5",
+        ],
+        vec![
+            "--protect-category",
+            "safety",
+            "--protect-category",
+            " safety ",
+            "--protect-pass-threshold",
+            "0.7",
+            "--protect-min-units",
+            "5",
+        ],
+    ];
+    let invalid_thresholds = ["0", "-0.1", "1.1", "NaN", "inf", "-inf"];
+    let mut cases = cases;
+    for threshold in invalid_thresholds {
+        cases.push(vec![
+            "--protect-category",
+            "safety",
+            "--protect-pass-threshold",
+            threshold,
+            "--protect-min-units",
+            "5",
+        ]);
+    }
+    cases.push(vec![
+        "--protect-category",
+        "safety",
+        "--protect-pass-threshold",
+        "0.7",
+        "--protect-min-units",
+        "0",
+    ]);
+
+    for extra in cases {
+        let mut args = vec![
+            "skill",
+            "--dry-run",
+            "--skill",
+            valid_text.as_str(),
+            "--no-lesson-probes",
+        ];
+        args.extend(extra.iter().copied());
+        let out = invoke(&args);
+        assert_eq!(out.code, 1, "{extra:?}: {}", out.stderr);
+        assert_eq!(out.stdout, "", "{extra:?}");
+        assert!(
+            out.stderr.to_ascii_lowercase().contains("protect"),
+            "{extra:?}: {}",
+            out.stderr
+        );
+    }
+}
+
+#[test]
 fn parse_args_keeps_help_and_version_successful() {
     match parse_args(&["--help".to_owned()]) {
         Err(error) => {

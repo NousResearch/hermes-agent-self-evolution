@@ -829,6 +829,7 @@ fn copied_unapproved_candidate_is_not_labelled_applied() {
         "constraints_failed",
         "evaluation_failed",
         "proxy_gain",
+        "protected_veto",
     ] {
         let directory = tempdir().unwrap();
         let skills_root = directory.path().join("skills");

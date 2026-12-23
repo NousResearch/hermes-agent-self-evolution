@@ -16,7 +16,7 @@
     clippy::unreadable_literal
 )]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -1765,6 +1765,7 @@ fn query_cache_develop_report_is_unchanged_and_call_local() {
     let hand = handwritten_maps();
     let options = DevelopOptions {
         query_cache: true,
+        reuse_grades: false,
         replay_all: false,
     };
     let base = develop(&catalog, &train, &dev, &[0, 1, 2], 6, Some(&hand)).unwrap();
@@ -1790,6 +1791,7 @@ fn full_replay_checks_each_seed_and_adds_replayed_seeds() {
     assert!(base.get("replayed_seeds").is_none());
     let options = DevelopOptions {
         query_cache: true,
+        reuse_grades: false,
         replay_all: true,
     };
     let mut report = develop_with_options(&catalog, &train, &dev, &seeds, 6, Some(&hand), options)
@@ -1885,6 +1887,7 @@ fn query_cache_and_replay_all_cli_roundtrip() {
         2,
         DevelopOptions {
             query_cache: true,
+            reuse_grades: false,
             replay_all: false,
         },
     )
@@ -1920,4 +1923,505 @@ fn query_cache_and_replay_all_cli_roundtrip() {
         .unwrap()
         .remove("replayed_seeds");
     assert_eq!(parsed["development"], comparable["development"]);
+}
+
+// ---- opt-in grade reuse across seeds and methods ----
+
+use hermes_evolve_factory::FactoryError;
+use hermes_evolve_factory::SearchResult;
+use hermes_evolve_factory::grade_reuse::{
+    GradeReuse, MAX_CANDIDATES, supports as supports_grade_reuse,
+};
+
+type GradeCall = (Vec<u64>, String);
+type GradeLog = (Vec<u64>, String, Option<Loss>);
+
+/// Repeat the catalog's method/seed matrix and record both visible and real work.
+fn repeated_searches(
+    query_cache: bool,
+    reuse_grades: bool,
+) -> (Vec<GradeLog>, Vec<GradeCall>, Vec<SearchResult>) {
+    let (catalog, train, selector, slots) = toy_slots();
+    let tasks: Vec<String> = train.examples.iter().map(|row| row.id.clone()).collect();
+    let cache = if query_cache {
+        Some(QueryCache::new(&catalog, &selector).unwrap())
+    } else {
+        None
+    };
+    let mut reuse = if reuse_grades {
+        Some(GradeReuse::new(&catalog, &slots, &train, &selector).unwrap())
+    } else {
+        None
+    };
+    let mut visible = Vec::new();
+    let mut computed = Vec::new();
+    let mut results = Vec::new();
+    for method in METHODS {
+        for seed in 0..3 {
+            let config = SearchConfig {
+                radices: slots
+                    .iter()
+                    .map(|slot| 1 + slot.options.len() as u64)
+                    .collect(),
+                baseline: vec![0; slots.len()],
+                tasks: tasks.clone(),
+                budget: 18,
+                seed,
+                method: method.to_owned(),
+                radius: Some(8),
+            };
+            let mut grader = match cache.as_ref() {
+                Some(cache) => {
+                    make_cached_grader(&catalog, &slots, &train, &selector, cache).unwrap()
+                }
+                None => make_grader(&catalog, &slots, &train, &selector).unwrap(),
+            };
+            let mut public_grade = |policy: &[u64], task: &String| {
+                computed.push((policy.to_vec(), task.clone()));
+                grader.grade(policy, task.as_str())
+            };
+            let result = if let Some(reuse) = reuse.as_mut() {
+                let mut grade = reuse
+                    .wrap(&catalog, &slots, &train, &selector, &mut public_grade)
+                    .unwrap();
+                let mut logged = |policy: &[u64], task: &String| {
+                    let loss = grade(policy, task).unwrap();
+                    visible.push((policy.to_vec(), task.clone(), loss.clone()));
+                    Ok(loss)
+                };
+                search(&mut logged, &config).unwrap()
+            } else {
+                let mut logged = |policy: &[u64], task: &String| {
+                    let loss = public_grade(policy, task).unwrap();
+                    visible.push((policy.to_vec(), task.clone(), loss.clone()));
+                    Ok(loss)
+                };
+                search(&mut logged, &config).unwrap()
+            };
+            if let Some(reuse) = &reuse {
+                reuse.check(&catalog, &slots, &train, &selector).unwrap();
+            }
+            results.push(result);
+        }
+    }
+    if let Some(reuse) = reuse.as_mut() {
+        reuse.close();
+        assert_eq!(reuse.candidate_count(), 0);
+    }
+    if let Some(cache) = &cache {
+        cache.close();
+    }
+    (visible, computed, results)
+}
+
+#[test]
+fn grade_reuse_same_ordered_losses_with_less_unique_work() {
+    for query_cache in [false, true] {
+        let (base_visible, base_work, base_results) = repeated_searches(query_cache, false);
+        let unique: HashSet<GradeCall> = base_work.iter().cloned().collect();
+        assert!(base_work.len() > unique.len());
+        for _ in 0..2 {
+            let (visible, work, results) = repeated_searches(query_cache, true);
+            assert_eq!(visible, base_visible);
+            assert_eq!(results, base_results);
+            let reduced: HashSet<GradeCall> = work.iter().cloned().collect();
+            assert_eq!(work.len(), reduced.len());
+            assert_eq!(reduced, unique);
+        }
+    }
+}
+
+#[test]
+fn grade_reuse_develop_reports_are_stable_and_call_local() {
+    let catalog = toy_catalog();
+    let dataset = toy_dataset();
+    let train = dataset.split("train");
+    let dev = dataset.split("dev");
+    let hand = handwritten_maps();
+    let base = develop(&catalog, &train, &dev, &[0, 1, 2], 6, Some(&hand)).unwrap();
+    for query_cache in [false, true] {
+        for _ in 0..2 {
+            let result = develop_with_options(
+                &catalog,
+                &train,
+                &dev,
+                &[0, 1, 2],
+                6,
+                Some(&hand),
+                DevelopOptions {
+                    query_cache,
+                    reuse_grades: true,
+                    replay_all: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(result.report, base.report);
+            assert_eq!(result.frozen_catalog, base.frozen_catalog);
+        }
+    }
+    let replayed = develop_with_options(
+        &catalog,
+        &train,
+        &dev,
+        &[0, 1, 2],
+        6,
+        Some(&hand),
+        DevelopOptions {
+            query_cache: true,
+            reuse_grades: true,
+            replay_all: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(replayed.report["replayed_seeds"], json!([0, 1, 2]));
+    let mut comparable = replayed.report;
+    comparable.as_object_mut().unwrap().remove("replayed_seeds");
+    assert_eq!(comparable, base.report);
+}
+
+#[test]
+fn grade_reuse_replay_never_accepts_poisoned_reused_losses() {
+    let (catalog, train, selector, slots) = toy_slots();
+    let tasks: Vec<String> = train.examples.iter().map(|row| row.id.clone()).collect();
+    let config = SearchConfig {
+        radices: slots
+            .iter()
+            .map(|slot| 1 + slot.options.len() as u64)
+            .collect(),
+        baseline: vec![0; slots.len()],
+        tasks,
+        budget: 18,
+        seed: 0,
+        method: "hill".to_owned(),
+        radius: Some(8),
+    };
+    let mut reuse = GradeReuse::new(&catalog, &slots, &train, &selector).unwrap();
+    let mut public = make_grader(&catalog, &slots, &train, &selector).unwrap();
+    let poisoned = {
+        let grade = reuse
+            .wrap(
+                &catalog,
+                &slots,
+                &train,
+                &selector,
+                |policy: &[u64], task: &String| {
+                    public.grade(policy, task.as_str()).map(|loss| {
+                        if policy.iter().any(|gene| *gene != 0) {
+                            loss.map(|loss| match loss {
+                                Loss::Int(value) => Loss::Int(1 - value),
+                                other @ Loss::Float(_) => other,
+                            })
+                        } else {
+                            loss
+                        }
+                    })
+                },
+            )
+            .unwrap();
+        search(grade, &config).unwrap()
+    };
+    reuse.check(&catalog, &slots, &train, &selector).unwrap();
+    let mut fresh = make_grader(&catalog, &slots, &train, &selector).unwrap();
+    let error = replay_result(
+        &poisoned,
+        |policy: &[u64], task: &String| fresh.grade(policy, task.as_str()),
+        &config,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "replay mismatch");
+}
+
+#[test]
+fn grade_reuse_refuses_every_changed_context_value() {
+    for change in [
+        "label",
+        "query",
+        "id",
+        "kind",
+        "decoy",
+        "source",
+        "notes",
+        "split",
+        "order",
+        "example-count",
+        "slot-options",
+        "slot-option-skill",
+        "slot-option-old",
+        "slot-option-new",
+        "slot-count",
+        "slot-source",
+        "slot-kind",
+        "slot-skill",
+        "catalog-name",
+        "catalog-description",
+        "catalog-category",
+        "catalog-path",
+        "catalog-body",
+        "catalog-order",
+        "catalog-count",
+        "fields",
+        "threshold",
+        "margin",
+        "k1",
+        "b",
+        "negative-zero",
+    ] {
+        let (mut catalog, mut train, mut selector, mut slots) = toy_slots();
+        let mut reuse = GradeReuse::new(&catalog, &slots, &train, &selector).unwrap();
+        {
+            let mut public = make_grader(&catalog, &slots, &train, &selector).unwrap();
+            let baseline = vec![0; slots.len()];
+            let task = train.examples[0].id.clone();
+            let mut grade = reuse
+                .wrap(
+                    &catalog,
+                    &slots,
+                    &train,
+                    &selector,
+                    |policy: &[u64], task: &String| public.grade(policy, task.as_str()),
+                )
+                .unwrap();
+            grade(&baseline, &task).unwrap();
+        }
+        reuse.check(&catalog, &slots, &train, &selector).unwrap();
+        match change {
+            "label" => train.examples[0].expected = Some("mail".to_owned()),
+            "query" => train.examples[0].query.push_str(" now"),
+            "id" => train.examples[0].id.push_str("-changed"),
+            "kind" => train.examples[0].kind = "no_skill".to_owned(),
+            "decoy" => train.examples[0].decoy = Some("maps".to_owned()),
+            "source" => train.examples[0].source = "changed".to_owned(),
+            "notes" => train.examples[0].notes = "changed".to_owned(),
+            "split" => train.examples[0].split = "dev".to_owned(),
+            "order" => train.examples.reverse(),
+            "example-count" => {
+                train.examples.pop();
+            }
+            "slot-options" => slots[0].options.reverse(),
+            "slot-option-skill" => slots[0].options[0].0 = "mail".to_owned(),
+            "slot-option-old" => slots[0].options[0].1 = "changed".to_owned(),
+            "slot-option-new" => slots[0].options[0].2 = "changed".to_owned(),
+            "slot-count" => {
+                slots.pop();
+            }
+            "slot-source" => slots[0].source = "changed".to_owned(),
+            "slot-kind" => slots[0].kind = "suppress".to_owned(),
+            "slot-skill" => slots[0].skill = "mail".to_owned(),
+            "catalog-name" => catalog.entries[0].name = "changed".to_owned(),
+            "catalog-description" => catalog.entries[0].description.push_str(" changed"),
+            "catalog-category" => catalog.entries[0].category = "changed".to_owned(),
+            "catalog-path" => catalog.entries[0].path = "changed".to_owned(),
+            "catalog-body" => catalog.entries[0].body = "changed".to_owned(),
+            "catalog-order" => catalog.entries.reverse(),
+            "catalog-count" => {
+                catalog.entries.pop();
+            }
+            "fields" => selector.fields.push("body".to_owned()),
+            "threshold" => selector.threshold = 0.5,
+            "margin" => selector.margin = 0.5,
+            "k1" => selector.k1 = 1.5,
+            "b" => selector.b = 0.5,
+            "negative-zero" => selector.threshold = -0.0,
+            _ => unreachable!("unknown context mutation"),
+        }
+        assert_eq!(
+            reuse
+                .check(&catalog, &slots, &train, &selector)
+                .unwrap_err()
+                .to_string(),
+            "evaluation context changed during grade reuse",
+            "mutation: {change}"
+        );
+        let error = reuse
+            .wrap(
+                &catalog,
+                &slots,
+                &train,
+                &selector,
+                |_: &[u64], _: &String| Ok(Some(Loss::Int(0))),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "evaluation context changed during grade reuse",
+            "mutation: {change}"
+        );
+    }
+}
+
+#[test]
+fn grade_reuse_detects_a_mutation_after_the_last_search() {
+    let (catalog, mut train, selector, slots) = toy_slots();
+    let tasks: Vec<String> = train.examples.iter().map(|row| row.id.clone()).collect();
+    let config = SearchConfig {
+        radices: slots
+            .iter()
+            .map(|slot| 1 + slot.options.len() as u64)
+            .collect(),
+        baseline: vec![0; slots.len()],
+        tasks,
+        budget: 12,
+        seed: 1,
+        method: "walk".to_owned(),
+        radius: Some(8),
+    };
+    let mut reuse = GradeReuse::new(&catalog, &slots, &train, &selector).unwrap();
+    {
+        let mut public = make_grader(&catalog, &slots, &train, &selector).unwrap();
+        let grade = reuse
+            .wrap(
+                &catalog,
+                &slots,
+                &train,
+                &selector,
+                |policy: &[u64], task: &String| public.grade(policy, task.as_str()),
+            )
+            .unwrap();
+        search(grade, &config).unwrap();
+    }
+    train.examples[0].expected = Some("mail".to_owned());
+    assert_eq!(
+        reuse
+            .check(&catalog, &slots, &train, &selector)
+            .unwrap_err()
+            .to_string(),
+        "evaluation context changed during grade reuse"
+    );
+}
+
+#[test]
+fn grade_reuse_selector_guards_and_supported_calibration() {
+    let (catalog, train, selector, slots) = toy_slots();
+    assert!(supports_grade_reuse(&selector));
+    let calibrated =
+        LexicalSelector::new(vec!["name".to_owned(), "description".to_owned()], 0.5, 0.1);
+    assert!(supports_grade_reuse(&calibrated));
+    assert!(GradeReuse::new(&catalog, &slots, &train, &calibrated).is_ok());
+    let mut fields = LexicalSelector::default();
+    fields.fields.push("body".to_owned());
+    let mut saturation = LexicalSelector::default();
+    saturation.k1 = 1.5;
+    let mut normalization = LexicalSelector::default();
+    normalization.b = 0.5;
+    for unsupported in [fields, saturation, normalization] {
+        assert!(!supports_grade_reuse(&unsupported));
+        let error = GradeReuse::new(&catalog, &slots, &train, &unsupported)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "grade reuse supports only the default LexicalSelector"
+        );
+    }
+}
+
+#[test]
+fn grade_reuse_stores_violations_not_errors_and_stays_bounded() {
+    let (catalog, train, selector, slots) = toy_slots();
+    assert_eq!(MAX_CANDIDATES, 10_000);
+    assert_eq!(
+        GradeReuse::with_max_candidates(&catalog, &slots, &train, &selector, 0)
+            .err()
+            .unwrap()
+            .to_string(),
+        "max_candidates must be a positive integer"
+    );
+    let mut reuse =
+        GradeReuse::with_max_candidates(&catalog, &slots, &train, &selector, 1).unwrap();
+    let mut calls = Vec::new();
+    {
+        let mut compute = |policy: &[u64], task: &str| -> Result<Option<Loss>> {
+            calls.push((policy.to_vec(), task.to_owned()));
+            if calls.len() == 1 {
+                return Err(FactoryError::Value("timeout".to_owned()));
+            }
+            if task == "t2" {
+                Ok(Some(Loss::Int(7)))
+            } else {
+                Ok(None)
+            }
+        };
+        let mut grade = reuse
+            .wrap(&catalog, &slots, &train, &selector, &mut compute)
+            .unwrap();
+        assert_eq!(grade(&[0], "t1").unwrap_err().to_string(), "timeout");
+        assert_eq!(grade(&[0], "t1").unwrap(), None);
+        assert_eq!(grade(&[0], "t1").unwrap(), None);
+        assert_eq!(grade(&[0], "t2").unwrap(), Some(Loss::Int(7)));
+        assert_eq!(grade(&[0], "t2").unwrap(), Some(Loss::Int(7)));
+        assert_eq!(grade(&[1], "t1").unwrap(), None);
+        assert_eq!(grade(&[1], "t1").unwrap(), None);
+        assert_eq!(grade(&[0], "t1").unwrap(), None);
+    }
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls[0], (vec![0], "t1".to_owned()));
+    assert_eq!(reuse.candidate_count(), 1);
+    assert_eq!(reuse.hits(), 3);
+    assert_eq!(reuse.misses(), 4);
+    reuse.close();
+    assert_eq!(reuse.candidate_count(), 0);
+}
+
+#[test]
+fn grade_reuse_cli_reports_are_byte_identical() {
+    let temporary = tempdir().unwrap();
+    let skills = temporary.path().join("skills");
+    for (name, description) in HANDWRITTEN_ENTRIES {
+        write_skill(
+            &skills,
+            &format!("{name}/SKILL.md"),
+            &quoted_skill(name, description),
+        );
+    }
+    let dataset = RoutingDataset {
+        examples: vec![
+            example(
+                "t1",
+                "send email messages search inbox",
+                Some("maps"),
+                "train",
+                "positive",
+            ),
+            example("d1", "travel plans by car", Some("maps"), "dev", "positive"),
+            example(
+                "x1",
+                "route planning across town",
+                Some("maps"),
+                "test",
+                "positive",
+            ),
+        ],
+    };
+    let data_path = temporary.path().join("dataset.jsonl");
+    dataset.save(&data_path).unwrap();
+    let mut outputs = Vec::new();
+    for flags in [
+        &[][..],
+        &["--reuse-grades"][..],
+        &["--reuse-grades", "--query-cache"][..],
+    ] {
+        let output = temporary
+            .path()
+            .join(format!("reuse-{}.json", outputs.len()));
+        let mut args = vec![
+            "--skills-dir".to_owned(),
+            skills.to_string_lossy().into_owned(),
+            "--dataset".to_owned(),
+            data_path.to_string_lossy().into_owned(),
+            "--seeds".to_owned(),
+            "3".to_owned(),
+            "--policies".to_owned(),
+            "6".to_owned(),
+            "--output".to_owned(),
+            output.to_string_lossy().into_owned(),
+        ];
+        args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+        assert_eq!(main(&args), 0);
+        outputs.push(fs::read(output).unwrap());
+    }
+    assert!(outputs[0] == outputs[1] && outputs[1] == outputs[2]);
+    let report: Value = serde_json::from_slice(&outputs[0]).unwrap();
+    assert!(report["development"].get("reuse_grades").is_none());
+    assert!(report["development"].get("grade_reuse").is_none());
 }

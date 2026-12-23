@@ -209,6 +209,12 @@ pub struct PipelineOptions {
     pub max_lm_calls: Option<u64>,
     /// Optional shared wall-clock limit in seconds.
     pub max_wall_seconds: Option<f64>,
+    /// Holdout categories whose baseline-passing rows must keep passing.
+    pub protected_categories: Vec<String>,
+    /// Score at or above which a protected row counts as passing.
+    pub protected_pass_threshold: Option<f64>,
+    /// Minimum independent baseline-passing units required per protected category.
+    pub protected_min_units: Option<usize>,
     /// Base configuration supplying limits, ratios, seed, and thresholds.
     pub config: EvolutionConfig,
 }
@@ -253,6 +259,9 @@ impl PipelineOptions {
             lm_retries: DEFAULT_NUM_RETRIES,
             max_lm_calls: None,
             max_wall_seconds: None,
+            protected_categories: Vec::new(),
+            protected_pass_threshold: None,
+            protected_min_units: None,
             config: EvolutionConfig::default(),
         }
     }

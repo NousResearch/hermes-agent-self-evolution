@@ -18,6 +18,7 @@ pub mod mock;
 pub mod optimizer;
 pub mod options;
 pub mod pipeline;
+pub mod protected_holdout;
 pub mod reflective;
 
 mod scoring;

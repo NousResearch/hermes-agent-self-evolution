@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -43,6 +44,7 @@ use crate::fsutil;
 use crate::keyword_tail::keyword_tail;
 use crate::optimizer::{OptimizeRequest, SkillOptimizer, body_char_budget};
 use crate::options::{EvalSource, MetricKind, PipelineOptions};
+use crate::protected_holdout::{ProtectedReport, ProtectedRule, ProtectedVerdict};
 use crate::scoring::{ScoreFailure, ScoredHoldout, score_pairs};
 use crate::util::{elapsed_seconds, ensure_finite, json_count, json_f64, seed_i64};
 use crate::{
@@ -75,6 +77,8 @@ pub enum RunStatus {
     NotImproved,
     /// A significant keyword-overlap gain was observed, not a quality verdict.
     ProxyGain,
+    /// A significant gain broke a protected row or lacked protected coverage.
+    ProtectedVeto,
     /// Too few training or holdout examples were available.
     TooFewExamples,
     /// The shared call or wall-clock budget was exhausted.
@@ -95,6 +99,7 @@ impl RunStatus {
             Self::ConstraintsFailed => "constraints_failed",
             Self::NotImproved => "not_improved",
             Self::ProxyGain => "proxy_gain",
+            Self::ProtectedVeto => "protected_veto",
             Self::TooFewExamples => "too_few_examples",
             Self::BudgetExhausted => "budget_exhausted",
             Self::EvaluationFailed => "evaluation_failed",
@@ -106,9 +111,11 @@ impl RunStatus {
     pub const fn exit_code(self) -> u8 {
         match self {
             Self::Improved | Self::DryRun => EXIT_OK,
-            Self::NoChange | Self::ConstraintsFailed | Self::NotImproved | Self::ProxyGain => {
-                EXIT_NO_IMPROVEMENT
-            }
+            Self::NoChange
+            | Self::ConstraintsFailed
+            | Self::NotImproved
+            | Self::ProxyGain
+            | Self::ProtectedVeto => EXIT_NO_IMPROVEMENT,
             Self::TooFewExamples => EXIT_SKIPPED,
             Self::BudgetExhausted => EXIT_BUDGET,
             Self::EvaluationFailed | Self::SourceChanged => EXIT_ERROR,
@@ -128,7 +135,9 @@ impl fmt::Display for RunStatus {
 pub fn status_exit_code(status: &str) -> u8 {
     match status {
         "improved" | "dry_run" => EXIT_OK,
-        "no_change" | "constraints_failed" | "not_improved" | "proxy_gain" => EXIT_NO_IMPROVEMENT,
+        "no_change" | "constraints_failed" | "not_improved" | "proxy_gain" | "protected_veto" => {
+            EXIT_NO_IMPROVEMENT
+        }
         "too_few_examples" => EXIT_SKIPPED,
         "budget_exhausted" => EXIT_BUDGET,
         _ => EXIT_ERROR,
@@ -298,6 +307,7 @@ struct PreparedRun {
     baseline_body: String,
     dataset_path: Option<PathBuf>,
     probes: Option<ProbeSet>,
+    protected: Option<ProtectedRule>,
     validator: ConstraintValidator,
 }
 
@@ -306,6 +316,11 @@ fn prepare_run(
     options: &PipelineOptions,
     dependencies: &PipelineDependencies<'_>,
 ) -> Result<PreparedRun> {
+    let protected = ProtectedRule::build(
+        &options.protected_categories,
+        options.protected_pass_threshold,
+        options.protected_min_units,
+    )?;
     let hermes_path = resolve_hermes_path(options);
     let skill_path = find_skill_path(options, hermes_path.as_deref())?;
     let skill_identity = fsutil::file_identity(&skill_path)?;
@@ -376,6 +391,7 @@ fn prepare_run(
         baseline_body,
         dataset_path,
         probes,
+        protected,
         validator,
     })
 }
@@ -808,6 +824,65 @@ fn map_lm_config(error: &LmError) -> PipelineError {
     PipelineError::Value(error.to_string())
 }
 
+type EvaluationData = (DatasetSplit, Vec<HoldoutUnit>, Option<ProtectedReport>);
+
+/// Load evaluation data and stop before optimization when coverage is insufficient.
+fn prepare_evaluation_data(
+    prepared: &PreparedRun,
+    dataset_provider: &dyn DatasetProvider,
+    timestamp: Option<&str>,
+    run_start: Instant,
+    stages: &StageRecorder,
+) -> Result<ControlFlow<EvolveResult, EvaluationData>> {
+    let dataset = match dataset_provider.load(&dataset_request(prepared)) {
+        Ok(dataset) => dataset,
+        Err(error) => {
+            let failure_type = match error {
+                PipelineError::BudgetExhausted(_) => None,
+                PipelineError::DatasetModel { kind, .. } => Some(kind),
+                error => return Err(error),
+            };
+            let run = open_run(prepared, timestamp)?;
+            return Ok(ControlFlow::Break(early_stop_result(
+                prepared,
+                &run,
+                stages,
+                "dataset",
+                elapsed_seconds(run_start)?,
+                failure_type,
+                None,
+            )?));
+        }
+    };
+    let units = match validate_dataset(prepared, &dataset)? {
+        DatasetSelection::Ready(units) => units,
+        DatasetSelection::TooFew => {
+            return Ok(ControlFlow::Break(status_only_result(
+                RunStatus::TooFewExamples,
+                &prepared.skill_path,
+            )));
+        }
+    };
+    let protected_plan = prepared
+        .protected
+        .as_ref()
+        .map(|rule| rule.plan(&dataset, &units))
+        .transpose()?;
+    if protected_plan
+        .as_ref()
+        .is_some_and(|plan| plan.verdict == ProtectedVerdict::InsufficientCoverage)
+    {
+        let mut result = status_only_result(RunStatus::TooFewExamples, &prepared.skill_path);
+        if let Some(plan) = &protected_plan {
+            result
+                .metrics
+                .insert("protected_holdout".to_owned(), plan.to_value());
+        }
+        return Ok(ControlFlow::Break(result));
+    }
+    Ok(ControlFlow::Continue((dataset, units, protected_plan)))
+}
+
 /// Execute a live run after preflight validation has completed.
 fn execute_run(
     prepared: &PreparedRun,
@@ -827,33 +902,15 @@ fn execute_run(
     let run_start = Instant::now();
     let stages = StageRecorder::new();
     stages.start("dataset", prepared.factory.budget());
-    let dataset = match dataset_provider.load(&dataset_request(prepared)) {
-        Ok(dataset) => dataset,
-        Err(error) => {
-            let failure_type = match error {
-                PipelineError::BudgetExhausted(_) => None,
-                PipelineError::DatasetModel { kind, .. } => Some(kind),
-                error => return Err(error),
-            };
-            let run = open_run(prepared, timestamp.as_deref())?;
-            return early_stop_result(
-                prepared,
-                &run,
-                &stages,
-                "dataset",
-                elapsed_seconds(run_start)?,
-                failure_type,
-            );
-        }
-    };
-    let units = match validate_dataset(prepared, &dataset)? {
-        DatasetSelection::Ready(units) => units,
-        DatasetSelection::TooFew => {
-            return Ok(status_only_result(
-                RunStatus::TooFewExamples,
-                &prepared.skill_path,
-            ));
-        }
+    let (dataset, units, protected_plan) = match prepare_evaluation_data(
+        prepared,
+        dataset_provider,
+        timestamp.as_deref(),
+        run_start,
+        &stages,
+    )? {
+        ControlFlow::Continue(evaluation) => evaluation,
+        ControlFlow::Break(result) => return Ok(result),
     };
     if let Some(result) = resolution_gate(prepared, &units) {
         return Ok(result);
@@ -876,6 +933,7 @@ fn execute_run(
                 "optimization",
                 elapsed_seconds(run_start)?,
                 None,
+                protected_plan.as_ref(),
             );
         }
         OptimizeOutcome::Failed(type_name) => {
@@ -886,6 +944,7 @@ fn execute_run(
                 "optimization",
                 elapsed_seconds(run_start)?,
                 Some(type_name.as_str()),
+                protected_plan.as_ref(),
             );
         }
     };
@@ -906,6 +965,7 @@ fn execute_run(
         optimization_seconds,
         &evolved_body,
         &evolved_full,
+        protected_plan.as_ref(),
     )?;
     let state = RunState {
         prepared,
@@ -1113,16 +1173,45 @@ fn verify_and_finish(
     if has_recorded_evaluation_failures(prepared, context.metric) {
         return state.optimization_failed(context.evolved_full);
     }
-    let eval_stats = compute_stats(prepared, context.units, &scored)?;
-    if source_changed(prepared, &eval_stats)? {
-        state.finish(RunStatus::SourceChanged, Map::new())?;
+    let (baseline_exact, evolved_exact) = exact_row_scores(&scored)?;
+    let protected_audit = prepared
+        .protected
+        .as_ref()
+        .map(|rule| {
+            rule.evaluate(
+                context.dataset,
+                context.units,
+                &baseline_exact,
+                &evolved_exact,
+            )
+        })
+        .transpose()?;
+    let vetoed = protected_audit
+        .as_ref()
+        .is_some_and(|audit| audit.verdict != ProtectedVerdict::Passed);
+    let eval_stats = compute_stats(
+        prepared,
+        context.units,
+        &scored,
+        &baseline_exact,
+        &evolved_exact,
+    )?;
+    if source_changed(prepared, &eval_stats, vetoed)? {
+        let mut extras = Map::new();
+        if let Some(audit) = &protected_audit {
+            extras.insert("protected_holdout".to_owned(), audit.to_value());
+        }
+        state.finish(RunStatus::SourceChanged, extras)?;
         return Err(PipelineError::SourceChanged);
     }
-    let status = verdict_status(prepared.options.metric, eval_stats.significant);
-    let extras = success_extras(&constraints, &eval_stats)?;
+    let status = verdict_status(prepared.options.metric, eval_stats.significant, vetoed);
+    let mut extras = success_extras(&constraints, &eval_stats)?;
+    if let Some(audit) = protected_audit {
+        extras.insert("protected_holdout".to_owned(), audit.into_value());
+    }
     let result = state.finish(status, extras)?;
-    if prepared.options.apply && eval_stats.significant {
-        if source_changed(prepared, &eval_stats)? {
+    if prepared.options.apply && eval_stats.significant && !vetoed {
+        if source_changed(prepared, &eval_stats, vetoed)? {
             return Err(PipelineError::SourceChanged);
         }
         fsutil::write_atomic(&prepared.skill_path, context.evolved_full.as_bytes())?;
@@ -1479,8 +1568,12 @@ fn early_stop_result(
     stage: &str,
     elapsed: f64,
     failure_type: Option<&str>,
+    protected_plan: Option<&ProtectedReport>,
 ) -> Result<EvolveResult> {
     let mut metrics = Map::new();
+    if let Some(plan) = protected_plan {
+        metrics.insert("protected_holdout".to_owned(), plan.to_value());
+    }
     metrics.insert(
         "skill_name".to_owned(),
         Value::String(prepared.skill.name.clone()),
@@ -1555,8 +1648,12 @@ fn base_metrics(
     optimization_seconds: f64,
     evolved_body: &str,
     evolved_full: &str,
+    protected_plan: Option<&ProtectedReport>,
 ) -> Result<Map<String, Value>> {
     let mut metrics = Map::new();
+    if let Some(plan) = protected_plan {
+        metrics.insert("protected_holdout".to_owned(), plan.to_value());
+    }
     metrics.insert(
         "skill_name".to_owned(),
         Value::String(prepared.skill.name.clone()),
@@ -1824,21 +1921,25 @@ fn compute_stats(
     prepared: &PreparedRun,
     units: &[HoldoutUnit],
     scored: &ScoredHoldout,
+    baseline: &[Fraction],
+    evolved: &[Fraction],
 ) -> Result<HoldoutStats> {
     if units.len() > MAX_DATASET_EXAMPLES {
         return Err(PipelineError::Value(format!(
             "dataset exceeds maximum of {MAX_DATASET_EXAMPLES} examples"
         )));
     }
+    compute_exact_stats(prepared, units, scored, baseline, evolved)
+}
+
+/// Resolve the exact per-row scores shared by protection and paired statistics.
+fn exact_row_scores(scored: &ScoredHoldout) -> Result<(Vec<Fraction>, Vec<Fraction>)> {
     match (&scored.baseline_exact_scores, &scored.evolved_exact_scores) {
-        (Some(baseline), Some(evolved)) => {
-            compute_exact_stats(prepared, units, scored, baseline, evolved)
-        }
-        (None, None) => {
-            let baseline = float_fractions(&scored.baseline_scores)?;
-            let evolved = float_fractions(&scored.evolved_scores)?;
-            compute_exact_stats(prepared, units, scored, &baseline, &evolved)
-        }
+        (Some(baseline), Some(evolved)) => Ok((baseline.clone(), evolved.clone())),
+        (None, None) => Ok((
+            float_fractions(&scored.baseline_scores)?,
+            float_fractions(&scored.evolved_scores)?,
+        )),
         _ => Err(PipelineError::Value(
             "holdout score representations must match".to_owned(),
         )),
@@ -1974,10 +2075,13 @@ fn permutation_options(prepared: &PreparedRun) -> Result<PairedPermutationOption
     })
 }
 
-/// Map a significant gain to a quality or proxy verdict.
-fn verdict_status(metric: MetricKind, significant: bool) -> RunStatus {
+/// Map a significant gain to a quality, proxy, or protected-veto verdict.
+fn verdict_status(metric: MetricKind, significant: bool, vetoed: bool) -> RunStatus {
     if !significant {
         return RunStatus::NotImproved;
+    }
+    if vetoed {
+        return RunStatus::ProtectedVeto;
     }
     if metric == MetricKind::Heuristic {
         RunStatus::ProxyGain
@@ -1987,8 +2091,8 @@ fn verdict_status(metric: MetricKind, significant: bool) -> RunStatus {
 }
 
 /// Report whether an apply run must stop because the source skill changed.
-fn source_changed(prepared: &PreparedRun, stats: &HoldoutStats) -> Result<bool> {
-    if !(prepared.options.apply && stats.significant) {
+fn source_changed(prepared: &PreparedRun, stats: &HoldoutStats, vetoed: bool) -> Result<bool> {
+    if !(prepared.options.apply && stats.significant && !vetoed) {
         return Ok(false);
     }
     let (current, identity) =

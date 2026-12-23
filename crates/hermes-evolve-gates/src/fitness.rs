@@ -88,6 +88,16 @@ impl Fraction {
         }
     }
 
+    /// Construct the exact value of Python's `Fraction(str(value))`.
+    ///
+    /// The shortest decimal representation is converted directly, rather than
+    /// interpreting the binary floating-point value as an exact rational.
+    pub fn from_f64(value: f64) -> Result<Self> {
+        let decimal = Decimal::from_f64(value)
+            .ok_or_else(|| GatesError::Value("Non-finite score".to_owned()))?;
+        Self::from_decimal(decimal)
+    }
+
     /// Compute an exact arithmetic mean, or return `None` for an empty slice.
     pub fn mean(values: &[Self]) -> Option<Self> {
         if values.is_empty() {
@@ -473,4 +483,26 @@ pub fn exact_target(expected: &str) -> Result<String> {
         return Err(GatesError::Value("Missing exact answer".to_owned()));
     }
     Ok(trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use num_bigint::BigInt;
+    use num_rational::BigRational;
+
+    use super::Fraction;
+    use crate::GatesError;
+
+    #[test]
+    fn decimal_f64_fraction_is_exact_and_rejects_non_finite_values() -> Result<(), GatesError> {
+        let value = Fraction::from_f64(0.7)?;
+        let expected =
+            Fraction::from_ratio(BigRational::new(BigInt::from(7_u8), BigInt::from(10_u8)));
+        assert_eq!(value, expected);
+        assert_eq!(value.to_string(), "0.7");
+        assert!(Fraction::from_f64(f64::NAN).is_err());
+        assert!(Fraction::from_f64(f64::INFINITY).is_err());
+        assert!(Fraction::from_f64(f64::NEG_INFINITY).is_err());
+        Ok(())
+    }
 }

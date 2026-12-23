@@ -19,6 +19,7 @@
 pub mod catalog;
 pub mod envelope;
 pub mod error;
+pub mod grade_reuse;
 pub mod gzip;
 pub mod json;
 pub mod pyrandom;

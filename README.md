@@ -53,7 +53,7 @@ The [demo skill](examples/hermes-agent-fixture/skills/testing/demo-skill/SKILL.m
 
 The dry run checks local setup, not provider access or model quality. `evolve dataset {audit,split}` exposes bounded dataset audits and deterministic group-aware splitting; [docs/rust-cli.md](docs/rust-cli.md) records the mapping.
 
-By default the source stays untouched. `--apply` can replace the local skill after a qualifying improved live run. The CLI never commits changes, opens a PR or deploys to Hermes Agent. [Skill evaluation reference](docs/skills.md) · [Models, caching and budgets](docs/models.md)
+By default the source stays untouched. `--apply` can replace the local skill after a qualifying improved live run. Optional [protected holdout rows](docs/skills.md#protect-behavior-that-already-works) veto a significant edit when it breaks a baseline-passing row in a named category or lacks enough protected coverage. The CLI never commits changes, opens a PR or deploys to Hermes Agent. [Skill evaluation reference](docs/skills.md) · [Models, caching and budgets](docs/models.md)
 
 > **Data boundary:** Start with public or synthetic examples. Building a dataset from local session history requires explicit consent (`--consent-sessions`) and can save sensitive artifacts locally. Filtering secrets is not anonymization. Never publish private trajectories, raw session data or credentials.
 

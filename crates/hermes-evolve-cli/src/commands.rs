@@ -20,6 +20,7 @@ use hermes_evolve_lm::roles::{Endpoint, SecretKey};
 use hermes_evolve_optimize::lesson_smoke::{self, RunOptions, SmokeDispatch, SmokeReply};
 use hermes_evolve_pipeline::fsutil;
 use hermes_evolve_pipeline::mock::{ScriptedPredictor, StaticDatasetProvider, StaticOptimizer};
+use hermes_evolve_pipeline::protected_holdout::ProtectedRule;
 use hermes_evolve_pipeline::{PipelineDependencies, evolve};
 use hermes_evolve_report::library::{
     DuplicateReport, Inventory, InventoryOptions, RunInfo, SnapshotDiff, compare_snapshot,
@@ -148,6 +149,12 @@ fn read_file_api_key(path: Option<&Path>, flag: &str) -> Result<Option<SecretKey
 }
 
 fn validate_skill_options(args: &SkillArgs) -> Result<(), CliError> {
+    ProtectedRule::build(
+        &args.protected_categories,
+        args.protected_pass_threshold,
+        args.protected_min_units,
+    )
+    .map_err(|error| CliError::message(error.to_string()))?;
     if args.max_iterations == 0 {
         return Err(CliError::message("Iterations must be positive"));
     }

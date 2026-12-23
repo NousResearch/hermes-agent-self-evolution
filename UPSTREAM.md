@@ -1,25 +1,34 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`02dd285b8dfbd8c7ac08f7c321956392adbc3b8a` (2026-12-22). The previous recorded
-snapshot was `6f0937ff24f0b2dc3a07f9e2a64672679fb65360`.
+`e0cc910d591a838a538de59e3faeebd138a02189` (2026-12-22). The previous recorded
+snapshot was `02dd285b8dfbd8c7ac08f7c321956392adbc3b8a`.
 
 ## Recorded delta
 
-- `02dd285b8dfbd8c7ac08f7c321956392adbc3b8a` (PR #528) adds declared prior-run
-  receipts to paired performance confirmation. Freezing can bind one or more
-  earlier plan/evidence pairs into the committed plan; scoring replays them and
-  refuses missing, extra, or edited history. Any case or cluster opened by a
-  recorded row is refused, including failed and partial runs, while unopened
-  scheduled cases stay available. Plans without declarations keep their prior
-  digests and behavior.
-- The Rust port mirrors the receipts and refusal rules in
-  `hermes_evolve_stats::pair_gate`, exposes the history-aware plan and decision
-  calls, and wires `evolve pair-gate` with repeatable `--prior` input. Prior
-  documents are read through a bounded, symlink-refusing reader that rejects
-  missing, unreadable, non-regular, oversized, blank, and malformed JSON or
-  JSONL input before a plan is written or scored.
-- The paired confirmation guidance records the same protocol and limits.
+- `552b93f..e0cc910` is **ported**, covering PR #529 and PR #530.
+- PR #529 (`552b93f`, `0893e0e`) adds opt-in `--reuse-grades` candidate loss
+  reuse across catalog-search seeds and methods. The Rust port mirrors the
+  call-local `(policy genes, example ID)` store, completed-loss and
+  contract-violation entries, 10,000-candidate bound, deterministic accounting,
+  frozen value-based evaluation context, independent replay, unchanged reports,
+  and composition with `--query-cache`. Errors store nothing, unsupported
+  selectors fall back to full grading, and any context change aborts the run.
+- PR #530 (`19f8ca1`, `c820878`, `6c11b0b`) adds the opt-in protected-holdout
+  promotion veto. Repeatable `--protect-category` combines with
+  `--protect-pass-threshold` and `--protect-min-units`; individual rows are
+  compared using their existing exact scores, insufficient baseline coverage or
+  any broken protected row blocks promotion, and structured metrics preserve
+  the verdict without adding model calls. Non-significant gains remain
+  `not_improved`; significant blocked gains become `protected_veto`.
+- Stable row references follow `6c11b0b`: they exclude the possibly
+  order-dependent group label, while the dataset digest retains grouping, split
+  membership and row order. Rule validation exists in both the Rust API and
+  command preflight, and early structural coverage failures create no run
+  directory or optimizer work.
+- Deterministic regressions cover catalog grade reuse and protected-row
+  planning, exact thresholds, grouping, coverage, vetoes, stable references,
+  stopped runs, command flags, report handling, and unchanged statistics.
 
 No interpreter source files were added. The workspace remains a Rust-only
-command surface.
+command surface, with no new external crate dependencies.

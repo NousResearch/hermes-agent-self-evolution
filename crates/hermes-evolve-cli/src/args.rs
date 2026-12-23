@@ -188,6 +188,19 @@ pub struct SkillArgs {
     /// Skip the `SKILL.probes.jsonl` behavioral gate.
     #[arg(long = "no-lesson-probes")]
     pub no_lesson_probes: bool,
+    /// Holdout category whose baseline-passing rows must keep passing; repeatable.
+    #[arg(long = "protect-category", value_name = "CATEGORY")]
+    pub protected_categories: Vec<String>,
+    /// Row score that counts as a pass for protected categories.
+    #[arg(
+        long = "protect-pass-threshold",
+        value_name = "SCORE",
+        allow_hyphen_values = true
+    )]
+    pub protected_pass_threshold: Option<f64>,
+    /// Independent baseline-passing holdout units required per protected category.
+    #[arg(long = "protect-min-units", value_name = "N")]
+    pub protected_min_units: Option<usize>,
     /// Seed for deterministic runs.
     #[arg(long, default_value_t = 0)]
     pub seed: u64,
@@ -852,6 +865,11 @@ impl SkillArgs {
         options.claude_projects = self.claude_projects;
         options.score_saved_task = self.score_saved_task;
         options.lesson_probes = !self.no_lesson_probes;
+        options
+            .protected_categories
+            .clone_from(&self.protected_categories);
+        options.protected_pass_threshold = self.protected_pass_threshold;
+        options.protected_min_units = self.protected_min_units;
         options
             .config
             .hermes_agent_path

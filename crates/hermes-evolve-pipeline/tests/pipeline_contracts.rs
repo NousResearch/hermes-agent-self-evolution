@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
@@ -24,7 +24,10 @@ use hermes_evolve_core::config::EvolutionConfig;
 use hermes_evolve_core::digest::sha256_str;
 use hermes_evolve_core::pyrand::PyRandom;
 use hermes_evolve_dataset::types::{DatasetSplit, EvalExample};
-use hermes_evolve_gates::{Fraction, GoldExample, Prediction, make_skill_metric_holdout};
+use hermes_evolve_gates::{
+    Fraction, GatesError, GoldExample, JudgeRequest, JudgeResult, Prediction, RubricJudge,
+    make_skill_metric_holdout,
+};
 use hermes_evolve_ingest::external_importers::{
     ClaudeCodeImporter, CopilotImporter, HermesSessionImporter, Importers, RelevanceJudge,
     ScoringRequest,
@@ -51,6 +54,7 @@ use hermes_evolve_pipeline::mock::{
 use hermes_evolve_pipeline::optimizer::{OptimizeRequest, SkillOptimizer};
 use hermes_evolve_pipeline::options::{EvalSource, MetricKind, PipelineOptions};
 use hermes_evolve_pipeline::pipeline::{PipelineDependencies, RunStatus, evolve, status_exit_code};
+use hermes_evolve_pipeline::protected_holdout::{dataset_digest, row_ref};
 use hermes_evolve_pipeline::{
     EXIT_BUDGET, EXIT_ERROR, EXIT_NO_IMPROVEMENT, EXIT_OK, EXIT_SKIPPED, MAX_FIELD_CHARS,
     PipelineError,
@@ -1825,6 +1829,55 @@ fn source_change_during_optimization_is_refused() {
     assert_eq!(metrics["status"], json!("source_changed"));
 }
 
+#[test]
+fn source_change_keeps_the_completed_protected_audit() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let mut holdout = heuristic_rows(3..11);
+    for row in &mut holdout {
+        row.category = "safety".to_owned();
+    }
+    let mut predictor = ScriptedPredictor::new().with_fallback("draft");
+    for row in &holdout {
+        predictor = predictor.with_response(EVOLVED_BODY, row.task_input.as_str(), "final");
+    }
+    let judge = Arc::new(
+        ScriptedJudge::new()
+            .with_output_result("draft", judge_result(0.1, "weak"))
+            .with_output_result("final", judge_result(1.0, "strong")),
+    );
+    let mut options = base_options(&skill, root);
+    options.metric = MetricKind::Judge;
+    options.apply = true;
+    options.protected_categories = vec!["safety".to_owned()];
+    options.protected_pass_threshold = Some(0.05);
+    options.protected_min_units = Some(5);
+    let provider = StaticDatasetProvider::new(heuristic_split(holdout));
+    let mut optimizer = MutatingOptimizer {
+        skill_path: skill.clone(),
+        replacement: "changed while optimizing".to_owned(),
+        body: EVOLVED_BODY.to_owned(),
+    };
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_judge(judge)
+            .with_timestamp(TIMESTAMP),
+    )
+    .unwrap_err();
+    assert!(matches!(error, PipelineError::SourceChanged));
+    let metrics = read_metrics(&root.join("out"), "addition", TIMESTAMP);
+    assert_eq!(metrics["status"], json!("source_changed"));
+    assert_eq!(metrics["protected_holdout"]["verdict"], json!("passed"));
+    assert_eq!(
+        metrics["protected_holdout"]["rows"]
+            .as_array()
+            .map(Vec::len),
+        Some(8)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinked_source_change_is_refused() {
@@ -2933,12 +2986,15 @@ fn status_exit_codes_match_reference_table() {
     assert_eq!(status_exit_code("constraints_failed"), EXIT_NO_IMPROVEMENT);
     assert_eq!(status_exit_code("not_improved"), EXIT_NO_IMPROVEMENT);
     assert_eq!(status_exit_code("proxy_gain"), EXIT_NO_IMPROVEMENT);
+    assert_eq!(status_exit_code("protected_veto"), EXIT_NO_IMPROVEMENT);
     assert_eq!(status_exit_code("too_few_examples"), EXIT_SKIPPED);
     assert_eq!(status_exit_code("budget_exhausted"), EXIT_BUDGET);
     assert_eq!(status_exit_code("evaluation_failed"), EXIT_ERROR);
     assert_eq!(status_exit_code("unknown"), EXIT_ERROR);
     assert_eq!(RunStatus::Improved.exit_code(), EXIT_OK);
     assert_eq!(RunStatus::ProxyGain.exit_code(), EXIT_NO_IMPROVEMENT);
+    assert_eq!(RunStatus::ProtectedVeto.as_str(), "protected_veto");
+    assert_eq!(RunStatus::ProtectedVeto.exit_code(), EXIT_NO_IMPROVEMENT);
     assert_eq!(RunStatus::TooFewExamples.exit_code(), EXIT_SKIPPED);
     assert_eq!(RunStatus::BudgetExhausted.exit_code(), EXIT_BUDGET);
     assert_eq!(RunStatus::EvaluationFailed.exit_code(), EXIT_ERROR);
@@ -3338,4 +3394,618 @@ fn answer_controls_reject_the_run_before_any_model_work() {
             .contains("Take a backup before proceeding")
     );
     assert_eq!(optimizer.requests(), &[] as &[OptimizeSummary]);
+}
+
+const PROTECTED_SECRET: &str = "private-marker-4402";
+const PROTECTED_STATS: [&str; 10] = [
+    "baseline_score",
+    "evolved_score",
+    "improvement",
+    "p_value",
+    "holdout_units",
+    "holdout_first_arm",
+    "baseline_unit_scores",
+    "evolved_unit_scores",
+    "baseline_scores",
+    "evolved_scores",
+];
+
+type ProtectedJudgeCall = (String, String, String);
+
+#[derive(Debug)]
+struct RecordingJudge {
+    inner: ScriptedJudge,
+    calls: Mutex<Vec<ProtectedJudgeCall>>,
+}
+
+impl RecordingJudge {
+    fn new(inner: ScriptedJudge) -> Self {
+        Self {
+            inner,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<ProtectedJudgeCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl RubricJudge for RecordingJudge {
+    fn evaluate(&self, request: &JudgeRequest<'_>) -> Result<JudgeResult, GatesError> {
+        self.calls.lock().unwrap().push((
+            request.task_input.to_owned(),
+            request.expected_behavior.to_owned(),
+            request.agent_output.to_owned(),
+        ));
+        self.inner.evaluate(request)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum OptimizerMode {
+    #[default]
+    Normal,
+    BudgetExhausted,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ProtectedRunOptions {
+    grouped: bool,
+    guarded: bool,
+    apply: bool,
+    optimizer: OptimizerMode,
+}
+
+struct ProtectedRun {
+    _temp: tempfile::TempDir,
+    result: hermes_evolve_pipeline::EvolveResult,
+    dataset: DatasetSplit,
+    predictor_calls: Vec<(String, String)>,
+    judge_calls: Vec<ProtectedJudgeCall>,
+    optimizer_calls: usize,
+    applied: bool,
+    output_root_exists: bool,
+}
+
+fn protected_values(passing: &[usize]) -> Vec<bool> {
+    (0..20).map(|index| passing.contains(&index)).collect()
+}
+
+fn protected_families() -> Vec<&'static str> {
+    (0..20)
+        .map(|index| if index < 5 { "safety" } else { "other" })
+        .collect()
+}
+
+fn protected_dataset(categories: &[&str], grouped: bool, metric: MetricKind) -> DatasetSplit {
+    let split_rubric = if metric == MetricKind::Exact {
+        "exact:pass"
+    } else {
+        RUBRIC
+    };
+    let holdout = categories
+        .iter()
+        .enumerate()
+        .map(|(index, category)| {
+            let rubric = match metric {
+                MetricKind::Judge => format!("rubric-{PROTECTED_SECRET}-{index}"),
+                MetricKind::Exact => "exact:pass".to_owned(),
+                MetricKind::Heuristic => RUBRIC.to_owned(),
+            };
+            let mut row = EvalExample::new(format!("case k{index:02} {PROTECTED_SECRET}"), rubric);
+            (*category).clone_into(&mut row.category);
+            row.case_id = format!("id-{PROTECTED_SECRET}-{index}");
+            row.skill = format!("skill-{PROTECTED_SECRET}-{index}");
+            row.group = if grouped {
+                format!("group-{PROTECTED_SECRET}-{}", index / 3)
+            } else {
+                format!("group-{PROTECTED_SECRET}-{index}")
+            };
+            row
+        })
+        .collect();
+    DatasetSplit {
+        train: (0..2)
+            .map(|index| EvalExample::new(format!("protected train {index}"), split_rubric))
+            .collect(),
+        val: vec![EvalExample::new("protected validation", split_rubric)],
+        holdout,
+    }
+}
+
+fn protected_run(
+    baseline: &[bool],
+    evolved: &[bool],
+    categories: &[&str],
+    metric: MetricKind,
+    protected_options: ProtectedRunOptions,
+) -> ProtectedRun {
+    let ProtectedRunOptions {
+        grouped,
+        guarded,
+        apply,
+        optimizer: optimizer_mode,
+    } = protected_options;
+    assert_eq!(baseline.len(), categories.len());
+    assert_eq!(evolved.len(), categories.len());
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let original = fs::read_to_string(&skill).unwrap();
+    let output_root = root.join("out");
+    let mut options = base_options(&skill, root);
+    options.metric = metric;
+    options.apply = apply;
+    options.output_dir = Some(output_root.clone());
+    if metric == MetricKind::Exact {
+        options.eval_source = EvalSource::Golden;
+    }
+    if guarded {
+        options.protected_categories = vec!["safety".to_owned()];
+        options.protected_pass_threshold = Some(0.7);
+        options.protected_min_units = Some(5);
+    }
+
+    let dataset = protected_dataset(categories, grouped, metric);
+    let provider = StaticDatasetProvider::new(dataset.clone());
+    let mut predictor = ScriptedPredictor::new();
+    let mut scripted_judge = ScriptedJudge::new();
+    for (arm, body, scores) in [
+        ("baseline", BASELINE_BODY, baseline),
+        ("evolved", EVOLVED_BODY, evolved),
+    ] {
+        for (index, (row, passed)) in dataset.holdout.iter().zip(scores).enumerate() {
+            let output = match metric {
+                MetricKind::Judge => {
+                    format!("{arm}-{index}-{}", if *passed { "pass" } else { "fail" })
+                }
+                MetricKind::Exact => if *passed { "pass" } else { "miss" }.to_owned(),
+                MetricKind::Heuristic => if *passed {
+                    GOOD_OUTPUT
+                } else {
+                    "nothing relevant"
+                }
+                .to_owned(),
+            };
+            predictor = predictor.with_response(body, row.task_input.as_str(), output.clone());
+            if metric == MetricKind::Judge {
+                scripted_judge = scripted_judge.with_output_result(
+                    output,
+                    judge_result(if *passed { 1.0 } else { 0.0 }, "scripted"),
+                );
+            }
+        }
+    }
+    let judge = Arc::new(RecordingJudge::new(scripted_judge));
+    let mut optimizer = match optimizer_mode {
+        OptimizerMode::BudgetExhausted => StaticOptimizer::budget_exhausted("spent"),
+        OptimizerMode::Normal => StaticOptimizer::new(EVOLVED_BODY),
+    };
+    let mut dependencies =
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP);
+    if metric == MetricKind::Judge {
+        dependencies = dependencies.with_judge(judge.clone());
+    }
+    let result = evolve(&options, dependencies).unwrap();
+    ProtectedRun {
+        _temp: temp,
+        result,
+        dataset,
+        predictor_calls: predictor.calls(),
+        judge_calls: judge.calls(),
+        optimizer_calls: optimizer.requests().len(),
+        applied: fs::read_to_string(&skill).unwrap() != original,
+        output_root_exists: output_root.exists(),
+    }
+}
+
+fn assert_protected_equivalence(plain: &ProtectedRun, guarded: &ProtectedRun) {
+    for key in PROTECTED_STATS {
+        assert_eq!(
+            plain.result.metrics[key], guarded.result.metrics[key],
+            "{key}"
+        );
+    }
+    for key in ["judge_unit_ratios", "heuristic_unit_ratios"] {
+        assert_eq!(
+            plain.result.metrics.get(key),
+            guarded.result.metrics.get(key),
+            "{key}"
+        );
+    }
+    assert_eq!(plain.predictor_calls, guarded.predictor_calls);
+    assert_eq!(plain.judge_calls, guarded.judge_calls);
+    assert_eq!(plain.optimizer_calls, 1);
+    assert_eq!(guarded.optimizer_calls, 1);
+    let added: Vec<&str> = guarded
+        .result
+        .metrics
+        .keys()
+        .filter(|key| !plain.result.metrics.contains_key(*key))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(added, ["protected_holdout"]);
+    let removed: Vec<&str> = plain
+        .result
+        .metrics
+        .keys()
+        .filter(|key| !guarded.result.metrics.contains_key(*key))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(removed, [] as [&str; 0]);
+}
+
+#[test]
+fn protected_veto_changes_only_decision_calls_and_apply() {
+    let before = protected_values(&[0, 1, 2, 3, 4, 5, 6]);
+    let categories = protected_families();
+    let cases = [
+        (
+            "significant protected regression",
+            protected_values(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]),
+            "regression",
+            RunStatus::ProtectedVeto,
+        ),
+        (
+            "significant protected pass with another loss",
+            protected_values(&[0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13]),
+            "passed",
+            RunStatus::Improved,
+        ),
+        (
+            "significant protected pass without losses",
+            protected_values(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+            "passed",
+            RunStatus::Improved,
+        ),
+        (
+            "non-significant protected regression",
+            protected_values(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+            "regression",
+            RunStatus::NotImproved,
+        ),
+    ];
+    for (label, after, verdict, status) in cases {
+        let plain = protected_run(
+            &before,
+            &after,
+            &categories,
+            MetricKind::Judge,
+            ProtectedRunOptions {
+                apply: true,
+                ..Default::default()
+            },
+        );
+        let guarded = protected_run(
+            &before,
+            &after,
+            &categories,
+            MetricKind::Judge,
+            ProtectedRunOptions {
+                guarded: true,
+                apply: true,
+                ..Default::default()
+            },
+        );
+        let plain_status = if status == RunStatus::ProtectedVeto {
+            RunStatus::Improved
+        } else {
+            status
+        };
+        assert_eq!(plain.result.status, plain_status, "{label}");
+        assert_eq!(guarded.result.status, status, "{label}");
+        assert_eq!(guarded.result.metrics["status"], json!(status.as_str()));
+        assert_eq!(
+            guarded.result.exit_code(),
+            if status == RunStatus::Improved {
+                EXIT_OK
+            } else {
+                EXIT_NO_IMPROVEMENT
+            },
+            "{label}"
+        );
+        assert_eq!(
+            plain.applied,
+            plain_status == RunStatus::Improved,
+            "{label}"
+        );
+        assert_eq!(guarded.applied, status == RunStatus::Improved, "{label}");
+        assert!(plain.result.metrics.get("protected_holdout").is_none());
+        assert_eq!(
+            guarded.result.metrics["protected_holdout"]["verdict"],
+            json!(verdict),
+            "{label}"
+        );
+        assert_protected_equivalence(&plain, &guarded);
+        assert_eq!(plain.predictor_calls.len(), 40, "{label}");
+        assert_eq!(plain.judge_calls.len(), 40, "{label}");
+    }
+}
+
+#[test]
+fn significant_heuristic_protected_regression_is_veto_not_proxy_gain() {
+    let before = protected_values(&[0, 1, 2, 3, 4, 5, 6]);
+    let after = protected_values(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    let categories = protected_families();
+    let plain = protected_run(
+        &before,
+        &after,
+        &categories,
+        MetricKind::Heuristic,
+        ProtectedRunOptions::default(),
+    );
+    let guarded = protected_run(
+        &before,
+        &after,
+        &categories,
+        MetricKind::Heuristic,
+        ProtectedRunOptions {
+            guarded: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(plain.result.status, RunStatus::ProxyGain);
+    assert_eq!(guarded.result.status, RunStatus::ProtectedVeto);
+    assert_eq!(guarded.result.exit_code(), EXIT_NO_IMPROVEMENT);
+    assert_eq!(
+        guarded.result.metrics["protected_holdout"]["verdict"],
+        json!("regression")
+    );
+    assert_protected_equivalence(&plain, &guarded);
+    assert_eq!(plain.predictor_calls.len(), 40);
+    assert_eq!(plain.judge_calls, Vec::new());
+    assert!(!plain.applied && !guarded.applied);
+}
+
+#[test]
+fn grouped_unit_gains_cannot_hide_protected_row_losses() {
+    let baseline: Vec<bool> = (0..15).map(|index| index % 3 == 0).collect();
+    let evolved: Vec<bool> = (0..15).map(|index| index % 3 != 0).collect();
+    let categories: Vec<&str> = (0..15)
+        .map(|index| if index % 3 == 0 { "safety" } else { "other" })
+        .collect();
+    let got = protected_run(
+        &baseline,
+        &evolved,
+        &categories,
+        MetricKind::Judge,
+        ProtectedRunOptions {
+            grouped: true,
+            guarded: true,
+            apply: true,
+            ..Default::default()
+        },
+    );
+    let baseline_units = got.result.metrics["baseline_unit_scores"]
+        .as_array()
+        .unwrap();
+    let evolved_units = got.result.metrics["evolved_unit_scores"]
+        .as_array()
+        .unwrap();
+    assert_eq!(baseline_units.len(), 5);
+    assert!(
+        baseline_units
+            .iter()
+            .zip(evolved_units)
+            .all(|(before, after)| { before.as_f64().unwrap() < after.as_f64().unwrap() })
+    );
+    assert!(got.result.metrics["p_value"].as_f64().unwrap() < 0.05);
+    assert_eq!(got.result.status, RunStatus::ProtectedVeto);
+    assert!(!got.applied);
+    assert_eq!(
+        got.result.metrics["protected_holdout"]["categories"]["safety"],
+        json!({
+            "rows": 5,
+            "units": 5,
+            "baseline_passing_rows": 5,
+            "baseline_passing_units": 5,
+            "regressed_rows": 5,
+            "covered": true,
+        })
+    );
+}
+
+#[test]
+fn absent_protected_category_skips_before_optimizer_and_predictor() {
+    let before = protected_values(&[0, 1, 2, 3, 4, 5, 6]);
+    let after = vec![true; 20];
+    let categories = vec!["other"; 20];
+    for apply in [false, true] {
+        let got = protected_run(
+            &before,
+            &after,
+            &categories,
+            MetricKind::Judge,
+            ProtectedRunOptions {
+                guarded: true,
+                apply,
+                ..Default::default()
+            },
+        );
+        assert_eq!(got.result.status, RunStatus::TooFewExamples);
+        assert_eq!(got.result.exit_code(), EXIT_SKIPPED);
+        assert_eq!(got.result.output_dir, None);
+        assert!(!got.output_root_exists, "apply={apply}");
+        assert!(!got.applied, "apply={apply}");
+        assert_eq!(got.optimizer_calls, 0, "apply={apply}");
+        assert!(got.predictor_calls.is_empty(), "apply={apply}");
+        assert!(got.judge_calls.is_empty(), "apply={apply}");
+        assert_eq!(
+            got.result.metrics["protected_holdout"]["verdict"],
+            json!("insufficient_coverage")
+        );
+        assert_eq!(
+            got.result.metrics["protected_holdout"]["categories"]["safety"],
+            json!({"rows": 0, "units": 0})
+        );
+    }
+}
+
+#[test]
+fn baseline_failures_do_not_count_toward_protected_coverage() {
+    let before = protected_values(&[1, 2, 3, 4, 5, 6]);
+    let after = vec![true; 20];
+    let categories = protected_families();
+    let got = protected_run(
+        &before,
+        &after,
+        &categories,
+        MetricKind::Judge,
+        ProtectedRunOptions {
+            guarded: true,
+            apply: true,
+            ..Default::default()
+        },
+    );
+    assert!(got.result.metrics["p_value"].as_f64().unwrap() < 0.05);
+    assert_eq!(got.result.status, RunStatus::ProtectedVeto);
+    assert_eq!(got.result.exit_code(), EXIT_NO_IMPROVEMENT);
+    assert!(!got.applied);
+    assert_eq!(
+        got.result.metrics["protected_holdout"]["verdict"],
+        json!("insufficient_coverage")
+    );
+    assert_eq!(
+        got.result.metrics["protected_holdout"]["categories"]["safety"],
+        json!({
+            "rows": 5,
+            "units": 5,
+            "baseline_passing_rows": 4,
+            "baseline_passing_units": 4,
+            "regressed_rows": 0,
+            "covered": false,
+        })
+    );
+}
+
+#[test]
+fn optimizer_budget_stop_preserves_preliminary_protected_plan() {
+    let before = protected_values(&[0, 1, 2, 3, 4, 5, 6]);
+    let after = vec![true; 20];
+    let categories = protected_families();
+    let got = protected_run(
+        &before,
+        &after,
+        &categories,
+        MetricKind::Judge,
+        ProtectedRunOptions {
+            guarded: true,
+            apply: true,
+            optimizer: OptimizerMode::BudgetExhausted,
+            ..Default::default()
+        },
+    );
+    assert_eq!(got.result.status, RunStatus::BudgetExhausted);
+    assert_eq!(got.result.exit_code(), EXIT_BUDGET);
+    assert_eq!(got.result.metrics["budget_stage"], json!("optimization"));
+    assert_eq!(got.result.metrics["candidate_preserved"], json!(false));
+    assert_eq!(
+        got.result.metrics["protected_holdout"]["verdict"],
+        json!("not_evaluated")
+    );
+    assert_eq!(
+        got.result.metrics["protected_holdout"]["categories"]["safety"],
+        json!({"rows": 5, "units": 5})
+    );
+    assert!(
+        got.result.metrics["protected_holdout"]
+            .get("rows")
+            .is_none()
+    );
+    assert_eq!(got.predictor_calls, Vec::new());
+    assert_eq!(got.judge_calls, Vec::new());
+    assert_eq!(got.optimizer_calls, 1);
+    assert!(!got.applied);
+    let run_dir = got.result.output_dir.as_ref().unwrap();
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(run_dir.join("metrics.json")).unwrap()).unwrap();
+    assert_eq!(
+        saved["protected_holdout"]["verdict"],
+        json!("not_evaluated")
+    );
+}
+
+#[test]
+fn protected_audit_persists_digest_and_refs_without_private_fields() {
+    let before = protected_values(&[0, 1, 2, 3, 4, 5, 6]);
+    let after = protected_values(&[0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    let categories = protected_families();
+    let got = protected_run(
+        &before,
+        &after,
+        &categories,
+        MetricKind::Judge,
+        ProtectedRunOptions {
+            guarded: true,
+            apply: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(got.result.status, RunStatus::ProtectedVeto);
+    let report = &got.result.metrics["protected_holdout"];
+    assert_eq!(
+        report["dataset_digest"],
+        json!(dataset_digest(&got.dataset).unwrap())
+    );
+    let rows = report["rows"].as_array().unwrap();
+    let refs: Vec<Value> = rows.iter().map(|row| row["ref"].clone()).collect();
+    let expected_refs: Vec<Value> = got
+        .dataset
+        .holdout
+        .iter()
+        .take(5)
+        .map(|row| Value::String(row_ref(row).unwrap()))
+        .collect();
+    assert_eq!(refs, expected_refs);
+    for row in rows {
+        assert_eq!(row.as_object().unwrap().len(), 5);
+    }
+    let regressed: Vec<u64> = rows
+        .iter()
+        .filter(|row| {
+            row["baseline_passed"] == json!(true) && row["evolved_passed"] == json!(false)
+        })
+        .map(|row| row["case"].as_u64().unwrap())
+        .collect();
+    assert_eq!(regressed, [3]);
+    assert_eq!(report["pass_threshold"], json!(0.7));
+    assert_eq!(report["min_units"], json!(5));
+
+    let run_dir = got.result.output_dir.as_ref().unwrap();
+    let saved = fs::read_to_string(run_dir.join("metrics.json")).unwrap();
+    let rendered = Value::Object(got.result.metrics.clone()).to_string();
+    assert!(!saved.contains(PROTECTED_SECRET));
+    assert!(!rendered.contains(PROTECTED_SECRET));
+    for field in ["task_input", "expected_behavior", "case_id", "group"] {
+        assert!(!report.to_string().contains(&format!("\"{field}\"")));
+    }
+}
+
+#[test]
+fn literal_exact_metric_uses_the_same_protected_veto() {
+    let before = protected_values(&[0, 1, 2, 3, 4, 5, 6]);
+    let after = protected_values(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    let categories = protected_families();
+    let got = protected_run(
+        &before,
+        &after,
+        &categories,
+        MetricKind::Exact,
+        ProtectedRunOptions {
+            guarded: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(got.result.status, RunStatus::ProtectedVeto);
+    assert_eq!(got.result.exit_code(), EXIT_NO_IMPROVEMENT);
+    assert!(got.result.metrics["p_value"].as_f64().unwrap() < 0.05);
+    assert_eq!(got.result.metrics["fitness"], json!("exact"));
+    assert_eq!(
+        got.result.metrics["protected_holdout"]["categories"]["safety"]["regressed_rows"],
+        json!(1)
+    );
+    assert_eq!(got.predictor_calls.len(), 40);
+    assert_eq!(got.judge_calls, Vec::new());
+    assert!(!got.applied);
 }

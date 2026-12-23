@@ -17,6 +17,7 @@ use num_rational::BigRational;
 use num_traits::{One, ToPrimitive, Zero};
 use serde_json::Value;
 
+use crate::grade_reuse::{GradeReuse, supports as supports_grade_reuse};
 use crate::json::{DumpOptions, PyJson, digest_pyjson, dump_python, round_f64, true_divide};
 use crate::query_cache::{QueryCache, QueryView, supports};
 use crate::routing::validate_candidate;
@@ -1055,6 +1056,11 @@ pub struct DevelopOptions {
     /// The report is unchanged, field for field; replay keeps the public
     /// grader and unsupported selectors fall back to it.
     pub query_cache: bool,
+    /// Reuse complete candidate losses across this call's seeds and methods.
+    ///
+    /// Replay always uses a fresh public grader. The report and search budgets
+    /// are unchanged, and unsupported selectors fall back to full grading.
+    pub reuse_grades: bool,
     /// Replay every search seed with a fresh public grader.
     ///
     /// The default replays only the first seed of each method. A successful
@@ -1082,7 +1088,7 @@ pub fn develop<S: BuildHasher>(
     )
 }
 
-/// Run development with explicit cache and replay options.
+/// Run development with explicit cache, grade-reuse, and replay options.
 pub fn develop_with_options<S: BuildHasher>(
     catalog: &SkillCatalog,
     train: &RoutingDataset,
@@ -1140,7 +1146,7 @@ pub fn develop_with_options<S: BuildHasher>(
     let task_count = u64::try_from(tasks.len()).unwrap_or(u64::MAX);
     let budget = policies.saturating_mul(task_count);
 
-    // Search graders may share the call-local decision cache; replay never does.
+    // Search graders may share call-local work; replay always uses a fresh public grader.
     let query_cache = match options
         .query_cache
         .then(|| supports(&selector).then(|| QueryCache::new(catalog, &selector)))
@@ -1148,6 +1154,11 @@ pub fn develop_with_options<S: BuildHasher>(
     {
         Some(built) => Some(built?),
         None => None,
+    };
+    let mut reuse = if options.reuse_grades && supports_grade_reuse(&selector) {
+        Some(GradeReuse::new(catalog, &slots, train, &selector)?)
+    } else {
+        None
     };
     let mut runs: HashMap<&'static str, Vec<RunRow>> = HashMap::new();
     let mut run_json_entries: Vec<(&'static str, PyJson)> = Vec::new();
@@ -1167,10 +1178,25 @@ pub fn develop_with_options<S: BuildHasher>(
                 method: method.to_owned(),
                 radius: Some(u64::try_from(MAX_EDITS).unwrap_or(8)),
             };
-            let result = search(
-                |policy: &[u64], task: &String| grader.grade(policy, task.as_str()),
-                &config,
-            )?;
+            let result = match reuse.as_mut() {
+                Some(reuse) => {
+                    let grade = reuse.wrap(
+                        catalog,
+                        &slots,
+                        train,
+                        &selector,
+                        |policy: &[u64], task: &String| grader.grade(policy, task.as_str()),
+                    )?;
+                    search(grade, &config)
+                }
+                None => search(
+                    |policy: &[u64], task: &String| grader.grade(policy, task.as_str()),
+                    &config,
+                ),
+            }?;
+            if let Some(reuse) = &reuse {
+                reuse.check(catalog, &slots, train, &selector)?;
+            }
             if options.replay_all || seed == seeds[0] {
                 let mut replay_grader = make_grader(catalog, &slots, train, &selector)?;
                 replay_result(
@@ -1227,6 +1253,9 @@ pub fn develop_with_options<S: BuildHasher>(
         let json_rows = PyJson::Array(rows.iter().map(RunRow::to_pyjson).collect());
         run_json_entries.push((method, json_rows));
         runs.insert(method, rows);
+    }
+    if let Some(reuse) = reuse.as_mut() {
+        reuse.close();
     }
     if let Some(cache) = &query_cache {
         cache.close();
@@ -1609,6 +1638,7 @@ struct CliArgs {
     policies: i64,
     replay_all: bool,
     query_cache: bool,
+    reuse_grades: bool,
     output: Option<PathBuf>,
 }
 
@@ -1627,6 +1657,7 @@ fn parse_cli(argv: &[String]) -> CliParse {
     let mut policies: i64 = 60;
     let mut replay_all = false;
     let mut query_cache = false;
+    let mut reuse_grades = false;
     let mut output: Option<PathBuf> = None;
     let mut index = 0_usize;
     while index < argv.len() {
@@ -1641,6 +1672,11 @@ fn parse_cli(argv: &[String]) -> CliParse {
         }
         if argument == "--query-cache" {
             query_cache = true;
+            index += 1;
+            continue;
+        }
+        if argument == "--reuse-grades" {
+            reuse_grades = true;
             index += 1;
             continue;
         }
@@ -1707,6 +1743,7 @@ fn parse_cli(argv: &[String]) -> CliParse {
         policies,
         replay_all,
         query_cache,
+        reuse_grades,
         output,
     })
 }
@@ -1718,7 +1755,7 @@ pub fn main(argv: &[String]) -> i32 {
     let parsed = match parse_cli(argv) {
         CliParse::Help => {
             println!(
-                "usage: hermes-evolve-factory catalog --skills-dir PATH [--dataset PATH] [--seeds N] [--first-seed N] [--policies N] [--replay-all] [--query-cache] [--output PATH]"
+                "usage: hermes-evolve-factory catalog --skills-dir PATH [--dataset PATH] [--seeds N] [--first-seed N] [--policies N] [--replay-all] [--query-cache] [--reuse-grades] [--output PATH]"
             );
             return 0;
         }
@@ -1754,6 +1791,7 @@ pub fn main(argv: &[String]) -> i32 {
     }
     let options = DevelopOptions {
         query_cache: parsed.query_cache,
+        reuse_grades: parsed.reuse_grades,
         replay_all: parsed.replay_all,
     };
     let report = match run_benchmark_with_options(

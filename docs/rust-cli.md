@@ -78,6 +78,13 @@ keep their upstream names and meanings. `--seed`, `--significance-alpha`, and th
 global `--json` flag are port additions. The global flag is accepted before or
 after a subcommand and stripped before forwarding to delegated surfaces.
 
+Repeatable `--protect-category CATEGORY`, `--protect-pass-threshold SCORE`, and
+`--protect-min-units N` configure the optional protected-row veto. All three must
+be supplied together; names must be nonblank and unique after trimming, the score
+must be finite and in `(0, 1]`, and the minimum must be positive. A significant
+edit that breaks a protected baseline-passing row records `protected_veto` and
+cannot be applied. See [protected behavior](skills.md#protect-behavior-that-already-works).
+
 ### Live HTTP and file safety
 
 `--dry-run` performs preflight without loading a dataset, constructing an HTTP
