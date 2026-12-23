@@ -109,6 +109,13 @@ def main(argv=None) -> int:
     matched.add_argument("--plan", required=True, help="arms and roster fixed before scoring")
     matched.add_argument("--plan-sha256", required=True, help="plan digest recorded before scoring")
     matched.add_argument("--gate", required=True, help="metrics.json from the evolve_skill run")
+    placebo = sub.add_parser("content-placebo", help="hold a learned skill whose gain other text could explain")
+    placebo.add_argument("results", help="scored attempts for all four arms")
+    placebo.add_argument("--plan", required=True, help="arms, roster and budget fixed before scoring")
+    placebo.add_argument("--plan-sha256", required=True, help="plan digest recorded before scoring")
+    placebo.add_argument("--texts", required=True, help="learned, unrelated and reminder bodies")
+    placebo.add_argument("--matched-plan", required=True, help="plan of the earlier matched-baselines run")
+    placebo.add_argument("--matched", required=True, help="output of that run")
     queue = sub.add_parser("queue-outcome", help="compare what two gates ship from the same ordered queues")
     queue.add_argument("traces", help="recorded decisions of both gates")
     queue.add_argument("--labels", required=True, help="independent outcome of every proposal")
@@ -230,6 +237,24 @@ def main(argv=None) -> int:
                 raise ValueError("gate report digest mismatch")
             print(json.dumps({**result, **digests}, sort_keys=True))
             return int(result["decision"] != "clears")
+        if a.cmd == "content-placebo":
+            from hashlib import sha256
+            from .content_placebo import compare as compare_placebo
+            raw = {k: Path(getattr(a, k)).read_bytes() for k in ("plan", "texts", "results", "matched_plan", "matched")}
+            digests = {f"{k}_sha256": sha256(v).hexdigest() for k, v in raw.items()}
+            if digests["plan_sha256"] != a.plan_sha256:
+                raise ValueError("plan digest mismatch")
+            try:
+                data = {k: json.loads(v, object_pairs_hook=_unique, parse_constant=_finite, parse_float=_finite) for k, v in raw.items()}
+            except RecursionError as exc:
+                raise ValueError("JSON is nested too deeply") from exc
+            result = compare_placebo(**data)
+            if digests["matched_sha256"] != data["plan"]["matched_sha256"]:
+                raise ValueError("matched report digest mismatch")
+            if data["matched"].get("plan_sha256") != digests["matched_plan_sha256"]:
+                raise ValueError("matched report used another plan")
+            print(json.dumps({**result, **digests}, sort_keys=True))
+            return int(result["decision"] != "content_supported")
         if a.cmd == "queue-outcome":
             from hashlib import sha256
             from .queue_outcome import evaluate
