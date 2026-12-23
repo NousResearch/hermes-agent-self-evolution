@@ -1,11 +1,21 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`b104513ace9e` (2026-12-23). The previous recorded snapshot was
-`60405efee539`.
+`62013052c3c2` (2026-12-23). The previous recorded snapshot was
+`b104513ace9e`.
 
 ## Recorded delta
 
+- `b104513..6201305` is **verified** as PR #557 (`62013052c3c2`,
+  `62013052c3c23d5044c22789f0560cac4b147826`; 2 commits):
+  - PR #557 (`8ed0f21`): local bytecode invalidation for repair grading
+    including tracked symlink aliases (`docs/gates.md` updated to match
+    upstream; `hermes-evolve-verification::repair_sources` extended to detect
+    `.py` symlink aliases resolving to declared targets and map their
+    `__pycache__`, legacy `.pyc`, and redirected `PYTHONPYCACHEPREFIX`
+    bytecode entries back to the target row, while continuing to reject
+    non-target symlinks; Python-only `scripts/grade_git_pair.py` is N/A in
+    this pure-Rust workspace).
 - `60405ef..b104513` is **verified** as PRs #553-#554 (`b104513ace9e`,
   `b104513ace9e59cf4fd897c9d1aa099581ac21c6`; 4 commits, 2 upstream Python
   modules ported in Rust):

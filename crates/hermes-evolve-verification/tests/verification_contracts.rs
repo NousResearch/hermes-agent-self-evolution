@@ -1479,6 +1479,59 @@ fn repair_controller_and_resources_contracts() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn repair_sources_flags_symlink_alias_bytecode() -> TestResult {
+    let temp = tempdir()?;
+    let root = temp.path().join("root");
+    let runtime = root.join("runtime");
+    fs::create_dir_all(&runtime)?;
+    let old = b"return_old = 1";
+    fs::write(runtime.join("catalog.py"), old)?;
+    std::os::unix::fs::symlink("catalog.py", runtime.join("compat.py"))?;
+    let targets = repair_sources::targets_value(&[SourceTarget {
+        path: "runtime/catalog.py".to_owned(),
+        parent: harness::sha256(old),
+        fix: harness::sha256(b"return_new = 2"),
+    }]);
+    let clean = repair_sources::audit(&root, &targets)?;
+    assert_eq!(clean.get("ok").and_then(Value::as_bool), Some(true));
+
+    let cache = runtime.join("__pycache__");
+    fs::create_dir_all(&cache)?;
+    let alias_cache = cache.join("compat.cpython-312.pyc");
+    fs::write(&alias_cache, b"bytecode")?;
+    let direct = repair_sources::audit(&root, &targets)?;
+    assert_eq!(direct.get("ok").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        direct.pointer("/rows/0/bytecode"),
+        Some(&json!(["runtime/__pycache__/compat.cpython-312.pyc"]))
+    );
+
+    fs::remove_file(&alias_cache)?;
+    let alias_legacy = runtime.join("compat.pyc");
+    fs::write(&alias_legacy, b"bytecode")?;
+    let legacy = repair_sources::audit(&root, &targets)?;
+    assert_eq!(legacy.get("ok").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        legacy.pointer("/rows/0/bytecode"),
+        Some(&json!(["runtime/compat.pyc"]))
+    );
+
+    fs::remove_file(&alias_legacy)?;
+    let prefix = temp.path().join("cache");
+    let mirrored_runtime = prefix.join(runtime.strip_prefix("/")?);
+    fs::create_dir_all(&mirrored_runtime)?;
+    fs::write(mirrored_runtime.join("compat.cpython-312.pyc"), b"bytecode")?;
+    let redirected = repair_sources::audit_with_cache(&root, &targets, Some(&prefix))?;
+    assert_eq!(redirected.get("ok").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        redirected.pointer("/rows/0/bytecode"),
+        Some(&json!(["prefix:runtime/compat.cpython-312.pyc"]))
+    );
+    Ok(())
+}
+
 #[test]
 fn repair_sources_and_workload_contracts() -> TestResult {
     let temp = tempdir()?;

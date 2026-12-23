@@ -224,11 +224,43 @@ fn redirected_entries(root: &Path, name: &str, prefix: &Path) -> Result<Vec<Stri
 
 type SourceDigests = BTreeMap<String, String>;
 type SourceCopies = BTreeMap<String, Vec<String>>;
+/// Symlink aliases that resolve to a declared target, keyed by target path.
+///
+/// CPython names bytecode after the imported path, so `alias.py` can leave a
+/// `__pycache__/alias.*.pyc` even when the target's own cache is absent.
+type SourceAliases = BTreeMap<String, Vec<String>>;
+
+fn canonical_target_paths(root: &Path, targets: &[SourceTarget]) -> BTreeMap<PathBuf, String> {
+    let mut resolved = BTreeMap::new();
+    for target in targets {
+        if let Ok(path) = fs::canonicalize(root.join(&target.path)) {
+            resolved.entry(path).or_insert_with(|| target.path.clone());
+        }
+    }
+    resolved
+}
+
+fn symlink_alias(
+    root: &Path,
+    path: &Path,
+    targets: &BTreeMap<PathBuf, String>,
+) -> Result<Option<(String, String)>> {
+    let Ok(resolved) = fs::canonicalize(path) else {
+        return Ok(None);
+    };
+    let Some(target) = targets.get(&resolved) else {
+        return Ok(None);
+    };
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| VerificationError::Value("invalid source root".to_owned()))?;
+    Ok(Some((target.clone(), path_to_posix(relative))))
+}
 
 fn walk_python_files(
     root: &Path,
     targets: &[SourceTarget],
-) -> Result<(SourceDigests, SourceCopies)> {
+) -> Result<(SourceDigests, SourceCopies, SourceAliases)> {
     let root_metadata = fs::symlink_metadata(root)?;
     if !root_metadata.is_dir() {
         return Err(VerificationError::Io(std::io::Error::new(
@@ -237,6 +269,11 @@ fn walk_python_files(
         )));
     }
     let target_paths: BTreeSet<&str> = targets.iter().map(|target| target.path.as_str()).collect();
+    let canonical_targets = canonical_target_paths(root, targets);
+    let mut aliases: SourceAliases = targets
+        .iter()
+        .map(|target| (target.path.clone(), Vec::new()))
+        .collect();
     let mut sources: BTreeMap<String, String> = BTreeMap::new();
     let mut copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for target in targets {
@@ -288,9 +325,16 @@ fn walk_python_files(
             if filename.strip_suffix(".py").is_none() {
                 continue;
             }
-            if metadata.file_type().is_symlink()
-                || !fs::metadata(&path).is_ok_and(|meta| meta.is_file())
-            {
+            if metadata.file_type().is_symlink() {
+                if let Some((target, alias)) = symlink_alias(root, &path, &canonical_targets)? {
+                    aliases.entry(target).or_default().push(alias);
+                    continue;
+                }
+                return Err(VerificationError::Value(
+                    "nonregular Python source".to_owned(),
+                ));
+            }
+            if !fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
                 return Err(VerificationError::Value(
                     "nonregular Python source".to_owned(),
                 ));
@@ -310,7 +354,7 @@ fn walk_python_files(
             }
         }
     }
-    Ok((sources, copies))
+    Ok((sources, copies, aliases))
 }
 
 /// Audit a source tree against frozen target revisions.
@@ -331,8 +375,8 @@ pub fn audit_with_cache(root: &Path, targets: &Value, prefix: Option<&Path>) -> 
             "redirected bytecode cache root is not a directory".to_owned(),
         ));
     }
-    let (sources, mut moved) = walk_python_files(root, &parsed)?;
-    let mut cached = collect_bytecode(root, &parsed, prefix)?;
+    let (sources, mut moved, aliases) = walk_python_files(root, &parsed)?;
+    let mut cached = collect_bytecode(root, &parsed, &aliases, prefix)?;
     for entries in cached.values_mut() {
         entries.sort();
     }
@@ -364,12 +408,23 @@ pub fn audit_with_cache(root: &Path, targets: &Value, prefix: Option<&Path>) -> 
 fn collect_bytecode(
     root: &Path,
     targets: &[SourceTarget],
+    aliases: &SourceAliases,
     prefix: Option<&Path>,
 ) -> Result<BTreeMap<String, Vec<String>>> {
-    let target_paths: BTreeSet<&str> = targets.iter().map(|target| target.path.as_str()).collect();
+    let mut source_targets: BTreeMap<String, String> = BTreeMap::new();
     let mut cached: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for target in targets {
         cached.insert(target.path.clone(), Vec::new());
+        source_targets
+            .entry(target.path.clone())
+            .or_insert_with(|| target.path.clone());
+        if let Some(target_aliases) = aliases.get(&target.path) {
+            for alias in target_aliases {
+                source_targets
+                    .entry(alias.clone())
+                    .or_insert_with(|| target.path.clone());
+            }
+        }
     }
     let mut pending = vec![(root.to_path_buf(), 0_usize)];
     let mut entries_seen = 0_usize;
@@ -422,8 +477,8 @@ fn collect_bytecode(
                 .map_err(|_| VerificationError::Value("invalid source root".to_owned()))?
                 .to_path_buf();
             let source = bytecode_source(&relative, filename);
-            if target_paths.contains(source.as_str())
-                && let Some(entry) = cached.get_mut(&source)
+            if let Some(target) = source_targets.get(&source)
+                && let Some(entry) = cached.get_mut(target)
             {
                 entry.push(path_to_posix(&relative));
             }
@@ -431,7 +486,12 @@ fn collect_bytecode(
     }
     if let Some(prefix) = prefix {
         for target in targets {
-            let extra = redirected_entries(root, &target.path, prefix)?;
+            let mut extra = redirected_entries(root, &target.path, prefix)?;
+            if let Some(target_aliases) = aliases.get(&target.path) {
+                for alias in target_aliases {
+                    extra.extend(redirected_entries(root, alias, prefix)?);
+                }
+            }
             if let Some(entry) = cached.get_mut(&target.path) {
                 entry.extend(extra);
             }
