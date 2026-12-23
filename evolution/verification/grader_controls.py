@@ -3,7 +3,8 @@
   python -m evolution.verification.grader_controls controls.json --plan plan.json --grader FILE -- CMD...
 
 CMD must run FILE, the grader whose digest the plan pins. It is called once per answer as `CMD... TASK VARIANT`
-with the answer on standard input, and prints true or false. Runs no model. Exit codes: 0 every bad answer failed
+with the answer on standard input, and prints true or false. Name every other file the verdict depends on with
+--helper FILE (repeatable) to have later campaign commands refuse if one changed. Runs no model. Exit codes: 0 every bad answer failed
 and every good one passed; 1 hold; 2 refused.
 """
 import argparse
@@ -82,6 +83,10 @@ def run(plan, controls, command, timeout=60):
             **{k: plan[k] for k in ("tasks_sha256", "grader_sha256")}}
 
 
+def file_digests(paths):
+    return {str(Path(p).absolute()): sha256(Path(p).read_bytes()).hexdigest() for p in paths}
+
+
 def check_report(report, plan):
     """Refuse a stage whose grader was not shown to work on every planned task and variant."""
     need(isinstance(report, dict) and report.get("scope") == SCOPE, "not a grader control report")
@@ -91,6 +96,10 @@ def check_report(report, plan):
          "grader controls do not cover the planned tasks and variants")
     need(report.get("decision") == "sees_listed_faults",
          f"grader controls hold: {[*(report.get('missed') or []), *(report.get('rejected') or [])][:3]}")
+    if "files" in report:  # recorded only with --helper
+        now = file_digests(report["files"])
+        changed = [path for path, digest in report["files"].items() if now[path] != digest]
+        need(not changed, f"changed since the grader controls ran: {changed}")
 
 
 def main(argv=None):
@@ -99,6 +108,7 @@ def main(argv=None):
     p.add_argument("controls", type=Path)
     p.add_argument("--plan", required=True, type=Path)
     p.add_argument("--grader", required=True, help="the grader file, as written in CMD")
+    p.add_argument("--helper", action="append", default=[], help="another file the grader's verdict depends on")
     p.add_argument("command", nargs="+", help="after --; prints true or false")
     a = p.parse_args(argv)
     try:
@@ -107,7 +117,11 @@ def main(argv=None):
         check_placebo_plan(plan)
         need(a.grader in a.command, "the command does not run the grader file")
         need(sha256(Path(a.grader).read_bytes()).hexdigest() == plan["grader_sha256"], "grader is not the planned one")
+        files = file_digests([a.grader, *a.helper]) if a.helper else {}
         report = {**run(plan, controls, a.command), "controls_sha256": sha256(raw).hexdigest()}
+        if files:
+            need(file_digests(files) == files, "a grader file changed while the controls ran")
+            report["files"] = files
         print(json.dumps(report, sort_keys=True))
         return int(report["decision"] == "hold")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, subprocess.TimeoutExpired) as exc:

@@ -1,5 +1,7 @@
 import json
+import shutil
 import sys
+from functools import partial
 from hashlib import sha256
 
 import pytest
@@ -34,7 +36,7 @@ def cell(**change):
 def check(tmp_path, capsys):
     grader, plan_path, controls = (tmp_path / n for n in ("grade.py", "plan.json", "controls.json"))
 
-    def go(mode, control=None, plan=None, command=None, pin=None, **change):
+    def go(mode, control=None, plan=None, command=None, pin=None, helpers=(), **change):
         grader.write_text(GRADER % mode)
         if plan is None:
             plan = bundle(dict.fromkeys(ARMS, 0))["plan"]
@@ -44,7 +46,8 @@ def check(tmp_path, capsys):
         whole = {t: {v: cell(**change) for v in vs} for f in plan["families"].values() for t, vs in f.items()}
         controls.write_text(json.dumps(whole if control is None else control(whole)))
         capsys.readouterr()
-        code = main([str(controls), "--plan", str(plan_path), "--grader", str(grader), "--",
+        code = main([str(controls), "--plan", str(plan_path), "--grader", str(grader),
+                     *(x for h in helpers for x in ("--helper", str(h))), "--",
                      *(command or [sys.executable, "-I", str(grader)])])
         out, err = capsys.readouterr()
         return code, json.loads(out) if code < 2 else err
@@ -218,3 +221,73 @@ def test_incomplete_or_foreign_control_reports_are_refused(graded):
     camp.controls.pop("select")
     camp.seal()
     assert "each stage" in camp.do("check")[1]
+
+
+HELPED = """import json, sys
+from pathlib import Path
+from rows import same
+MODE = %r
+print(str(same(sys.stdin.read(), json.loads(Path(__file__).with_name("key.json").read_text()))).lower())
+"""
+ROWS = "def same(got, want):\n    return got.split() == want.split()\n"
+BLIND = "def same(got, want):\n    return sorted(got.split()) == sorted(want.split())\n"
+SWAPPED = "name,size\nc,1\nb,2\na,3\n"
+
+
+@pytest.fixture
+def helped(tmp_path, capsys, monkeypatch, check):
+    """A campaign whose grader imports rows.py and reads key.json."""
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setitem(globals(), "GRADER", HELPED)
+    (tmp_path / "rows.py").write_text(ROWS)
+    (tmp_path / "key.json").write_text(json.dumps(GOOD))
+
+    def go(*names):
+        run = partial(check, command=[sys.executable, str(tmp_path / "grade.py")], helpers=[tmp_path / n for n in names])
+        camp = Graded(tmp_path / "campaign", capsys, monkeypatch, run, "helped")
+        camp.use()
+        return camp
+    return go
+
+
+@pytest.mark.parametrize("name, text", [("rows.py", BLIND), ("key.json", json.dumps(SWAPPED)), ("grade.py", HELPED % "other"),
+                                        ("rows.py", None)])
+def test_changed_grader_file_stops_the_campaign(helped, tmp_path, name, text):
+    camp, path = helped("rows.py", "key.json"), tmp_path / name
+    assert camp.do("check")[0] == 0
+    old = path.read_bytes()
+    path.write_text(text) if text else path.unlink()
+    code, err = camp.do("check")
+    assert code == 2 and name in err
+    path.write_bytes(old)
+    assert camp.do("check")[0] == 0
+
+
+def test_helper_edited_before_confirmation_cannot_confirm_wrong_answers(helped, tmp_path):
+    for names, want in (((), (0, "content_supported")), (("rows.py", "key.json"), (2, "rows.py"))):
+        (tmp_path / "rows.py").write_text(ROWS)
+        camp = helped(*names)
+        for name, wins in (("alpha", 3), ("beta", 6)):
+            camp.ledger("new", name, "select")
+            camp.fill(name, "select", wins)
+        assert camp.do("select")[0] == 0
+        (tmp_path / "rows.py").write_text(BLIND)
+        camp.fill("beta", "confirm", 6, answer=SWAPPED)
+        code, got = camp.do("confirm")
+        assert code == want[0] and want[1] in (got["decision"] if code == 0 else got)
+        shutil.rmtree(camp.root)
+
+
+def test_helpers_are_recorded_only_when_named(helped, tmp_path):
+    assert all("files" not in report for _, report in helped().reports.values())
+    shutil.rmtree(tmp_path / "campaign")
+    for _, report in helped("rows.py").reports.values():
+        assert report["files"] == {str(tmp_path / n): sha256((tmp_path / n).read_bytes()).hexdigest() for n in ("grade.py", "rows.py")}
+
+
+def test_helper_edited_while_the_controls_run_is_refused(check, tmp_path, monkeypatch):
+    helper = tmp_path / "log.py"
+    helper.write_text("")
+    monkeypatch.setitem(globals(), "GRADER", GRADER + f"open({str(helper)!r}, 'a').write('#')\n")
+    code, err = check("strict", helpers=[helper])
+    assert code == 2 and "while the controls ran" in err
