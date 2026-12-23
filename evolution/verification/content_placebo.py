@@ -108,18 +108,20 @@ def _cell(plan, row, seen):
     return attempts[-1]["passed"], len(attempts) > 1
 
 
-def _contrast(plan, score, control, *, exact=False):
-    """Mean gain over equally weighted families, tested by flipping whole families."""
-    means = {arm: [sum(Fraction(sum(all(score[arm, t, v, r] for v in vs) for r in range(plan["repeats"])),
-                                plan["repeats"]) for t, vs in members.items()) / len(members)
-                   for members in plan["families"].values()] for arm in ("learned", control)}
-    gain = (sum(means["learned"]) - sum(means[control])) / len(plan["families"])
+def _contrast(plan, score, control, *, exact=False, units=None):
+    """Mean gain over equally weighted units, tested by flipping whole units. A family is one unit unless grouped."""
+    units = units or [[family] for family in plan["families"]]
+    by_family = {arm: {family: sum(Fraction(sum(all(score[arm, t, v, r] for v in vs) for r in range(plan["repeats"])),
+                                            plan["repeats"]) for t, vs in members.items()) / len(members)
+                       for family, members in plan["families"].items()} for arm in ("learned", control)}
+    means = {arm: [sum(got[f] for f in unit) / len(unit) for unit in units] for arm, got in by_family.items()}
+    gain = (sum(means["learned"]) - sum(means[control])) / len(units)
     p = paired_permutation_pvalue(means[control], means["learned"], exact_max_n=24)
     return {"gain_points": gain * 100 if exact else round(float(gain * 100), 2), "p_value": p,
             "shown": gain * 100 >= plan["min_gain_points"] and p < ALPHA}
 
 
-def compare(plan, texts, results, matched_plan, matched, recorded=None, *, exact_gains=False):
+def compare(plan, texts, results, matched_plan, matched, recorded=None, *, exact_gains=False, units=None):
     tasks = check_placebo_plan(plan)
     need(("attempt_ledger" in plan) == (recorded is not None), "plan and command disagree about an attempt ledger")
     size = check_texts(plan, texts)
@@ -154,6 +156,8 @@ def compare(plan, texts, results, matched_plan, matched, recorded=None, *, exact
     unscored = {a: sum(k[0] == a and s is None for k, s in score.items()) for a in ARMS}
     report = {"scope": SCOPE, "families": len(plan["families"]), "size": size, "requests": requests,
               "retried_rows": {a: sum(k[0] == a for k in retried) for a in ARMS}, "unscored_rows": unscored}
+    if units is not None:
+        report["independent_units"] = len(units)
     if recorded is not None:
         # Their requests are unknown, so the request totals are lower bounds for these arms.
         report["unfinished_attempts"] = {a: sum("requests" not in one for k, group in recorded.items() if k[0] == a
@@ -162,13 +166,13 @@ def compare(plan, texts, results, matched_plan, matched, recorded=None, *, exact
     if any(unscored.values()):
         return {**report, "decision": "hold" if reasons else "unknown",
                 "reasons": [*reasons, "unscored rows"], "against": None}
-    against = {c: _contrast(plan, score, c, exact=exact_gains) for c in ARMS[1:]}
+    against = {c: _contrast(plan, score, c, exact=exact_gains, units=units) for c in ARMS[1:]}
     reasons += [f"gain over {c} not shown" for c in ARMS[1:] if not against[c]["shown"]]
     decision = "hold" if reasons else "content_supported"
     if retried and not reasons:
         # Which runs lost their score may depend on the arm. Count every retry against the learned text.
         worst = {**score, **{k: k[0] != "learned" for k in retried}}
         reasons = [f"gain over {c} depends on retried rows" for c in ARMS[1:]
-                   if not _contrast(plan, worst, c)["shown"]]
+                   if not _contrast(plan, worst, c, units=units)["shown"]]
         decision = "unknown" if reasons else decision
     return {**report, "decision": decision, "reasons": reasons, "against": against}
