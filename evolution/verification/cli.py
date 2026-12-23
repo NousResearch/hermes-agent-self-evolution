@@ -116,6 +116,7 @@ def main(argv=None) -> int:
     placebo.add_argument("--texts", required=True, help="learned, unrelated and reminder bodies")
     placebo.add_argument("--matched-plan", required=True, help="plan of the earlier matched-baselines run")
     placebo.add_argument("--matched", required=True, help="output of that run")
+    placebo.add_argument("--attempts", help="attempt ledger; required when the plan sets attempt_ledger")
     queue = sub.add_parser("queue-outcome", help="compare what two gates ship from the same ordered queues")
     queue.add_argument("traces", help="recorded decisions of both gates")
     queue.add_argument("--labels", required=True, help="independent outcome of every proposal")
@@ -248,6 +249,11 @@ def main(argv=None) -> int:
                 data = {k: json.loads(v, object_pairs_hook=_unique, parse_constant=_finite, parse_float=_finite) for k, v in raw.items()}
             except RecursionError as exc:
                 raise ValueError("JSON is nested too deeply") from exc
+            if a.attempts:
+                from .attempt_ledger import read as read_attempts
+                ledger = Path(a.attempts).read_bytes()
+                digests["attempts_sha256"] = sha256(ledger).hexdigest()
+                data["recorded"] = read_attempts(ledger, data["plan"], a.plan_sha256)
             result = compare_placebo(**data)
             if digests["matched_sha256"] != data["plan"]["matched_sha256"]:
                 raise ValueError("matched report digest mismatch")

@@ -62,7 +62,8 @@ def check_texts(plan, texts):
 
 
 def check_placebo_plan(plan):
-    need(isinstance(plan, dict) and set(plan) == PLAN, "plan has missing or extra fields")
+    need(isinstance(plan, dict) and set(plan) - {"attempt_ledger"} == PLAN, "plan has missing or extra fields")
+    need(plan.get("attempt_ledger", True) is True, "attempt_ledger must be true or left out")
     need(all(_digest(plan[k]) for k in (*SHARED, "matched_sha256", "base_sha256")), "plan needs its digests")
     arms, families = plan["arms"], plan["families"]
     need(isinstance(arms, dict) and set(arms) == set(ARMS) and arms["absent"] is None,
@@ -90,9 +91,13 @@ def _cell(plan, row, seen):
     attempts, artifact = row["attempts"], plan["arms"][row["arm"]]
     need(isinstance(attempts, list) and 1 <= len(attempts) <= plan["max_attempts"], "row broke the attempt limit")
     for i, one in enumerate(attempts):
-        need(isinstance(one, dict) and set(one) == ATTEMPT, "attempt has missing or extra fields")
+        lost = "attempt_ledger" in plan and isinstance(one, dict) and set(one) == {"run", "passed"}
+        need(lost or isinstance(one, dict) and set(one) == ATTEMPT, "attempt has missing or extra fields")
         need(_name(one["run"]) and one["run"] not in seen, "run is unnamed or reused")
         seen.add(one["run"])
+        if lost:  # started, but left no outcome
+            need(one["passed"] is None, "an unfinished attempt has a score")
+            continue
         need(one["loaded"] == ([] if artifact is None else [artifact]), "run loaded other skills than its arm's")
         need(one["base_sha256"] == plan["base_sha256"], "run started from another state")
         need(one["settings_sha256"] == plan["settings_sha256"], "run used other model settings")
@@ -114,8 +119,9 @@ def _contrast(plan, score, control):
             "shown": gain * 100 >= plan["min_gain_points"] and p < ALPHA}
 
 
-def compare(plan, texts, results, matched_plan, matched):
+def compare(plan, texts, results, matched_plan, matched, recorded=None):
     tasks = check_placebo_plan(plan)
+    need(("attempt_ledger" in plan) == (recorded is not None), "plan and command disagree about an attempt ledger")
     size = check_texts(plan, texts)
     check_plan(matched_plan)
     need(plan["tasks_sha256"] != matched_plan["tasks_sha256"] and tasks.keys().isdisjoint(matched_plan["scenarios"]),
@@ -138,13 +144,20 @@ def compare(plan, texts, results, matched_plan, matched):
         score[key], again = _cell(plan, row, seen)
         if again:
             retried.add(key)
-        requests[row["arm"]] += sum(one["requests"] for one in row["attempts"])
+        requests[row["arm"]] += sum(one.get("requests", 0) for one in row["attempts"])
     need(set(score) == {(a, t, v, r) for a in ARMS for t, vs in tasks.items() for v in vs
                         for r in range(plan["repeats"])}, "every arm must cover exactly the planned runs")
+    if recorded is not None:
+        from .attempt_ledger import check_complete
+        check_complete(recorded, results)
 
     unscored = {a: sum(k[0] == a and s is None for k, s in score.items()) for a in ARMS}
     report = {"scope": SCOPE, "families": len(plan["families"]), "size": size, "requests": requests,
               "retried_rows": {a: sum(k[0] == a for k in retried) for a in ARMS}, "unscored_rows": unscored}
+    if recorded is not None:
+        # Their requests are unknown, so the request totals are lower bounds for these arms.
+        report["unfinished_attempts"] = {a: sum("requests" not in one for k, group in recorded.items() if k[0] == a
+                                                for one in group) for a in ARMS}
     reasons = [] if matched["decision"] == "clears" else [f"matched baselines: {matched['decision']}"]
     if any(unscored.values()):
         return {**report, "decision": "hold" if reasons else "unknown",
