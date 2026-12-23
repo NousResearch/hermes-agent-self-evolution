@@ -412,8 +412,7 @@ json.dump(out, sys.stdout)
 
 
 def run_cpython(units: dict[str, tuple[Unit, dict]], cases: list[list]) -> dict[str, list[str]]:
-    """Run *validated* sources in an isolated child (-I -S, empty builtins except min/max/abs,
-    CPU/memory rlimits, timeout). Only whitelisted ASTs reach here."""
+    """Run *validated* sources in an isolated child (-I -S, empty builtins except min/max/abs; rlimits on POSIX, 60s timeout everywhere). Only whitelisted ASTs reach here."""
     job = {"fns": {k: (u.src, u.fn.name, consts) for k, (u, consts) in units.items()}, "cases": cases}
     r = subprocess.run([sys.executable, "-I", "-S", "-c", _RUNNER], input=json.dumps(job), text=True,
                        capture_output=True, timeout=60, env={"PATH": "/usr/bin:/bin"}, cwd="/")
