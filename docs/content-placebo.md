@@ -40,6 +40,27 @@
 | 1 | `unknown` | A row has no score, or the result depends on retried rows |
 | 2 | none | Unmatched, contaminated, reused, over-budget or malformed evidence |
 
+## Record every attempt
+
+A results file written after the fact can leave out runs that crashed, were interrupted or failed before a retry. To have the producer record them, set `"attempt_ledger": true` in the plan before pinning its digest, then launch every run through the recorder:
+
+```
+python -m evolution.verification.attempt_ledger new attempts.jsonl --plan plan.json
+python -m evolution.verification.attempt_ledger run attempts.jsonl --plan plan.json \
+    --arm learned --task rename-file --variant short --repeat 0 -- ./run-one.sh ...
+python -m evolution.verification.attempt_ledger results attempts.jsonl --plan plan.json > results.json
+python -m evolution.verification content-placebo results.json ... --attempts attempts.jsonl
+```
+
+The command prints one JSON object with the attempt fields above except `run`, and nothing else, on standard output. Send logs to standard error. A valid failure is final even on nonzero exit. A reported pass on nonzero exit is unscored but retains the request count. Recorder exit 0 means saved, not passed. Concurrent launches of the same cell are refused until the recorder exits. Keep the adjacent `.locks` directory intact during recording; use one ledger path and stop orphaned commands before resuming. The start line is on disk before the command launches, so a killed recorder, a crash or unusable output leaves an unfinished attempt (`{"run": "...", "passed": null}`). It counts as an unscored attempt: it uses up the attempt limit, and a retried row is counted against the learned text.
+
+- **Continue** an interrupted panel by running the remaining rows against the same ledger. `new` never overwrites one.
+- **Retry** only rows without a score. The recorder refuses a second run of a scored row, or one over the limit, before launch. Retries start again from the planned base state. Work resumed from a half-finished run must report its real starting state, which the scorer refuses.
+- The scorer refuses results that omit, add, move or change a recorded run, and a plan that asks for a ledger cannot be scored without it.
+- The requests of unfinished attempts are unknown. `requests` is then a lower bound; `unfinished_attempts` shows for which arms.
+
+This assumes every run goes through the recorder, one ledger is kept per plan, and the command reports honestly. A run launched outside it, a discarded ledger or an edited file with matching results is not detected. Local Unix files only (`flock`); no network drives.
+
 ## Limits
 
 `hold` does not prove the texts are equal; the panel may be too small. Five families is only the least that can reach p < 0.05. One unrelated text and one reminder do not stand for all of them. The text checks miss a paraphrase of the lesson, so read the control yourself. Digests show that the files agree, not that the runs happened as declared, and arm order is not checked.
