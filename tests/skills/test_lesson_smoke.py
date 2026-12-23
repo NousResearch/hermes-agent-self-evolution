@@ -1,5 +1,7 @@
 """Offline tests for the one-request lesson smoke. No network: the HTTPS client is a fixture."""
 import hashlib
+import http.client
+import io
 import json
 import socket
 
@@ -766,3 +768,115 @@ def test_plans_saved_before_cache_write_pricing_still_verify(tmp_path, monkeypat
                          (dict(plan, reserve_basis=None), 2), (dict(plan, reserve_basis="plain"), 2), (plan, 0)):
         plan_path.write_text(json.dumps(change))
         assert lesson_smoke.main(["verify", str(out)]) == code
+
+
+def _http(tmp_path, monkeypatch, name, raw):
+    """Run and verify the CLI over the real http.client parser on exact response bytes, then EOF or an error."""
+    sent = []
+
+    class Raw(io.RawIOBase):
+        def __init__(self):
+            self.parts = [raw] if isinstance(raw, bytes) else list(raw)
+
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            if self.parts and isinstance(self.parts[0], Exception):
+                raise self.parts[0]
+            data = self.parts.pop(0) if self.parts else b""
+            buffer[:len(data[:len(buffer)])] = data[:len(buffer)]
+            if data[len(buffer):]:
+                self.parts.insert(0, data[len(buffer):])
+            return min(len(data), len(buffer))
+
+    class Sock:
+        def sendall(self, data):
+            sent.append(data)
+
+        def makefile(self, mode):
+            return io.BufferedReader(Raw())
+
+        def close(self):
+            pass
+
+    class Conn(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = Sock()
+
+    monkeypatch.setattr(nous.http.client, "HTTPSConnection", Conn)
+    monkeypatch.setenv("NOUS_API_KEY", "offline-fixture")
+    out = tmp_path / f"{name}.json"
+    code = lesson_smoke.main(_args(out))
+    assert sum(s.startswith(b"POST ") for s in sent) == 1
+    (receipt,) = map(json.loads, out.with_suffix(".receipts.jsonl").read_text().splitlines())
+    row = json.loads(out.read_text())
+    assert receipt["cost"] == row["cost"] == 0.0004  # the charge survives acceptance and refusal alike
+    if code:
+        assert receipt["stream_failed"] is True and "output_sha256" not in receipt and SECRET not in json.dumps(row)
+    return code, lesson_smoke.main(["verify", str(out)]), row.get("reason")
+
+
+SSE = [PAID + b"\n\n", DONE + b"\n\n"]
+OK = b"HTTP/1.1 200 OK\r\n"
+CHUNKED = OK + b"Transfer-Encoding: chunked\r\n\r\n"
+
+
+def _chunks(*parts, end=b"0\r\n\r\n"):
+    return CHUNKED + b"".join(b"%x\r\n%s\r\n" % (len(p), p) for p in parts) + end
+
+
+def _length(body, declared=None):
+    return OK + b"Content-Length: %d\r\n\r\n" % (len(body) if declared is None else declared) + body
+
+
+@pytest.mark.parametrize("raw", [
+    _chunks(*SSE), _length(b"".join(SSE)),
+    _chunks(b"".join(SSE)), _chunks(*[bytes([b]) for b in b"".join(SSE)]),       # chunks need not match events
+    _chunks(PAID + b"\n\n", DONE), _length(PAID + b"\n\n" + DONE),                # [DONE] without a newline
+    _chunks(*SSE, end=b"000;x=y\r\nX-Trailer: 1\r\n\r\n"),                       # extension and trailer
+    _chunks(*SSE).replace(b"Transfer-Encoding: chunked", b"transfer-encoding: Chunked"),
+    _chunks(*SSE, b": later bytes are not interpreted\n\n"),
+    OK + b"Connection: close\r\n\r\n" + b"".join(SSE),                          # EOF-delimited: unchanged
+    [_chunks(*SSE, end=b""), b"0", b"\r", b"\n\r", b"\n"],                        # terminator split across reads
+])
+def test_complete_http_framing_is_accepted(tmp_path, monkeypatch, raw):
+    assert _http(tmp_path, monkeypatch, "s", raw) == (0, 0, None)
+
+
+@pytest.mark.parametrize("raw", [_chunks(*SSE), _chunks(PAID + b"\n\n", DONE), _chunks(*SSE, end=b"0\r\nX: 1\r\n\r\n"),
+                                 _chunks(*SSE, end=b"0a\r\n: comment\n\r\n0\r\n\r\n"), _length(b"".join(SSE))])
+def test_every_cut_after_done_is_billing_only(tmp_path, monkeypatch, raw):
+    for cut in range(raw.index(DONE) + len(DONE), len(raw)):
+        code, verified, reason = _http(tmp_path, monkeypatch, f"s{cut}", raw[:cut])
+        assert (code, verified) == (3, 4), raw[cut - 8:cut]
+        assert "cut short" in reason or reason.startswith("IncompleteRead"), reason  # cut inside the [DONE] line
+    assert _http(tmp_path, monkeypatch, "whole", raw) == (0, 0, None)
+
+
+@pytest.mark.parametrize("raw, reason", [
+    (_length(b"".join(SSE), 5000), "cut short"),
+    (_chunks(*SSE).replace(b"Transfer-Encoding:", b"Content-Length: 9\r\nTransfer-Encoding:"), "unusable"),
+    (_chunks(*SSE, end=b"zz\r\n\r\n"), "cut short"),
+    (_chunks(PAID + b"\n\n", DONE, end=b"\r\n"), "cut short"),  # blank size line, swallowed by http.client's peek
+    ([_chunks(*SSE, end=b""), ConnectionResetError("reset")], "cut short"),
+    ([_chunks(*SSE, end=b""), TimeoutError("timed out")], "cut short"),
+    (_chunks(*SSE, b"x" * 70000), "kept going"),
+    (OK + b"Content-Length: many\r\n\r\n" + b"".join(SSE), "unusable"),
+    (_length(b"".join(SSE)).replace(b"\r\n\r\n", b"\r\nContent-Length: 9\r\n\r\n", 1), "unusable"),
+    (_chunks(*SSE).replace(b": chunked", b": gzip, chunked"), "unusable"),
+])
+def test_unproven_http_framing_is_billing_only(tmp_path, monkeypatch, raw, reason):
+    code, verified, actual = _http(tmp_path, monkeypatch, "s", raw)
+    assert (code, verified) == (3, 4) and reason in actual
+
+
+@pytest.mark.parametrize("parts, reason", [
+    ([PAID + b"\n\n"], "without [DONE]"),
+    ([_chunk([], usage=USAGE) + b"\n\n", _chunk(_reply(), **MODEL) + b"\n\n", DONE + b"\n\n"], "without a finish"),
+    ([PAID + b"\n\n", _chunk(_reply("", finish_reason="stop")) + b"\n\n", DONE + b"\n\n"], "after its finish"),
+])
+@pytest.mark.parametrize("framed", [lambda parts: _chunks(*parts), lambda parts: _length(b"".join(parts))])
+def test_complete_framing_never_excuses_a_stream_violation(tmp_path, monkeypatch, parts, reason, framed):
+    code, verified, actual = _http(tmp_path, monkeypatch, "s", framed(parts))
+    assert (code, verified) == (3, 4) and reason in actual

@@ -19,7 +19,8 @@ unusable charges leave ``cost`` null. ``reported_costs`` lists them only when th
 two distinct entries (null marks an unusable one); a sole unusable charge leaves just the null
 ``cost``. A key repeated anywhere fails the smoke, but only a repeated root ``usage`` or
 ``usage.cost`` makes the charge unusable. ``[DONE]`` ends the
-reply; later bytes are never read, so a charge sent there is not seen here. ``verify`` checks
+reply; later bytes are never interpreted, so a charge sent there is not seen here. A chunked or
+Content-Length body must also arrive whole: one cut after ``[DONE]`` is billing-only. ``verify`` checks
 the exact row and receipt shapes, value types and the baseline ``arm``. Every flag is required; an unknown mode, mismatched model, request count
 other than 1, or a worst-case charge above ``--max-usd`` exits 2 before any file or
 client exists. There are no retries and no fallback route.

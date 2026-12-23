@@ -110,6 +110,8 @@ _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}")
 # Once the reply is over (a finish or a violation) only billing can still arrive. These bound the
 # wait for [DONE]; a 4096-token reply needs about 8k lines.
 _BILLING_LINES, _BILLING_SECONDS = 16384, 60
+# Only a blank line and the end of the HTTP body should follow [DONE].
+_TAIL_BYTES = 65536
 
 
 def is_model_id(value):
@@ -125,12 +127,58 @@ def is_charge(value):
     return type(value) in (int, float) and 0 <= value <= sys.float_info.max
 
 
+class _FramingLines:
+    """A chunked body's file that remembers the last size or trailer line ``http.client`` read.
+
+    ``http.client`` accepts EOF in place of the blank line that ends a chunked body, and a size line
+    cut to "0", so its own end-of-body state cannot prove the body arrived whole.
+    """
+
+    def __init__(self, fp):
+        self._fp, self.last = fp, None
+
+    def readline(self, *args):
+        self.last = self._fp.readline(*args)
+        return self.last
+
+    def __getattr__(self, name):
+        return getattr(self._fp, name)
+
+
+def _framing_error(response, framing):
+    """Read a declared-length or chunked body to its end; None if it arrived whole.
+
+    The bytes are discarded uninterpreted. A body with neither header ends at EOF, so a cut there
+    is undetectable; it is left unread and still relies on [DONE] alone.
+    """
+    encodings = response.headers.get_all("Transfer-Encoding", [])
+    lengths = response.headers.get_all("Content-Length", [])
+    if not encodings and not lengths:
+        return None
+    if encodings:
+        if lengths or len(encodings) != 1 or not response.chunked:
+            return "Nous response has unusable body framing"
+    elif len(set(lengths)) != 1 or not re.fullmatch("[0-9]+", lengths[0]):
+        return "Nous response has unusable body framing"
+    size, deadline = 0, time.monotonic() + _BILLING_SECONDS
+    try:
+        while data := response.read1(_TAIL_BYTES):
+            size += len(data)
+            if size > _TAIL_BYTES or time.monotonic() > deadline:
+                return "Nous response kept going after [DONE]"
+    except (OSError, http.client.HTTPException):
+        return "Nous response body was cut short"
+    whole = (response.chunk_left is None and framing.last in (b"\r\n", b"\n")) if encodings else response.length == 0
+    return None if whole else "Nous response body was cut short"
+
+
 class _SmokeStream:
     """Strict reader for the lesson smoke scope only; the continuation parser is unchanged.
 
     ``data: [DONE]`` is the terminal sentinel of the OpenAI-style SSE stream (SSE itself has none).
-    It ends the reply: nothing after it is read, so nothing after it is accepted, refused or
+    It ends the reply: nothing after it is interpreted, so no later event is accepted, refused or
     billed here. A server that sends a charge after [DONE] can only be reconciled at the Portal.
+    The rest of the HTTP body is only read to prove that its declared framing arrived whole.
 
     Before [DONE], every nonempty ``choices`` list holds exactly one index-0 choice, whose
     ``finish_reason`` is absent, null, "stop" or "length"; no choice may follow the finish, while
@@ -153,6 +201,10 @@ class _SmokeStream:
     def read(self, response):
         """Fill the shared evidence; return whether the last usage update was partial, or raise."""
         lines, deadline, done = 0, None, False
+        framed = isinstance(response, http.client.HTTPResponse)  # line fixtures have no HTTP framing
+        if framed and response.chunked:
+            response.fp = _FramingLines(response.fp)
+        framing = response.fp if framed else None  # http.client drops its own reference at the end
         try:
             for line in response:
                 if line.startswith(b"event:") and line[6:].strip() == b"error":
@@ -177,6 +229,8 @@ class _SmokeStream:
             self._refuse("Nous stream reached [DONE] without a finish")
         elif not done:
             self._refuse("Nous stream ended without [DONE]")
+        if framed and self.violation is None and (error := _framing_error(response, framing)):
+            self._refuse(error)
         if self.violation is not None:
             raise self.violation
         return self.partial
