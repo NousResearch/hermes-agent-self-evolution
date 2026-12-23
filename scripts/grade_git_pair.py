@@ -3,7 +3,7 @@
 Runs the checkout's own pytest three times under evidence collection:
   broken   = SOURCE as of --base,
   fixed    = SOURCE as currently checked out,
-  control  = the --base bytes plus a trailing comment (must never be credited).
+  control  = the --base bytes plus a trailing comment (must repeat broken's outcomes exactly).
 Then grades fixed and control against broken. SOURCE and every --overlay are
 restored byte for byte afterwards, even on error.
 
@@ -63,7 +63,8 @@ def _run(checkout, python, source, tests, tag, out, also=(), extra_env=None):
 
 def _grade(broken, candidate, out, name):
     panel = out / f"{name}-panel.json"
-    nodes = candidate["report"]["execution_order"]
+    # Collected, not executed: a run that stops early must not shrink its own contract.
+    nodes = candidate["report"]["collection_order"]
     panel.write_text(json.dumps(dict(required=nodes, targets=broken["report"]["failed"],
                                      baseline=broken, candidate=candidate)), encoding="utf-8")
     proc = subprocess.run([sys.executable, "-B", "-m", "evolution.verification", "repair-outcome", str(panel)],
@@ -129,7 +130,14 @@ def grade(checkout, source, tests, base, python, overlays=(), out=None, also=(),
                   exits={t: r["shell_exit"] for t, r in runs.items()},
                   fix=_grade(runs["broken"], runs["fixed"], out, "fix"),
                   control=_grade(runs["broken"], runs["control"], out, "control"), evidence=str(out))
-    result["credited"] = result["fix"]["decision"] == "repair_only" and result["control"]["decision"] != "repair_only"
+    # A refused control is not a held one: a skip, error or lost test there can hide a target that flaked green.
+    inventory = sorted(runs["broken"]["report"]["collection_order"])
+    complete = all(sorted(run["report"][key]) == inventory for run in runs.values()
+                   for key in ("collection_order", "execution_order"))
+    result["control_reproduced"] = (result["control"] == dict(exit=1, decision="hold")
+                                    and runs["control"]["report"]["nodes"] == runs["broken"]["report"]["nodes"])
+    result["credited"] = (complete and result["control_reproduced"]
+                          and result["fix"] == dict(exit=0, decision="repair_only"))
     return result
 
 

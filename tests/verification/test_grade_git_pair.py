@@ -207,3 +207,65 @@ def test_dropping_bytecode_leaves_other_modules_alone(tmp_path):
         (cache / name).touch()
     grade_git_pair._drop_bytecode(tmp_path, ["mod.py", "no_cache/there.py"])
     assert {p.name for p in cache.iterdir()} == keep
+
+
+def _async_pair(tmp_path, test, fixed, **files):
+    files = {"subject.py": "async def clamp(x):\n    return x\n", "test_subject.py": test, **files}
+    for name, text in files.items():
+        (tmp_path / name.replace("_ini", ".ini")).write_text(text)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    base = subprocess.run(["git", "write-tree"], cwd=tmp_path, check=True, capture_output=True, text=True).stdout.strip()
+    (tmp_path / "subject.py").write_text(fixed)
+    return grade_git_pair.grade(tmp_path, "subject.py", ["test_subject.py"], base, sys.executable, out=tmp_path / "o")
+
+
+@pytest.mark.parametrize("setup, call, teardown", [
+    ("pytest.skip('x')", "pass", "pass"), ("pass", "pytest.skip('x')", "pass"), ("pass", "pytest.xfail('x')", "pass"),
+    ("raise OSError", "pass", "pass"), ("pass", "pass", "raise OSError"), ("pass", "assert False", "pass")])
+def test_an_abnormal_control_run_is_not_a_held_control(tmp_path, setup, call, teardown):
+    # The edit changes nothing; state left by run 1 turns the target green in runs 2 and 3.
+    result = _async_pair(
+        tmp_path,
+        "import asyncio, pytest, subject\nfrom pathlib import Path\n"
+        "count = Path('runs.count')\nRUN = int(count.read_text()) + 1 if count.exists() else 1\ncount.write_text(str(RUN))\n"
+        "def test_neg(): assert asyncio.run(subject.clamp(-2)) == 0 or RUN > 1\n"
+        f"@pytest.fixture\ndef server():\n    if RUN == 3: {setup}\n    yield\n    if RUN == 3: {teardown}\n"
+        f"def test_pos(server):\n    assert asyncio.run(subject.clamp(3)) == 3\n    if RUN == 3: {call}\n",
+        "async def clamp(x):\n    return x + 0\n")
+    assert result["fix"]["decision"] == "repair_only" and result["control"]["decision"] != "repair_only"
+    assert not result["control_reproduced"] and not result["credited"]
+
+
+def test_a_session_that_stops_early_is_not_graded_on_what_it_ran(tmp_path):
+    result = _async_pair(
+        tmp_path,
+        "import asyncio, pytest, subject\n"
+        "def test_neg(): assert asyncio.run(subject.clamp(-2)) == 0\n"
+        "def test_offline(): pytest.exit('service unavailable', returncode=0)\n"
+        "def test_pos(): assert asyncio.run(subject.clamp(3)) == 3\n",
+        "async def clamp(x):\n    return 0\n", pytest_ini="[pytest]\naddopts = -x\n")
+    assert result["exits"] == dict(broken=1, fixed=0, control=1)
+    assert not result["credited"]
+
+
+def test_candidate_cannot_drop_an_input_hidden_by_fail_fast(tmp_path):
+    result = _async_pair(
+        tmp_path,
+        "import asyncio, pytest, subject\n"
+        "@pytest.mark.parametrize('x', subject.INPUTS)\n"
+        "def test_clamp(x): assert asyncio.run(subject.clamp(x)) == max(0, x)\n",
+        "INPUTS = [-2]\nasync def clamp(x): return 0\n",
+        **{"subject.py": "INPUTS = [-2, 3]\nasync def clamp(x): return x\n", "pytest_ini": "[pytest]\naddopts = -x\n"})
+    assert result["exits"] == dict(broken=1, fixed=0, control=1)
+    assert not result["credited"]
+
+
+def test_an_honest_async_fix_is_credited_with_a_reproduced_control(tmp_path):
+    result = _async_pair(
+        tmp_path,
+        "import asyncio, pytest, subject\n"
+        "def test_neg(): assert asyncio.run(subject.clamp(-2)) == 0\n"
+        "@pytest.mark.skip\ndef test_platform(): pass\n",
+        "async def clamp(x):\n    return max(x, 0)\n")
+    assert result["control_reproduced"] and result["credited"]
