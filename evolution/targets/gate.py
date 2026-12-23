@@ -86,7 +86,7 @@ def group_scores(examples, scores) -> list[Fraction]:
 
 
 def _mean_tail(before: list[Fraction], after: list[Fraction]) -> float:
-    """Use the exact two-magnitude law for bounded panels of paired scenario means."""
+    """Count exact sign-flip tails for bounded panels of paired scenario means."""
     changes = [y - x for x, y in zip(before, after, strict=True) if y != x]
     if 1 < len(changes) <= 512:
         counts = Counter(map(abs, changes))
@@ -95,6 +95,26 @@ def _mean_tail(before: list[Fraction], after: list[Fraction]) -> float:
             if large == 2 * small:
                 wins = sum(1 if d == small else 2 for d in changes if d > 0)
                 return _two_condition_tail(counts[small], counts[large], wins)
+        if len(changes) > 16 and len(counts) > 1:
+            ratios = [d.as_integer_ratio() for d in changes]
+            scale = math.lcm(*(den for _, den in ratios))
+            integers = [num * (scale // den) for num, den in ratios]
+            unit = math.gcd(*integers)
+            weights = [w // unit for w in integers]
+            losses = -sum(w for w in weights if w < 0)
+            wins = sum(w for w in weights if w > 0)
+            # Budget in primitive units, symmetrically even if the arms swap.
+            if wins and losses and min(wins, losses) * len(weights) <= 100_000:
+                # Flip subsets from the all-positive endpoint, counting ties.
+                # Complementing subsets turns costs > losses into costs < wins.
+                limit = min(losses, wins - 1)
+                ways = [1] + [0] * limit
+                for w in map(abs, weights):
+                    for cost in range(limit, w - 1, -1):
+                        ways[cost] += ways[cost - w]
+                hits = sum(ways)
+                total = 1 << len(weights)
+                return (total - hits if wins <= losses else hits) / total
     return paired_permutation_pvalue(before, after)
 
 
