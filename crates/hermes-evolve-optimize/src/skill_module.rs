@@ -527,6 +527,42 @@ impl SkillModule {
     }
 }
 
+/// A skill module that shares and claims one GEPA search's task-start cap.
+#[derive(Debug, Clone)]
+pub struct CountedSkillModule {
+    module: SkillModule,
+    task_starts: crate::gepa_budget::TaskStarts,
+}
+
+impl CountedSkillModule {
+    /// Bind a skill body to the task starts of one search.
+    pub fn new(skill_text: impl Into<String>, task_starts: crate::gepa_budget::TaskStarts) -> Self {
+        Self {
+            module: SkillModule::new(skill_text),
+            task_starts,
+        }
+    }
+
+    /// Return the current skill body.
+    pub fn skill_text(&self) -> &str {
+        self.module.skill_text()
+    }
+
+    /// Return the shared task-start identity used by this module and its clones.
+    pub const fn task_starts(&self) -> &crate::gepa_budget::TaskStarts {
+        &self.task_starts
+    }
+
+    /// Arm this evaluator and claim a task start before executing the skill.
+    pub fn forward(&self, predictor: &dyn SkillPredictor, task_input: &str) -> Result<String> {
+        self.task_starts.arm();
+        self.task_starts.claim()?;
+        self.module
+            .forward(predictor, task_input)
+            .map_err(OptimizeError::from)
+    }
+}
+
 #[cfg(test)]
 mod symlink_trust_tests {
     use std::path::Path;

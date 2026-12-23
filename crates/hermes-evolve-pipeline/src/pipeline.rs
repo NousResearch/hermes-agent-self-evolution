@@ -318,6 +318,11 @@ fn prepare_run(
     options: &PipelineOptions,
     dependencies: &PipelineDependencies<'_>,
 ) -> Result<PreparedRun> {
+    if options.cap_task_starts && options.optimizer != crate::options::OptimizerKind::Gepa {
+        return Err(PipelineError::Value(
+            "--cap-task-starts requires --optimizer gepa".to_owned(),
+        ));
+    }
     let protected = ProtectedRule::build(
         &options.protected_categories,
         options.protected_pass_threshold,
@@ -923,7 +928,7 @@ fn execute_run(
     let run = open_run(prepared, timestamp.as_deref())?;
     stages.start("optimization", prepared.factory.budget());
     let optimize_start = Instant::now();
-    let evolved_body = match optimize_candidate(
+    let (evolved_body, starts_reconciled) = match optimize_candidate(
         prepared,
         optimizer,
         &dataset,
@@ -931,9 +936,12 @@ fn execute_run(
         &metric,
         gepa_budget,
     )? {
-        OptimizeOutcome::Completed(body) => {
+        OptimizeOutcome::Completed {
+            body,
+            starts_reconciled,
+        } => {
             validate_candidate_body(prepared, &body)?;
-            body.trim().to_owned()
+            (body.trim().to_owned(), starts_reconciled)
         }
         OptimizeOutcome::BudgetExhausted => {
             return early_stop_result(
@@ -986,6 +994,9 @@ fn execute_run(
     };
     if let Some(result) = state.early_after_optimization(&evolved_full, &metric)? {
         return Ok(result);
+    }
+    if !starts_reconciled {
+        return state.task_starts_failed(&evolved_full);
     }
     if evolved_body == prepared.baseline_body.trim() {
         return state.finish(
@@ -1350,12 +1361,18 @@ fn declare_gepa_budget(
             budget.min_iterations()
         )));
     }
+    if prepared.options.cap_task_starts {
+        budget.cap_starts();
+    }
     Ok(Some(budget))
 }
 
 /// Optimizer outcome before the candidate body is trimmed and assembled.
 enum OptimizeOutcome {
-    Completed(String),
+    Completed {
+        body: String,
+        starts_reconciled: bool,
+    },
     BudgetExhausted,
     /// The optimizer failed with a model-class error; the run is recorded.
     Failed(String),
@@ -1395,10 +1412,17 @@ fn optimize_candidate(
         gepa_budget: gepa_budget.as_mut(),
     };
     let result = optimizer.optimize(&mut request);
+    let starts_reconciled = request
+        .gepa_budget
+        .as_deref()
+        .is_none_or(GepaBudget::starts_reconciled);
     let report = request.gepa_budget.as_deref().map(GepaBudget::report);
     prepared.gepa_budget_report.replace(report);
     match result {
-        Ok(body) => Ok(OptimizeOutcome::Completed(body)),
+        Ok(body) => Ok(OptimizeOutcome::Completed {
+            body,
+            starts_reconciled,
+        }),
         Err(PipelineError::BudgetExhausted(_)) => Ok(OptimizeOutcome::BudgetExhausted),
         Err(PipelineError::Optimizer(_)) => {
             Ok(OptimizeOutcome::Failed("OptimizerError".to_owned()))
@@ -1507,6 +1531,24 @@ impl RunState<'_> {
         self.preserve_candidate(evolved_full)?;
         let mut extra = value_map([
             ("failure_stage", Value::String("optimization".to_owned())),
+            ("candidate_preserved", Value::Bool(true)),
+        ]);
+        insert_null_scores(&mut extra);
+        self.finish(RunStatus::EvaluationFailed, extra)
+    }
+
+    /// Refuse a holdout verdict when physical starts do not match logical charges.
+    fn task_starts_failed(&self, evolved_full: &str) -> Result<EvolveResult> {
+        self.preserve_candidate(evolved_full)?;
+        let mut extra = value_map([
+            ("failure_stage", Value::String("optimization".to_owned())),
+            (
+                "message",
+                Value::String(
+                    "Task starts do not match the GEPA cases charged. No holdout verdict."
+                        .to_owned(),
+                ),
+            ),
             ("candidate_preserved", Value::Bool(true)),
         ]);
         insert_null_scores(&mut extra);

@@ -57,6 +57,12 @@ task retries, repeated feedback scoring, reflection and holdout evaluation do no
 that allowance. MIPRO ignores the flag and selects its automatic budget instead. See
 [evaluation allowances and counters](skills.md#what---iterations-limits).
 
+`--cap-task-starts` is GEPA-only and fails closed with any other optimizer. It counts
+physical search starts in `gepa_budget.task_starts` and reports refusals in
+`task_starts_refused`; uncapped reports omit both fields. Holdout evaluation is not
+charged as a task start. A refused, repeated, unarmed, or otherwise mismatched start
+count ends the run as `evaluation_failed` at `optimization` without a holdout verdict.
+
 `--run-tests` is a recognized upstream boolean flag, but it fails closed with an
 explicit error because the pure-Rust CLI never spawns subprocesses. `--test-cmd`
 is also recognized and refused for the same reason, including during `--dry-run`.

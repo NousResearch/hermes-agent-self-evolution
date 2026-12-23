@@ -99,6 +99,11 @@ pub(crate) fn execute(cli: &Cli, context: &CliContext) -> Result<CommandOutput, 
 
 /// Run offline skill preflight or guarded live HTTP evolution.
 fn run_skill(args: &SkillArgs, json: bool) -> Result<CommandOutput, CliError> {
+    if args.cap_task_starts && args.optimizer != crate::args::OptimizerChoice::Gepa {
+        return Err(CliError::message(
+            "--cap-task-starts requires --optimizer gepa",
+        ));
+    }
     validate_skill_paths(args)?;
     if args.test_cmd.is_some() {
         return Err(CliError::message(
@@ -138,10 +143,14 @@ fn run_skill(args: &SkillArgs, json: bool) -> Result<CommandOutput, CliError> {
         let exit_code = code.code();
         format!("status: {status}\nskill_path: {skill_path}\nexit_code: {exit_code}\n")
     };
+    let stderr = result
+        .metric("message")
+        .and_then(Value::as_str)
+        .map_or_else(String::new, |message| format!("{message}\n"));
     Ok(CommandOutput {
         code,
         stdout,
-        stderr: String::new(),
+        stderr,
     })
 }
 

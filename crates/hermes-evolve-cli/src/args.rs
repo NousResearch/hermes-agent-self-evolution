@@ -215,6 +215,9 @@ pub struct SkillArgs {
         default_value_t = 10
     )]
     pub max_iterations: usize,
+    /// GEPA only: start each search case once and count physical task starts.
+    #[arg(long = "cap-task-starts")]
+    pub cap_task_starts: bool,
     /// Significance threshold strictly between 0 and 1.
     #[arg(
         long = "significance-alpha",
@@ -832,6 +835,7 @@ impl SkillArgs {
     pub fn pipeline_options(&self) -> PipelineOptions {
         let mut options = PipelineOptions::new(self.skill.clone());
         options.iterations = self.max_iterations;
+        options.cap_task_starts = self.cap_task_starts;
         options.eval_source = self.dataset_mode.eval_source();
         options.dataset_path.clone_from(&self.dataset);
         options.optimizer = self.optimizer.optimizer_kind();

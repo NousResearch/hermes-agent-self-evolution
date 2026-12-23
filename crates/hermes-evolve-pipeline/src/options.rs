@@ -141,6 +141,8 @@ pub struct PipelineOptions {
     pub skill_name: String,
     /// GEPA logical iteration allowance; MIPRO selects its automatic budget instead.
     pub iterations: usize,
+    /// Start each GEPA search case once and reconcile physical starts with charges.
+    pub cap_task_starts: bool,
     /// Source used to obtain evaluation examples.
     pub eval_source: EvalSource,
     /// Golden dataset path, or the save directory for generated data.
@@ -225,6 +227,7 @@ impl PipelineOptions {
         Self {
             skill_name: skill_name.into(),
             iterations: 10,
+            cap_task_starts: false,
             eval_source: EvalSource::Synthetic,
             dataset_path: None,
             optimizer: OptimizerKind::Gepa,

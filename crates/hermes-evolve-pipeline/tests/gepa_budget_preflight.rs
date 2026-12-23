@@ -95,3 +95,34 @@ fn cli_refuses_a_limit_without_room_for_one_edit() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn unreconciled_task_starts_fail_before_any_holdout_verdict() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    std::fs::write(root.join("SKILL.md"), SKILL)?;
+    let mut run_options = options(root, OptimizerKind::Gepa, 2);
+    run_options.cap_task_starts = true;
+    let predictor = ScriptedPredictor::new().with_fallback("no");
+    let provider = dataset();
+    let mut optimizer = StaticOptimizer::unchanged();
+
+    let result = evolve(
+        &run_options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer).with_timestamp(TIMESTAMP),
+    )?;
+
+    assert_eq!(result.status, RunStatus::EvaluationFailed);
+    assert_eq!(result.metrics["failure_stage"], "optimization");
+    assert_eq!(
+        result.metrics["message"],
+        "Task starts do not match the GEPA cases charged. No holdout verdict."
+    );
+    assert_eq!(result.metrics["gepa_budget"]["task_starts"], 0);
+    assert_eq!(result.metrics["gepa_budget"]["task_starts_refused"], 0);
+    for key in ["baseline_score", "evolved_score", "improvement", "p_value"] {
+        assert!(result.metrics[key].is_null(), "{key}");
+    }
+    assert_eq!(predictor.calls(), [] as [(String, String); 0]);
+    Ok(())
+}

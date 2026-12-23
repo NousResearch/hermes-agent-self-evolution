@@ -1448,6 +1448,27 @@ fn live_skill_gepa_budget_matches_actual_scoring_and_declared_limit() {
 }
 
 #[test]
+fn live_skill_task_start_cap_reconciles_and_excludes_holdout() {
+    let server = MockServer::start();
+    let (_temp, root) = temp_root();
+    write_skill(&root);
+    write_golden(&root, false);
+    let mut args = skill_args(&root, &server.base_url, "exact", "gepa");
+    args.push("--cap-task-starts".to_owned());
+
+    let out = invoke(&args);
+
+    assert_improved_skill_run(&out, &root);
+    let value: Value = serde_json::from_str(&out.stdout).expect("skill JSON output");
+    let spent = &value["gepa_budget"];
+    let started = spent["task_starts"].as_u64().expect("task starts");
+    assert!(started > 0);
+    assert_eq!(spent["task_starts_refused"].as_u64(), Some(0));
+    assert_eq!(spent["evaluations_charged"].as_u64(), Some(started));
+    assert_eq!(spent["metric_calls"]["scoring"].as_u64(), Some(started));
+}
+
+#[test]
 fn live_skill_gepa_refuses_insufficient_allowance_before_http() {
     let server = MockServer::start();
     let (_temp, root) = temp_root();

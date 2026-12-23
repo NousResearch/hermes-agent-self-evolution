@@ -61,7 +61,7 @@ By default the source stays untouched. `--apply` can replace the local skill aft
 
 The `evolve` binary is the command surface of a Rust port of the Python toolkit:
 
-Synchronization through `4ad5bb0383a6` (PR #535) makes `unguarded` list only baseline lesson-like passages without a discriminating probe, so broken, unstable, dead, or errored anchors no longer count as protection; the standalone `evolve lesson-probes` command prints each unguarded passage before its `PASS`/`FAIL` summary.
+Synchronization through `3bbd448f23ba` (PR #536) adds the GEPA-only `--cap-task-starts` option, which starts each search case once, records physical starts and refusals in `gepa_budget`, and refuses a holdout verdict whenever those starts do not reconcile exactly with the logical cases charged.
 
 - `evolve skill` supports offline preflight with `--dry-run` and live OpenAI-compatible HTTP evolution using `--api-base`, `--eval-model` and `--optimizer-model`. Public remote HTTPS endpoints also require `--allow-remote-endpoint`; `--run-tests` and `--test-cmd` are always refused.
 - Offline commands and `evolve skill --dry-run` make no network calls. Guarded live HTTP permits plain HTTP for loopback and private LAN endpoints by default; public remote endpoints require HTTPS and `--allow-remote-endpoint`. Link-local and metadata endpoints are refused, proxies and redirects are disabled, and API keys are read only from environment variables named by key flags, never directly from flag values. `evolve continuation run --provider nous` likewise requires `--allow-remote-endpoint`; its built-in transport cannot service HTTPS, so an embedding caller must also supply an HTTPS transport.

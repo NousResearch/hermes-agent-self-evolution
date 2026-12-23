@@ -14,6 +14,7 @@ use hermes_evolve_lm::LmError;
 use hermes_evolve_optimize::OptimizeError;
 use hermes_evolve_optimize::gepa_budget::{GepaBudget, MINIBATCH, MetricPhase};
 use hermes_evolve_optimize::proposer::ReflectionLm;
+use hermes_evolve_optimize::skill_module::CountedSkillModule;
 use serde_json::{Value, json};
 
 use crate::error::{PipelineError, Result};
@@ -265,6 +266,9 @@ fn evaluate_slots(
     calls_made: &mut usize,
     gepa_budget: Option<&GepaBudget>,
 ) -> Result<Evaluation> {
+    let student = gepa_budget
+        .and_then(GepaBudget::task_starts)
+        .map(|starts| CountedSkillModule::new(body, starts));
     let mut records = Vec::with_capacity(examples.len());
     for example in examples {
         *calls_made = calls_made
@@ -273,10 +277,15 @@ fn evaluate_slots(
         if let Some(budget) = gepa_budget {
             budget.start_slot().map_err(map_optimize_error)?;
         }
-        let output = request
-            .predictor
-            .predict(body, &example.task_input)
-            .map_err(|error| map_predictor_error(&error))?;
+        let output = match &student {
+            Some(student) => student
+                .forward(request.predictor, &example.task_input)
+                .map_err(map_optimize_error)?,
+            None => request
+                .predictor
+                .predict(body, &example.task_input)
+                .map_err(|error| map_predictor_error(&error))?,
+        };
         let score = evaluate_metric(request, example, &output, MetricPhase::Scoring, gepa_budget)?;
         records.push(FeedbackRecord {
             example: example.clone(),

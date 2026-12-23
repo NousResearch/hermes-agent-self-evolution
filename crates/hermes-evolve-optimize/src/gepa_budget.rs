@@ -5,7 +5,7 @@
 //! the declared limit itself is never raised.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::Value;
 
@@ -15,6 +15,88 @@ use crate::error::{OptimizeError, Result};
 pub const MINIBATCH: usize = 3;
 /// Validation cases sampled before a merge receives full validation.
 pub const MERGE_SAMPLE: usize = 5;
+
+#[derive(Debug, Default)]
+struct TaskStartState {
+    started: usize,
+    refused: usize,
+    armed: bool,
+}
+
+#[derive(Debug)]
+struct TaskStartInner {
+    limit: usize,
+    state: Mutex<TaskStartState>,
+}
+
+/// Physical task starts shared by every candidate copy in one GEPA search.
+#[derive(Debug, Clone)]
+pub struct TaskStarts {
+    inner: Arc<TaskStartInner>,
+}
+
+impl TaskStarts {
+    /// Create an independent task-start allowance.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            inner: Arc::new(TaskStartInner {
+                limit,
+                state: Mutex::new(TaskStartState::default()),
+            }),
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, TaskStartState> {
+        match self.inner.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Return the maximum number of physical task starts.
+    pub fn limit(&self) -> usize {
+        self.inner.limit
+    }
+
+    /// Return the number of starts claimed so far.
+    pub fn started(&self) -> usize {
+        self.lock_state().started
+    }
+
+    /// Return the number of starts refused at the limit.
+    pub fn refused(&self) -> usize {
+        self.lock_state().refused
+    }
+
+    /// Return whether the matching search evaluator armed this handle.
+    pub fn armed(&self) -> bool {
+        self.lock_state().armed
+    }
+
+    /// Arm only the search evaluator carrying this exact handle.
+    pub fn arm(&self) {
+        self.lock_state().armed = true;
+    }
+
+    /// Claim one physical task start, refusing every claim beyond the limit.
+    pub fn claim(&self) -> Result<()> {
+        let mut state = self.lock_state();
+        if state.started >= self.inner.limit {
+            state.refused = state.refused.saturating_add(1);
+            return Err(OptimizeError::value("GEPA task-start limit reached"));
+        }
+        state.started = state
+            .started
+            .checked_add(1)
+            .ok_or_else(|| OptimizeError::value("GEPA task-start count overflow"))?;
+        Ok(())
+    }
+
+    fn snapshot(&self) -> (usize, usize, bool) {
+        let state = self.lock_state();
+        (state.started, state.refused, state.armed)
+    }
+}
 
 /// Whether a metric invocation is ordinary scoring or repeated feedback scoring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +129,10 @@ pub struct GepaBudgetReport {
     pub evaluations_charged: Option<u64>,
     /// Actual metric invocations at the reporting boundary.
     pub metric_calls: MetricCalls,
+    /// Physical task starts when the cap is active.
+    pub task_starts: Option<u64>,
+    /// Physical task starts refused when the cap is active.
+    pub task_starts_refused: Option<u64>,
 }
 
 impl GepaBudgetReport {
@@ -60,7 +146,7 @@ impl GepaBudgetReport {
             ("raised".to_owned(), Value::from(self.metric_calls.raised)),
             ("scoring".to_owned(), Value::from(self.metric_calls.scoring)),
         ]);
-        let report = BTreeMap::from([
+        let mut report = BTreeMap::from([
             (
                 "evaluation_limit".to_owned(),
                 Value::from(self.evaluation_limit),
@@ -78,6 +164,10 @@ impl GepaBudgetReport {
                 Value::Object(calls.into_iter().collect()),
             ),
         ]);
+        if let (Some(started), Some(refused)) = (self.task_starts, self.task_starts_refused) {
+            report.insert("task_starts".to_owned(), Value::from(started));
+            report.insert("task_starts_refused".to_owned(), Value::from(refused));
+        }
         Value::Object(report.into_iter().collect())
     }
 }
@@ -98,6 +188,7 @@ pub struct GepaBudget {
     minimum: usize,
     min_iterations: usize,
     state: Mutex<BudgetState>,
+    starts: Mutex<Option<TaskStarts>>,
 }
 
 impl GepaBudget {
@@ -130,6 +221,7 @@ impl GepaBudget {
             minimum,
             min_iterations,
             state: Mutex::new(BudgetState::default()),
+            starts: Mutex::new(None),
         })
     }
 
@@ -169,6 +261,37 @@ impl GepaBudget {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+
+    fn lock_starts(&self) -> MutexGuard<'_, Option<TaskStarts>> {
+        match self.starts.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Attach a fresh physical task-start cap using the declared logical limit.
+    pub fn cap_starts(&self) -> TaskStarts {
+        let starts = TaskStarts::new(self.limit);
+        *self.lock_starts() = Some(starts.clone());
+        starts
+    }
+
+    /// Return this search's task-start handle when its cap is active.
+    pub fn task_starts(&self) -> Option<TaskStarts> {
+        self.lock_starts().clone()
+    }
+
+    /// Check that physical starts reconcile exactly with logical cases charged.
+    pub fn starts_reconciled(&self) -> bool {
+        let Some(starts) = self.task_starts() else {
+            return true;
+        };
+        let (started, refused, armed) = starts.snapshot();
+        if !armed || refused != 0 {
+            return false;
+        }
+        self.lock_state().evaluations_charged == Some(started)
     }
 
     /// Record a completed optimizer checkpoint and decide whether search must stop.
@@ -245,7 +368,15 @@ impl GepaBudget {
 
     /// Snapshot logical charges and actual metric calls at one reporting boundary.
     pub fn report(&self) -> GepaBudgetReport {
+        let starts = self.task_starts();
         let state = self.lock_state();
+        let (task_starts, task_starts_refused) = starts.map_or((None, None), |starts| {
+            let (started, refused, _) = starts.snapshot();
+            (
+                Some(u64::try_from(started).unwrap_or(u64::MAX)),
+                Some(u64::try_from(refused).unwrap_or(u64::MAX)),
+            )
+        });
         GepaBudgetReport {
             evaluation_limit: u64::try_from(self.limit).unwrap_or(u64::MAX),
             iteration_reserve: u64::try_from(self.reserve).unwrap_or(u64::MAX),
@@ -253,6 +384,8 @@ impl GepaBudget {
                 .evaluations_charged
                 .map(|count| u64::try_from(count).unwrap_or(u64::MAX)),
             metric_calls: state.calls,
+            task_starts,
+            task_starts_refused,
         }
     }
 }
@@ -412,5 +545,121 @@ mod tests {
         assert!(budget.start_slot().is_ok());
         assert!(budget.start_slot().is_err());
         assert_eq!(budget.report().evaluations_charged, None);
+    }
+
+    #[test]
+    fn task_start_fields_are_reported_only_when_capped() {
+        let budget = GepaBudget::new(2, 2, 1);
+        assert!(budget.is_ok());
+        let Ok(budget) = budget else {
+            return;
+        };
+        let stock = budget.report();
+        assert_eq!(stock.task_starts, None);
+        assert_eq!(stock.task_starts_refused, None);
+        assert!(!stock.to_value().as_object().is_some_and(|report| {
+            report.contains_key("task_starts") || report.contains_key("task_starts_refused")
+        }));
+        assert!(budget.starts_reconciled());
+
+        let starts = budget.cap_starts();
+        starts.arm();
+        assert!(starts.claim().is_ok());
+        assert!(budget.start_slot().is_ok());
+        budget.complete_batch();
+        let report = budget.report();
+        assert_eq!(report.task_starts, Some(1));
+        assert_eq!(report.task_starts_refused, Some(0));
+        assert!(budget.starts_reconciled());
+        let value = report.to_value();
+        assert_eq!(value["task_starts"], json!(1));
+        assert_eq!(value["task_starts_refused"], json!(0));
+        assert_eq!(value["evaluation_limit"], json!(6));
+        assert_eq!(value["iteration_reserve"], json!(7));
+    }
+
+    #[test]
+    fn refused_start_is_never_reconciled() {
+        let budget = GepaBudget::new(1, 2, 1).map(|budget| budget.with_limit(2));
+        assert!(budget.is_ok());
+        let Ok(budget) = budget else {
+            return;
+        };
+        let starts = budget.cap_starts();
+        starts.arm();
+        assert!(starts.claim().is_ok());
+        assert!(starts.clone().claim().is_ok());
+        let message = starts.claim().err().map(|error| error.to_string());
+        assert_eq!(message.as_deref(), Some("GEPA task-start limit reached"));
+        assert!(budget.start_slot().is_ok());
+        assert!(budget.start_slot().is_ok());
+        budget.complete_batch();
+        let report = budget.report();
+        assert_eq!(report.task_starts, Some(2));
+        assert!(
+            report
+                .task_starts_refused
+                .is_some_and(|refused| refused > 0)
+        );
+        assert_eq!(report.evaluations_charged, Some(2));
+        assert!(!budget.starts_reconciled());
+    }
+
+    #[test]
+    fn unarmed_and_repeated_starts_are_not_reconciled() {
+        let unarmed = GepaBudget::new(1, 2, 1);
+        assert!(unarmed.is_ok());
+        let Ok(unarmed) = unarmed else {
+            return;
+        };
+        let starts = unarmed.cap_starts();
+        assert!(starts.claim().is_ok());
+        assert!(unarmed.start_slot().is_ok());
+        unarmed.complete_batch();
+        assert_eq!(unarmed.report().task_starts, Some(1));
+        assert_eq!(unarmed.report().evaluations_charged, Some(1));
+        assert!(!unarmed.starts_reconciled());
+
+        let repeated = GepaBudget::new(1, 2, 1);
+        assert!(repeated.is_ok());
+        let Ok(repeated) = repeated else {
+            return;
+        };
+        let starts = repeated.cap_starts();
+        starts.arm();
+        assert!(starts.claim().is_ok());
+        assert!(starts.claim().is_ok());
+        assert!(repeated.start_slot().is_ok());
+        repeated.complete_batch();
+        let report = repeated.report();
+        assert_eq!(report.task_starts, Some(2));
+        assert_eq!(report.task_starts_refused, Some(0));
+        assert_eq!(report.evaluations_charged, Some(1));
+        assert!(!repeated.starts_reconciled());
+    }
+
+    #[test]
+    fn candidate_clones_share_one_atomic_allowance() {
+        let starts = super::TaskStarts::new(4);
+        starts.arm();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..4 {
+                let starts = starts.clone();
+                let barrier = &barrier;
+                workers.push(scope.spawn(move || {
+                    barrier.wait();
+                    let _first = starts.claim();
+                    let _second = starts.claim();
+                }));
+            }
+            for worker in workers {
+                assert!(worker.join().is_ok());
+            }
+        });
+        assert_eq!(starts.started(), 4);
+        assert_eq!(starts.refused(), 4);
+        assert_eq!(starts.limit(), 4);
     }
 }

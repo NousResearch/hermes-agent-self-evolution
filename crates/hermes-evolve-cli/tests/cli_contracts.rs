@@ -492,6 +492,44 @@ fn skill_refuses_live_and_test_command_execution() {
 }
 
 #[test]
+fn skill_cap_task_starts_requires_gepa_before_effects() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let valid = root.join("skills").join("synthetic-skill").join("SKILL.md");
+    write_fixture(&valid, VALID_SKILL);
+    let valid_text = path_text(&valid);
+    let output = root.join("cap-must-not-run");
+    let output_text = path_text(&output);
+
+    let out = invoke(&[
+        "skill",
+        "--skill",
+        valid_text.as_str(),
+        "--optimizer",
+        "mipro",
+        "--cap-task-starts",
+        "--dry-run",
+        "--eval-model",
+        "test/task",
+        "--optimizer-model",
+        "test/reflection",
+        "--output-dir",
+        output_text.as_str(),
+        "--no-lesson-probes",
+    ]);
+
+    assert_eq!(out.code, 1);
+    assert_eq!(out.stdout, "");
+    assert!(
+        out.stderr
+            .contains("--cap-task-starts requires --optimizer gepa"),
+        "{}",
+        out.stderr
+    );
+    assert!(!output.exists());
+}
+
+#[test]
 fn skill_parses_all_upstream_aliases_and_live_options() {
     let args: Vec<String> = [
         "skill",
