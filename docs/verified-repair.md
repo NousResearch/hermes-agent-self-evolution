@@ -66,9 +66,12 @@ Exit codes: `0` accept, `1` rejected by policy, `2` integrity failure,
 - **Rejection cache.** Keyed by `patch_sha256:contract`; a repeat patch skips
   checks (cache hit). `replay_cache` re-runs every cached rejection and refuses
   a changed reason or contract.
-- **One-shot confirmation.** A `0600` receipt (exclusive create) records that a
-  freeze was scored; a second `confirm` on the same freeze raises. Keep the
-  receipt store private and outside the workspace.
+- **One-shot confirmation.** A `0600` receipt reserves the freeze before the
+  first confirmation check. Interruption leaves the freeze consumed, not
+  eligible for another attempt. Only a completed receipt permits replay.
+  Keep the store outside the workspace, which must contain only `tool.py`
+  with the exact UTF-8 baseline bytes (LF). Candidate bytes, including CRLF,
+  and ordered IDs through the first survivor are checked on replay.
 - **Fail-closed gates.** Acceptance requires: the full visible suite passes on
   the winner, every confirmation case passes, zero regressions versus the
   frozen baseline, a strictly positive delta, and a confirmation set that

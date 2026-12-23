@@ -47,21 +47,25 @@ def verify(events, expected_head):
 
 
 def read_source(workspace):
-    return (Path(workspace) / TOOL_FILE).read_text(encoding="utf-8")
+    root = Path(workspace)
+    path = root / TOOL_FILE
+    if list(root.iterdir()) != [path] or path.is_symlink() or not path.is_file():
+        raise ValueError("workspace must contain only the fixture tool.py")
+    return path.read_bytes().decode("utf-8")
 
 
 def apply(workspace, source):
     """Write a candidate over the tool file; return the prior content hash."""
     path = Path(workspace) / TOOL_FILE
     before = sha256(path.read_bytes())
-    path.write_text(source, encoding="utf-8")
+    path.write_bytes(source.encode())
     return before
 
 
 def revert(workspace, original):
     """Restore the trusted baseline; return the restored content hash."""
     path = Path(workspace) / TOOL_FILE
-    path.write_text(original, encoding="utf-8")
+    path.write_bytes(original.encode())
     return sha256(path.read_bytes())
 
 
@@ -82,13 +86,13 @@ def replay_patches(workspace, events, original):
                 raise ValueError("apply precondition drifted")
             if sha256(event["source"].encode()) != event["patch_sha256"]:
                 raise ValueError("recorded patch source does not match its hash")
-            (workspace / TOOL_FILE).write_text(event["source"], encoding="utf-8")
+            (workspace / TOOL_FILE).write_bytes(event["source"].encode())
             if sha256((workspace / TOOL_FILE).read_bytes()) != event["after_sha256"]:
                 raise ValueError("apply result drifted")
         elif kind == "revert":
             if sha256((workspace / TOOL_FILE).read_bytes()) != event["before_sha256"]:
                 raise ValueError("revert precondition drifted")
-            (workspace / TOOL_FILE).write_text(original, encoding="utf-8")
+            (workspace / TOOL_FILE).write_bytes(original.encode())
             if sha256((workspace / TOOL_FILE).read_bytes()) != event["after_sha256"]:
                 raise ValueError("revert result drifted")
     if read_source(workspace) != original:

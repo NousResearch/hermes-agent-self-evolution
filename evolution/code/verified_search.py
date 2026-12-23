@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import random
 import secrets
 import tempfile
@@ -340,6 +339,19 @@ def _check_frozen(manifest, frozen, report, workspace, roster):
         raise ValueError("cache does not match the freeze record")
     if report["winner"]["sha256"] != frozen["winner_sha256"]:
         raise ValueError("report winner does not match the freeze record")
+    # Search selects the first survivor. Replaying just the winner misses a
+    # different earlier candidate (including a cached rejection).
+    attempts = [e for e in report["events"] if e["kind"] in ("apply", "cache_hit")]
+    if not attempts or len(attempts) > len(roster) or attempts[-1]["candidate"] != winner["id"]:
+        raise ValueError("search prefix does not match the roster")
+    for event, candidate in zip(attempts, roster):
+        digest = sha256(candidate["source"].encode())
+        if event["kind"] == "apply":
+            matches = event["patch_sha256"] == digest
+        else:
+            matches = event["key"] == cache_key(digest, frozen["contract"])
+        if event["candidate"] != candidate["id"] or not matches:
+            raise ValueError("search prefix does not match the roster")
     return winner
 
 
@@ -350,7 +362,7 @@ def _confirm(manifest, sealed, frozen, report, workspace, candidates, *, store, 
     replay_cache(report["cache"], frozen["contract"], fixture.check)
     with tempfile.TemporaryDirectory() as directory:
         replay_ws = Path(directory)
-        (replay_ws / TOOL_FILE).write_text(fixture.BUGGY_SOURCE, encoding="utf-8")
+        (replay_ws / TOOL_FILE).write_bytes(fixture.BUGGY_SOURCE.encode())
         replay_patches(replay_ws, report["events"], fixture.BUGGY_SOURCE)
     visible_failures = [c["id"] for c in manifest["visible"]
                         if fixture.check(winner["source"], c) is not None]
@@ -358,6 +370,14 @@ def _confirm(manifest, sealed, frozen, report, workspace, candidates, *, store, 
     if visible_failures:
         reasons.append(f"full-suite gate: {len(visible_failures)} visible checks fail on the winner")
     trace = sha256(canonical(frozen))
+    if consume:
+        # Fail closed after interruption: a partial grade still used the holdout.
+        receipt = _receipt_path(store, frozen)
+        receipt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            receipt.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            raise ValueError("confirmation already consumed for this freeze") from None
     adaptive = frozen_arm = None
     if not visible_failures:
         adaptive, frozen_arm = [], []
@@ -404,17 +424,8 @@ def _confirm(manifest, sealed, frozen, report, workspace, candidates, *, store, 
     }
     verdict = dict(body, verdict_sha256=sha256(canonical(body)))
     if consume:
-        store = Path(store)
-        store.mkdir(mode=0o700, parents=True, exist_ok=True)
-        receipt = _receipt_path(store, frozen)
-        payload = canonical({"frozen_sha256": sha256(canonical(frozen)),
-                             "verdict_sha256": verdict["verdict_sha256"]})
-        try:
-            fd = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            raise ValueError("confirmation already consumed for this freeze") from None
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
+        receipt.write_bytes(canonical({"frozen_sha256": sha256(canonical(frozen)),
+                                       "verdict_sha256": verdict["verdict_sha256"]}))
     return verdict
 
 
@@ -462,7 +473,7 @@ def main():
         root = Path(directory)
         workspace, store = root / "workspace", root / "receipts"
         workspace.mkdir()
-        (workspace / TOOL_FILE).write_text(fixture.BUGGY_SOURCE, encoding="utf-8")
+        (workspace / TOOL_FILE).write_bytes(fixture.BUGGY_SOURCE.encode())
         report = search(manifest, sealed, workspace, roster, budget=args.budget)
         if report["status"] != "candidate":
             print(json.dumps({"status": report["status"], "calls": report["calls"]}))

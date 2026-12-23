@@ -26,7 +26,7 @@ def env(tmp_path):
     manifest, sealed = vs.seal(seed=2026, salt=SALT)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    (workspace / "tool.py").write_text(fixture.BUGGY_SOURCE, encoding="utf-8")
+    (workspace / "tool.py").write_bytes(fixture.BUGGY_SOURCE.encode())
     return {"manifest": manifest, "sealed": sealed, "workspace": workspace,
             "store": tmp_path / "receipts"}
 
@@ -42,6 +42,51 @@ def _freeze_confirm(env, report, roster=None):
     verdict = vs.confirm(env["manifest"], env["sealed"], frozen, report, env["workspace"],
                          roster, store=env["store"])
     return frozen, verdict
+
+
+def test_replay_binds_search_order(env):
+    report = _search(env)
+    frozen, verdict = _freeze_confirm(env, report)
+    with pytest.raises(ValueError, match="roster"):
+        vs.replay(verdict, env["manifest"], env["sealed"], frozen, report,
+                  env["workspace"], _overfit_roster(env)[0], store=env["store"])
+
+
+def test_seal_beside_tool_rejected_before_search_and_freeze(env):
+    report = _search(env)
+    (env["workspace"] / "sealed.json").write_bytes(canonical(env["sealed"]))
+    with pytest.raises(ValueError, match="workspace"):
+        _search(env)
+    with pytest.raises(ValueError, match="workspace"):
+        vs.freeze(env["manifest"], env["sealed"], report, env["workspace"])
+
+
+def test_repeat_confirmation_does_not_grade_again(env, monkeypatch):
+    report = _search(env)
+    _freeze_confirm(env, report)
+    check = fixture.check
+
+    def guarded(source, case):
+        assert case not in env["sealed"]["confirmation"], "repeated hidden grade"
+        return check(source, case)
+
+    monkeypatch.setattr(fixture, "check", guarded)
+    with pytest.raises(ValueError, match="already consumed"):
+        _freeze_confirm(env, report)
+
+
+def test_noncanonical_baseline_refused_without_rewriting(env):
+    path = env["workspace"] / "tool.py"
+    raw = fixture.BUGGY_SOURCE.replace("\n", "\r\n").encode()
+    path.write_bytes(raw)
+    with pytest.raises(ValueError, match="fixture bug"):
+        _search(env)
+    assert path.read_bytes() == raw
+
+
+def test_candidate_crlf_roundtrip(env):
+    roster = [{"id": "crlf", "source": fixture.GENERAL_SOURCE.replace("\n", "\r\n")}]
+    _freeze_confirm(env, _search(env, roster), roster)
 
 
 def _overfit_roster(env):
@@ -188,7 +233,7 @@ def test_trace_replay_reproduces_patches_and_reverts(env, tmp_path):
     verify(report["events"], report["trace_sha256"])
     fresh = tmp_path / "replay"
     fresh.mkdir()
-    (fresh / "tool.py").write_text(fixture.BUGGY_SOURCE, encoding="utf-8")
+    (fresh / "tool.py").write_bytes(fixture.BUGGY_SOURCE.encode())
     assert replay_patches(fresh, report["events"], fixture.BUGGY_SOURCE) == sha256(fixture.BUGGY_SOURCE.encode())
     tampered = copy.deepcopy(report["events"])
     apply_event = next(e for e in tampered if e["kind"] == "apply")
@@ -197,7 +242,7 @@ def test_trace_replay_reproduces_patches_and_reverts(env, tmp_path):
         verify(tampered, report["trace_sha256"])
     with pytest.raises(ValueError, match="hash"):
         replay_patches(fresh, tampered, fixture.BUGGY_SOURCE)
-    (fresh / "tool.py").write_text(fixture.GENERAL_SOURCE, encoding="utf-8")
+    (fresh / "tool.py").write_bytes(fixture.GENERAL_SOURCE.encode())
     with pytest.raises(ValueError, match="baseline"):
         replay_patches(fresh, report["events"], fixture.BUGGY_SOURCE)
 
@@ -250,7 +295,7 @@ def test_uninformative_confirmation_set_is_rejected(tmp_path):
     manifest, sealed = vs.seal(seed=1, salt=SALT, universe=universe)
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    (workspace / "tool.py").write_text(fixture.BUGGY_SOURCE, encoding="utf-8")
+    (workspace / "tool.py").write_bytes(fixture.BUGGY_SOURCE.encode())
     report = vs.search(manifest, sealed, workspace, fixture.roster(), budget=20000)
     frozen = vs.freeze(manifest, sealed, report, workspace)
     verdict = vs.confirm(manifest, sealed, frozen, report, workspace, fixture.roster(),
@@ -305,17 +350,17 @@ def test_replay_requires_an_intact_verdict_and_receipt(env, tmp_path):
 
 def test_freeze_requires_a_reverted_workspace_and_a_successful_search(env):
     report = _search(env)
-    (env["workspace"] / "tool.py").write_text(fixture.GENERAL_SOURCE, encoding="utf-8")
+    (env["workspace"] / "tool.py").write_bytes(fixture.GENERAL_SOURCE.encode())
     with pytest.raises(ValueError, match="reverted"):
         vs.freeze(env["manifest"], env["sealed"], report, env["workspace"])
-    (env["workspace"] / "tool.py").write_text(fixture.BUGGY_SOURCE, encoding="utf-8")
+    (env["workspace"] / "tool.py").write_bytes(fixture.BUGGY_SOURCE.encode())
     failed = _search(env, [{"id": "noop", "source": fixture.BUGGY_SOURCE}])
     with pytest.raises(ValueError, match="successful search"):
         vs.freeze(env["manifest"], env["sealed"], failed, env["workspace"])
 
 
 def test_search_requires_the_fixture_baseline_workspace(env):
-    (env["workspace"] / "tool.py").write_text(fixture.GENERAL_SOURCE, encoding="utf-8")
+    (env["workspace"] / "tool.py").write_bytes(fixture.GENERAL_SOURCE.encode())
     with pytest.raises(ValueError, match="fixture bug"):
         _search(env)
 
