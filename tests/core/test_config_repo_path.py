@@ -15,6 +15,7 @@ These tests lock in the fixed behavior at three levels: the resolver helper,
 the config dataclass, and the CLI end to end.
 """
 
+import os
 from pathlib import Path
 
 from click.testing import CliRunner
@@ -43,11 +44,16 @@ def test_resolve_honors_explicit_path_without_default(tmp_path, monkeypatch):
     assert resolve_hermes_agent_path(str(explicit)) == explicit
 
 
-def test_resolve_expands_user_home(monkeypatch):
+def test_resolve_expands_user_home(monkeypatch, tmp_path):
     from evolution.core.config import resolve_hermes_agent_path
 
-    monkeypatch.setenv("HOME", "/home/example")
-    assert resolve_hermes_agent_path("~/code/hermes-agent") == Path("/home/example/code/hermes-agent")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    if os.name == "nt":
+        # Path.expanduser() on Windows reads USERPROFILE, not HOME.
+        monkeypatch.setenv("USERPROFILE", str(home))
+    assert resolve_hermes_agent_path("~/code/hermes-agent") == home / "code" / "hermes-agent"
 
 
 def test_resolve_falls_back_to_env_var_when_no_override(tmp_path, monkeypatch):

@@ -1,5 +1,6 @@
 import json
 import shutil
+import sys
 
 import pytest
 
@@ -85,6 +86,7 @@ def test_recovery_requires_explicit_pass_and_rechecks_the_blob(tmp_path):
         run(damaged)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="asserts POSIX mode bits; Windows files are 0o666 regardless")
 def test_recover_whole_edit_after_worker_exit(tmp_path):
     base, work, store = (tmp_path / p for p in ("base", "work", "private"))
     (base / "agent").mkdir(parents=True)

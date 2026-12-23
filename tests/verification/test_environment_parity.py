@@ -4,9 +4,12 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 from evolution.verification.cli import main
 
 
+@pytest.mark.skipif(os.name == "nt", reason="probe shells out to /bin/sh and mktemp, which are POSIX-only")
 def test_preflight_checks_actual_shell_scratch_not_just_python(tmp_path, capsys):
     probe = Path(__file__).resolve().parents[2] / 'evolution/verification/environment_parity.py'
     def measure(directory):
