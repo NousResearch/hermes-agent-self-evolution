@@ -61,6 +61,32 @@ The command prints one JSON object with the attempt fields above except `run`, a
 
 This assumes every run goes through the recorder, one ledger is kept per plan, and the command reports honestly. A run launched outside it, a discarded ledger or an edited file with matching results is not detected. Local Unix files only (`flock`); no network drives.
 
+## Choosing between several learned skills
+
+Picking the best of several rivals and reporting its score on the same families overstates it: the leader is partly lucky. This optional command picks a leader on one set of families and tests only that leader on another. It changes nothing above and runs no model.
+
+Each rival needs its own `matched-baselines` report that cleared. Give each a folder holding `matched-plan.json`, `matched.json`, `texts.json` and two plans in the format above with `"attempt_ledger": true`: `select.json` and `confirm.json`. List the rivals in `campaign.json`, then record its SHA-256 before the first run:
+
+```json
+{"rivals": [{"name": "alpha", "select_sha256": "<64 hex>", "confirm_sha256": "<64 hex>"},
+            {"name": "beta", "select_sha256": "<64 hex>", "confirm_sha256": "<64 hex>"}]}
+```
+
+1. `python -m evolution.verification.rival_confirmation check DIR --campaign-sha256 DIGEST` refuses unsound plans before you spend anything.
+2. For every rival, create `DIR/NAME/select.jsonl` with `attempt_ledger new` and fill it with `attempt_ledger run`.
+3. `... rival_confirmation select DIR --campaign-sha256 DIGEST` writes `selection.json` and opens `DIR/WINNER/confirm.jsonl`.
+4. Fill that ledger with `attempt_ledger run`, using the winner's `confirm.json`.
+5. `... rival_confirmation confirm DIR --campaign-sha256 DIGEST` scores it with the rules and exit codes above.
+
+- **Leader:** the rival with the largest worst-case gain over the three controls. Ties go to the one listed first. No minimum applies here; only confirmation supports a claim.
+- **Plans:** all rivals share each stage's families, settings, grader, starting state and limits. A rival's two plans may differ only in task set, families and repeats. The stages share no family, task or task-set digest.
+- **Unknown (exit 1):** a selection row has no score, so no leader is named and no gains are shown. Retry it within the attempt limit and select again. If the limit is used up, start a new campaign. In confirmation, unscored rows and retries follow the rules above.
+- **Refused (exit 2):** a missing row, a changed plan, a run ID in two ledgers, a selection record that does not follow from its ledgers, or a confirmation ledger for any rival but the leader.
+
+Rank gains before rounding; the displayed scores can match even when one rival wins. Split by origin before screening: different IDs for variants of one task do not make them independent.
+
+The selection stage runs all four arms for every rival, so its cost grows with the number of rivals; confirmation costs one panel. A deleted ledger, a renamed or related family, runs made outside the recorder, and a second campaign on the same confirmation families are not detected. A `hold` uses up those families for this purpose.
+
 ## Limits
 
 `hold` does not prove the texts are equal; the panel may be too small. Five families is only the least that can reach p < 0.05. One unrelated text and one reminder do not stand for all of them. The text checks miss a paraphrase of the lesson, so read the control yourself. Digests show that the files agree, not that the runs happened as declared, and arm order is not checked.
