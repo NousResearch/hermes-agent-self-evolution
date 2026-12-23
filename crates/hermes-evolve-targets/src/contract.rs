@@ -53,7 +53,7 @@ pub fn normalize_request(text: &str) -> String {
 }
 
 /// One request with its single gold label.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionExample {
     /// Stable example identifier.
     pub id: String,
@@ -64,6 +64,9 @@ pub struct DecisionExample {
     /// Optional group identity; empty means the example is its own group.
     #[serde(default)]
     pub group: String,
+    /// Optional condition name within a declared multi-variant scenario.
+    #[serde(default)]
+    pub variant: String,
 }
 
 impl DecisionExample {
@@ -133,6 +136,9 @@ pub struct Suite {
     /// Validation split ratio.
     #[serde(default = "default_val_ratio")]
     pub val_ratio: f64,
+    /// Conditions every scenario must cover, one row each.
+    #[serde(default)]
+    pub required_variants: Option<Vec<String>>,
 }
 
 impl PartialEq for Suite {
@@ -144,6 +150,7 @@ impl PartialEq for Suite {
             && self.seed == other.seed
             && self.train_ratio.partial_cmp(&other.train_ratio) == Some(Ordering::Equal)
             && self.val_ratio.partial_cmp(&other.val_ratio) == Some(Ordering::Equal)
+            && self.required_variants == other.required_variants
     }
 }
 
@@ -308,7 +315,10 @@ fn parse_target(value: &Value) -> Result<Target> {
     })
 }
 
-fn parse_examples(root: &Map<String, Value>) -> Result<Vec<DecisionExample>> {
+fn parse_examples(
+    root: &Map<String, Value>,
+    strict_variant_names: bool,
+) -> Result<Vec<DecisionExample>> {
     let raw_examples = required(root, "examples")?;
     let entries = raw_examples
         .as_array()
@@ -321,15 +331,73 @@ fn parse_examples(root: &Map<String, Value>) -> Result<Vec<DecisionExample>> {
         let id = py_value_str(required(object, "id")?);
         let request = py_value_str(required(object, "request")?);
         let gold = py_value_str(required(object, "gold")?);
-        let group = object.get("group").map_or_else(String::new, py_value_str);
-        examples.push(DecisionExample {
-            id,
-            request,
-            gold,
-            group,
-        });
+        if strict_variant_names {
+            for key in ["group", "variant"] {
+                if object.get(key).is_some_and(|value| !value.is_string()) {
+                    return Err(TargetsError::Contract(
+                        "group and variant must be strings".to_owned(),
+                    ));
+                }
+            }
+            let group = object
+                .get("group")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let variant = object
+                .get("variant")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            examples.push(DecisionExample {
+                id,
+                request,
+                gold,
+                group,
+                variant,
+            });
+        } else {
+            let group = object.get("group").map_or_else(String::new, py_value_str);
+            let variant = object.get("variant").map_or_else(String::new, py_value_str);
+            examples.push(DecisionExample {
+                id,
+                request,
+                gold,
+                group,
+                variant,
+            });
+        }
     }
     Ok(examples)
+}
+
+fn py_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(items) => !items.is_empty(),
+    }
+}
+
+fn parse_required_variants(root: &Map<String, Value>) -> Option<Vec<String>> {
+    let raw = root.get("required_variants")?;
+    if !py_truthy(raw) {
+        return Some(Vec::new());
+    }
+    let Some(items) = raw.as_array() else {
+        return Some(Vec::new());
+    };
+    let mut names = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(name) = item.as_str() else {
+            return Some(Vec::new());
+        };
+        names.push(name.to_owned());
+    }
+    Some(names)
 }
 
 fn parse_string_map(value: &Value, name: &str) -> Result<BTreeMap<String, String>> {
@@ -364,7 +432,9 @@ pub fn parse_suite(raw: &Value) -> Result<Suite> {
     let root = raw.as_object().ok_or_else(|| malformed_missing("target"))?;
     let target = parse_target(required(root, "target")?)?;
     let cards = parse_string_map(required(root, "labels")?, "labels")?;
-    let examples = parse_examples(root)?;
+    let required_declared = root.contains_key("required_variants");
+    let examples = parse_examples(root, required_declared)?;
+    let required_variants = parse_required_variants(root);
     let (alternatives, alternative_order) = match root.get("alternatives") {
         Some(value) => parse_string_map_ordered(value, "alternatives")?,
         None => (BTreeMap::new(), Vec::new()),
@@ -395,6 +465,7 @@ pub fn parse_suite(raw: &Value) -> Result<Suite> {
         seed,
         train_ratio,
         val_ratio,
+        required_variants,
     };
     validate_suite(&suite)?;
     Ok(suite)
@@ -431,6 +502,133 @@ pub fn load_suite(path: impl AsRef<Path>) -> Result<Suite> {
     let text = read_suite_text(path)?;
     let raw: Value = serde_json::from_str(&text)?;
     parse_suite(&raw)
+}
+
+/// Require exactly one distinguishable row per declared variant in every scenario.
+pub fn validate_variants(required: Option<&[String]>, examples: &[DecisionExample]) -> Result<()> {
+    let Some(required) = required else {
+        return Ok(());
+    };
+    let names_valid = required.len() >= 2
+        && required.iter().all(|name| !trim_py(name).is_empty())
+        && required.iter().collect::<BTreeSet<_>>().len() == required.len();
+    if !names_valid {
+        return Err(TargetsError::Contract(
+            "required_variants must list at least two distinct nonempty names".to_owned(),
+        ));
+    }
+    let declared: BTreeSet<&str> = required.iter().map(String::as_str).collect();
+    let mut scenarios: BTreeMap<&str, Vec<&DecisionExample>> = BTreeMap::new();
+    for example in examples {
+        if trim_py(&example.group).is_empty() {
+            return Err(TargetsError::Contract(format!(
+                "example {}: required_variants needs an explicit group",
+                example.id
+            )));
+        }
+        if !declared.contains(example.variant.as_str()) {
+            return Err(TargetsError::Contract(format!(
+                "example {}: missing or unknown variant {}",
+                example.id,
+                python_repr(&example.variant)
+            )));
+        }
+        scenarios
+            .entry(example.group.as_str())
+            .or_default()
+            .push(example);
+    }
+    for (group, rows) in scenarios {
+        let seen: BTreeSet<&str> = rows
+            .iter()
+            .map(|example| example.variant.as_str())
+            .collect();
+        if seen.len() != rows.len() {
+            return Err(TargetsError::Contract(format!(
+                "group {}: repeated variant",
+                python_repr(group)
+            )));
+        }
+        let missing: Vec<&str> = required
+            .iter()
+            .map(String::as_str)
+            .filter(|variant| !seen.contains(variant))
+            .collect();
+        if !missing.is_empty() {
+            let rendered = missing
+                .iter()
+                .map(|variant| python_repr(variant))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(TargetsError::Contract(format!(
+                "group {}: missing variants [{rendered}]",
+                python_repr(group)
+            )));
+        }
+        let unique_requests: BTreeSet<&str> = rows
+            .iter()
+            .map(|example| example.request.as_str())
+            .collect();
+        if unique_requests.len() != rows.len() {
+            return Err(TargetsError::Contract(format!(
+                "group {}: variants have identical requests",
+                python_repr(group)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether every row of each scenario is correct; lengths must match exactly.
+pub fn complete_scenarios(
+    examples: &[DecisionExample],
+    scores: &[f64],
+) -> Result<BTreeMap<String, bool>> {
+    if examples.len() != scores.len() {
+        let message = if scores.len() < examples.len() {
+            "zip() argument 2 is shorter than argument 1"
+        } else {
+            "zip() argument 2 is longer than argument 1"
+        };
+        return Err(TargetsError::Contract(message.to_owned()));
+    }
+    let mut complete: BTreeMap<String, bool> = BTreeMap::new();
+    for (example, score) in examples.iter().zip(scores) {
+        let done = complete.entry(example.group.clone()).or_insert(true);
+        *done = *done && score.to_bits() == 1.0_f64.to_bits();
+    }
+    Ok(complete)
+}
+
+fn example_identity(example: &DecisionExample) -> (&str, &str, &str, &str, &str) {
+    (
+        example.id.as_str(),
+        example.request.as_str(),
+        example.gold.as_str(),
+        example.group.as_str(),
+        example.variant.as_str(),
+    )
+}
+
+/// Compare two example sequences as multisets, including every field.
+pub fn same_example_multiset<'a>(
+    left: &'a [DecisionExample],
+    right: &'a [DecisionExample],
+) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut counts: BTreeMap<(&str, &str, &str, &str, &str), isize> = BTreeMap::new();
+    for example in left {
+        *counts.entry(example_identity(example)).or_insert(0) += 1;
+    }
+    for example in right {
+        let Some(count) = counts.get_mut(&example_identity(example)) else {
+            return false;
+        };
+        *count -= 1;
+    }
+    counts.values().all(|count| *count == 0)
 }
 
 /// Reject suites that cannot support an objective comparison.
@@ -491,6 +689,7 @@ pub fn validate_suite(suite: &Suite) -> Result<()> {
             )));
         }
     }
+    validate_variants(suite.required_variants.as_deref(), &suite.examples)?;
     if suite.alternatives.is_empty() {
         return Err(TargetsError::Contract(
             "declare at least one fixed handwritten alternative".to_owned(),

@@ -14,7 +14,7 @@ use hermes_evolve_core::pyrand::PyRandom;
 use hermes_evolve_text::constraints::code_span_retention;
 use serde::{Deserialize, Serialize};
 
-use crate::contract::{DecisionExample, Suite, Target};
+use crate::contract::{DecisionExample, Suite, Target, complete_scenarios};
 use crate::error::{Result, TargetsError};
 use crate::fsutil;
 use crate::policy::{LlmMessage, LlmRequest, Lm, Policy, tokens};
@@ -373,10 +373,10 @@ impl FileLogger {
     }
 }
 
-/// Find a trailing `Covers: ...` block and return its match start and content.
-fn find_covers_tail(text: &str) -> Option<(usize, &str)> {
+/// Find a trailing `Covers: ...` block at or after `min_start` and return its match start and content.
+fn find_covers_tail(text: &str, min_start: usize) -> Option<(usize, &str)> {
     const PREFIX: &str = "Covers: ";
-    let mut from = 0_usize;
+    let mut from = min_start;
     while from < text.len() {
         let relative = text[from..].find(PREFIX)?;
         let prefix_start = from + relative;
@@ -389,8 +389,8 @@ fn find_covers_tail(text: &str) -> Option<(usize, &str)> {
                 || (after + 1 == text.len() && text.as_bytes().get(after) == Some(&b'\n'));
             if anchored {
                 let mut start = prefix_start;
-                while start > 0 {
-                    let Some(character) = text[..start].chars().next_back() else {
+                while start > min_start {
+                    let Some(character) = text[min_start..start].chars().next_back() else {
                         break;
                     };
                     if is_py_whitespace(character) {
@@ -481,9 +481,18 @@ impl TermFeedbackProposer {
             }
         }
         let mut order: Vec<usize> = (0..missed_tokens.len()).collect();
-        order.sort_by(|&left, &right| missed_counts[right].cmp(&missed_counts[left]));
+        order.sort_by(|&left, &right| {
+            missed_counts[right]
+                .cmp(&missed_counts[left])
+                .then_with(|| missed_tokens[left].cmp(&missed_tokens[right]))
+        });
 
-        let cover = find_covers_tail(current);
+        let min_start = if current.starts_with(&suite.target.text) {
+            suite.target.text.len()
+        } else {
+            0
+        };
+        let cover = find_covers_tail(current, min_start);
         let mut added: Vec<String> = match cover {
             Some((_, content)) => content
                 .split(',')
@@ -499,7 +508,6 @@ impl TermFeedbackProposer {
             })
             .map(|slot| missed_tokens[slot].clone())
             .collect();
-        added.extend(fresh.into_iter().take(self.max_terms));
 
         let base = cover.map_or(current, |(start, _)| &current[..start]);
         let build = |terms: &[String]| -> String {
@@ -511,6 +519,20 @@ impl TermFeedbackProposer {
             }
             proposal
         };
+        // An oversized term must not displace every shorter term ranked after it.
+        let mut accepted = 0_usize;
+        for term in fresh {
+            if accepted >= self.max_terms {
+                break;
+            }
+            added.push(term);
+            let trial = build(&added);
+            if target_problems(&trial, suite).is_empty() {
+                accepted += 1;
+            } else {
+                added.pop();
+            }
+        }
         let mut proposal = build(&added);
         while !added.is_empty() && !target_problems(&proposal, suite).is_empty() {
             added.pop();
@@ -667,6 +689,157 @@ impl Proposer for LMProposer {
     }
 }
 
+fn score_sum(scores: &[f64]) -> f64 {
+    scores
+        .iter()
+        .copied()
+        .fold(0.0, |total, score| total + score)
+}
+
+fn complete_count(val: &[DecisionExample], scores: &[f64]) -> Option<usize> {
+    complete_scenarios(val, scores)
+        .ok()
+        .map(|done| done.values().filter(|value| **value).count())
+}
+
+fn select_complete_rows(
+    candidate_texts: &[String],
+    val_subscores: &[BTreeMap<usize, f64>],
+    best_idx: usize,
+    val: &[DecisionExample],
+    rivals: &[Vec<f64>],
+) -> (usize, Vec<usize>) {
+    let expected: BTreeSet<usize> = (0..val.len()).collect();
+    if val_subscores.len() != candidate_texts.len()
+        || val_subscores
+            .iter()
+            .any(|scores| scores.keys().copied().collect::<BTreeSet<_>>() != expected)
+    {
+        return (best_idx, Vec::new());
+    }
+    let mut rows = Vec::with_capacity(val_subscores.len());
+    for scores in val_subscores {
+        let mut row = Vec::with_capacity(val.len());
+        for index in 0..val.len() {
+            let Some(score) = scores.get(&index) else {
+                return (best_idx, Vec::new());
+            };
+            row.push(*score);
+        }
+        rows.push(row);
+    }
+    let mut complete = Vec::with_capacity(rows.len());
+    for scores in &rows {
+        let Some(count) = complete_count(val, scores) else {
+            return (best_idx, Vec::new());
+        };
+        complete.push(count);
+    }
+    let keys: Vec<(f64, usize)> = rows
+        .iter()
+        .zip(&complete)
+        .map(|(scores, count)| (score_sum(scores), *count))
+        .collect();
+    let Some(&(baseline_total, baseline_complete)) = keys.first() else {
+        return (best_idx, complete);
+    };
+    let baseline_tokens: Vec<&str> = if let Some(text) = candidate_texts.first() {
+        text.split(is_py_whitespace)
+            .filter(|token| !token.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut eligible: Vec<usize> = keys
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &(total, count))| {
+            let edited = candidate_texts.get(index).is_some_and(|text| {
+                text.split(is_py_whitespace)
+                    .filter(|token| !token.is_empty())
+                    .collect::<Vec<_>>()
+                    != baseline_tokens
+            });
+            (total > baseline_total && count > baseline_complete && edited).then_some(index)
+        })
+        .collect();
+    let mut bars = Vec::with_capacity(rivals.len());
+    for rival in rivals {
+        let Some(count) = complete_count(val, rival) else {
+            return (best_idx, complete);
+        };
+        bars.push((score_sum(rival), count));
+    }
+    let narrowed: Vec<usize> = eligible
+        .iter()
+        .copied()
+        .filter(|index| {
+            keys.get(*index).is_some_and(|(total, count)| {
+                bars.iter()
+                    .all(|(bar_total, bar_complete)| total > bar_total && count > bar_complete)
+            })
+        })
+        .collect();
+    if !narrowed.is_empty() {
+        eligible = narrowed;
+    }
+    if eligible.contains(&best_idx) {
+        return (best_idx, complete);
+    }
+    let mut selected = best_idx;
+    let mut selected_key: Option<&(f64, usize)> = None;
+    for index in eligible {
+        let Some(key) = keys.get(index) else {
+            continue;
+        };
+        let better = match selected_key {
+            None => true,
+            Some((total, count)) => {
+                key.0 > *total || (key.0.total_cmp(total).is_eq() && key.1 > *count)
+            }
+        };
+        if better {
+            selected = index;
+            selected_key = Some(key);
+        }
+    }
+    (selected, complete)
+}
+
+/// Pick a candidate using only the validation rows search already scored.
+pub fn select_complete(result: &SearchResult, val: &[DecisionExample]) -> (usize, Vec<usize>) {
+    let best_idx = result
+        .gepa_best_idx
+        .or(result.selected_idx)
+        .unwrap_or_default();
+    select_complete_rows(
+        &result.candidate_texts,
+        &result.val_subscores,
+        best_idx,
+        val,
+        &[],
+    )
+}
+
+/// Pick a candidate that also beats each rival's validation scores.
+pub fn select_complete_against(
+    result: &SearchResult,
+    val: &[DecisionExample],
+    rivals: &[Vec<f64>],
+) -> (usize, Vec<usize>) {
+    let best_idx = result
+        .gepa_best_idx
+        .or(result.selected_idx)
+        .unwrap_or_default();
+    select_complete_rows(
+        &result.candidate_texts,
+        &result.val_subscores,
+        best_idx,
+        val,
+        rivals,
+    )
+}
+
 /// Options for one deterministic search run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchOptions {
@@ -718,11 +891,27 @@ pub struct SearchResult {
     pub metric_limit: usize,
     /// Count of proposer rejections reported by the proposer.
     pub proposer_rejections: usize,
+    /// Complete-scenario counts for each candidate when variants are declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub val_complete: Option<Vec<usize>>,
+    /// Search's own best candidate index when variants are declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gepa_best_idx: Option<usize>,
+    /// Candidate index selected after complete-scenario checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_idx: Option<usize>,
+    /// Raw validation scores for each candidate, keyed by validation row.
+    #[serde(skip)]
+    pub val_subscores: Vec<BTreeMap<usize, f64>>,
+    /// Candidate text in discovery order.
+    #[serde(skip)]
+    pub candidate_texts: Vec<String>,
 }
 
 struct Candidate {
     text: String,
     val_mean: f64,
+    val_scores: Vec<f64>,
 }
 
 fn candidate_map(text: &str) -> BTreeMap<String, String> {
@@ -868,6 +1057,7 @@ fn run_search_iterations(
                     candidates.push(Candidate {
                         text: child_text,
                         val_mean: child_val_mean,
+                        val_scores: val_outcome.scores,
                     });
                 } else {
                     logger.log(&format!(
@@ -934,6 +1124,7 @@ fn warm_start_candidates(
     candidates.push(Candidate {
         text: refined,
         val_mean: refined_mean,
+        val_scores: refined_eval.scores,
     });
     Ok(())
 }
@@ -977,7 +1168,7 @@ pub fn run_gepa(
         val.len(),
         batch_size
     ))?;
-    let (best_text, val_scores, metric_calls) = {
+    let (candidate_texts, val_scores, val_subscores, best_index, metric_calls) = {
         let mut adapter =
             TargetAdapter::new(suite, policy, &mut *proposer, options.max_metric_calls);
         let mut candidates: Vec<Candidate> = Vec::new();
@@ -987,6 +1178,7 @@ pub fn run_gepa(
         candidates.push(Candidate {
             text: suite.target.text.clone(),
             val_mean: baseline_mean,
+            val_scores: baseline_eval.scores,
         });
         warm_start_candidates(
             &mut adapter,
@@ -1010,18 +1202,40 @@ pub fn run_gepa(
             &mut rng,
         )?;
         let best_index = best_candidate(&candidates);
+        let candidate_texts: Vec<String> = candidates
+            .iter()
+            .map(|candidate| candidate.text.clone())
+            .collect();
         let val_scores: Vec<f64> = candidates
             .iter()
             .map(|candidate| candidate.val_mean)
             .collect();
-        let best_text = candidates.get(best_index).map_or_else(
-            || suite.target.text.clone(),
-            |candidate| candidate.text.clone(),
-        );
-        (best_text, val_scores, adapter.calls())
+        let val_subscores: Vec<BTreeMap<usize, f64>> = candidates
+            .iter()
+            .map(|candidate| candidate.val_scores.iter().copied().enumerate().collect())
+            .collect();
+        (
+            candidate_texts,
+            val_scores,
+            val_subscores,
+            best_index,
+            adapter.calls(),
+        )
     };
+    let mut selected_idx = best_index;
+    let mut val_complete = None;
+    if suite.required_variants.is_some() {
+        let (chosen, complete) =
+            select_complete_rows(&candidate_texts, &val_subscores, best_index, val, &[]);
+        selected_idx = chosen;
+        val_complete = Some(complete);
+    }
+    let best_text = candidate_texts
+        .get(selected_idx)
+        .map_or_else(|| suite.target.text.clone(), Clone::clone);
     let num_candidates = val_scores.len();
     let proposer_rejections = proposer.rejected();
+    let required_variants = suite.required_variants.is_some();
     Ok(SearchResult {
         best_text,
         num_candidates,
@@ -1029,5 +1243,10 @@ pub fn run_gepa(
         metric_calls,
         metric_limit: options.max_metric_calls,
         proposer_rejections,
+        val_complete,
+        gepa_best_idx: required_variants.then_some(best_index),
+        selected_idx: required_variants.then_some(selected_idx),
+        val_subscores,
+        candidate_texts,
     })
 }

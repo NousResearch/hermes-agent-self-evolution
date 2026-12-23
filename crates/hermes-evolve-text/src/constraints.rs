@@ -8,7 +8,7 @@
 //! message text, so verdicts and reports stay comparable across both
 //! implementations.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -654,11 +654,740 @@ pub fn check_non_empty(text: &str) -> ConstraintResult {
     ConstraintResult::pass(NON_EMPTY, "Artifact is non-empty")
 }
 
+fn rule_is_space(character: char) -> bool {
+    character.is_whitespace() || matches!(character, '\u{001c}'..='\u{001f}')
+}
+
+fn rule_trim_end(text: &str) -> &str {
+    text.trim_end_matches(rule_is_space)
+}
+
+fn rule_char(text: &str, index: usize) -> Option<char> {
+    text.get(index..)?.chars().next()
+}
+
+fn rule_skip_space(text: &str, start: usize) -> usize {
+    let mut index = start;
+    while let Some(character) = rule_char(text, index) {
+        if !rule_is_space(character) {
+            break;
+        }
+        index += character.len_utf8();
+    }
+    index
+}
+
+fn rule_is_decimal_digit(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0030}'..='\u{0039}'
+            | '\u{0660}'..='\u{0669}'
+            | '\u{06F0}'..='\u{06F9}'
+            | '\u{07C0}'..='\u{07C9}'
+            | '\u{0966}'..='\u{096F}'
+            | '\u{09E6}'..='\u{09EF}'
+            | '\u{0A66}'..='\u{0A6F}'
+            | '\u{0AE6}'..='\u{0AEF}'
+            | '\u{0B66}'..='\u{0B6F}'
+            | '\u{0BE6}'..='\u{0BEF}'
+            | '\u{0C66}'..='\u{0C6F}'
+            | '\u{0CE6}'..='\u{0CEF}'
+            | '\u{0D66}'..='\u{0D6F}'
+            | '\u{0DE6}'..='\u{0DEF}'
+            | '\u{0E50}'..='\u{0E59}'
+            | '\u{0ED0}'..='\u{0ED9}'
+            | '\u{0F20}'..='\u{0F29}'
+            | '\u{1040}'..='\u{1049}'
+            | '\u{1090}'..='\u{1099}'
+            | '\u{17E0}'..='\u{17E9}'
+            | '\u{1810}'..='\u{1819}'
+            | '\u{1946}'..='\u{194F}'
+            | '\u{19D0}'..='\u{19D9}'
+            | '\u{1A80}'..='\u{1A89}'
+            | '\u{1A90}'..='\u{1A99}'
+            | '\u{1B50}'..='\u{1B59}'
+            | '\u{1BB0}'..='\u{1BB9}'
+            | '\u{1C40}'..='\u{1C49}'
+            | '\u{1C50}'..='\u{1C59}'
+            | '\u{A620}'..='\u{A629}'
+            | '\u{A8D0}'..='\u{A8D9}'
+            | '\u{A900}'..='\u{A909}'
+            | '\u{A9D0}'..='\u{A9D9}'
+            | '\u{A9F0}'..='\u{A9F9}'
+            | '\u{AA50}'..='\u{AA59}'
+            | '\u{ABF0}'..='\u{ABF9}'
+            | '\u{FF10}'..='\u{FF19}'
+            | '\u{104A0}'..='\u{104A9}'
+            | '\u{10D30}'..='\u{10D39}'
+            | '\u{10D40}'..='\u{10D49}'
+            | '\u{11066}'..='\u{1106F}'
+            | '\u{110F0}'..='\u{110F9}'
+            | '\u{11136}'..='\u{1113F}'
+            | '\u{111D0}'..='\u{111D9}'
+            | '\u{112F0}'..='\u{112F9}'
+            | '\u{11450}'..='\u{11459}'
+            | '\u{114D0}'..='\u{114D9}'
+            | '\u{11650}'..='\u{11659}'
+            | '\u{116C0}'..='\u{116C9}'
+            | '\u{116D0}'..='\u{116E3}'
+            | '\u{11730}'..='\u{11739}'
+            | '\u{118E0}'..='\u{118E9}'
+            | '\u{11950}'..='\u{11959}'
+            | '\u{11BF0}'..='\u{11BF9}'
+            | '\u{11C50}'..='\u{11C59}'
+            | '\u{11D50}'..='\u{11D59}'
+            | '\u{11DA0}'..='\u{11DA9}'
+            | '\u{11F50}'..='\u{11F59}'
+            | '\u{16130}'..='\u{16139}'
+            | '\u{16A60}'..='\u{16A69}'
+            | '\u{16AC0}'..='\u{16AC9}'
+            | '\u{16B50}'..='\u{16B59}'
+            | '\u{16D70}'..='\u{16D79}'
+            | '\u{1CCF0}'..='\u{1CCF9}'
+            | '\u{1D7CE}'..='\u{1D7FF}'
+            | '\u{1E140}'..='\u{1E149}'
+            | '\u{1E2F0}'..='\u{1E2F9}'
+            | '\u{1E4F0}'..='\u{1E4F9}'
+            | '\u{1E5F1}'..='\u{1E5FA}'
+            | '\u{1E950}'..='\u{1E959}'
+            | '\u{1FBF0}'..='\u{1FBF9}'
+    )
+}
+
+fn rule_block_mark(line: &str) -> Option<(usize, bool)> {
+    let start = rule_skip_space(line, 0);
+    let mut index = start;
+    let mut hashes = 0_usize;
+    while rule_char(line, index) == Some('#') {
+        index += 1;
+        hashes += 1;
+    }
+    if (1..=6).contains(&hashes) {
+        let after = rule_skip_space(line, index);
+        return (after > index).then_some((after, true));
+    }
+    if let Some(character) = rule_char(line, index)
+        && matches!(character, '-' | '*' | '+')
+    {
+        let after = index + character.len_utf8();
+        let end = rule_skip_space(line, after);
+        return (end > after).then_some((end, false));
+    }
+    let mut cursor = index;
+    while rule_char(line, cursor).is_some_and(rule_is_decimal_digit) {
+        cursor += rule_char(line, cursor).map_or(1, char::len_utf8);
+    }
+    if cursor > index
+        && let Some(punctuation) = rule_char(line, cursor)
+        && matches!(punctuation, '.' | ')')
+    {
+        let after = cursor + punctuation.len_utf8();
+        let end = rule_skip_space(line, after);
+        return (end > after).then_some((end, false));
+    }
+    None
+}
+
+fn rule_match_fence(line: &str) -> Option<(String, &str, usize)> {
+    let mut index = rule_skip_space(line, 0);
+    loop {
+        let character = rule_char(line, index)?;
+        if matches!(character, '>' | '-' | '*' | '+') {
+            let after = index + character.len_utf8();
+            let end = rule_skip_space(line, after);
+            if end == after {
+                break;
+            }
+            index = end;
+            continue;
+        }
+        if rule_is_decimal_digit(character) {
+            let mut cursor = index;
+            while rule_char(line, cursor).is_some_and(rule_is_decimal_digit) {
+                cursor += rule_char(line, cursor).map_or(1, char::len_utf8);
+            }
+            let Some(punctuation) = rule_char(line, cursor) else {
+                break;
+            };
+            if !matches!(punctuation, '.' | ')') {
+                break;
+            }
+            let after = cursor + punctuation.len_utf8();
+            let end = rule_skip_space(line, after);
+            if end == after {
+                break;
+            }
+            index = end;
+            continue;
+        }
+        break;
+    }
+    let marker = rule_char(line, index)?;
+    if !matches!(marker, '`' | '~') {
+        return None;
+    }
+    let mut end = index;
+    while rule_char(line, end) == Some(marker) {
+        end += marker.len_utf8();
+    }
+    if end.saturating_sub(index) < 3 {
+        return None;
+    }
+    if marker == '`' && line.get(end..)?.contains('`') {
+        return None;
+    }
+    Some((line.get(index..end)?.to_owned(), line.get(end..)?, end))
+}
+
+fn rule_match_quote(line: &str) -> Option<(usize, usize)> {
+    let mut index = rule_skip_space(line, 0);
+    let mut depth = 0_usize;
+    while rule_char(line, index) == Some('>') {
+        index += 1;
+        depth += 1;
+        if rule_char(line, index).is_some_and(rule_is_space) {
+            index += rule_char(line, index).map_or(0, char::len_utf8);
+        }
+    }
+    (depth > 0).then_some((index, depth))
+}
+
+fn rule_numeric_comparison(line: &str) -> bool {
+    let start = rule_skip_space(line, 0);
+    if start == 0 {
+        return false;
+    }
+    if line.get(start..).is_none_or(|rest| !rest.starts_with('>')) {
+        return false;
+    }
+    let mut cursor = start.saturating_add(1);
+    if rule_char(line, cursor) == Some('=') {
+        cursor = cursor.saturating_add(1);
+    }
+    let after = rule_skip_space(line, cursor);
+    rule_char(line, after).is_some_and(rule_is_decimal_digit)
+}
+
+fn rule_horizontal_rule(line: &str) -> bool {
+    let trimmed = trim_py(line);
+    let mut characters = trimmed.chars();
+    let Some(marker) = characters.next() else {
+        return false;
+    };
+    if !matches!(marker, '-' | '*' | '_') {
+        return false;
+    }
+    let mut count = 1_usize;
+    for character in characters {
+        if character == marker {
+            count += 1;
+        } else if !rule_is_space(character) {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn rule_sentence_span(text: &str, from: usize) -> Option<(usize, usize)> {
+    let source = text.get(from..)?;
+    for (offset, character) in source.char_indices() {
+        if !matches!(character, '.' | '!' | '?') {
+            continue;
+        }
+        let start = from + offset;
+        let mut end = start + character.len_utf8();
+        while let Some(closer) = rule_char(text, end) {
+            if !matches!(closer, ')' | ']' | '"' | '\'' | '*' | '_' | '`') {
+                break;
+            }
+            end += closer.len_utf8();
+        }
+        match rule_char(text, end) {
+            None => return Some((start, end)),
+            Some(next) if rule_is_space(next) => return Some((start, end)),
+            Some(_) => {}
+        }
+    }
+    None
+}
+
+fn rule_sentence_at_end(text: &str) -> bool {
+    text.chars()
+        .rev()
+        .find(|character| !matches!(character, ')' | ']' | '"' | '\'' | '*' | '_' | '`'))
+        .is_some_and(|character| matches!(character, '.' | '!' | '?'))
+}
+
+fn rule_sentence_at_start(text: &str) -> bool {
+    rule_sentence_span(text, 0).is_some_and(|(start, _)| start == 0)
+}
+
+fn rule_warning_match(text: &str) -> bool {
+    const KEYWORDS: [&str; 5] = ["warning", "important", "caution", "incident", "never"];
+    let mut index = 0_usize;
+    while let Some(character) = rule_char(text, index) {
+        if !matches!(character, ' ' | '>' | '*' | '#' | '_' | '!' | '-') {
+            break;
+        }
+        index += character.len_utf8();
+    }
+    let Some(rest) = text.get(index..) else {
+        return false;
+    };
+    KEYWORDS.iter().any(|keyword| {
+        rest.get(..keyword.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(keyword))
+            && rest
+                .get(keyword.len()..)
+                .and_then(|tail| tail.chars().next())
+                .is_none_or(|next| !is_word_char(next))
+    })
+}
+
+fn rule_join_words(text: &str) -> String {
+    text.split(rule_is_space)
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RuleBlock {
+    kind: String,
+    lines: Vec<String>,
+}
+
+fn rule_blocks(text: &str, split_warnings: bool) -> Vec<RuleBlock> {
+    let mut blocks: Vec<RuleBlock> = Vec::new();
+    let mut fenced = String::new();
+    let mut joined = false;
+    let mut last_depth = 0_usize;
+    for raw in split_lines(text) {
+        if let Some((marker, rest, _)) = rule_match_fence(raw) {
+            let closes =
+                !fenced.is_empty() && marker.starts_with(&fenced) && trim_py(rest).is_empty();
+            if fenced.is_empty() || closes {
+                fenced = if fenced.is_empty() {
+                    marker
+                } else {
+                    String::new()
+                };
+                joined = false;
+                continue;
+            }
+        }
+        let nested = blocks
+            .last()
+            .is_some_and(|block| block.kind == "list" && rule_block_mark(raw).is_some());
+        let code = !fenced.is_empty()
+            || (!joined && (raw.starts_with("    ") || raw.starts_with('\t')) && !nested);
+        let mut quote = if code { None } else { rule_match_quote(raw) };
+        if quote.is_some()
+            && joined
+            && rule_numeric_comparison(raw)
+            && blocks.last().is_some_and(|block| block.kind == "list")
+        {
+            quote = None;
+        }
+        let depth = quote.map_or(0, |(_, depth)| depth);
+        let line = quote.map_or(raw, |(end, _)| raw.get(end..).unwrap_or_default());
+        if !code && rule_horizontal_rule(line) {
+            joined = false;
+            continue;
+        }
+        let mark = if code { None } else { rule_block_mark(line) };
+        let kind = if code {
+            "code"
+        } else if mark.is_some_and(|(_, heading)| heading) {
+            "heading"
+        } else if mark.is_some() {
+            "list"
+        } else {
+            ""
+        };
+        let words =
+            rule_join_words(mark.map_or(line, |(end, _)| line.get(end..).unwrap_or_default()));
+        if words.is_empty() {
+            joined = false;
+            continue;
+        }
+        let append = joined
+            && kind.is_empty()
+            && !words.starts_with('|')
+            && depth == last_depth
+            && (!split_warnings || !rule_warning_match(&words));
+        if append {
+            if let Some(block) = blocks.last_mut() {
+                block.lines.push(words);
+            }
+        } else {
+            blocks.push(RuleBlock {
+                kind: format!("{}{kind}", ">".repeat(depth)),
+                lines: vec![words],
+            });
+        }
+        last_depth = depth;
+        joined =
+            !matches!(kind, "heading" | "code") && !raw.ends_with("  ") && !raw.ends_with('\\');
+    }
+    blocks
+}
+
+fn rule_warnings(text: &str) -> Vec<(String, String)> {
+    let mut warnings = Vec::new();
+    for block in rule_blocks(text, true) {
+        let Some(first) = block.lines.first() else {
+            continue;
+        };
+        if !rule_warning_match(first) {
+            continue;
+        }
+        let mut rule = first.clone();
+        for following in block.lines.iter().skip(1) {
+            if rule_sentence_at_end(&rule) {
+                break;
+            }
+            if let Some((_, end)) = rule_sentence_span(following, 0) {
+                rule.push(' ');
+                rule.push_str(following.get(..end).unwrap_or_default());
+                break;
+            }
+            rule.push(' ');
+            rule.push_str(following);
+        }
+        warnings.push((block.kind, rule));
+    }
+    warnings
+}
+
+fn rule_sentence_starts(text: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let push_unique = |list: &mut Vec<usize>, pos: usize| {
+        if pos < text.len() && list.last().copied() != Some(pos) {
+            list.push(pos);
+        }
+    };
+    push_unique(&mut starts, 0);
+    for (index, character) in text.char_indices() {
+        if !matches!(character, '.' | '!' | '?') {
+            continue;
+        }
+        let mut cursor = index + character.len_utf8();
+        loop {
+            push_unique(&mut starts, cursor);
+            let after_space = rule_skip_space(text, cursor);
+            push_unique(&mut starts, after_space);
+            let Some(next) = rule_char(text, cursor) else {
+                break;
+            };
+            if !matches!(next, ')' | ']' | '"' | '\'' | '*' | '_' | '`') {
+                break;
+            }
+            cursor += next.len_utf8();
+        }
+    }
+    starts
+}
+
+/// Build a suffix array over `input` in strict `O(n log n)` worst-case time
+/// using prefix-doubling radix sort over dense integer ranks (zero string comparisons).
+fn build_suffix_array(input: &[u32]) -> Vec<usize> {
+    let n = input.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut sa: Vec<usize> = (0..n).collect();
+    let mut rank: Vec<usize> = input.iter().map(|&value| value as usize).collect();
+    let mut next_rank = vec![0_usize; n];
+    let mut tmp = vec![0_usize; n];
+    let mut alphabet = rank.iter().copied().max().unwrap_or(0).saturating_add(1);
+    let mut counts = vec![0_usize; alphabet.max(n).saturating_add(1)];
+
+    for &key in &rank {
+        if let Some(slot) = counts.get_mut(key) {
+            *slot += 1;
+        }
+    }
+    let mut total = 0_usize;
+    for count in counts.iter_mut().take(alphabet) {
+        let current = *count;
+        *count = total;
+        total += current;
+    }
+    for (idx, &key) in rank.iter().enumerate() {
+        if let Some(pos) = counts.get_mut(key) {
+            if let Some(slot) = sa.get_mut(*pos) {
+                *slot = idx;
+            }
+            *pos += 1;
+        }
+    }
+
+    let mut classes = 0_usize;
+    let mut prev = usize::MAX;
+    for &idx in &sa {
+        let current = rank.get(idx).copied().unwrap_or(0);
+        if current != prev {
+            classes += 1;
+            prev = current;
+        }
+        if let Some(slot) = next_rank.get_mut(idx) {
+            *slot = classes;
+        }
+    }
+    std::mem::swap(&mut rank, &mut next_rank);
+    if classes == n {
+        return sa;
+    }
+    alphabet = classes.saturating_add(1);
+
+    let mut step = 1_usize;
+    while step < n {
+        let buckets = alphabet.max(classes.saturating_add(1));
+        if counts.len() < buckets {
+            counts.resize(buckets, 0);
+        }
+        for slot in counts.iter_mut().take(buckets) {
+            *slot = 0;
+        }
+        for &idx in &sa {
+            let key = idx
+                .checked_add(step)
+                .and_then(|pos| rank.get(pos).copied())
+                .unwrap_or(0);
+            if let Some(slot) = counts.get_mut(key) {
+                *slot += 1;
+            }
+        }
+        let mut offset = 0_usize;
+        for count in counts.iter_mut().take(buckets) {
+            let current = *count;
+            *count = offset;
+            offset += current;
+        }
+        for &idx in &sa {
+            let key = idx
+                .checked_add(step)
+                .and_then(|pos| rank.get(pos).copied())
+                .unwrap_or(0);
+            if let Some(pos) = counts.get_mut(key) {
+                if let Some(slot) = tmp.get_mut(*pos) {
+                    *slot = idx;
+                }
+                *pos += 1;
+            }
+        }
+
+        for slot in counts.iter_mut().take(buckets) {
+            *slot = 0;
+        }
+        for &idx in &tmp {
+            let key = rank.get(idx).copied().unwrap_or(0);
+            if let Some(slot) = counts.get_mut(key) {
+                *slot += 1;
+            }
+        }
+        offset = 0;
+        for count in counts.iter_mut().take(buckets) {
+            let current = *count;
+            *count = offset;
+            offset += current;
+        }
+        for &idx in &tmp {
+            let key = rank.get(idx).copied().unwrap_or(0);
+            if let Some(pos) = counts.get_mut(key) {
+                if let Some(slot) = sa.get_mut(*pos) {
+                    *slot = idx;
+                }
+                *pos += 1;
+            }
+        }
+
+        classes = 0;
+        let mut prev_pair = (usize::MAX, usize::MAX);
+        for &idx in &sa {
+            let first = rank.get(idx).copied().unwrap_or(0);
+            let second = idx
+                .checked_add(step)
+                .and_then(|pos| rank.get(pos).copied())
+                .unwrap_or(0);
+            let pair = (first, second);
+            if pair != prev_pair {
+                classes += 1;
+                prev_pair = pair;
+            }
+            if let Some(slot) = next_rank.get_mut(idx) {
+                *slot = classes;
+            }
+        }
+        std::mem::swap(&mut rank, &mut next_rank);
+        if classes == n {
+            break;
+        }
+        alphabet = classes.saturating_add(1);
+        let Some(next_step) = step.checked_mul(2) else {
+            break;
+        };
+        step = next_step;
+    }
+    sa
+}
+
+struct WarningIndex<'a> {
+    blocks: &'a [RuleBlock],
+    joined: &'a [String],
+    entries: Vec<(usize, usize)>,
+    used: Vec<BTreeMap<usize, usize>>,
+    cursors: BTreeMap<(&'a str, &'a str), usize>,
+    matches_cache: BTreeMap<&'a str, Vec<(usize, usize)>>,
+}
+
+impl<'a> WarningIndex<'a> {
+    fn new(blocks: &'a [RuleBlock], joined: &'a [String]) -> Self {
+        let total_len: usize = joined.iter().map(|text| text.len().saturating_add(1)).sum();
+        let mut symbols = Vec::with_capacity(total_len);
+        let mut sentence_meta: Vec<Option<(usize, usize)>> = Vec::with_capacity(total_len);
+        for (block_idx, text) in joined.iter().enumerate() {
+            let base = symbols.len();
+            symbols.extend(text.bytes().map(|byte| u32::from(byte) + 1));
+            sentence_meta.resize(symbols.len(), None);
+            for pos in rule_sentence_starts(text) {
+                if let Some(slot) = sentence_meta.get_mut(base.saturating_add(pos)) {
+                    *slot = Some((block_idx, pos));
+                }
+            }
+            symbols.push(0);
+            sentence_meta.push(None);
+        }
+        let sa = build_suffix_array(&symbols);
+        let entries: Vec<(usize, usize)> = sa
+            .into_iter()
+            .filter_map(|offset| sentence_meta.get(offset).copied().flatten())
+            .collect();
+        Self {
+            blocks,
+            joined,
+            entries,
+            used: vec![BTreeMap::new(); blocks.len()],
+            cursors: BTreeMap::new(),
+            matches_cache: BTreeMap::new(),
+        }
+    }
+
+    fn is_free(&self, block_idx: usize, start: usize, end: usize) -> bool {
+        let Some(ranges) = self.used.get(block_idx) else {
+            return false;
+        };
+        if let Some((_, &prev_end)) = ranges.range(..=start).next_back()
+            && prev_end > start
+        {
+            return false;
+        }
+        if let Some((&next_start, _)) = ranges.range(start..).next()
+            && next_start < end
+        {
+            return false;
+        }
+        true
+    }
+
+    fn matching_positions(&mut self, rule: &'a str) -> &[(usize, usize)] {
+        if !self.matches_cache.contains_key(rule) {
+            let rule_bytes = rule.as_bytes();
+            let start = self.entries.partition_point(|&(block_idx, pos)| {
+                let suffix = self
+                    .joined
+                    .get(block_idx)
+                    .and_then(|text| text.as_bytes().get(pos..))
+                    .unwrap_or_default();
+                suffix < rule_bytes
+            });
+            let tail = self.entries.get(start..).unwrap_or_default();
+            let match_len = tail.partition_point(|&(block_idx, pos)| {
+                let suffix = self
+                    .joined
+                    .get(block_idx)
+                    .and_then(|text| text.as_bytes().get(pos..))
+                    .unwrap_or_default();
+                suffix.starts_with(rule_bytes)
+            });
+            let mut hits: Vec<(usize, usize)> = tail.get(..match_len).unwrap_or_default().to_vec();
+            hits.sort_unstable();
+            self.matches_cache.insert(rule, hits);
+        }
+        self.matches_cache.get(rule).map_or(&[], Vec::as_slice)
+    }
+
+    fn keep_warning(&mut self, kind: &'a str, rule: &'a str) -> bool {
+        if rule.is_empty() {
+            return true;
+        }
+        let closed = rule_sentence_at_end(rule);
+        let cursor_start = self.cursors.get(&(kind, rule)).copied().unwrap_or(0);
+        let hit_count = self.matching_positions(rule).len();
+        for offset in cursor_start..hit_count {
+            let Some(&(block_idx, position)) = self
+                .matches_cache
+                .get(rule)
+                .and_then(|hits| hits.get(offset))
+            else {
+                break;
+            };
+            let Some(block) = self.blocks.get(block_idx) else {
+                continue;
+            };
+            if kind != block.kind && (!kind.is_empty() || block.kind.ends_with("code")) {
+                continue;
+            }
+            if !kind.is_empty() && position != 0 {
+                continue;
+            }
+            let Some(text) = self.joined.get(block_idx) else {
+                continue;
+            };
+            let end = position.saturating_add(rule.len());
+            let before = rule_trim_end(text.get(..position).unwrap_or_default());
+            let after = text.get(end..).unwrap_or_default();
+            let before_ok = before.is_empty() || rule_sentence_at_end(before);
+            let after_ok = after.is_empty()
+                || (closed && after.starts_with(' '))
+                || (!closed && rule_sentence_at_start(after));
+            if before_ok && after_ok && self.is_free(block_idx, position, end) {
+                if let Some(ranges) = self.used.get_mut(block_idx) {
+                    ranges.insert(position, end);
+                }
+                self.cursors.insert((kind, rule), offset.saturating_add(1));
+                return true;
+            }
+        }
+        self.cursors.insert((kind, rule), hit_count);
+        false
+    }
+}
+
 /// Check skill bodies, without frontmatter, at proposal and final validation.
 pub fn prose_retention_failure(body: &str, original: &str) -> Option<ConstraintResult> {
-    let flat_body = collapse_whitespace(body);
-    for line in split_lines(original) {
-        if is_warning_line(line) && !flat_body.contains(collapse_whitespace(line).as_str()) {
+    let blocks = rule_blocks(body, true);
+    let joined: Vec<String> = blocks.iter().map(|block| block.lines.join(" ")).collect();
+    let mut index = WarningIndex::new(&blocks, &joined);
+    let mut warnings = rule_warnings(original);
+    warnings.sort_by(|left, right| {
+        left.0
+            .is_empty()
+            .cmp(&right.0.is_empty())
+            .then_with(|| right.1.chars().count().cmp(&left.1.chars().count()))
+    });
+    let all_kept = warnings
+        .iter()
+        .all(|(kind, rule)| index.keep_warning(kind, rule));
+    if !all_kept {
+        let layout = |text: &str| {
+            rule_blocks(text, false)
+                .into_iter()
+                .map(|block| (block.kind, block.lines.join(" ")))
+                .collect::<Vec<_>>()
+        };
+        if layout(body) != layout(original) {
             return Some(ConstraintResult::fail(
                 CONTENT_RETENTION,
                 "Removed or modified warning line",
@@ -1001,31 +1730,6 @@ fn inline_spans(text: &str) -> Vec<&str> {
         }
     }
     spans
-}
-
-/// Reports whether a line opens with a prominent warning keyword.
-fn is_warning_line(line: &str) -> bool {
-    const KEYWORDS: [&str; 5] = ["warning", "important", "caution", "incident", "never"];
-    let stripped = line.trim_start_matches(|character: char| {
-        matches!(character, ' ' | '>' | '*' | '#' | '_' | '!' | '-')
-    });
-    KEYWORDS
-        .into_iter()
-        .any(|keyword| starts_with_keyword(stripped, keyword))
-}
-
-/// Reports whether `text` starts with `keyword` as a whole word.
-fn starts_with_keyword(text: &str, keyword: &str) -> bool {
-    let mut characters = text.chars();
-    for expected in keyword.chars() {
-        let matched = characters
-            .next()
-            .is_some_and(|actual| actual.eq_ignore_ascii_case(&expected));
-        if !matched {
-            return false;
-        }
-    }
-    !characters.next().is_some_and(is_word_char)
 }
 
 /// Reports whether a character continues a word for boundary purposes.

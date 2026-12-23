@@ -25,8 +25,9 @@ use hermes_evolve_targets::policy::{
 };
 use hermes_evolve_targets::search::{
     COMPONENT, DEFAULT_REFLECTION_MAX_TOKENS, EvaluationBatch, FeedbackRow, FileLogger,
-    LM_TEMPLATE, LMProposer, Proposer, Scored, SearchOptions, TargetAdapter, TermFeedbackProposer,
-    Trajectory, run_gepa, score_text, target_problems,
+    LM_TEMPLATE, LMProposer, Proposer, Scored, SearchOptions, SearchResult, TargetAdapter,
+    TermFeedbackProposer, Trajectory, run_gepa, score_text, select_complete,
+    select_complete_against, target_problems,
 };
 use serde_json::Value;
 use tempfile::tempdir;
@@ -66,17 +67,20 @@ fn small_suite() -> Suite {
                 request: "grep code".to_owned(),
                 gold: "search".to_owned(),
                 group: String::new(),
+                variant: String::new(),
             },
             DecisionExample {
                 id: "e2".to_owned(),
                 request: "read file".to_owned(),
                 gold: "read".to_owned(),
                 group: String::new(),
+                variant: String::new(),
             },
         ],
         seed: 0,
         train_ratio: 0.5,
         val_ratio: 0.25,
+        required_variants: None,
     }
 }
 
@@ -636,24 +640,28 @@ fn adapter_reflective_dataset_and_proposal_failures() {
             request: "q1".to_owned(),
             gold: "search".to_owned(),
             group: String::new(),
+            variant: String::new(),
         },
         DecisionExample {
             id: "2".to_owned(),
             request: "q2".to_owned(),
             gold: "search".to_owned(),
             group: String::new(),
+            variant: String::new(),
         },
         DecisionExample {
             id: "3".to_owned(),
             request: "q3".to_owned(),
             gold: "read".to_owned(),
             group: String::new(),
+            variant: String::new(),
         },
         DecisionExample {
             id: "4".to_owned(),
             request: "q4".to_owned(),
             gold: "read".to_owned(),
             group: String::new(),
+            variant: String::new(),
         },
     ];
     let trajectories = vec![
@@ -1159,4 +1167,259 @@ fn verify_model_rejects_python_whitespace_only_pins() {
             .to_string()
             .contains("missing or unexpected task model ID")
     );
+}
+
+fn variant_evaluation_rows(count: usize, variants: &[&str]) -> Vec<DecisionExample> {
+    let mut rows = Vec::new();
+    for group in 0..count {
+        for variant in variants {
+            rows.push(DecisionExample {
+                id: format!("g{group}-{variant}"),
+                request: format!("g{group} {variant}"),
+                gold: "x".to_owned(),
+                group: format!("g{group}"),
+                variant: (*variant).to_owned(),
+            });
+        }
+    }
+    rows
+}
+
+fn result_from_rows(rows: &[Vec<f64>], best_idx: usize) -> SearchResult {
+    let candidate_texts: Vec<String> = (0..rows.len()).map(|index| index.to_string()).collect();
+    let val_subscores: Vec<BTreeMap<usize, f64>> = rows
+        .iter()
+        .map(|row| row.iter().copied().enumerate().collect())
+        .collect();
+    let val_scores: Vec<f64> = rows
+        .iter()
+        .map(|row| row.iter().sum::<f64>() / f64_from_usize(row.len().max(1)))
+        .collect();
+    SearchResult {
+        best_text: candidate_texts.get(best_idx).cloned().unwrap_or_default(),
+        num_candidates: rows.len(),
+        val_scores,
+        metric_calls: 0,
+        metric_limit: 0,
+        proposer_rejections: 0,
+        val_complete: None,
+        gepa_best_idx: Some(best_idx),
+        selected_idx: Some(best_idx),
+        val_subscores,
+        candidate_texts,
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn f64_from_usize(value: usize) -> f64 {
+    value as f64
+}
+
+#[test]
+fn select_complete_only_replaces_picks_the_gate_must_refuse() {
+    let cases: Vec<(Vec<Vec<f64>>, usize, usize)> = vec![
+        (
+            vec![
+                vec![0.0, 0.0, 0.0, 0.0],
+                vec![1.0, 0.0, 1.0, 1.0],
+                vec![1.0, 1.0, 0.0, 0.0],
+            ],
+            1,
+            1,
+        ),
+        (
+            vec![
+                vec![0.0, 0.0, 0.0, 0.0],
+                vec![1.0, 0.0, 1.0, 0.0],
+                vec![1.0, 1.0, 0.0, 0.0],
+            ],
+            1,
+            2,
+        ),
+        (
+            vec![
+                vec![1.0, 1.0, 0.0, 0.0],
+                vec![1.0, 0.0, 1.0, 1.0],
+                vec![1.0, 0.0, 0.0, 1.0],
+            ],
+            1,
+            1,
+        ),
+        (
+            vec![vec![1.0, 0.0, 1.0, 0.0], vec![1.0, 1.0, 0.0, 0.0]],
+            0,
+            0,
+        ),
+        (
+            vec![
+                vec![0.0, 0.0, 0.0, 0.0],
+                vec![1.0, 1.0, 0.0, 0.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            ],
+            1,
+            1,
+        ),
+        (
+            vec![
+                vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                vec![1.0, 1.0, 1.0, 0.0, 1.0, 0.0],
+                vec![1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+            ],
+            1,
+            1,
+        ),
+        (
+            vec![
+                vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                vec![1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+                vec![1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+            1,
+            1,
+        ),
+    ];
+    for (rows, best_idx, expected) in cases {
+        let val = variant_evaluation_rows(rows[0].len() / 2, &["old", "new"]);
+        let result = result_from_rows(&rows, best_idx);
+        assert_eq!(select_complete(&result, &val).0, expected);
+    }
+}
+
+#[test]
+fn rivals_apply_the_bar_the_gate_applies() {
+    let val = variant_evaluation_rows(4, &["old", "new"]);
+    let rows = vec![
+        vec![0.0; 8],
+        vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0],
+        vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+    ];
+    let result = result_from_rows(&rows, 1);
+    assert_eq!(select_complete(&result, &val).0, 1);
+    for (rival, expected) in [
+        (vec![1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1),
+        (vec![1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], 2),
+        (vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0], 1),
+    ] {
+        assert_eq!(select_complete_against(&result, &val, &[rival]).0, expected);
+    }
+}
+
+#[test]
+fn unbeatable_rival_keeps_the_choice_made_against_the_baseline() {
+    let val = variant_evaluation_rows(2, &["old", "new"]);
+    let rows = vec![
+        vec![0.0; 4],
+        vec![1.0, 0.0, 1.0, 0.0],
+        vec![1.0, 1.0, 0.0, 0.0],
+    ];
+    let result = result_from_rows(&rows, 1);
+    assert_eq!(
+        select_complete_against(&result, &val, &[vec![1.0; 4]]).0,
+        select_complete(&result, &val).0
+    );
+    assert_eq!(select_complete(&result, &val).0, 2);
+}
+
+#[test]
+fn handover_requires_complete_scores_and_a_real_edit() {
+    let val = variant_evaluation_rows(2, &["old", "new"]);
+    let rows = vec![
+        vec![0.0, 0.0, 0.0, 0.0],
+        vec![1.0, 0.0, 1.0, 0.0],
+        vec![1.0, 1.0, 0.0, 0.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+    ];
+    let mut result = result_from_rows(&rows, 1);
+    result.candidate_texts = ["Use this", "Use that", "Use\nthis", "Use either"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(select_complete(&result, &val).0, 3);
+    if let Some(scores) = result.val_subscores.get_mut(3) {
+        scores.remove(&1);
+    }
+    assert_eq!(select_complete(&result, &val).0, 1);
+}
+
+#[test]
+fn offline_proposal_breaks_equal_support_ties_deterministically_by_name() {
+    let suite = load_suite(example_path()).unwrap();
+    let rows = vec![
+        FeedbackRow {
+            inputs: "eagle delta carbon bravo alpha p".to_owned(),
+            generated_outputs: String::new(),
+            feedback: "missed: x".to_owned(),
+        },
+        FeedbackRow {
+            inputs: "delta eagle alpha carbon bravo q".to_owned(),
+            generated_outputs: String::new(),
+            feedback: "missed: x".to_owned(),
+        },
+    ];
+    let first = TermFeedbackProposer::default().call(&suite.target.text, &rows, &suite);
+    let second = TermFeedbackProposer::default().call(&suite.target.text, &rows, &suite);
+    assert_eq!(first, second);
+    assert!(
+        first.ends_with(" Covers: alpha, bravo, carbon, delta."),
+        "{first}"
+    );
+}
+
+#[test]
+fn oversized_first_term_does_not_displace_a_fitting_term() {
+    let mut suite = load_suite(example_path()).unwrap();
+    let text = suite.target.text.clone();
+    suite.target.max_chars = i64::try_from(text.len() + " Covers: bravo.".len()).unwrap();
+    suite.target.max_growth = 3.0;
+    let rows = vec![
+        FeedbackRow {
+            inputs: "alphabeticallyfirstbutimpossiblylong bravo 1".to_owned(),
+            generated_outputs: String::new(),
+            feedback: "missed: x".to_owned(),
+        },
+        FeedbackRow {
+            inputs: "alphabeticallyfirstbutimpossiblylong bravo 2".to_owned(),
+            generated_outputs: String::new(),
+            feedback: "missed: x".to_owned(),
+        },
+    ];
+    let proposed = TermFeedbackProposer::default().call(&text, &rows, &suite);
+    assert_eq!(proposed, format!("{text} Covers: bravo."));
+}
+
+#[test]
+fn term_edits_preserve_authored_baseline_covers_line() {
+    for ending in [
+        " Covers: grep, listing.",
+        " Covers: grep,listing.\n",
+        " Covers: grep",
+        " \n",
+    ] {
+        let mut suite = load_suite(example_path()).unwrap();
+        let text = format!("{}{ending}", suite.target.text);
+        suite.target.text = text.clone();
+        let mut proposer = TermFeedbackProposer::default();
+        let missed = vec![
+            FeedbackRow {
+                inputs: "bravo carbon 1".to_owned(),
+                generated_outputs: String::new(),
+                feedback: "missed: x".to_owned(),
+            },
+            FeedbackRow {
+                inputs: "bravo carbon 2".to_owned(),
+                generated_outputs: String::new(),
+                feedback: "missed: x".to_owned(),
+            },
+        ];
+        let added = proposer.call(&text, &missed, &suite);
+        assert_eq!(added, format!("{text} Covers: bravo, carbon."));
+
+        let harmful = vec![FeedbackRow {
+            inputs: "grep listing carbon".to_owned(),
+            generated_outputs: String::new(),
+            feedback: "false positive: x".to_owned(),
+        }];
+        let dropped = proposer.call(&added, &harmful, &suite);
+        assert_eq!(dropped, format!("{text} Covers: bravo."));
+    }
 }

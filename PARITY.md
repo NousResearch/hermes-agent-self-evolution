@@ -4,13 +4,25 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 58 | 0 | 0 | 1 | 59 |
+| 66 | 0 | 0 | 1 | 67 |
 
-Scope: PAR-01 through PAR-59.
+Scope: PAR-01 through PAR-67.
 
-Upstream reference: `3bbd448f23ba`.
+Upstream reference: `cb7d94cda0b0`.
 
-Current delta: `4ad5bb0..3bbd448` is **verified** with PR #536. GEPA-only
+Current delta: `3bbd448..cb7d94c` is **verified** with PRs #537–#544: required
+variant rosters and complete-scenario target gates (`PAR-60`), exact half/full
+scenario tail counting (`PAR-61`), viable GEPA winner retention and complete
+scenario recovery from validation scores (`PAR-62`), bounded grouped validation
+tails in primitive integer units (`PAR-63`), `O(n log n)` suffix-array indexed
+numbered/wrapped skill warning preservation with lossless reflows and disjoint
+occurrences (`PAR-64`), CLI target gate candidate repicking against validation
+alternatives (`PAR-65`), reproducible offline term proposals with oversized-term
+skipping and atomic staged result publication (`PAR-66`), and preserving
+user-authored baseline `Covers:` clauses (`PAR-67`). Deterministic unit, target,
+and warning-rule tests cover all upstream cases with zero Python files.
+
+Previous delta: `4ad5bb0..3bbd448` is **verified** with PR #536. GEPA-only
 `--cap-task-starts` gives every search an independent shared physical-start
 counter. Candidate clones claim one allowance, nested and overlapping searches
 do not contaminate it, and holdout evaluation remains uncapped. Reports include
@@ -143,3 +155,11 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-57 | skills | declared GEPA logical evaluation allowance and accounting | verified | PR #534 (`ac1f24417d86`, `c5f712a74681`, `4801f905fc0a`); `optimize::gepa_budget`, `pipeline::reflective`, `pipeline::pipeline`, and CLI `--iterations`; budget-unit and `gepa_budget` integration contracts cover every split/iteration combination, exact baseline-plus-one-edit minima, merge reserve boundaries, failed tasks charged without scoring, raised metric calls, empty-validation fallback, initial null reports, and 24 physical attempts producing only 8 logical charges; `gepa_budget_preflight` covers the exact 4+4 split refusal text, GEPA versus MIPRO behavior, and no-file refusal; `optimization_failures_preserve_the_budget_and_null_scores` covers early metrics, and `live_skill_gepa_budget_matches_actual_scoring_and_declared_limit` plus `live_skill_gepa_refuses_insufficient_allowance_before_http` cover live accounting and zero-dispatch refusal; `docs/skills.md` documents logical slots, physical retries and metric snapshots |
 | PAR-58 | probes | discriminating-only unguarded lesson passages | verified | PR #535 (`4ad5bb0383a6`, `9105955`); `optimize::lesson_probes::run_probes` filters `unguarded` to probes whose outcome status is `discriminating`; `optimize_contracts`: `required_lesson_needs_coverage_even_when_another_probe_gates`, `second_discriminating_probe_covers_a_broken_anchor`, and `errored_probe_does_not_protect_its_anchor` cover broken, dead, unstable, and errored anchors retained in `unguarded`, exact `to_dict()` equality against a discriminating-only roster, and coverage by a second discriminating probe; `cli_contracts`: `lesson_probes_cli_prints_unguarded_passages_before_the_verdict` and `lesson_probes_cli_second_discriminating_probe_covers_the_passage` cover `evolve lesson-probes` stdout ordering, the JSON report `unguarded` list, exit statuses 0 and 2, and the covered-passage case; `docs/probes.md` records the paragraph-level heuristic and the standalone command |
 | PAR-59 | skills | per-search GEPA physical task-start cap and reconciliation | verified | PR #536 (`3bbd448f23ba`, `3bbd448f23ba6093ae39684b8f40c9a49f34ee95`); `optimize::gepa_budget::{TaskStarts, GepaBudget}` provides one shared mutex-protected allowance per search, atomic claims and refusals, armed-state and exact-charge reconciliation, and opt-in `task_starts`/`task_starts_refused` reporting; `optimize::skill_module::CountedSkillModule` arms and claims before search execution while holdout scoring stays uncapped; `pipeline::reflective` binds cloned candidates to their own run's handle; `pipeline::pipeline` returns `evaluation_failed` at `optimization` with the exact no-verdict message and null scores on mismatch; CLI `--cap-task-starts` rejects non-GEPA optimizers before output or HTTP; budget units cover atomic clones, refused, unarmed and repeated starts plus report shape, `gepa_task_starts` covers four overlapping runs and nesting in both task and proposal paths, `gepa_budget_preflight` covers no-verdict failure, `cli_contracts` covers fail-closed validation, and `live_skill_task_start_cap_reconciles_and_excludes_holdout` covers live accounting; `docs/skills.md` carries the upstream behavior and separate-process guidance |
+| PAR-60 | targets | required variant rosters and complete-scenario target gate | verified | PR #537 (`83e400b`); `targets::contract` and `targets::gate` parse `required_variants` and per-row `variant`, revalidate split rosters against the full suite multiset, and enforce complete-scenario gains alongside mean gains and complete-majority controls; `contract_and_source` and `gate` cover all upstream roster and split checks |
+| PAR-61 | targets | exact half and full scenario change counting in target gate | verified | PR #538 (`aae657b`); `targets::gate::two_condition_tail` computes exact rational/integer sign-flip tails for 1:2 two-magnitude panels with a 512-unit input bound; `gate` covers exact cutoffs, ties, and input bounds |
+| PAR-62 | targets | viable GEPA winner retention and complete-scenario recovery from validation scores | verified | PR #539 (`ec342e2`); `targets::search` retains viable GEPA winners and recovers complete scenarios from validation subscores with rival comparison and sparse-score refusal; `policy_and_search` covers selection and recovery |
+| PAR-63 | targets | bounded grouped validation tails in primitive integer units | verified | PR #540 (`5618404`); `targets::gate::mean_tail` normalizes grouped rational deltas to primitive integer units and enforces the bounded DP table budget `<= 100_000`; `gate` covers exact grouped tail parity and bounds |
+| PAR-64 | guardrails | numbered and wrapped skill warning preservation with lossless reflows and disjoint occurrences | verified | PR #541 (`312bfda`, `1e4aeb7`); `text::constraints` preserves numbered/wrapped warnings with Unicode `Nd` decimal-digit list matching, `O(n log n)` prefix-doubling suffix-array sentence-start indexing, disjoint range tracking, and lossless reflow acceptance; `warning_rules` covers all upstream cases, non-decimal Unicode numerals, repeated/distinct warning blocks, and multi-size long-line dot/prefix scaling |
+| PAR-65 | targets | CLI target gate candidate repicking against validation alternatives | verified | PR #542 (`54deb97`); `targets::gate::gate_with_repick` and `targets::cli` reconsider variant candidates against validation alternatives and rescore repicked text afresh; `cli` and `gate` cover repicking and fresh rescoring |
+| PAR-66 | targets | reproducible offline term proposals, oversized-term skipping, and atomic staged result publication | verified | PR #543 (`d4dd1e6`, `2a14294`); `targets::search::TermFeedbackProposer` breaks support ties alphabetically and skips terms that violate target budgets without displacing shorter fitting terms, while `targets::cli` stages `candidate.txt` and `report.json` in a private staging directory before committing `report.json` last and returns `incomplete` on save errors; `policy_and_search` and `cli` cover tie-breaking, oversized-term skipping, and save-failure atomicity |
+| PAR-67 | targets | preserving user-authored baseline Covers clauses during offline optimization | verified | PR #544 (`1e20993`); `targets::search::find_covers_tail` anchors edits strictly after `suite.target.text` when present so author-written `Covers:` lines stay untouched while appended terms remain editable; `policy_and_search` covers all four upstream baseline endings |

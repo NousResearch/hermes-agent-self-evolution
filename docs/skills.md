@@ -249,7 +249,7 @@ one fixed dataset does not establish generalization.
 
 ## Before applying an edit
 
-The default skill limits are 15,000 characters and 20% growth. The checks protect at least 80% of tracked commands, flags, paths and code spans, at least half the body, and marked warning lines. The candidate must have valid frontmatter, a nonempty body and no nested header. These checks cannot establish that the remaining prose still means the same thing.
+The default skill limits are 15,000 characters and 20% growth. The checks protect at least 80% of tracked commands, flags, paths and code spans, at least half the body, and marked warning lines. For `Warning`, `Important`, `Caution`, `Incident` and `Never`, the guard follows wrapped text through the end of the warning sentence, including numbered list items. It tolerates rewrapping and equivalent bullet changes, but rejects deleting a warning or extending an unfinished rule with an exception. This literal check does not detect contradictions in a separate sentence. The candidate must have valid frontmatter, a nonempty body and no nested header. These checks cannot establish that the remaining prose still means the same thing.
 
 `--run-tests` and `--test-cmd` are recognized for upstream command-line compatibility, but the pure-Rust CLI always refuses them because it never spawns test subprocesses. See [lesson probes](probes.md) for behavioral checks.
 

@@ -104,10 +104,12 @@ fn parse_example_suite_matches_frozen_contract() {
         request: "request".to_owned(),
         gold: "search_files".to_owned(),
         group: String::new(),
+        variant: String::new(),
     };
     assert_eq!(ungrouped.group_key(), "__id_x");
     let grouped = DecisionExample {
         group: "session-1".to_owned(),
+        variant: String::new(),
         ..ungrouped
     };
     assert_eq!(grouped.group_key(), "session-1");
@@ -361,12 +363,14 @@ fn assert_disjoint_detects_group_and_split_leaks() {
         request: "same request".to_owned(),
         gold: "a".to_owned(),
         group: String::new(),
+        variant: String::new(),
     };
     let conflicting = DecisionExample {
         id: "2".to_owned(),
         request: "SAME request!".to_owned(),
         gold: "a".to_owned(),
         group: "g1".to_owned(),
+        variant: String::new(),
     };
     let splits = Splits {
         train: vec![first],
@@ -381,12 +385,14 @@ fn assert_disjoint_detects_group_and_split_leaks() {
         request: "first request".to_owned(),
         gold: "a".to_owned(),
         group: "g1".to_owned(),
+        variant: String::new(),
     };
     let grouped_test = DecisionExample {
         id: "2".to_owned(),
         request: "second request".to_owned(),
         gold: "b".to_owned(),
         group: "g1".to_owned(),
+        variant: String::new(),
     };
     let splits = Splits {
         train: vec![grouped_train],
@@ -406,12 +412,14 @@ fn make_splits_detects_conflicting_groups_on_duplicate_request() {
         request: "Grep the repo for TODO comments!".to_owned(),
         gold: "search_files".to_owned(),
         group: "g1".to_owned(),
+        variant: String::new(),
     });
     suite.examples.push(DecisionExample {
         id: "dup2".to_owned(),
         request: "grep the repo for todo comments".to_owned(),
         gold: "search_files".to_owned(),
         group: "g2".to_owned(),
+        variant: String::new(),
     });
     let mut detected = false;
     for seed in 0..6 {
@@ -963,4 +971,130 @@ fn source_and_suite_enforce_size_caps_and_dict_depth() {
     let error = extract_text(&nested_document, "DEEP").unwrap_err();
     assert!(matches!(error, TargetsError::Source(_)), "{error}");
     assert!(error.to_string().contains("nesting depth"), "{error}");
+}
+
+fn roster_raw() -> Value {
+    let mut raw = example_raw();
+    let labels: Vec<String> = raw["labels"].as_object().unwrap().keys().cloned().collect();
+    raw["required_variants"] = json!(["old", "new"]);
+    let mut examples = Vec::new();
+    for case in 0..60 {
+        for variant in ["old", "new"] {
+            examples.push(json!({
+                "id": format!("{case}-{variant}"),
+                "request": format!("scenario {case} {variant}"),
+                "gold": labels[case % labels.len()],
+                "group": format!("g{case}"),
+                "variant": variant,
+            }));
+        }
+    }
+    raw["examples"] = Value::Array(examples);
+    raw
+}
+
+#[test]
+fn valid_variant_rosters_parse_and_keep_names() {
+    let raw = roster_raw();
+    let suite = parse_suite(&raw).unwrap();
+    assert_eq!(
+        suite.required_variants,
+        Some(vec!["old".to_owned(), "new".to_owned()])
+    );
+    assert_eq!(suite.examples[0].group, "g0");
+    assert_eq!(suite.examples[0].variant, "old");
+    assert_eq!(suite.examples[1].variant, "new");
+}
+
+#[test]
+fn invalid_variant_rosters_fail_before_search() {
+    type Mutation = fn(&mut Value);
+    let cases: [(Mutation, &str); 13] = [
+        (
+            |raw| {
+                raw["examples"].as_array_mut().unwrap().pop();
+            },
+            "missing variants",
+        ),
+        (
+            |raw| raw["examples"][0]["variant"] = json!("odl"),
+            "unknown variant",
+        ),
+        (
+            |raw| {
+                raw["examples"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("variant");
+            },
+            "unknown variant",
+        ),
+        (
+            |raw| raw["examples"][0]["variant"] = json!("new"),
+            "repeated variant",
+        ),
+        (
+            |raw| raw["examples"][0]["group"] = json!("g0-typo"),
+            "missing variants",
+        ),
+        (
+            |raw| {
+                raw["examples"][0].as_object_mut().unwrap().remove("group");
+            },
+            "explicit group",
+        ),
+        (
+            |raw| {
+                let request = raw["examples"][1]["request"].clone();
+                raw["examples"][0]["request"] = request;
+            },
+            "identical requests",
+        ),
+        (
+            |raw| raw["required_variants"] = Value::Null,
+            "required_variants",
+        ),
+        (
+            |raw| raw["required_variants"] = json!([]),
+            "required_variants",
+        ),
+        (
+            |raw| raw["required_variants"] = json!(["old"]),
+            "required_variants",
+        ),
+        (
+            |raw| raw["required_variants"] = json!(["old", "old"]),
+            "required_variants",
+        ),
+        (
+            |raw| raw["required_variants"] = json!("old"),
+            "required_variants",
+        ),
+        (
+            |raw| raw["required_variants"] = json!(["old", 1]),
+            "required_variants",
+        ),
+    ];
+    for (mutate, needle) in cases {
+        let mut raw = roster_raw();
+        mutate(&mut raw);
+        assert_contract_error(&raw, needle);
+    }
+}
+
+#[test]
+fn null_is_not_a_scenario_name() {
+    for key in ["group", "variant"] {
+        let mut raw = roster_raw();
+        let original = raw["examples"][0][key].clone();
+        for row in raw["examples"].as_array_mut().unwrap() {
+            if row[key] == original {
+                row[key] = Value::Null;
+            }
+        }
+        if key == "variant" {
+            raw["required_variants"][0] = json!("None");
+        }
+        assert_contract_error(&raw, "must be strings");
+    }
 }

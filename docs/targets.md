@@ -37,6 +37,28 @@ Exit codes: `0` improved (writes `candidate.txt`), `1` no deployable improvement
    - a paired permutation test against the baseline with p < alpha
    - a test split large enough that p < alpha is attainable
 
+For up to 512 nonzero scenario-mean changes with two magnitudes in a 1:2 ratio, the target gate counts the exact one-sided sign-flip tail (ties included) for baseline and alternative comparisons. This includes half and full changes in two-condition groups. For other mixed effects above the shared exact cutoff, the target gate also counts exact tails when there are at most 512 changes and the smaller of total gains and total losses, expressed in primitive integer units, times the number of changes is at most 100,000. Common rescaling and swapping arms leave this budget unchanged. Outside these limits the shared grader still applies, so sampling can remain order-sensitive. The shared verification grader is unchanged.
+
+### Scenarios that must work in every variant
+
+`group` marks related rows; it does not say that every row must pass. If each scenario must work in several conditions, such as an old and a new environment, declare them:
+
+```json
+"required_variants": ["old", "new"],
+"examples": [
+  {"id": "7-old", "group": "scenario-7", "variant": "old", "request": "In the old layout, ...", "gold": "read_file"},
+  {"id": "7-new", "group": "scenario-7", "variant": "new", "request": "In the new layout, ...", "gold": "search_files"}
+]
+```
+
+- Group and variant names must be strings. The train, validation and test rows together must match the declared examples, including their group assignments.
+- Every group needs exactly one row per variant. Missing, unknown and repeated variants, rows without a group, and identical request text within a group invalidate the suite before search. The policy sees only the request, so it must state the condition.
+- All mean-based checks above still apply. The evolved text must **also** complete strictly more scenarios (every variant correct) than the baseline and each alternative on validation and test. On test it must beat `control:complete_majority`, the constant label that completes the most training scenarios, and pass the paired test at p < alpha.
+- `report.json` gains a `complete` section with shares per arm, before/after counts, the p-value, and the test groups gained and lost.
+- A net gain can still ship with some scenarios lost; read `complete.lost`. A scenario omitted entirely cannot be detected.
+- GEPA still searches on individual rows. Keep GEPA's winner if it beats baseline on both the mean and complete scenarios. Otherwise, reuse existing validation scores to select the highest mean that clears both checks, leaving the original winner if none qualifies. Search needs no extra decisions, but a newly eligible candidate can trigger test evaluation. `search.selected_idx` and `search.gepa_best_idx` show when they differ. The CLI gate scores the alternatives on validation first, then prefers a candidate whose search scores also beat every alternative on both checks, and scores that text afresh before deciding. If none does, the pick stands. Direct callers of `run_gepa` and `gate` get the pick made against the baseline only, so it can still lose to an alternative.
+- Without `required_variants`, behavior and report shape are unchanged; a stray `variant` key is ignored. Do not list repeated trials as variants.
+
 ## Live generation budgets
 
 `--mode live --direct` uses DSPy 3.5 normalized requests (one invocation, no retries, 24 output tokens by default; set `--direct-max-tokens` explicitly to allow reasoning overhead) instead of the default predictor. Only an exact option label after trimming counts. Non-stop finishes invalidate the run even if a partial label matches. Earlier versions set temperature and length on the LM rather than the normalized request; do not assume those runs used the advertised settings. This changes the prompt and output budget, not just the transport. Do not mix decision policies within a comparison.

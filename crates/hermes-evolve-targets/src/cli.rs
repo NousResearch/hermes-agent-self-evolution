@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -10,11 +11,11 @@ use serde_json::{Value, json};
 use crate::contract::{Splits, Suite, load_suite, make_splits, validate_suite};
 use crate::error::{Result, TargetsError};
 use crate::fsutil;
-use crate::gate::{GateReport, INVALID, gate};
+use crate::gate::{CompleteReport, GateReport, INVALID, gate, gate_with_repick};
 use crate::policy::{CheckedLm, DSPyPolicy, DirectPolicy, LexicalPolicy, Lm, Policy};
 use crate::search::{
     DEFAULT_MINIBATCH, LMProposer, Proposer, SearchOptions, SearchResult, TermFeedbackProposer,
-    iteration_reserve, run_gepa,
+    iteration_reserve, run_gepa, select_complete_against,
 };
 use crate::source::extract_text;
 use crate::util::{parse_py_float, parse_py_int, trim_py};
@@ -424,6 +425,12 @@ struct SearchSummary {
     metric_calls: usize,
     metric_limit: usize,
     proposer_rejections: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    val_complete: Option<Vec<usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gepa_best_idx: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_idx: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -455,6 +462,8 @@ struct ReportDocument<'a> {
     n_val: usize,
     n_test: usize,
     evolved_text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    complete: Option<&'a CompleteReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reflection_max_tokens: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -694,7 +703,7 @@ fn execute_search(
         run_dir: out_dir.map(|out| out.join("gepa")),
         minibatch: DEFAULT_MINIBATCH,
     };
-    let search = run_gepa(
+    let mut search = run_gepa(
         suite,
         &*setup.policy,
         &mut *setup.proposer,
@@ -702,7 +711,26 @@ fn execute_search(
         &splits.val,
         &options,
     )?;
-    let report = gate(suite, splits, &*setup.policy, &search.best_text, args.alpha)?;
+    let initial_text = search.best_text.clone();
+    let report = if suite.required_variants.is_some() {
+        gate_with_repick(
+            suite,
+            splits,
+            &*setup.policy,
+            &initial_text,
+            args.alpha,
+            |rivals| {
+                let (chosen, _) = select_complete_against(&search, &splits.val, rivals);
+                let text = search.candidate_texts.get(chosen).cloned().ok_or_else(|| {
+                    TargetsError::Contract("selected candidate is missing".to_owned())
+                })?;
+                search.selected_idx = Some(chosen);
+                Ok(text)
+            },
+        )?
+    } else {
+        gate(suite, splits, &*setup.policy, &initial_text, args.alpha)?
+    };
     Ok((search, report))
 }
 
@@ -711,8 +739,69 @@ fn execute_search(
 /// The document is written to an exclusive temporary file inside the verified
 /// parent directory and renamed over the target, so a path swapped for a link
 /// between validation and the write cannot be followed.
-fn write_output_file(path: &Path, content: &str) -> Result<()> {
-    fsutil::write_atomic(path, content.as_bytes())
+static STAGE_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct StageDirGuard(PathBuf);
+
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Publish output files through a staging directory inside `out` so incomplete
+/// files are never visible and the final file (`report.json`) commits last.
+fn publish_output_files(out: &Path, files: &[(&str, String)]) -> Result<()> {
+    fsutil::ensure_no_symlink_components(out)?;
+    for (name, _) in files {
+        fsutil::ensure_no_symlink_components(&out.join(name))?;
+    }
+    std::fs::create_dir_all(out)?;
+    fsutil::ensure_no_symlink_components(out)?;
+
+    let pid = std::process::id();
+    let mut stage_dir = None;
+    for _ in 0..64 {
+        let seq = STAGE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = out.join(format!(".targets-stage-{pid}-{seq}"));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                stage_dir = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(TargetsError::Io(error)),
+        }
+    }
+    let stage_dir = stage_dir.ok_or_else(|| {
+        TargetsError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate staging directory",
+        ))
+    })?;
+    let _guard = StageDirGuard(stage_dir.clone());
+
+    for (name, content) in files {
+        fsutil::write_atomic(&stage_dir.join(name), content.as_bytes())?;
+    }
+    for (name, _) in files {
+        let destination = out.join(name);
+        fsutil::ensure_no_symlink_components(&destination)?;
+        if let Ok(metadata) = std::fs::symlink_metadata(&destination)
+            && !metadata.file_type().is_file()
+        {
+            return Err(TargetsError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{}: refusing non-regular file", destination.display()),
+            )));
+        }
+    }
+    for (name, _) in files {
+        let destination = out.join(name);
+        fsutil::ensure_no_symlink_components(&destination)?;
+        std::fs::rename(stage_dir.join(name), &destination)?;
+    }
+    Ok(())
 }
 
 fn run_internal(argv: &[String], backend: Option<&dyn LiveBackend>, writer: &mut dyn Write) -> i32 {
@@ -777,6 +866,9 @@ fn run_internal(argv: &[String], backend: Option<&dyn LiveBackend>, writer: &mut
         metric_calls: search.metric_calls,
         metric_limit: search.metric_limit,
         proposer_rejections: search.proposer_rejections,
+        val_complete: search.val_complete,
+        gepa_best_idx: search.gepa_best_idx,
+        selected_idx: search.selected_idx,
     };
     let document = ReportDocument {
         target: &suite.target.name,
@@ -796,6 +888,7 @@ fn run_internal(argv: &[String], backend: Option<&dyn LiveBackend>, writer: &mut
         n_val: report.n_val,
         n_test: report.n_test,
         evolved_text: &report.evolved_text,
+        complete: report.complete.as_ref(),
         reflection_max_tokens: reflection_limit,
         requested_models,
         verified_task_model,
@@ -807,16 +900,13 @@ fn run_internal(argv: &[String], backend: Option<&dyn LiveBackend>, writer: &mut
         Err(error) => return incomplete(writer, &error.to_string()),
     };
     if let Some(out) = &out_dir {
-        if let Err(error) = write_output_file(&out.join("report.json"), &format!("{pretty}\n")) {
-            return incomplete(writer, &error.to_string());
+        let mut files: Vec<(&str, String)> = Vec::with_capacity(2);
+        if report.decision == "improved" {
+            files.push(("candidate.txt", format!("{}\n", report.evolved_text)));
         }
-        if report.decision == "improved"
-            && let Err(error) = write_output_file(
-                &out.join("candidate.txt"),
-                &format!("{}\n", report.evolved_text),
-            )
-        {
-            return incomplete(writer, &error.to_string());
+        files.push(("report.json", format!("{pretty}\n")));
+        if let Err(error) = publish_output_files(out, &files) {
+            return incomplete(writer, &format!("could not save results: {error}"));
         }
     }
     if writeln!(writer, "{pretty}").is_err() {
@@ -850,4 +940,64 @@ pub fn run(argv: &[String]) -> i32 {
 pub fn main() -> i32 {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     run(&arguments)
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::publish_output_files;
+
+    #[test]
+    fn publish_output_files_stages_atomically_and_publishes_no_partials_on_error()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(out.join("report.json"))?;
+        let files = vec![
+            ("candidate.txt", "evolved\n".to_owned()),
+            ("report.json", "{\"decision\":\"improved\"}\n".to_owned()),
+        ];
+        let Err(error) = publish_output_files(&out, &files) else {
+            return Err("expected publish_output_files to refuse directory target".into());
+        };
+        assert!(error.to_string().contains("refusing non-regular file"));
+        assert!(!out.join("candidate.txt").exists());
+        let entries: Vec<_> = std::fs::read_dir(&out)?
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["report.json".to_owned()]);
+        Ok(())
+    }
+
+    #[test]
+    fn publish_output_files_writes_candidate_and_report_cleanly()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out)?;
+        let files = vec![
+            ("candidate.txt", "evolved\n".to_owned()),
+            ("report.json", "{\"decision\":\"improved\"}\n".to_owned()),
+        ];
+        publish_output_files(&out, &files)?;
+        assert_eq!(
+            std::fs::read_to_string(out.join("candidate.txt"))?,
+            "evolved\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("report.json"))?,
+            "{\"decision\":\"improved\"}\n"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&out)?
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".targets-stage-")
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+        Ok(())
+    }
 }

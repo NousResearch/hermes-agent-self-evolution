@@ -1,12 +1,37 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`3bbd448f23ba` (2026-12-23). The previous recorded snapshot was
-`4ad5bb0383a6`.
+`cb7d94cda0b0` (2026-12-23). The previous recorded snapshot was
+`3bbd448f23ba`.
 
 ## Recorded delta
 
-- `4ad5bb0..3bbd448` is **verified** as PR #536 (`3bbd448f23ba`,
+- `3bbd448..cb7d94c` is **verified** as PRs #537–#544 (`cb7d94cda0b0`,
+  `cb7d94cda0b0e7cb1ad095a45f8ef166880b7172`; 14 commits, 0 Python files added):
+  - PR #537 (`83e400b`): required variant rosters, per-row `variant`, strict
+    parsing, split roster multiset revalidation, complete-scenario tracking,
+    and complete-scenario gate controls in `hermes-evolve-targets`.
+  - PR #538 (`aae657b`): exact rational/integer half and full scenario change
+    counting (`two_condition_tail`) in `hermes-evolve-targets::gate`.
+  - PR #539 (`ec342e2`): retain viable GEPA winners and recover complete
+    scenarios from scored validation subscores in `hermes-evolve-targets`.
+  - PR #540 (`5618404`): count bounded grouped validation tails in primitive
+    integer units (bounded DP budget `<= 100_000`) in `hermes-evolve-targets::gate`.
+  - PR #541 (`312bfda`, `1e4aeb7`): preserve numbered and wrapped skill
+    warnings, accept lossless warning reflows, and enforce disjoint warning
+    occurrences with an `O(n log n)` prefix-doubling suffix-array sentence-start
+    index in `hermes-evolve-text::constraints`.
+  - PR #542 (`54deb97`): reconsider variant candidates against validation
+    alternatives inside the target CLI gate (`gate_with_repick`) with fresh
+    rescoring in `hermes-evolve-targets`.
+  - PR #543 (`d4dd1e6`, `2a14294`): deterministic alphabetical tie-breaking and
+    oversized-term skipping in `TermFeedbackProposer`, plus atomic staged
+    output publication (`candidate.txt` before final `report.json` marker) with
+    explicit `incomplete` save-failure reporting in `hermes-evolve-targets`.
+  - PR #544 (`1e20993`): preserve user-authored baseline `Covers:` clauses by
+    anchoring `TermFeedbackProposer` tail edits after `suite.target.text` in
+    `hermes-evolve-targets::search`.
+- Previous delta `4ad5bb0..3bbd448` is **verified** as PR #536 (`3bbd448f23ba`,
   `3bbd448f23ba6093ae39684b8f40c9a49f34ee95`). GEPA-only
   `--cap-task-starts` attaches a shared, thread-safe physical-start allowance to
   each search budget. Cloned candidates claim the same counter while nested and

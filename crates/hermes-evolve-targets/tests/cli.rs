@@ -658,3 +658,54 @@ fn cli_rejects_empty_out_and_python_whitespace_pins() {
         "model pins require live mode and a model ID",
     );
 }
+
+#[test]
+fn invalid_variant_roster_fails_before_creating_output() {
+    let directory = tempdir().unwrap();
+    let mut document: Value =
+        serde_json::from_str(&fs::read_to_string(example_path()).unwrap()).unwrap();
+    document["required_variants"] = Value::Null;
+    let suite = directory.path().join("suite.json");
+    fs::write(&suite, serde_json::to_vec(&document).unwrap()).unwrap();
+    let out = directory.path().join("out");
+    let argv = strings(&[
+        suite.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--max-metric-calls",
+        "200",
+    ]);
+    let mut output = Vec::new();
+    let code = run_with_writer(&argv, &mut output);
+    assert_eq!(code, INVALID);
+    let printed: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(printed["decision"], "invalid");
+    assert!(
+        printed["error"]
+            .as_str()
+            .unwrap()
+            .contains("required_variants")
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn unsaved_result_is_incomplete_and_publishes_no_partial_files() {
+    let directory = tempdir().unwrap();
+    let out = directory.path().join("out");
+    fs::create_dir_all(out.join("report.json")).unwrap();
+    let argv = strings(&[
+        example_path().to_str().unwrap(),
+        "--seed",
+        "0",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    let mut output = Vec::new();
+    let code = run_with_writer(&argv, &mut output);
+    assert_eq!(code, INVALID);
+    let printed: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(printed["decision"], "incomplete");
+    assert!(!out.join("candidate.txt").exists());
+    assert!(out.join("report.json").is_dir());
+}
