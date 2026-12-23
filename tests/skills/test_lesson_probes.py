@@ -173,6 +173,8 @@ def test_required_lesson_needs_coverage_even_when_another_probe_gates(tmp_path, 
 
     optional = check()
     assert optional.passed and optional.count(status) == 1
+    assert optional.to_dict()["unguarded"] == lp.unguarded_lessons(base, _probes(tmp_path, rows[:1]))
+    assert LESSONS[1][1] in optional.unguarded
     rows[1]["required"] = True
     required = check()
     assert required.verdict == "inconclusive" and not required.regressions

@@ -186,6 +186,12 @@ label cannot be detected from the reports.
 
 ## Fail-closed sidecar rules
 
+* After a probe run, `unguarded` lists baseline lesson-like passages without a discriminating
+  probe. Broken, unstable, dead or errored probes do not count as protection, even if their
+  anchor matches. A second discriminating probe can still cover that passage. This is a
+  paragraph-level heuristic, not proof that every rule is tested. It does not change the verdict.
+  Earlier reports counted matching anchors regardless of outcome; do not compare counts across
+  versions without rescoring.
 * Absent sidecar: no gate. `evolve_skill` prints how many lesson-like passages are unguarded.
 * Present but untrustworthy: `evolve_skill` exits 1 *before* any model call (including `--dry-run`), and the
   standalone CLI exits 2. Cases: invalid JSON or UTF‑8, a non-object, missing or empty fields, no expectation,
