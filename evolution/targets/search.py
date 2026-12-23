@@ -154,9 +154,19 @@ class TermFeedbackProposer:
         m = re.search(r"\s*Covers: ([^.]*)\.$", text)
         added = [w.strip() for w in m.group(1).split(",")] if m else []
         added = [w for w in added if w and w not in harmful]
-        fresh = [t for t, c in missed.most_common() if c >= self.min_support and t not in added]
-        added += fresh[: self.max_terms]
+        # Set iteration order varies between processes, so break count ties by name.
+        ranked = sorted(missed.items(), key=lambda item: (-item[1], item[0]))
+        fresh = [t for t, c in ranked if c >= self.min_support and t not in added]
         base = text[: m.start()] if m else text
+        # An oversized term must not displace every shorter term ranked after it.
+        accepted = 0
+        for term in fresh:
+            if accepted >= self.max_terms:
+                break
+            trial = base + f" Covers: {', '.join([*added, term])}."
+            if not target_problems(trial, suite):
+                added.append(term)
+                accepted += 1
         proposal = base + (f" Covers: {', '.join(added)}." if added else "")
         while target_problems(proposal, suite) and added:
             added.pop()  # shed the newest term until the budget holds
