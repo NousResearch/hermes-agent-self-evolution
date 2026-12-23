@@ -1,11 +1,39 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`026ffd0624c2` (2026-12-23). The previous recorded snapshot was
-`62013052c3c2`.
+`56eeb76` (2026-12-23). The previous recorded snapshot was
+`026ffd0624c2`.
 
 ## Recorded delta
 
+- `026ffd0..56eeb76` is **verified** as PRs #560-#561 (`56eeb7650341`,
+  `56eeb76503412532f30421f22c9b743fd70acdd4`; 4 commits, 2 upstream Python
+  modules ported in Rust):
+  - PR #560 (`4925ece`): learned-text placebo comparison
+    (`docs/content-placebo.md` added to match upstream;
+    `hermes-evolve-verification::content_placebo` compares the learned skill
+    against an unrelated text of equal length, a one-line reminder and no
+    skill over at least five fresh task families, enforcing stripped text
+    bodies with pinned digests, 2% byte and word matching, key-term and
+    eight-word-overlap checks, one-line reminder bounds, run-ID and
+    task-set non-reuse against the matched panel, per-arm run and retry
+    accounting, and one-sided family-permutation contrasts requiring
+    `min_gain_points` with p < 0.05, counted against retried rows in the
+    worst case; `evolve verify content-placebo` pins every input digest and
+    exits 0 only for `content_supported`).
+  - PR #561 (`56eeb76`): pre-launch attempt recording and retry
+    reconciliation
+    (`hermes-evolve-verification::attempt_ledger` adds `new`, `run` and
+    `results`: an append-only newline-acknowledged JSONL ledger with an
+    exclusive-create header, per-cell advisory locks via std
+    `File::lock`/`try_lock`, crash-safe truncation of half-written lines,
+    and a start line written before the launched command runs, so crashes
+    and unusable output leave unfinished `{"run", "passed": null}` attempts
+    that consume the attempt limit; the scorer requires the ledger exactly
+    when the plan sets `attempt_ledger`, refuses results that omit, add,
+    move or change any recorded run, and reports `unfinished_attempts` with
+    lower-bound request totals; `evolve verify attempt-ledger` drives the
+    recorder and `--attempts` reconciles it during scoring).
 - `6201305..026ffd0` is **verified** as PR #558 (`026ffd0624c2`,
   `026ffd0624c2da494c383b632d2b2c8e258fa9f8`; 2 commits):
   - PR #558 (`53a41b8`): fail-closed three-run repair grading

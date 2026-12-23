@@ -19,7 +19,8 @@ pub const SCOPE: &str =
     "recorded matched panel only; not a significance test or permission to apply";
 /// The four matched arms in report order.
 pub const ARMS: [&str; 4] = ["candidate", "current", "absent", "handwritten"];
-const SHARED: [&str; 3] = ["tasks_sha256", "grader_sha256", "settings_sha256"];
+/// Digest-keyed fields shared by every plan that pins a task set.
+pub(crate) const SHARED: [&str; 3] = ["tasks_sha256", "grader_sha256", "settings_sha256"];
 const PLAN: [&str; 6] = [
     "tasks_sha256",
     "grader_sha256",
@@ -58,7 +59,8 @@ fn exact_fields(object: &Map<String, Value>, fields: &[&str], message: &str) -> 
     }
 }
 
-fn check_plan(plan: &Value) -> Result<()> {
+/// Validate a matched-baselines plan: digests, arms, and scenario rosters.
+pub(crate) fn check_plan(plan: &Value) -> Result<()> {
     let plan = plan
         .as_object()
         .ok_or_else(|| value_error("plan has missing or extra fields"))?;

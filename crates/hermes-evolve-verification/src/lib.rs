@@ -9,8 +9,12 @@ pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod answer;
 /// arXiv metadata, splits, tasks, and grading.
 pub mod arxiv;
+/// Pre-launch attempt recording and reconciliation for placebo panels.
+pub mod attempt_ledger;
 /// Deterministic command-line interface.
 pub mod cli;
+/// Learned-text placebo comparison against matched controls.
+pub mod content_placebo;
 /// Exact decimal parsing and adjusted-exponent handling.
 pub mod decimal;
 /// Optimistic decision ceiling screening.

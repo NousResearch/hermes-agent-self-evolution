@@ -804,6 +804,94 @@ fn run_matched_baselines(transport: &dyn CliTransport, args: &Args) -> Result<Cl
     })
 }
 
+fn run_content_placebo(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
+    let results_path = positional(args, 0, 1)?;
+    let plan_path = required(args, "--plan")?;
+    let expected = required(args, "--plan-sha256")?;
+    let texts_path = required(args, "--texts")?;
+    let matched_plan_path = required(args, "--matched-plan")?;
+    let matched_path = required(args, "--matched")?;
+    let attempts_path = args.options.get("--attempts");
+    let plan_raw = transport.read_bytes(plan_path)?;
+    let results_raw = transport.read_bytes(results_path)?;
+    let texts_raw = transport.read_bytes(texts_path)?;
+    let matched_plan_raw = transport.read_bytes(matched_plan_path)?;
+    let matched_raw = transport.read_bytes(matched_path)?;
+    let plan_sha256 = sha256(&plan_raw);
+    let results_sha256 = sha256(&results_raw);
+    let texts_sha256 = sha256(&texts_raw);
+    let matched_plan_sha256 = sha256(&matched_plan_raw);
+    let matched_sha256 = sha256(&matched_raw);
+    if plan_sha256 != expected {
+        return Err(VerificationError::Value("plan digest mismatch".to_owned()));
+    }
+    let parse = |raw: &[u8]| -> Result<Value> {
+        let text = std::str::from_utf8(raw)
+            .map_err(|error| VerificationError::Value(format!("invalid utf-8: {error}")))?;
+        parse_unique(text)
+    };
+    let plan = parse(&plan_raw)?;
+    let texts = parse(&texts_raw)?;
+    let results = parse(&results_raw)?;
+    let matched_plan = parse(&matched_plan_raw)?;
+    let matched = parse(&matched_raw)?;
+    let mut digests = Map::new();
+    digests.insert("plan_sha256".to_owned(), Value::from(plan_sha256.clone()));
+    digests.insert("texts_sha256".to_owned(), Value::from(texts_sha256));
+    digests.insert("results_sha256".to_owned(), Value::from(results_sha256));
+    digests.insert(
+        "matched_plan_sha256".to_owned(),
+        Value::from(matched_plan_sha256.clone()),
+    );
+    digests.insert(
+        "matched_sha256".to_owned(),
+        Value::from(matched_sha256.clone()),
+    );
+    let recorded = if let Some(path) = attempts_path {
+        let ledger = transport.read_bytes(path)?;
+        digests.insert("attempts_sha256".to_owned(), Value::from(sha256(&ledger)));
+        Some(crate::attempt_ledger::read(&ledger, &plan, expected)?)
+    } else {
+        None
+    };
+    let mut result = crate::content_placebo::compare(
+        &plan,
+        &texts,
+        &results,
+        &matched_plan,
+        &matched,
+        recorded.as_ref(),
+    )?;
+    if plan
+        .get("matched_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        != matched_sha256
+    {
+        return Err(VerificationError::Value(
+            "matched report digest mismatch".to_owned(),
+        ));
+    }
+    if matched.get("plan_sha256").and_then(Value::as_str) != Some(matched_plan_sha256.as_str()) {
+        return Err(VerificationError::Value(
+            "matched report used another plan".to_owned(),
+        ));
+    }
+    let object = result
+        .as_object_mut()
+        .ok_or_else(|| VerificationError::Value("placebo report is malformed".to_owned()))?;
+    for (key, value) in digests {
+        object.insert(key, value);
+    }
+    let code =
+        exit_flag(result.get("decision").and_then(Value::as_str) != Some("content_supported"));
+    Ok(CliOutcome {
+        exit_code: code,
+        stdout: pretty_line(&result)?,
+        stderr: String::new(),
+    })
+}
+
 fn run_queue_outcome(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
     let traces_path = positional(args, 0, 1)?;
     let plan_path = required(args, "--plan")?;
@@ -1476,6 +1564,21 @@ fn dispatch_analysis(
             let args = parse_args(rest, &["--plan", "--plan-sha256", "--gate"], &[])?;
             run_matched_baselines(transport, &args)?
         }
+        "content-placebo" => {
+            let args = parse_args(
+                rest,
+                &[
+                    "--plan",
+                    "--plan-sha256",
+                    "--texts",
+                    "--matched-plan",
+                    "--matched",
+                    "--attempts",
+                ],
+                &[],
+            )?;
+            run_content_placebo(transport, &args)?
+        }
         "queue-outcome" => {
             let args = parse_args(
                 rest,
@@ -1784,6 +1887,16 @@ fn dispatch_instruments_extra(
 }
 
 fn dispatch(transport: &dyn CliTransport, command: &str, rest: &[String]) -> Result<CliOutcome> {
+    if command == "attempt-ledger" {
+        // The recorder locks, appends, and launches real commands, so it owns
+        // the filesystem directly instead of the injected transport.
+        let outcome = crate::attempt_ledger::run_with_output(rest);
+        return Ok(CliOutcome {
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        });
+    }
     if let Some(outcome) = dispatch_harness(transport, command, rest)? {
         return Ok(outcome);
     }

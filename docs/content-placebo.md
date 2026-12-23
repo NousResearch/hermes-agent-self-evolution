@@ -1,0 +1,70 @@
+# Did the learned text help, or would any text do?
+
+`matched-baselines` can clear a skill that works only because it adds text, or because it points at a file one line could name. This optional follow-up compares four arms: the learned skill, an unrelated text of equal length, a one-line reminder, and no skill. It changes nothing in the skill evolution command or `matched-baselines`.
+
+```bash
+evolve verify content-placebo results.json --plan plan.json --plan-sha256 DIGEST \
+    --texts texts.json --matched-plan matched-plan.json --matched matched.json
+```
+
+1. Run `matched-baselines` and save its output. The learned skill here must be its candidate.
+2. Write the two control texts in `texts.json` as `{"learned": "...", "unrelated": "...", "reminder": "..."}`, using stripped bodies.
+3. Choose fresh task families and write `plan.json`. Reusing a matched task ID or the matched task-set digest is refused. Use stable IDs across panels: renamed duplicates in a changed file and related families cannot be detected automatically. Record its SHA-256 before scoring.
+4. Run every arm on every task, variant and repeat from the same starting state. Shuffle the arm order. The command makes no model calls.
+
+```json
+{"tasks_sha256": "<64 hex>", "grader_sha256": "<64 hex>", "settings_sha256": "<64 hex>",
+ "matched_sha256": "<64 hex of matched.json>", "base_sha256": "<64 hex of the starting state without any arm's text>",
+ "arms": {"learned": "<64 hex>", "unrelated": "<64 hex>", "reminder": "<64 hex>", "absent": null},
+ "terms": ["CONTRIBUTING.md", "changelog"], "learned_from": ["families used for learning"],
+ "families": {"rename": {"rename-file": ["short", "long"]}},
+ "repeats": 3, "max_requests": 20, "max_attempts": 2, "min_gain_points": 10}
+```
+
+`terms` are the words that carry the lesson. `results.json` holds `tasks_sha256`, `grader_sha256` and one row per arm, task, variant and repeat (from 0):
+
+```json
+{"arm": "absent", "task": "rename-file", "variant": "short", "repeat": 0, "attempts": [
+  {"run": "unique id", "loaded": [], "base_sha256": "<64 hex>", "settings_sha256": "<64 hex>", "requests": 7, "passed": true}]}
+```
+
+`loaded` lists the digest of every skill the run could see. Record it from the request that was sent, not from the arm's name.
+
+## Rules
+
+- **Texts:** the unrelated text matches the learned one within 2% in bytes and words, contains no key term and shares no eight words in a row. The reminder is one line naming a key term, at most 30 words and a quarter of the learned length.
+- **Runs:** each run ID is used once, loads only its arm's text, starts from the planned state and stays within the same request limit.
+- **Retries:** only an attempt with no score (`null`) may be retried, up to the same limit in every arm. A scored failure is final.
+- **Decision:** a task repeat counts only if all its variants pass. The learned text must beat **each** control by `min_gain_points`, with p < 0.05 in a one-sided test that treats a family as one unit. The observed gain must reach the margin; the sign-flip test is against zero, not against the margin. It assumes independent families with exchangeable arm labels under the null. Requiring all three comparisons to pass tests the joint claim for one prespecified candidate, not a search across candidates or repeated looks.
+
+| Exit | Decision | Meaning |
+|---|---|---|
+| 0 | `content_supported` | Beats all three controls, even if every retried row is counted against it |
+| 1 | `hold` | A gain was not shown, or `matched-baselines` did not clear |
+| 1 | `unknown` | A row has no score, or the result depends on retried rows |
+| 2 | none | Unmatched, contaminated, reused, over-budget or malformed evidence |
+
+## Record every attempt
+
+A results file written after the fact can leave out runs that crashed, were interrupted or failed before a retry. To have the producer record them, set `"attempt_ledger": true` in the plan before pinning its digest, then launch every run through the recorder:
+
+```bash
+evolve verify attempt-ledger new attempts.jsonl --plan plan.json
+evolve verify attempt-ledger run attempts.jsonl --plan plan.json \
+    --arm learned --task rename-file --variant short --repeat 0 -- ./run-one.sh ...
+evolve verify attempt-ledger results attempts.jsonl --plan plan.json > results.json
+evolve verify content-placebo results.json ... --attempts attempts.jsonl
+```
+
+The launched command prints one JSON object with the attempt fields above except `run`, and nothing else, on standard output. Send logs to standard error. A valid failure is final even on nonzero exit. A reported pass on nonzero exit is unscored but retains the request count. Recorder exit 0 means saved, not passed. Concurrent launches of the same cell are refused until the recorder exits. Keep the adjacent `.locks` directory intact during recording; use one ledger path and stop orphaned commands before resuming. The start line is on disk before the command launches, so a killed recorder, a crash or unusable output leaves an unfinished attempt (`{"run": "...", "passed": null}`). It counts as an unscored attempt: it uses up the attempt limit, and a retried row is counted against the learned text.
+
+- **Continue** an interrupted panel by running the remaining rows against the same ledger. `new` never overwrites one.
+- **Retry** only rows without a score. The recorder refuses a second run of a scored row, or one over the limit, before launch. Retries start again from the planned base state. Work resumed from a half-finished run must report its real starting state, which the scorer refuses.
+- The scorer refuses results that omit, add, move or change a recorded run, and a plan that asks for a ledger cannot be scored without it.
+- The requests of unfinished attempts are unknown. `requests` is then a lower bound; `unfinished_attempts` shows for which arms.
+
+This assumes every run goes through the recorder, one ledger is kept per plan, and the command reports honestly. A run launched outside it, a discarded ledger or an edited file with matching results is not detected. Local Unix files only; no network drives.
+
+## Limits
+
+`hold` does not prove the texts are equal; the panel may be too small. Five families is only the least that can reach p < 0.05. One unrelated text and one reminder do not stand for all of them. The text checks miss a paraphrase of the lesson, so read the control yourself. Digests show that the files agree, not that the runs happened as declared, and arm order is not checked.
