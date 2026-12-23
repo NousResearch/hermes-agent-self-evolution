@@ -11,6 +11,8 @@ A *suite* freezes everything a run is judged on before any search starts:
   are scored on the same splits; search only counts if it beats them.
 - ``examples``: requests with one gold label each. The score is exact label
   match, so it needs no judge and cannot be talked into a win.
+- ``required_variants`` (optional): the conditions every scenario (``group``)
+  must cover, one row each. The gate then also compares complete scenarios.
 
 Splits are deterministic and group-aware (reusing ``split_examples``), and
 train / val / test are asserted disjoint by group *and* normalized request.
@@ -42,6 +44,7 @@ class DecisionExample:
     request: str
     gold: str
     group: str = ""
+    variant: str = ""
 
     @property
     def group_key(self) -> str:
@@ -68,6 +71,7 @@ class Suite:
     seed: int = 0
     train_ratio: float = 0.5
     val_ratio: float = 0.25
+    required_variants: list[str] | None = None
 
     @property
     def labels(self) -> list[str]:
@@ -104,8 +108,13 @@ def parse_suite(raw: dict) -> Suite:
             protected=list(t.get("protected", [])),
         )
         cards = {str(k): str(v) for k, v in raw["labels"].items()}
+        if "required_variants" in raw and any(
+            not isinstance(e.get(key, ""), str) for e in raw["examples"] for key in ("group", "variant")
+        ):
+            raise ContractError("group and variant must be strings")
         examples = [
-            DecisionExample(str(e["id"]), str(e["request"]), str(e["gold"]), str(e.get("group", "")))
+            DecisionExample(str(e["id"]), str(e["request"]), str(e["gold"]), str(e.get("group", "")),
+                            str(e.get("variant", "")))
             for e in raw["examples"]
         ]
     except (KeyError, TypeError) as exc:
@@ -119,9 +128,40 @@ def parse_suite(raw: dict) -> Suite:
         seed=int(split.get("seed", 0)),
         train_ratio=float(split.get("train", 0.5)),
         val_ratio=float(split.get("val", 0.25)),
+        # Present but null is malformed ([] fails validation), not a silent opt-out.
+        required_variants=(raw["required_variants"] or []) if "required_variants" in raw else None,
     )
     validate_suite(suite)
     return suite
+
+
+def validate_variants(required: list[str] | None, examples: list[DecisionExample]) -> None:
+    """Require exactly one distinguishable row per declared variant in every scenario."""
+    if required is None:
+        return
+    if (not isinstance(required, (list, tuple)) or len(required) < 2
+            or any(not isinstance(v, str) or not v.strip() for v in required)
+            or len(set(required)) != len(required)):
+        raise ContractError("required_variants must list at least two distinct nonempty names")
+    scenarios: dict[str, list[DecisionExample]] = {}
+    for e in examples:
+        if not isinstance(e.group, str) or not isinstance(e.variant, str):
+            raise ContractError("group and variant must be strings")
+        if not e.group.strip():
+            raise ContractError(f"example {e.id}: required_variants needs an explicit group")
+        if e.variant not in required:
+            raise ContractError(f"example {e.id}: missing or unknown variant {e.variant!r}")
+        scenarios.setdefault(e.group, []).append(e)
+    for group, rows in scenarios.items():
+        seen = {e.variant for e in rows}
+        if len(seen) != len(rows):
+            raise ContractError(f"group {group!r}: repeated variant")
+        missing = [v for v in required if v not in seen]
+        if missing:
+            raise ContractError(f"group {group!r}: missing variants {missing}")
+        # The policy sees only the request, so identical text cannot test two variants.
+        if len({e.request for e in rows}) != len(rows):
+            raise ContractError(f"group {group!r}: variants have identical requests")
 
 
 def validate_suite(suite: Suite) -> None:
@@ -147,6 +187,7 @@ def validate_suite(suite: Suite) -> None:
     for e in suite.examples:
         if e.gold not in suite.cards:
             raise ContractError(f"example {e.id}: gold {e.gold!r} is not a declared label")
+    validate_variants(suite.required_variants, suite.examples)
     if not suite.alternatives:
         raise ContractError("declare at least one fixed handwritten alternative")
     for name, text in suite.alternatives.items():

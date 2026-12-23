@@ -37,6 +37,26 @@ Exit codes: `0` improved (writes `candidate.txt`), `1` no deployable improvement
    - a paired permutation test against the baseline with p < alpha
    - a test split large enough that p < alpha is attainable
 
+### Scenarios that must work in every variant
+
+`group` marks related rows; it does not say that every row must pass. If each scenario must work in several conditions, such as an old and a new environment, declare them:
+
+```json
+"required_variants": ["old", "new"],
+"examples": [
+  {"id": "7-old", "group": "scenario-7", "variant": "old", "request": "In the old layout, ...", "gold": "read_file"},
+  {"id": "7-new", "group": "scenario-7", "variant": "new", "request": "In the new layout, ...", "gold": "search_files"}
+]
+```
+
+- Group and variant names must be strings. The train, validation and test rows together must match the declared examples, including their group assignments.
+- Every group needs exactly one row per variant. Missing, unknown and repeated variants, rows without a group, and identical request text within a group invalidate the suite before search. The policy sees only the request, so it must state the condition.
+- All mean-based checks above still apply. The evolved text must **also** complete strictly more scenarios (every variant correct) than the baseline and each alternative on validation and test. On test it must beat `control:complete_majority`, the constant label that completes the most training scenarios, and pass the paired test at p < alpha.
+- `report.json` gains a `complete` section with shares per arm, before/after counts, the p-value, and the test groups gained and lost.
+- A net gain can still ship with some scenarios lost; read `complete.lost`. A scenario omitted entirely cannot be detected.
+- GEPA still searches on individual rows, so it may hand over a candidate that this check refuses even if an earlier one would have passed.
+- Without `required_variants`, behavior and report shape are unchanged; a stray `variant` key is ignored. Do not list repeated trials as variants.
+
 ## Live generation budgets
 
 `--mode live --direct` uses DSPy 3.5 normalized requests (one invocation, no retries, 24 output tokens by default; set `--direct-max-tokens` explicitly to allow reasoning overhead) instead of the default predictor. Only an exact option label after trimming counts. Non-stop finishes invalidate the run even if a partial label matches. Earlier versions set temperature and length on the LM rather than the normalized request; do not assume those runs used the advertised settings. This changes the prompt and output budget, not just the transport. Do not mix decision policies within a comparison.
