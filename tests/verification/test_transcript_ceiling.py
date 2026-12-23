@@ -213,6 +213,22 @@ def test_non_json_inputs_are_refused(value):
         score([(value, "g", "gain")])
 
 
+def test_cycles_rejected_before_expansion_but_shared_lists_allowed(monkeypatch):
+    monkeypatch.setattr(tc, "_NODES", 100)
+    loop = []
+    loop.extend([loop] * 16)
+    with pytest.raises(ValueError, match="cyclic container"):
+        score([(loop, "g", "gain")])
+    shared = [1]
+    assert score([([shared, shared], "g", "gain"), ([[1], [1]], "h", "harm")])["classes"] == 1
+
+
+def test_non_string_equality_cannot_assign_a_label():
+    from unittest.mock import ANY
+    with pytest.raises(ValueError):
+        score([("x", "g", ANY)])
+
+
 def test_malformed_panels_are_refused():
     views, labels = panel([("x", "g", "gain"), ("y", "g", "harm")])
     bad = [({}, {}), (views, {"c0": labels["c0"]}), (views, {**labels, "c9": labels["c0"]}),

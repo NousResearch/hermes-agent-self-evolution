@@ -33,8 +33,12 @@ _NODES = 1_000_000
 def _key(value, mapping_order):
     """Injective text encoding of a JSON value; iterative, so depth cannot overflow."""
     out, stack, left = [], [(False, value)], _NODES
+    active = set()
     while stack:
         done, item = stack.pop()
+        if done is None:
+            active.remove(item)
+            continue
         if done:
             out.append(item)
             continue
@@ -42,6 +46,13 @@ def _key(value, mapping_order):
         if left < 0:
             raise ValueError("input is cyclic or too large")
         kind = type(item)
+        if kind is dict or kind is list:
+            if id(item) in active:
+                raise ValueError("cyclic container")
+            if len(item) > left:
+                raise ValueError("input is too large")
+            active.add(id(item))
+            stack.append((None, id(item)))
         if item is None or kind is bool:
             out.append(f"{item};")
         elif kind is int:
@@ -216,6 +227,7 @@ def evaluate(views, labels, *, neutral_is_harm=False, target=None, mapping_order
     """Bound accepted gains by harmed cases and by harmed groups.
 
     ``views`` maps case ID to the selector's exact ``request`` and ``outcomes``.
+    These are separate arguments: the outer wrapper and its key order are not visible.
     ``labels`` maps the same IDs to a hidden ``group`` and a ``label`` of gain,
     harm or neutral. ``target`` asks for the least harm reaching that many gains.
     """
@@ -227,7 +239,7 @@ def evaluate(views, labels, *, neutral_is_harm=False, target=None, mapping_order
     for row in labels.values():
         if (type(row) is not dict or row.keys() != {"group", "label"}
                 or type(row["group"]) is not str or not row["group"].strip()
-                or row["label"] not in ("gain", "harm", "neutral")):
+                or type(row["label"]) is not str or row["label"] not in ("gain", "harm", "neutral")):
             raise ValueError("expected a nonblank group and a gain, harm or neutral label")
     bad = ("harm", "neutral") if neutral_is_harm else ("harm",)
     free = crossing = 0
