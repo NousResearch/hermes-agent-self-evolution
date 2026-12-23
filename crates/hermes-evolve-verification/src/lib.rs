@@ -35,6 +35,8 @@ pub mod json;
 pub mod order_equivalence;
 /// Order selection and payback calculations.
 pub mod order_selection;
+/// Paired development-pilot gains with conservative missing-outcome bounds.
+pub mod paired_gain;
 /// Property-aware screening of a composed repair against its parents.
 pub mod patch_union;
 /// Minimum diagnostic panel selection with failure-preserving splits.

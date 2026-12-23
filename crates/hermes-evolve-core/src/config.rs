@@ -15,7 +15,7 @@ const REPOSITORY_ERROR: &str = "Cannot find hermes-agent repo. Set HERMES_AGENT_
 pub struct EvolutionConfig {
     /// Optional source repository path discovered at construction time.
     pub hermes_agent_path: Option<PathBuf>,
-    /// Number of optimization iterations.
+    /// GEPA logical iteration allowance; MIPRO selects its automatic budget instead.
     pub iterations: usize,
     /// Number of candidates in each population.
     pub population_size: usize,

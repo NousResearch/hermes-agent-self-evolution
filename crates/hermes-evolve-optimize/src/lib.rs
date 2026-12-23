@@ -5,6 +5,8 @@
 
 /// Shared error types for optimization operations.
 pub mod error;
+/// Logical GEPA evaluation budgets and metric-call accounting.
+pub mod gepa_budget;
 /// Lesion-validated lesson probes and gate integration.
 pub mod lesson_probes;
 /// One metered lesson-smoke request and its offline replay.

@@ -18,6 +18,7 @@ use hermes_evolve_gates::{
 use hermes_evolve_lm::LmError;
 use hermes_evolve_lm::budget::CallBudget;
 use hermes_evolve_lm::roles::{Endpoint, EvolutionSpec, FactoryOptions, ModelFactory, Role};
+use hermes_evolve_optimize::gepa_budget::{GepaBudget, GepaBudgetReport};
 use hermes_evolve_optimize::lesson_probes::{
     PredictorResponder, ProbeReport, ProbeRunError, ProbeSet, Responder, gate as lesson_gate,
     gate_with_responder_id as lesson_gate_with_responder, load_probes, sidecar_for,
@@ -309,6 +310,7 @@ struct PreparedRun {
     probes: Option<ProbeSet>,
     protected: Option<ProtectedRule>,
     validator: ConstraintValidator,
+    gepa_budget_report: RefCell<Option<GepaBudgetReport>>,
 }
 
 /// Perform every preflight check that must happen before dataset or model work.
@@ -393,6 +395,7 @@ fn prepare_run(
         probes,
         protected,
         validator,
+        gepa_budget_report: RefCell::new(None),
     })
 }
 
@@ -915,12 +918,19 @@ fn execute_run(
     if let Some(result) = resolution_gate(prepared, &units) {
         return Ok(result);
     }
+    let gepa_budget = declare_gepa_budget(prepared, &dataset)?;
     let mut metric = build_metric(prepared, judge.as_ref())?;
     let run = open_run(prepared, timestamp.as_deref())?;
     stages.start("optimization", prepared.factory.budget());
     let optimize_start = Instant::now();
-    let evolved_body = match optimize_candidate(prepared, optimizer, &dataset, predictor, &metric)?
-    {
+    let evolved_body = match optimize_candidate(
+        prepared,
+        optimizer,
+        &dataset,
+        predictor,
+        &metric,
+        gepa_budget,
+    )? {
         OptimizeOutcome::Completed(body) => {
             validate_candidate_body(prepared, &body)?;
             body.trim().to_owned()
@@ -1321,6 +1331,28 @@ fn build_metric(
     Ok(make_skill_metric(judge_object, None, None, exact))
 }
 
+/// Declare and validate the GEPA allowance before optimizer setup starts.
+fn declare_gepa_budget(
+    prepared: &PreparedRun,
+    dataset: &DatasetSplit,
+) -> Result<Option<GepaBudget>> {
+    if prepared.options.optimizer == crate::options::OptimizerKind::Mipro {
+        return Ok(None);
+    }
+    let iterations = prepared.config.iterations;
+    let budget = GepaBudget::new(iterations, dataset.train.len(), dataset.val.len())
+        .map_err(|error| PipelineError::Value(error.to_string()))?;
+    if budget.limit() < budget.minimum() {
+        return Err(PipelineError::Value(format!(
+            "--iterations {iterations} allows {} logical GEPA slots, but GEPA needs {} on this split to validate the baseline and test one edit. Use --iterations {} or more.",
+            budget.limit(),
+            budget.minimum(),
+            budget.min_iterations()
+        )));
+    }
+    Ok(Some(budget))
+}
+
 /// Optimizer outcome before the candidate body is trimmed and assembled.
 enum OptimizeOutcome {
     Completed(String),
@@ -1336,6 +1368,7 @@ fn optimize_candidate(
     dataset: &DatasetSplit,
     predictor: &dyn SkillPredictor,
     metric: &SkillMetric,
+    mut gepa_budget: Option<GepaBudget>,
 ) -> Result<OptimizeOutcome> {
     let budget = body_char_budget(&prepared.skill, &prepared.config)?;
     let mut proposer = SkillEditProposer::new(
@@ -1359,8 +1392,12 @@ fn optimize_candidate(
         predictor,
         metric,
         seed: prepared.config.seed,
+        gepa_budget: gepa_budget.as_mut(),
     };
-    match optimizer.optimize(&mut request) {
+    let result = optimizer.optimize(&mut request);
+    let report = request.gepa_budget.as_deref().map(GepaBudget::report);
+    prepared.gepa_budget_report.replace(report);
+    match result {
         Ok(body) => Ok(OptimizeOutcome::Completed(body)),
         Err(PipelineError::BudgetExhausted(_)) => Ok(OptimizeOutcome::BudgetExhausted),
         Err(PipelineError::Optimizer(_)) => {
@@ -1557,6 +1594,18 @@ fn budget_value(prepared: &PreparedRun, stages: &StageRecorder) -> Result<Value>
     Ok(value)
 }
 
+/// Attach the latest logical evaluation ledger, when GEPA has started.
+fn attach_gepa_budget(prepared: &PreparedRun, metrics: &mut Map<String, Value>) {
+    let report = prepared
+        .gepa_budget_report
+        .borrow()
+        .as_ref()
+        .map(|report| report.to_value());
+    if let Some(report) = report {
+        metrics.insert("gepa_budget".to_owned(), report);
+    }
+}
+
 /// Write metrics for an early stop that occurred before base metrics existed.
 ///
 /// `failure_type` records a model-failure class; without one the stop is a
@@ -1574,6 +1623,7 @@ fn early_stop_result(
     if let Some(plan) = protected_plan {
         metrics.insert("protected_holdout".to_owned(), plan.to_value());
     }
+    attach_gepa_budget(prepared, &mut metrics);
     metrics.insert(
         "skill_name".to_owned(),
         Value::String(prepared.skill.name.clone()),
@@ -1654,6 +1704,7 @@ fn base_metrics(
     if let Some(plan) = protected_plan {
         metrics.insert("protected_holdout".to_owned(), plan.to_value());
     }
+    attach_gepa_budget(prepared, &mut metrics);
     metrics.insert(
         "skill_name".to_owned(),
         Value::String(prepared.skill.name.clone()),

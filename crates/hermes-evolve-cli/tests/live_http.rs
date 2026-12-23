@@ -244,7 +244,7 @@ fn skill_args(root: &Path, base_url: &str, metric: &str, optimizer: &str) -> Vec
         "--output-dir".to_owned(),
         root.join("runs").to_string_lossy().into_owned(),
         "--max-iterations".to_owned(),
-        "2".to_owned(),
+        "3".to_owned(),
         "--request-timeout".to_owned(),
         "2".to_owned(),
         "--lm-retries".to_owned(),
@@ -1408,4 +1408,71 @@ fn live_targets_uses_guarded_http_backend() {
     let written = std::fs::read_to_string(out_dir.join("report.json")).expect("target report");
     assert_eq!(written, out.stdout);
     assert!(!written.contains(SECRET));
+}
+
+#[test]
+fn live_skill_gepa_budget_matches_actual_scoring_and_declared_limit() {
+    let server = MockServer::start();
+    let (_temp, root) = temp_root();
+    write_skill(&root);
+    write_golden(&root, false);
+
+    let out = invoke(&skill_args(&root, &server.base_url, "exact", "gepa"));
+
+    assert_improved_skill_run(&out, &root);
+    let value: Value = serde_json::from_str(&out.stdout).expect("skill JSON output");
+    let train = value["train_examples"].as_u64().expect("train examples");
+    let val = value["val_examples"].as_u64().expect("validation examples");
+    let spent = &value["gepa_budget"];
+    assert_eq!(spent["evaluation_limit"].as_u64(), Some(3 * (train + val)));
+    let scoring = spent["metric_calls"]["scoring"]
+        .as_u64()
+        .expect("scoring calls");
+    let charged = spent["evaluations_charged"]
+        .as_u64()
+        .expect("logical slots");
+    assert!(scoring > 0);
+    assert_eq!(scoring, charged);
+    assert!(
+        charged
+            <= spent["evaluation_limit"]
+                .as_u64()
+                .expect("evaluation limit")
+    );
+    assert!(
+        spent["metric_calls"]["feedback"]
+            .as_u64()
+            .expect("feedback calls")
+            > 0
+    );
+}
+
+#[test]
+fn live_skill_gepa_refuses_insufficient_allowance_before_http() {
+    let server = MockServer::start();
+    let (_temp, root) = temp_root();
+    write_skill(&root);
+    write_golden(&root, false);
+    let mut args = skill_args(&root, &server.base_url, "exact", "gepa");
+    let index = args
+        .iter()
+        .position(|argument| argument == "--max-iterations")
+        .expect("iteration option")
+        + 1;
+    args[index] = "1".to_owned();
+
+    let out = invoke(&args);
+
+    assert_eq!(out.code, 1, "stdout={} stderr={}", out.stdout, out.stderr);
+    assert!(
+        out.stderr
+            .contains("allows 3 logical GEPA slots, but GEPA needs 8")
+    );
+    assert!(
+        out.stderr.contains("Use --iterations 3 or more"),
+        "stderr={}",
+        out.stderr
+    );
+    assert_eq!(server.request_count(), 0);
+    assert!(!root.join("runs").exists());
 }

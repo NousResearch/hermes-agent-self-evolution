@@ -12,18 +12,20 @@ use hermes_evolve_dataset::types::EvalExample;
 use hermes_evolve_gates::{GatesError, GoldExample, MetricScore, Prediction};
 use hermes_evolve_lm::LmError;
 use hermes_evolve_optimize::OptimizeError;
+use hermes_evolve_optimize::gepa_budget::{GepaBudget, MINIBATCH, MetricPhase};
 use hermes_evolve_optimize::proposer::ReflectionLm;
 use serde_json::{Value, json};
 
 use crate::error::{PipelineError, Result};
 use crate::optimizer::{OptimizeRequest, SkillOptimizer};
+use crate::options::OptimizerKind;
 use crate::util::usize_to_f64;
 
-const MINIBATCH_LIMIT: usize = 4;
+const MIPRO_MINIBATCH_LIMIT: usize = 4;
 const MAX_FEEDBACK_BYTES: usize = 16 * 1024;
 
 /// Reflective optimizer that searches for a better skill body within a fixed
-/// metric-call budget.
+/// logical evaluation budget.
 pub struct ReflectiveOptimizer<'a> {
     reflection_lm: ReflectionLm<'a>,
 }
@@ -43,7 +45,7 @@ struct Candidate {
 
 #[derive(Debug)]
 struct FeedbackRecord {
-    input: String,
+    example: EvalExample,
     output: String,
     score: MetricScore,
 }
@@ -56,58 +58,106 @@ struct Evaluation {
 
 impl SkillOptimizer for ReflectiveOptimizer<'_> {
     fn optimize(&mut self, request: &mut OptimizeRequest<'_>) -> Result<String> {
-        let example_count = request
-            .train
-            .len()
-            .checked_add(request.val.len())
-            .ok_or_else(|| optimizer_error("reflective optimizer dataset size overflow"))?;
-        let budget = request
-            .iterations
-            .checked_mul(example_count)
-            .ok_or_else(|| optimizer_error("reflective optimizer metric budget overflow"))?;
-        if request.val.is_empty() {
-            return Err(optimizer_error(
-                "reflective optimizer requires a non-empty validation split",
-            ));
+        match request.optimizer {
+            OptimizerKind::Gepa => self.optimize_gepa(request),
+            OptimizerKind::Mipro => self.optimize_mipro(request),
         }
-        if budget < request.val.len() {
-            return Err(optimizer_error(
-                "reflective optimizer budget is too small for baseline validation",
-            ));
-        }
+    }
+}
 
+impl ReflectiveOptimizer<'_> {
+    fn optimize_gepa(&mut self, request: &mut OptimizeRequest<'_>) -> Result<String> {
+        let limit = request
+            .gepa_budget
+            .as_deref()
+            .map(GepaBudget::limit)
+            .ok_or_else(|| optimizer_error("GEPA needs an evaluation budget"))?;
+        let reserve = request
+            .gepa_budget
+            .as_deref()
+            .map(GepaBudget::reserve)
+            .ok_or_else(|| optimizer_error("GEPA needs an evaluation budget"))?;
+        let budget = request.gepa_budget.take();
+        let result = self.search(request, limit, reserve, MINIBATCH, true, budget.as_deref());
+        request.gepa_budget = budget;
+        result
+    }
+
+    fn optimize_mipro(&mut self, request: &mut OptimizeRequest<'_>) -> Result<String> {
+        let validation = validation_examples(request);
+        let minibatch_size = request.train.len().min(MIPRO_MINIBATCH_LIMIT);
+        let minibatches = minibatch_size.checked_mul(2).ok_or_else(|| {
+            optimizer_error("reflective optimizer MIPRO iteration reserve overflow")
+        })?;
+        let reserve = minibatches
+            .checked_add(validation.len())
+            .ok_or_else(|| optimizer_error("reflective optimizer MIPRO reserve overflow"))?;
+        let limit = validation
+            .len()
+            .checked_add(reserve)
+            .ok_or_else(|| optimizer_error("reflective optimizer MIPRO budget overflow"))?;
+        self.search(request, limit, reserve, minibatch_size, false, None)
+    }
+
+    fn search(
+        &mut self,
+        request: &mut OptimizeRequest<'_>,
+        limit: usize,
+        reserve: usize,
+        minibatch_size: usize,
+        repeat_feedback: bool,
+        gepa_budget: Option<&GepaBudget>,
+    ) -> Result<String> {
+        let validation = if request.val.is_empty() {
+            request.train
+        } else {
+            request.val
+        };
+        if validation.is_empty() || request.train.is_empty() || minibatch_size == 0 {
+            return Err(optimizer_error(
+                "reflective optimizer requires nonempty training and validation examples",
+            ));
+        }
         let mut calls_made = 0_usize;
-        let baseline = evaluate_batch(
+        let baseline_result = evaluate_batch(
             request,
             request.baseline_body,
-            request.val,
-            budget,
+            validation,
+            limit,
             &mut calls_made,
-        )?;
+            gepa_budget,
+        );
+        if baseline_result.is_err()
+            && let Some(budget) = gepa_budget
+        {
+            budget.abandon_baseline();
+        }
+        let baseline = baseline_result?;
         let mut best = Candidate {
             body: request.baseline_body.to_owned(),
             validation_mean: baseline.mean,
         };
-        if request.train.is_empty() {
-            return Ok(request.baseline_body.to_owned());
-        }
-
-        let minibatch_size = request.train.len().min(MINIBATCH_LIMIT);
-        let reserve = minibatch_size
-            .checked_mul(2)
-            .and_then(|calls| calls.checked_add(request.val.len()))
-            .ok_or_else(|| optimizer_error("reflective optimizer iteration reserve overflow"))?;
         let mut rng = PyRandom::from_seed_u64(request.seed);
 
         loop {
-            if calls_made.saturating_add(reserve) > budget {
+            let should_stop = match gepa_budget {
+                Some(budget) => budget.should_stop(calls_made),
+                None => calls_made.saturating_add(reserve) > limit,
+            };
+            if should_stop {
                 break;
             }
 
             let parent_body = best.body.clone();
             let minibatch = sample_minibatch(&mut rng, request.train, minibatch_size)?;
-            let parent =
-                evaluate_batch(request, &parent_body, &minibatch, budget, &mut calls_made)?;
+            let mut parent = evaluate_batch(
+                request,
+                &parent_body,
+                &minibatch,
+                limit,
+                &mut calls_made,
+                gepa_budget,
+            )?;
             if parent
                 .records
                 .iter()
@@ -115,14 +165,16 @@ impl SkillOptimizer for ReflectiveOptimizer<'_> {
             {
                 continue;
             }
-
+            if repeat_feedback {
+                refresh_feedback(request, &mut parent.records, gepa_budget)?;
+            }
             let feedback_records = parent
                 .records
                 .iter()
                 .map(|record| {
                     json!({
-                        "Inputs": record.input,
-                        "Generated Outputs": record.output,
+                        "Inputs": bounded_feedback_text(&record.example.task_input),
+                        "Generated Outputs": bounded_feedback_text(&record.output),
                         "Feedback": record.score.feedback,
                     })
                 })
@@ -138,10 +190,23 @@ impl SkillOptimizer for ReflectiveOptimizer<'_> {
                 continue;
             }
 
-            let child = evaluate_batch(request, &child_body, &minibatch, budget, &mut calls_made)?;
+            let child = evaluate_batch(
+                request,
+                &child_body,
+                &minibatch,
+                limit,
+                &mut calls_made,
+                gepa_budget,
+            )?;
             if child.mean > parent.mean {
-                let validation =
-                    evaluate_batch(request, &child_body, request.val, budget, &mut calls_made)?;
+                let validation = evaluate_batch(
+                    request,
+                    &child_body,
+                    validation,
+                    limit,
+                    &mut calls_made,
+                    gepa_budget,
+                )?;
                 if validation.mean > best.validation_mean {
                     best = Candidate {
                         body: child_body,
@@ -155,54 +220,123 @@ impl SkillOptimizer for ReflectiveOptimizer<'_> {
     }
 }
 
+fn validation_examples<'a>(request: &OptimizeRequest<'a>) -> &'a [EvalExample] {
+    if request.val.is_empty() {
+        request.train
+    } else {
+        request.val
+    }
+}
+
 fn evaluate_batch(
     request: &OptimizeRequest<'_>,
     body: &str,
     examples: &[EvalExample],
-    budget: usize,
+    limit: usize,
     calls_made: &mut usize,
+    gepa_budget: Option<&GepaBudget>,
 ) -> Result<Evaluation> {
-    let reserved = calls_made
-        .checked_add(examples.len())
-        .ok_or_else(|| optimizer_error("reflective optimizer metric call count overflow"))?;
-    if reserved > budget {
-        return Err(optimizer_error(
-            "reflective optimizer refused to exceed its metric call budget",
-        ));
+    if let Some(budget) = gepa_budget {
+        budget
+            .begin_batch(examples.len())
+            .map_err(map_optimize_error)?;
+    } else {
+        let reserved = calls_made
+            .checked_add(examples.len())
+            .ok_or_else(|| optimizer_error("reflective optimizer metric call count overflow"))?;
+        if reserved > limit {
+            return Err(optimizer_error(
+                "reflective optimizer refused to exceed its logical evaluation limit",
+            ));
+        }
     }
 
+    let result = evaluate_slots(request, body, examples, calls_made, gepa_budget);
+    if let Some(budget) = gepa_budget {
+        budget.complete_batch();
+    }
+    result
+}
+
+fn evaluate_slots(
+    request: &OptimizeRequest<'_>,
+    body: &str,
+    examples: &[EvalExample],
+    calls_made: &mut usize,
+    gepa_budget: Option<&GepaBudget>,
+) -> Result<Evaluation> {
     let mut records = Vec::with_capacity(examples.len());
     for example in examples {
         *calls_made = calls_made
             .checked_add(1)
             .ok_or_else(|| optimizer_error("reflective optimizer metric call count overflow"))?;
+        if let Some(budget) = gepa_budget {
+            budget.start_slot().map_err(map_optimize_error)?;
+        }
         let output = request
             .predictor
             .predict(body, &example.task_input)
             .map_err(|error| map_predictor_error(&error))?;
-        let gold = GoldExample::new(
-            example.task_input.clone(),
-            example.expected_behavior.clone(),
-        );
-        let prediction = Prediction::new(output.clone());
-        let mut score = request
-            .metric
-            .evaluate(&gold, &prediction)
-            .map_err(|error| map_metric_error(&error))?;
-        if !score.score.is_finite() || !(0.0..=1.0).contains(&score.score) {
-            return Err(optimizer_error(
-                "reflective optimizer received an invalid metric score",
-            ));
-        }
-        score.feedback = bounded_feedback_text(&score.feedback);
+        let score = evaluate_metric(request, example, &output, MetricPhase::Scoring, gepa_budget)?;
         records.push(FeedbackRecord {
-            input: bounded_feedback_text(&example.task_input),
-            output: bounded_feedback_text(&output),
+            example: example.clone(),
+            output,
             score,
         });
     }
     let mean = mean_score(&records)?;
     Ok(Evaluation { records, mean })
+}
+
+fn evaluate_metric(
+    request: &OptimizeRequest<'_>,
+    example: &EvalExample,
+    output: &str,
+    phase: MetricPhase,
+    gepa_budget: Option<&GepaBudget>,
+) -> Result<MetricScore> {
+    if let Some(budget) = gepa_budget {
+        budget.metric_started(phase).map_err(map_optimize_error)?;
+    }
+    let gold = GoldExample::new(
+        example.task_input.clone(),
+        example.expected_behavior.clone(),
+    );
+    let prediction = Prediction::new(output.to_owned());
+    let mut score = match request.metric.evaluate(&gold, &prediction) {
+        Ok(score) => score,
+        Err(error) => {
+            if let Some(budget) = gepa_budget {
+                budget.metric_raised().map_err(map_optimize_error)?;
+            }
+            return Err(map_metric_error(&error));
+        }
+    };
+    if !score.score.is_finite() || !(0.0..=1.0).contains(&score.score) {
+        return Err(optimizer_error(
+            "reflective optimizer received an invalid metric score",
+        ));
+    }
+    score.feedback = bounded_feedback_text(&score.feedback);
+    Ok(score)
+}
+
+fn refresh_feedback(
+    request: &OptimizeRequest<'_>,
+    records: &mut [FeedbackRecord],
+    gepa_budget: Option<&GepaBudget>,
+) -> Result<()> {
+    for record in records {
+        let feedback = evaluate_metric(
+            request,
+            &record.example,
+            &record.output,
+            MetricPhase::Feedback,
+            gepa_budget,
+        )?;
+        record.score.feedback = feedback.feedback;
+    }
+    Ok(())
 }
 
 /// Truncate feedback text at a UTF-8 boundary without exceeding the byte ceiling.
@@ -253,11 +387,30 @@ fn sample_minibatch(
     train: &[EvalExample],
     count: usize,
 ) -> Result<Vec<EvalExample>> {
-    if count == 0 || count > train.len() {
+    if count == 0 || train.is_empty() {
         return Err(optimizer_error(
             "reflective optimizer minibatch size is outside the training split",
         ));
     }
+    if count > train.len() {
+        let mut padded = Vec::with_capacity(count);
+        for _ in 0..count {
+            let bound = u64::try_from(train.len())
+                .map_err(|_| optimizer_error("reflective optimizer sample bound overflow"))?;
+            let draw = rng
+                .randbelow(bound)
+                .map_err(|error| optimizer_error(error.to_string()))?;
+            let index = usize::try_from(draw)
+                .map_err(|_| optimizer_error("reflective optimizer sample index overflow"))?;
+            let example = train
+                .get(index)
+                .cloned()
+                .ok_or_else(|| optimizer_error("reflective optimizer training index is invalid"))?;
+            padded.push(example);
+        }
+        return Ok(padded);
+    }
+
     let mut pool = (0..train.len()).collect::<Vec<usize>>();
     let mut minibatch = Vec::with_capacity(count);
     for offset in 0..count {

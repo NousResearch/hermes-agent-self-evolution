@@ -1,23 +1,31 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`36bac1f584522c77bbbacad455895e49b89953c9` (2026-12-23). The previous recorded
-snapshot was `d60b1f23f49399f0290133dc4e0efecf41817eca`.
+`ac1f24417d86` (2026-12-23). The previous recorded snapshot was
+`36bac1f584522c77bbbacad455895e49b89953c9`.
 
 ## Recorded delta
 
-- `d60b1f2..36bac1f` is **verified** as PR #532 (`36bac1f584522c77bbbacad455895e49b89953c9`, `e0f159e`).
-- `verification::three_arm_order` validates consecutive three-row execution-order
-  blocks, a consistent arm set and case roster on every route, and exact input
-  types. It reports deterministic per-route block counts and deletion distances
-  for direct pairwise contrasts under pair-specific carryover.
-- `evolve verify three-arm-order plan.json` prints the sorted JSON report. It
-  exits 0 when every route tolerates the declared whole-case losses, 1 otherwise,
-  and 2 for malformed input or a read error.
-- Library and command contracts cover the reference distance examples, all 1,296
-  four-block sequences over six arm permutations, route scope, strict numeric
-  types, malformed rows, duplicate keys, and missing files. See
-  [three-arm order](docs/three-arm-order.md).
+- `36bac1f..ac1f244` is **verified** as PR #533 (`ded6061a056e`,
+  `7b7f5e89c797819acaa703d8fa8c5e7551ddeec4`) and PR #534
+  (`ac1f24417d86`, `c5f712a7468179a051ab9cbbfb5e555852e44f24`, and
+  `4801f905fc0a5c62bea512685e561067d7032fa5`).
+- `verification::paired_gain` binds every development-pilot episode to the exact
+  pre-run roster and grader, retains unscored treatment and control arms in the
+  denominator, and reports tight total and per-model gain bounds deterministically.
+  `evolve verify paired-gain verdict.json --plan plan.json --plan-sha256 DIGEST`
+  prints both input digests and exits 0 with a report or 2 on refusal.
+- `optimize::gepa_budget` declares logical slots as `iterations × (train + val)`,
+  reserves a complete next iteration including merge evaluation, and requires
+  enough room for baseline validation and one edit. The pipeline distinguishes
+  those logical charges from physical task attempts and records actual scoring,
+  feedback and raised metric calls in `gepa_budget` on successful and stopped runs.
+- Dedicated library, optimizer, pipeline and command contracts cover exhaustive
+  paired outcomes, malformed schemas and digest mismatches; all split and
+  iteration combinations, minimum and merge boundaries, failed tasks, raised
+  metrics, physical retries, early stops, and insufficient-allowance refusal
+  before HTTP. See [paired gain](docs/paired-gain.md) and
+  [skill evaluation allowances](docs/skills.md#what---iterations-limits).
 
 No interpreter source files were added. The workspace remains a Rust-only
 command surface, with no new external crate dependencies.

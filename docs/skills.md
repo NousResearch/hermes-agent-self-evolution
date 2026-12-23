@@ -80,6 +80,33 @@ These are shared budget charges (including cache hits), not HTTP attempts,
 tokens or dollars. Refused calls are counted separately in `refused_calls`.
 Use a dedicated factory per concurrent run to keep the breakdown attributable.
 
+### What `--iterations` limits
+
+For GEPA, `--iterations N` allows at most `N × (train + val)` logical GEPA slots. With no
+validation rows it is `N × train`. GEPA stops early unless one whole iteration still
+fits: two minibatches of 3 plus a full validation. Merge evaluations fit in the same
+reserve. Up to one iteration may go unused; the limit is never raised for you.
+
+The smallest useful limit is `2 × val + 6` (`2 × train + 6` without validation rows):
+validate the baseline, then test one edit. Below that the CLI exits 1 before
+optimization and names the `--iterations` value to use. A synthetic or mined dataset has
+already been built and saved by then, so reuse it with `--eval-source golden`.
+
+`gepa_budget` in `metrics.json` keeps these counts apart:
+
+- `evaluations_charged`: logical cases GEPA charged, including tasks that failed before
+  scoring. This is what the limit covers. It is `null` if the search stopped before the
+  baseline finished. After an error it leaves out the unfinished batch.
+- `metric_calls.scoring` and `metric_calls.feedback`: metric calls actually started.
+  GEPA scores each reflected case again for feedback, outside the limit.
+- `metric_calls.raised`: how many of those calls raised an error.
+
+The cap is not on physical attempts. Task execution can resubmit slow examples, so a
+single logical slot can start multiple physical attempts. Metric counts are snapshots at
+reporting time; late completions can add calls. None of these counters measures provider
+spending. Reflection, lesson probes and the holdout are also outside this limit; use
+`--max-lm-calls` to cap model calls. MIPROv2 ignores `--iterations`.
+
 | Exit code | Meaning |
 |-----------|---------|
 | 0 | Successful dry run, or improved: passed every constraint and significantly beat the baseline |

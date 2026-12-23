@@ -204,7 +204,8 @@ pub struct SkillArgs {
     /// Seed for deterministic runs.
     #[arg(long, default_value_t = 0)]
     pub seed: u64,
-    /// Maximum optimization iterations.
+    /// GEPA only: limit logical slots to this many times the train + val cases.
+    /// Feedback scoring, reflection and the holdout are extra; MIPRO ignores this flag.
     #[arg(
         long = "max-iterations",
         alias = "iterations",

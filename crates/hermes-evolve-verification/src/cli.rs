@@ -728,6 +728,36 @@ fn run_three_arm_order(transport: &dyn CliTransport, args: &Args) -> Result<CliO
     })
 }
 
+fn run_paired_gain(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
+    let verdict_path = positional(args, 0, 1)?;
+    let plan_path = required(args, "--plan")?;
+    let expected = required(args, "--plan-sha256")?;
+    let plan_raw = transport.read_bytes(plan_path)?;
+    let verdict_raw = transport.read_bytes(verdict_path)?;
+    let plan_sha256 = sha256(&plan_raw);
+    let verdict_sha256 = sha256(&verdict_raw);
+    if plan_sha256 != expected {
+        return Err(VerificationError::Value("plan digest mismatch".to_owned()));
+    }
+    let plan_text = std::str::from_utf8(&plan_raw)
+        .map_err(|error| VerificationError::Value(format!("invalid utf-8: {error}")))?;
+    let verdict_text = std::str::from_utf8(&verdict_raw)
+        .map_err(|error| VerificationError::Value(format!("invalid utf-8: {error}")))?;
+    let plan = parse_unique(plan_text)?;
+    let verdict = parse_unique(verdict_text)?;
+    let mut result = crate::paired_gain::bound(&plan, &verdict)?;
+    let object = result
+        .as_object_mut()
+        .ok_or_else(|| VerificationError::Value("paired gain report is malformed".to_owned()))?;
+    object.insert("plan_sha256".to_owned(), Value::from(plan_sha256));
+    object.insert("verdict_sha256".to_owned(), Value::from(verdict_sha256));
+    Ok(CliOutcome {
+        exit_code: 0,
+        stdout: pretty_line(&result)?,
+        stderr: String::new(),
+    })
+}
+
 fn run_cache_sensitivity(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
     let panel = read_doc(transport, positional(args, 0, 1)?, false)?;
     let object = doc_object(&panel, "expected a panel object")?;
@@ -1283,6 +1313,10 @@ fn dispatch_analysis(
         }
         "generation-budget" => plain(run_generation_budget)?,
         "three-arm-order" => plain(run_three_arm_order)?,
+        "paired-gain" => {
+            let args = parse_args(rest, &["--plan", "--plan-sha256"], &[])?;
+            run_paired_gain(transport, &args)?
+        }
         "cache-sensitivity" => plain(run_cache_sensitivity)?,
         "evidence-stop" => plain(run_evidence_stop)?,
         "budget-frontier" => plain(run_budget_frontier)?,

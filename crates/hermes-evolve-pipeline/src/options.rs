@@ -139,7 +139,7 @@ impl FromStr for MetricKind {
 pub struct PipelineOptions {
     /// Skill name, directory path, or `SKILL.md` path.
     pub skill_name: String,
-    /// Optimization budget in full train and validation evaluations.
+    /// GEPA logical iteration allowance; MIPRO selects its automatic budget instead.
     pub iterations: usize,
     /// Source used to obtain evaluation examples.
     pub eval_source: EvalSource,

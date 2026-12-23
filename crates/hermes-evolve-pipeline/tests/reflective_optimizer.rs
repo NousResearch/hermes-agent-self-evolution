@@ -15,6 +15,7 @@ use hermes_evolve_gates::{
 use hermes_evolve_lm::LmError;
 use hermes_evolve_lm::budget::UsageSnapshot;
 use hermes_evolve_lm::client::{LlmResponse, MockLlm};
+use hermes_evolve_optimize::gepa_budget::GepaBudget;
 use hermes_evolve_optimize::proposer::{ReflectionLm, SkillEditProposer};
 use hermes_evolve_optimize::skill_module::SkillPredictor;
 use hermes_evolve_pipeline::ReflectiveOptimizer;
@@ -41,9 +42,12 @@ impl TestContext {
         let val = (0..val_count)
             .map(|index| EvalExample::new(format!("val-{index}"), "exact:correct"))
             .collect();
+        let iterations = GepaBudget::new(1, train_count, val_count)
+            .unwrap()
+            .min_iterations();
         Self {
             config: EvolutionConfig {
-                iterations: 2,
+                iterations,
                 ..EvolutionConfig::default()
             },
             metric: SkillMetric::exact(),
@@ -56,6 +60,7 @@ impl TestContext {
         &'a self,
         predictor: &'a dyn SkillPredictor,
         proposer: &'a mut SkillEditProposer,
+        gepa_budget: &'a mut GepaBudget,
     ) -> OptimizeRequest<'a> {
         OptimizeRequest {
             optimizer: OptimizerKind::Gepa,
@@ -71,6 +76,7 @@ impl TestContext {
             predictor,
             metric: &self.metric,
             seed: 19,
+            gepa_budget: Some(gepa_budget),
         }
     }
 }
@@ -90,7 +96,13 @@ fn optimize_with(
 ) -> std::result::Result<String, PipelineError> {
     let mut proposer = default_proposer();
     let mut optimizer = ReflectiveOptimizer::new(ReflectionLm::new(mock, "reflection"));
-    let mut request = context.request(predictor, &mut proposer);
+    let mut budget = GepaBudget::new(
+        context.config.iterations,
+        context.train.len(),
+        context.val.len(),
+    )
+    .unwrap();
+    let mut request = context.request(predictor, &mut proposer, &mut budget);
     optimizer.optimize(&mut request)
 }
 
@@ -135,7 +147,7 @@ fn reflective_optimizer_returns_baseline_when_no_child_improves() {
     let body = optimize_with(&context, &predictor, &mock).unwrap();
 
     assert_eq!(body, BASELINE);
-    assert_eq!(predictor.calls().len(), 3);
+    assert_eq!(predictor.calls().len(), 7);
     assert!(
         !predictor
             .calls()
@@ -154,7 +166,7 @@ fn reflective_optimizer_accepts_child_that_improves_minibatch_and_validation() {
     let body = optimize_with(&context, &predictor, &mock).unwrap();
 
     assert_eq!(body, CHILD);
-    assert_eq!(predictor.calls().len(), 4);
+    assert_eq!(predictor.calls().len(), 8);
     let requests = mock.requests();
     assert_eq!(requests.len(), 1);
     let prompt = &requests[0].messages[0].content;
@@ -173,15 +185,21 @@ fn reflective_optimizer_skips_children_rejected_by_constraints() {
     let mock = MockLlm::new(vec![response(rejected), response(rejected)]);
     let mut proposer = SkillEditProposer::new(baseline, MAX_BODY_CHARS, 1.0).unwrap();
     let mut optimizer = ReflectiveOptimizer::new(ReflectionLm::new(&mock, "reflection"));
+    let mut budget = GepaBudget::new(
+        context.config.iterations,
+        context.train.len(),
+        context.val.len(),
+    )
+    .unwrap();
     let mut request = OptimizeRequest {
         baseline_body: baseline,
-        ..context.request(&predictor, &mut proposer)
+        ..context.request(&predictor, &mut proposer, &mut budget)
     };
 
     let body = optimizer.optimize(&mut request).unwrap();
 
     assert_eq!(body, baseline);
-    assert_eq!(predictor.calls().len(), 2);
+    assert_eq!(predictor.calls().len(), 4);
     assert_eq!(mock.requests().len(), 2);
 }
 
@@ -196,7 +214,7 @@ fn reflective_optimizer_skips_perfect_minibatch() {
     let body = optimize_with(&context, &predictor, &mock).unwrap();
 
     assert_eq!(body, BASELINE);
-    assert_eq!(predictor.calls().len(), 2);
+    assert_eq!(predictor.calls().len(), 4);
     assert_eq!(mock.requests().len(), 0);
 }
 
@@ -264,9 +282,16 @@ fn reflective_optimizer_runs_mipro_whole_instruction_search() {
     let mock = MockLlm::new(vec![response(CHILD)]);
     let mut proposer = default_proposer();
     let mut optimizer = ReflectiveOptimizer::new(ReflectionLm::new(&mock, "reflection"));
+    let mut budget = GepaBudget::new(
+        context.config.iterations,
+        context.train.len(),
+        context.val.len(),
+    )
+    .unwrap();
     let mut request = OptimizeRequest {
         optimizer: OptimizerKind::Mipro,
-        ..context.request(&predictor, &mut proposer)
+        gepa_budget: None,
+        ..context.request(&predictor, &mut proposer, &mut budget)
     };
 
     let body = optimizer.optimize(&mut request).unwrap();
