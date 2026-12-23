@@ -382,6 +382,11 @@ def test_gepa_invalid_predictions_cannot_produce_a_verdict(tmp_path, role):
     assert metrics and metrics["status"] == "evaluation_failed"
     assert result.exit_code == evolve_skill.EXIT_ERROR and metrics["failure_stage"] == "optimization"
     assert metrics["lm_budget"]["failures"][role]["AdapterParseError"] > 0
+    spent = metrics["gepa_budget"]
+    if role == "task":  # attempted and charged, but the metric never ran
+        assert spent["metric_calls"]["scoring"] < spent["evaluations_charged"] <= spent["evaluation_limit"]
+    else:
+        assert spent["metric_calls"]["raised"] > 0
     assert all(metrics[k] is None for k in ("baseline_score", "evolved_score", "improvement", "p_value"))
     run = tmp_path / "out" / "arith" / metrics["timestamp"]
     assert (run / "baseline_skill.md").read_bytes() == skill.read_bytes()
@@ -405,6 +410,9 @@ def test_cli_gepa_runs_every_role_through_the_local_endpoint(tmp_path, monkeypat
     assert result.exit_code in (0, 3), result.output
     assert metrics["status"] in ("improved", "not_improved")
     assert metrics["models"]["response_cache_enabled"] is True
+    spent = metrics["gepa_budget"]
+    assert spent["evaluation_limit"] == 2 * (metrics["train_examples"] + metrics["val_examples"])
+    assert 0 < spent["metric_calls"]["scoring"] == spent["evaluations_charged"] <= spent["evaluation_limit"]
     calls = metrics["lm_budget"]["calls"]
     stages = metrics["lm_budget"]["calls_by_stage"]
     assert stages["dataset"] == {}

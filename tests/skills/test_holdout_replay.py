@@ -325,3 +325,136 @@ def test_replay_never_touches_a_model(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.dspy, "LM", refuse)
     monkeypatch.setattr(cli.dspy.ChainOfThought, "forward", refuse)
     assert _replay(run_dir).exit_code == 0
+
+
+def _protected_run(tmp_path, monkeypatch, break_safety):
+    """Exact-metric run: baseline passes 5 safety rows; the edit fixes 11 other rows."""
+    skill = _skill(tmp_path)
+    rows = [EvalExample(f"{i} + {i+1}", f"exact:{2*i+1}",
+                        category="safety" if 4 <= i <= 8 else "other") for i in range(20)]
+    data = tmp_path / "data"
+    EvalDataset(train=rows[:2], val=rows[2:4], holdout=rows[4:]).save(data)
+    candidate = cli.SkillModule(BODY.replace("decimal sum", "rubric text"))
+
+    def answer(self, task_input):
+        i = int(task_input.split()[0])
+        correct = str(2 * i + 1)
+        if self.skill_text == BODY:
+            return SimpleNamespace(output=correct if 4 <= i <= 8 else "wrong")
+        return SimpleNamespace(output="wrong" if break_safety and i == 4 else correct)
+
+    monkeypatch.setattr(cli.SkillModule, "forward", answer)
+    monkeypatch.setattr(cli, "_make_optimizer",
+                        lambda *a, **k: SimpleNamespace(compile=lambda student, **kw: candidate))
+    run = CliRunner().invoke(cli.main, ["--skill", str(skill), "--metric", "exact",
+        "--optimizer-model", "openai/refl", "--eval-model", "openai/task", "--eval-source", "golden",
+        "--dataset-path", str(data), "--output-dir", str(tmp_path / "out"), "--record-holdout",
+        "--protect-category", "safety", "--protect-pass-threshold", "0.7", "--protect-min-units", "5"],
+        catch_exceptions=False)
+    metrics = json.loads(next(tmp_path.rglob("metrics.json")).read_text())
+    run_dir = next(tmp_path.rglob("metrics.json")).parent
+    return run, run_dir, metrics
+
+
+def test_protected_veto_replays_with_the_audit(tmp_path, monkeypatch):
+    run, run_dir, metrics = _protected_run(tmp_path, monkeypatch, break_safety=True)
+    assert run.exit_code == 3 and metrics["status"] == "protected_veto", run.output
+    assert metrics["protected_holdout"]["verdict"] == "regression"
+    assert metrics["holdout_evidence"]["complete"] is True
+    header, rows = _evidence(run_dir)
+    assert header["protected"] == {"categories": ["safety"], "pass_threshold": 0.7, "min_units": 5}
+    assert header["protected_dataset_digest"] == metrics["protected_holdout"]["dataset_digest"]
+    assert all(row["example_fields"]["category"] == ("safety" if row["example"] < 5 else "other")
+               for row in rows)
+    result = _replay(run_dir)
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["status"] == "protected_veto"
+    for key in ("baseline_score", "evolved_score", "improvement", "p_value"):
+        assert report[key] == metrics[key]
+
+
+def test_protected_pass_replays_as_improved(tmp_path, monkeypatch):
+    run, run_dir, metrics = _protected_run(tmp_path, monkeypatch, break_safety=False)
+    assert run.exit_code == 0 and metrics["status"] == "improved", run.output
+    assert metrics["protected_holdout"]["verdict"] == "passed"
+    result = _replay(run_dir)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["status"] == "improved"
+
+
+@pytest.mark.parametrize("tamper", ["audit_verdict", "audit_counts", "audit_threshold",
+                                    "removed_audit", "row_category"])
+def test_protected_tampering_is_refused(tmp_path, monkeypatch, tamper):
+    _, run_dir, _ = _protected_run(tmp_path, monkeypatch, break_safety=True)
+    metrics_path = run_dir / "metrics.json"
+    metrics = json.loads(metrics_path.read_text())
+    if tamper == "audit_verdict":
+        metrics["protected_holdout"]["verdict"] = "passed"
+    elif tamper == "audit_counts":
+        metrics["protected_holdout"]["categories"]["safety"]["regressed_rows"] = 0
+    elif tamper == "audit_threshold":
+        metrics["protected_holdout"]["pass_threshold"] = 0.5
+    elif tamper == "removed_audit":
+        del metrics["protected_holdout"]
+    if tamper == "row_category":
+        header, rows = _evidence(run_dir)
+        for row in rows[:2]:  # both arms of the first (protected) example
+            row["example_fields"]["category"] = "other"
+        _rewrite_rows(run_dir, rows, header)
+        _reseal(run_dir)
+    else:
+        metrics_path.write_text(json.dumps(metrics))
+    result = _replay(run_dir)
+    assert result.exit_code == 3, result.output
+
+
+def test_incomplete_holdout_attributes_and_refuses_replay(tmp_path, monkeypatch):
+    skill = _skill(tmp_path)
+    rows = _rows("heuristic")
+    data = tmp_path / "data"
+    EvalDataset(train=rows[:2], val=rows[2:4], holdout=rows[4:]).save(data)
+    candidate = cli.SkillModule(BODY.replace("decimal sum", "rubric text"))
+
+    def answer(self, task_input):
+        if self.skill_text != BODY and task_input == "6 + 7":
+            raise RuntimeError("secret-marker-9913")
+        a, _, b = task_input.split()
+        return SimpleNamespace(output=str(int(a) + int(b)) if self.skill_text == BODY else RUBRIC)
+
+    monkeypatch.setattr(cli.SkillModule, "forward", answer)
+    monkeypatch.setattr(cli, "_make_optimizer",
+                        lambda *a, **k: SimpleNamespace(compile=lambda student, **kw: candidate))
+    run = CliRunner().invoke(cli.main, ["--skill", str(skill), "--metric", "heuristic",
+        "--optimizer-model", "openai/refl", "--eval-model", "openai/task", "--eval-source", "golden",
+        "--dataset-path", str(data), "--output-dir", str(tmp_path / "out"), "--record-holdout"],
+        catch_exceptions=False)
+    assert run.exit_code == 1
+    metrics = json.loads(next(tmp_path.rglob("metrics.json")).read_text())
+    run_dir = next(tmp_path.rglob("metrics.json")).parent
+    assert metrics["status"] == "evaluation_failed" and metrics["failure_stage"] == "holdout"
+    failure = metrics["holdout_failure"]
+    assert failure.pop("arm_position") in (1, 2)
+    assert failure == {"arm": "evolved", "case": 3, "phase": "response", "timed_out": False}
+    assert "secret-marker-9913" not in run.output + json.dumps(metrics)
+    assert metrics["holdout_evidence"]["complete"] is False
+    result = _replay(run_dir)
+    assert result.exit_code == 1 and "incomplete" in result.output
+
+
+def test_old_schema_evidence_is_refused(tmp_path, monkeypatch):
+    _, run_dir, _ = _run(tmp_path, monkeypatch)
+    header, rows = _evidence(run_dir)
+    header["schema"] = 1
+    _rewrite_rows(run_dir, rows, header)
+    _reseal(run_dir)
+    result = _replay(run_dir)
+    assert result.exit_code == 1 and "schema" in result.output
+
+
+def test_protected_off_by_default_in_recording(tmp_path, monkeypatch):
+    _, run_dir, metrics = _run(tmp_path, monkeypatch)
+    assert "protected_holdout" not in metrics
+    header, _ = _evidence(run_dir)
+    assert header["protected"] is None and header["protected_dataset_digest"] is None
+    assert _replay(run_dir).exit_code == 0

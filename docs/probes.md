@@ -127,8 +127,71 @@ is not an attributed regression. If a dead probe is marked `required`, its missi
 still blocks acceptance regardless of what the diagnostic observes. Use it when you want visibility into candidate deletions
 that redundancy currently hides, without blocking evolution.
 
+## Pooled instability across repeated runs (offline, report only)
+
+One run vetoes A/A disagreement only *within* an arm. A rerun of the whole gate can change between constant
+labels instead, for example `dead` and then `kept`, without any run seeing mixed samples. Comparing status
+labels across reruns catches this slowly. Pooling the raw per-arm samples catches everything a label change
+catches, with no more calls: in the e86/noise audit, label changes were never ahead on any path and needed
+5–45 reruns for 95% detection, against 1–15 for pooled samples. That audit used a synthetic responder.
+
+Every report now records an `identity`: digests of the baseline, the candidate and the parsed probes, plus
+`samples`, `diagnose_dead`, `identical`, and the CLI responder label. `evolve_skill` binds the configured
+model, expected served model, sampling settings and endpoint via a digest. This is not a verified service receipt.
+Direct `run_probes` callers must supply a stable `responder_id` to pool reports. Unlabelled runs, errors and
+incomplete diagnostic arms are not comparable; pooling refuses them.
+`lesson_probes.pool_repeats(reports)` and `python -m evolution.skills.lesson_probes pool R1.json R2.json …
+[--report P.json]` pool saved `lesson_probes.json` reports. They make no model calls. For each probe and arm
+they report one of these states:
+
+* `mixed`: pooled samples contain both a pass and a fail, so the arm is unstable. `mixed_within_a_repeat`
+  tells whether a single run already saw the disagreement.
+* `pass` or `fail`: every drawn sample agrees. `repeats_sampled` and `passed`/`drawn` give the counts.
+* `skipped`: no repeat reached the arm. Examples are the lesion of a broken probe, or the candidate of an
+  unstable or dead probe.
+* `identical_shortcut`: the candidate equals the baseline, and the probe reached the candidate step. The
+  candidate was never sampled, so no instability is claimed for it.
+
+`statuses` and `status_changed` compare the raw probe status, not the candidate verdict. A change from
+kept to regressed on a discriminating probe keeps that status but mixes its candidate samples. Pooling
+checks the ordered lesson IDs, required flags, all arm outcomes and derived verdicts. It checks consistency
+of trusted files, not authenticity: rewriting all inputs and their identity can fabricate an observation.
+Verdicts are listed as recorded, and
+`pool_repeats` never changes a status, a verdict or a default.
+
+Every execution also records a random `run_id`, which stays with the saved report. Pooling requires a
+different one in each report and lists them as `run_ids`, in the same order as `verdicts`. Three cases need care:
+
+* **Copied reports** are refused, even if renamed or edited elsewhere. Equal results alone are not a
+  duplicate: a stable responder gives equal results on every real repeat.
+* **Replayed answers** are not a new run. When a responder replays saved answers, pass the original id with
+  `run_probes(..., run_id=...)`. Without it the replay gets a new id and pooling cannot detect the reuse.
+* **Reports saved before `run_id` existed** are refused, even alone. Rerun the gate to pool them; do not add ids
+  by hand. The gate itself, its verdicts and the saved files are unaffected.
+
+A `run_id` separates executions. It does not show that their samples are statistically independent.
+
+Pooling refuses `IncompatibleEvidence`, and the CLI prints `REFUSED` and exits 2, when:
+
+* a report is missing its identity (a legacy report) or carries a sidecar error;
+* the identities differ in any field, including responder;
+* a report has no valid `run_id`, or two reports share one;
+* the probe roster or order differs;
+* an arm holds anything other than exactly `samples` booleans;
+* the recorded status, the set of arms or `candidate_passed` disagrees with what `run_probes` would derive
+  from the raw samples. For example, candidate samples injected into an identical-text run are refused.
+
+The responder is identified only by the label the caller supplies. A model route that drifts under the same
+label cannot be detected from the reports.
+
 ## Fail-closed sidecar rules
 
+* After a probe run, `unguarded` lists baseline lesson-like passages without a discriminating
+  probe. Broken, unstable, dead or errored probes do not count as protection, even if their
+  anchor matches. A second discriminating probe can still cover that passage. This is a
+  paragraph-level heuristic, not proof that every rule is tested. It does not change the verdict.
+  Earlier reports counted matching anchors regardless of outcome; do not compare counts across
+  versions without rescoring.
 * Absent sidecar: no gate. `evolve_skill` prints how many lesson-like passages are unguarded.
 * Present but untrustworthy: `evolve_skill` exits 1 *before* any model call (including `--dry-run`), and the
   standalone CLI exits 2. Cases: invalid JSON or UTF‑8, a non-object, missing or empty fields, no expectation,

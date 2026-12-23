@@ -10,6 +10,52 @@ python -m evolution.factory.catalog --skills-dir ../hermes/skills \
   --routing-root ../r-routing --seeds 24 --policies 60 --output development.json
 ```
 
+By default the benchmark independently replays **only the first supplied seed**
+for each method. Add `--replay-all` to verify every method and seed before
+selection. This reruns each search with a fresh uncached public grader even
+when `--query-cache` is enabled. A mismatch aborts before writing the report.
+A successful full run adds `development.replayed_seeds` to the JSON. Other
+fields, including the search budgets and commitments, are unchanged. Allow
+roughly another search worth of CPU time. This checks reproducibility on the
+same inputs, not the correctness of the shared grading rule.
+
+`--query-cache` (off by default) gives the search graders of one run a shared
+incremental BM25 decision cache (`evolution.factory.query_cache`). It stores
+routing decisions only: each loss is still scored against the example's own
+label. The cache lives for one `develop` call. Replay keeps the public
+grader, and any selector other than the default lexical router uses the public
+path. The report is the same, field for field. On the public catalog (one CPU,
+3 alternating reps) median benchmark CPU was 1.14–1.19x lower (paired reps
+1.12–1.21x), with grade logs identical at 24x60, 8x120 and 48x20 seeds x policies.
+
+`--reuse-grades` (off by default) lets later seeds and methods read losses an
+earlier search in the same run already computed for the same candidate. One
+search never repeats a candidate, so a single seed gains almost nothing. The
+store lives for one `develop` call and holds at most 10,000 candidates. The
+catalog, slots, train examples and selector settings are compared by value
+around every search, and any change aborts the run. Only the unmodified
+default lexical router qualifies; other selectors are graded in full. Replay
+never reads it. Search budgets still count reused grades, and the report is
+byte-identical. On the public catalog at 24 seeds x 60 policies, 1,156 of 5,832
+candidates (69,649 of 302,275 grades) were repeats. Median paired wall time was
+1.13x lower there (2.71 to 2.48 s), 1.15x at 8x120, 1.18x at 48x20 and 1.03x at
+1x60 (7 shuffled reps, one pinned core on a loaded host, so single pairs vary).
+That is about a quarter second per run: useful for repeated sweeps, not a
+change in what the search finds. It combines with `--query-cache`.
+
+The saved JSON includes `development.runs[method][i].crossover` for each seed.
+It counts scored crossover children and reports `refuted` attempts separately:
+a contract violation stops grading and is not a task failure vector. A `count_wins`
+child passes more training tasks than either parent. A `preserving_wins` child
+also retains every pass of each parent. `shared_pass_losses` counts children
+losing at least one task both parents passed, whether or not the child won on
+count. These fields overlap. `nested` means one parent's improvements relative
+to the original catalog are a subset of the other's (including equality);
+`nested_wins` counts net wins among those pairs. The audit uses only completed
+training grades. It neither prunes pairs nor changes search, commitments or
+holdout access. Counts describe scored children, not independent trials or
+savings obtainable by changing the proposal distribution.
+
 BM25 abstention is calibrated on the original catalog on dev. Only train
 confusions supply edits: replace a word with a query term or remove a false
 match. Limit every method to eight edited slots and the original estimated

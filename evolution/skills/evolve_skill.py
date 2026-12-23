@@ -8,8 +8,8 @@ Usage:
 Exit codes:
     0  evolved skill passed every constraint and significantly beat the baseline
     1  error (skill not found, bad arguments, provider failure, ...)
-    3  no deployable improvement (no change, constraints failed, or no
-       significant holdout gain) — artifacts are still saved for inspection
+    3  no deployable improvement (no change, constraints failed, no
+       significant holdout gain, or a protected-row veto) — artifacts are still saved for inspection
     4  skipped: not enough evaluation examples to optimize and verify
     5  LM budget exhausted (--max-lm-calls / --max-wall-seconds); the
        baseline and any optimizer candidate are saved, no holdout verdict
@@ -26,7 +26,7 @@ import time
 from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import click
 import dspy
@@ -56,8 +56,11 @@ from evolution.core.models import (
 )
 from evolution.core.stats import paired_permutation_pvalue
 from evolution.skills import lesson_probes as lp
+from evolution.skills import protected_holdout as ph
+from evolution.skills.gepa_budget import MINIBATCH, GepaBudget
 from evolution.skills.proposer import SkillEditProposer
 from evolution.skills.skill_module import (
+    CountedSkillModule,
     SkillModule,
     find_skill,
     load_skill,
@@ -80,6 +83,7 @@ STATUS_EXIT_CODES = {
     "constraints_failed": EXIT_NO_IMPROVEMENT,
     "not_improved": EXIT_NO_IMPROVEMENT,
     "proxy_gain": EXIT_NO_IMPROVEMENT,
+    "protected_veto": EXIT_NO_IMPROVEMENT,
     "too_few_examples": EXIT_SKIPPED,
     "budget_exhausted": EXIT_BUDGET,
 }
@@ -90,7 +94,7 @@ MIN_TRAIN_EXAMPLES = 2
 MIN_HOLDOUT_EXAMPLES = 1
 
 EVIDENCE_FILENAME = "holdout_evidence.jsonl"
-EVIDENCE_SCHEMA = 1
+EVIDENCE_SCHEMA = 2
 # Responses and judge feedback can be long; bound the local artifact and flag
 # truncation instead of growing without limit. Incomplete evidence never replays.
 MAX_EVIDENCE_BYTES = 8 * 1024 * 1024
@@ -198,13 +202,15 @@ def _body_char_budget(skill: dict, config: EvolutionConfig) -> int:
 
 
 def _make_optimizer(name: str, metric, config: EvolutionConfig, task_lm, reflection_lm, log_dir: Path,
-                    proposer=None):
+                    proposer=None, budget: Optional[GepaBudget] = None):
     if name == "gepa":
-        # max_full_evals bounds the budget in units of full train+val passes,
-        # which is the closest analogue of "iterations" in GEPA's API.
+        if budget is None:
+            raise EvolutionError("GEPA needs an evaluation budget")
         return dspy.GEPA(
-            metric=metric,
-            max_full_evals=config.iterations,
+            metric=budget.counted(metric),
+            max_metric_calls=budget.limit,
+            reflection_minibatch_size=MINIBATCH,
+            gepa_kwargs={"stop_callbacks": [budget.should_stop]},
             reflection_lm=reflection_lm,
             instruction_proposer=proposer,
             num_threads=config.num_threads,
@@ -283,13 +289,31 @@ def _keyword_tail(baseline, evolved, *, max_n: int, max_states: int) -> float | 
     return (hits if cap == losses else (1 << n) - hits) / (1 << n)
 
 
-def _score_holdout(module, examples, metric, record=None) -> list[float | Fraction]:
+def _is_timeout(exc: BaseException) -> bool:
+    """Whether a timeout caused this error, by class only: messages can quote the request.
+
+    DSPy reports a client read timeout as LMTransportError, like a refused
+    connection. Only the explicit cause chain tells them apart.
+    """
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, (TimeoutError, dspy.LMTimeoutError)):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__
+    return False
+
+
+def _score_holdout(module, examples, metric, record=None, at: Optional[dict] = None) -> list[float | Fraction]:
+    at = {} if at is None else at
     scores = []
     for ex in examples:
+        at["phase"] = "response"
         pred = module(task_input=ex.task_input)
         output = getattr(pred, "output", None)
         if not isinstance(output, str) or not output.strip():
             raise EvolutionError("Missing or blank holdout output")
+        at["phase"] = "grading"
         score = metric(ex, pred)
         if not 0 <= score <= 1:
             raise EvolutionError("Invalid holdout score")
@@ -349,22 +373,28 @@ def _holdout_verdict(units, baseline_scores, evolved_scores, *, seed, alpha, met
     }
 
 
-def _score_pairs(baseline, candidate, examples, metric, units, seed, recorder=None):
-    """One independent order draw per inference unit, not per turn."""
+def _score_pairs(baseline, candidate, examples, metric, units, seed, recorder=None, at: Optional[dict] = None):
+    """One independent order draw per inference unit, not per turn.
+
+    ``at`` tracks the measurement in progress, so a caller can attribute an
+    exception without wrapping it or reading its message.
+    """
+    at = {} if at is None else at
     first = _holdout_order(units, seed)
     modules = (baseline, candidate)
     scores = ([], [])
     order = []
     unit_ids = {}
-    for i, (ex, unit) in enumerate(zip(examples, units, strict=True)):
+    for case, (ex, unit) in enumerate(zip(examples, units, strict=True), 1):
         start = first[unit]
         order.append(start)
         uid = unit_ids.setdefault(unit, len(unit_ids))
-        for arm in (start, 1 - start):
-            def record(ex, pred, score, _i=i, _unit=uid, _arm=arm, _first=arm == start):
+        for position, arm in enumerate((start, 1 - start), 1):
+            at.update(arm=("baseline", "evolved")[arm], case=case, arm_position=position)
+            def record(ex, pred, score, _i=case - 1, _unit=uid, _arm=arm, _first=arm == start):
                 recorder.record(_i, _unit, _arm, _first, ex, pred, score)
             scores[arm].extend(_score_holdout(modules[arm], [ex], metric,
-                                              record=record if recorder is not None else None))
+                                              record=record if recorder is not None else None, at=at))
     return scores[0], scores[1], order
 
 
@@ -392,11 +422,12 @@ class HoldoutRecorder:
     """
 
     def __init__(self, run_dir, *, metric, models, seed, alpha, trial_id, timestamp,
-                 skill_name, baseline_sha256, evolved_sha256, examples,
-                 max_bytes=None):
+                 skill_name, baseline_sha256, evolved_sha256, examples, holdout_rows,
+                 protected_rule=None, dataset_digest=None, max_bytes=None):
         self.path = run_dir / EVIDENCE_FILENAME
         self.metric = metric
         self.models = models
+        self.holdout_rows = holdout_rows
         self.max_bytes = MAX_EVIDENCE_BYTES if max_bytes is None else max_bytes
         self.expected_rows = 2 * examples
         self.rows = 0
@@ -408,7 +439,11 @@ class HoldoutRecorder:
                   "seed": seed, "alpha": alpha, "trial_id": trial_id, "timestamp": timestamp,
                   "skill_name": skill_name, "baseline_sha256": baseline_sha256,
                   "evolved_sha256": evolved_sha256, "holdout_examples": examples,
-                  "models": models, "max_bytes": max_bytes}
+                  "models": models, "max_bytes": max_bytes,
+                  "protected": {"categories": list(protected_rule.categories),
+                                "pass_threshold": protected_rule.pass_threshold,
+                                "min_units": protected_rule.min_units} if protected_rule is not None else None,
+                  "protected_dataset_digest": dataset_digest}
         self._write(json.dumps(header, ensure_ascii=False))
 
     def capture_judge(self, judge):
@@ -434,7 +469,9 @@ class HoldoutRecorder:
             detail = {"feedback": feedback}
         row = {"example": example, "unit": unit, "arm": arm, "first": first,
                "task_key": task_vote_key(ex.task_input), "task_input": ex.task_input,
-               "expected_behavior": ex.expected_behavior, "response": response,
+               "expected_behavior": ex.expected_behavior,
+               "example_fields": self.holdout_rows[example].to_dict(),
+               "response": response,
                "response_sha256": _sha256(response), "score": str(score),
                "judge": judge_block, "detail": detail,
                "models": {"task": self.models["roles"]["task"]["model"],
@@ -495,11 +532,28 @@ def evolve(
     served_dataset_model: Optional[str] = None,
     served_relevance_model: Optional[str] = None,
     served_reflection_model: Optional[str] = None,
+    protected_categories: Optional[Sequence[str]] = None,
+    protected_pass_threshold: Optional[float] = None,
+    protected_min_units: Optional[int] = None,
+    cap_task_starts: bool = False,
 ) -> dict:
     """Run the full optimization loop. Returns a result dict with a ``status``.
 
+    The three ``protected_*`` arguments go together. They veto a promotion when a
+    holdout row in a named category passes before the edit and fails after it, or
+    when too few independent units pass before it. They add no model calls.
+
+    ``cap_task_starts`` (GEPA only) starts each search case once instead of letting
+    DSPy repeat slow ones.
+
     Raises EvolutionError for fatal, user-facing problems.
     """
+    try:
+        protected = ph.ProtectedRule.build(protected_categories, protected_pass_threshold, protected_min_units)
+    except ValueError as exc:
+        raise EvolutionError(str(exc)) from None
+    protected_report = {}  # stays empty, and out of metrics.json, unless requested
+
     hermes_path = Path(hermes_repo).expanduser() if hermes_repo else _discover_hermes_agent_path()
     config = EvolutionConfig(
         hermes_agent_path=hermes_path,
@@ -553,6 +607,8 @@ def evolve(
         raise EvolutionError("Invalid baseline skill; repair it before optimization")
     if iterations < 1:
         raise EvolutionError("Iterations must be positive")
+    if cap_task_starts and optimizer != "gepa":
+        raise EvolutionError("--cap-task-starts requires --optimizer gepa")
     if score_saved_task and (eval_source != "sessiondb" or not allow_session_data):
         raise EvolutionError("--score-saved-task requires --eval-source sessiondb and --allow-session-data")
     if claude_projects and (eval_source != "sessiondb" or not allow_session_data):
@@ -633,7 +689,9 @@ def evolve(
     if dry_run:
         console.print("\n[bold green]DRY RUN — local setup validated; model availability not checked.[/bold green]")
         console.print(f"  Would build eval dataset (source: {eval_source})")
-        console.print(f"  Would run {optimizer.upper()} optimization (budget: {iterations} full evals)")
+        limit = (f"at most {iterations} x (train + val) logical GEPA slots" if optimizer == "gepa"
+                 else "auto=light; --iterations does not apply")
+        console.print(f"  Would run {optimizer.upper()} optimization ({limit})")
         console.print("  Would validate constraints and score baseline vs evolved on the holdout set")
         return {"status": "dry_run", "skill_path": str(skill_path)}
 
@@ -661,6 +719,7 @@ def evolve(
         return timestamp, run_dir
 
     baseline_full = skill["raw"]
+    gepa_budget = None
 
     def early_stop(stage, exc):
         # Nothing trustworthy came back; keep the baseline and the budget ledger.
@@ -680,6 +739,8 @@ def evolve(
             "trial_id": effective_trial, "seed": config.seed,
             "elapsed_seconds": time.monotonic() - run_start, "candidate_preserved": False, **outcome,
             "baseline_score": None, "evolved_score": None, "improvement": None, "p_value": None,
+            **protected_report,
+            **({"gepa_budget": gepa_budget.report()} if gepa_budget else {}),
         }
         record_stages(metrics["lm_budget"])
         (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
@@ -725,6 +786,15 @@ def evolve(
         )
         return {"status": "too_few_examples", "skill_path": str(skill_path)}
 
+    if protected is not None:
+        plan = protected.plan(dataset, units)
+        protected_report["protected_holdout"] = plan
+        if plan["verdict"] == ph.INSUFFICIENT:
+            counts = ", ".join(f"{name}: {c['units']}" for name, c in plan["categories"].items())
+            console.print(f"Skipping before optimization: protected categories need {protected.min_units} "
+                          f"independent holdout units each ({counts}).", style="yellow", markup=False)
+            return {"status": "too_few_examples", "skill_path": str(skill_path), **protected_report}
+
     # Even a clean sweep has one equally extreme sign assignment. Count the
     # same independent votes as the final test, not individual turns.
     votes = len(set(units))
@@ -739,9 +809,20 @@ def evolve(
             console.print("Skipping --apply before optimization. Omit --apply to explore without promotion.")
             return {"status": "too_few_examples", "skill_path": str(skill_path)}
 
+    limit = "auto=light; --iterations does not apply"
+    if optimizer == "gepa":
+        gepa_budget = GepaBudget(iterations, len(dataset.train), len(dataset.val))
+        if gepa_budget.limit < gepa_budget.minimum:
+            raise EvolutionError(
+                f"--iterations {iterations} allows {gepa_budget.limit} logical GEPA slots, but GEPA needs "
+                f"{gepa_budget.minimum} on this split to validate the baseline and test one edit. "
+                f"Use --iterations {gepa_budget.min_iterations} or more."
+            )
+        limit = f"at most {gepa_budget.limit} logical GEPA slots"
+
     # ── 4. Set up DSPy + optimizer ──────────────────────────────────────
     console.print("\n[bold]Configuring optimizer[/bold]")
-    console.print(f"  Optimizer: {optimizer.upper()} (budget: {iterations} full evals)")
+    console.print(f"  Optimizer: {optimizer.upper()} ({limit})")
     for role in ("task", "reflection", "judge" if metric == "judge" else None):
         if role:
             console.print(f"  {role.title()} model: {factory.roles[role].model}", markup=False)
@@ -772,18 +853,30 @@ def evolve(
         min_retention=config.min_content_retention,
     )
     opt = _make_optimizer(optimizer, metric_fn, config, task_lm, reflection_lm, run_dir / f"{optimizer}_logs",
-                          proposer=proposer)
+                          proposer=proposer, budget=gepa_budget)
     compile_kwargs = {"trainset": trainset, "valset": valset}
     if optimizer == "mipro":
         compile_kwargs["requires_permission_to_run"] = False
+    student, scope = baseline_module, {"lm": task_lm}
+    if cap_task_starts:
+        starts = gepa_budget.cap_starts()
+        student = CountedSkillModule(skill["body"], starts)
+        scope["callbacks"] = [*dspy.settings.callbacks, starts]
     # Scoped, not dspy.configure(): the task LM is the default only for this run.
     try:
-        with dspy.context(lm=task_lm):
-            optimized_module = opt.compile(baseline_module, **compile_kwargs)
+        with dspy.context(**scope):
+            optimized_module = opt.compile(student, **compile_kwargs)
     except (InvalidJudgeScore, BudgetExhausted, IncompleteGeneration, ModelIdentityError, dspy.LMError, dspy.AdapterParseError) as exc:
         return early_stop("optimization", exc)
+    if cap_task_starts:
+        optimized_module = SkillModule(optimized_module.skill_text)  # the holdout is not capped
     optimization_seconds = time.monotonic() - optimization_start
     console.print(f"\n  Optimization completed in {optimization_seconds:.1f}s")
+    if gepa_budget:
+        spent = gepa_budget.report()
+        calls = spent["metric_calls"]
+        console.print(f"  Logical GEPA slots: {spent['evaluations_charged']} of {gepa_budget.limit}. "
+                      f"Metric calls: {calls['scoring']} scoring, {calls['feedback']} feedback (not in the limit)")
     if optimizer == "gepa" and proposer.rejected:
         console.print(f"  [dim]{proposer.rejected} proposal(s) discarded for failing skill checks[/dim]")
 
@@ -820,6 +913,8 @@ def evolve(
         "evolved_sha256": _sha256(evolved_body),
         "baseline_size": len(baseline_full),
         "evolved_size": len(evolved_full),
+        **protected_report,
+        **({"gepa_budget": gepa_budget.report()} if gepa_budget else {}),
     }
     recorder = None
 
@@ -862,6 +957,11 @@ def evolve(
         return finish("evaluation_failed", failure_stage="optimization", baseline_score=None,
                       evolved_score=None, improvement=None, p_value=None)
 
+    if gepa_budget and not gepa_budget.starts_reconciled:
+        console.print("[red]Task starts do not match the GEPA cases charged. No holdout verdict.[/red]")
+        return finish("evaluation_failed", failure_stage="optimization", baseline_score=None,
+                      evolved_score=None, improvement=None, p_value=None)
+
     if evolved_body == skill["body"].strip():
         console.print("\n[yellow]⚠ NO_CHANGE — the optimizer returned the baseline skill unchanged.[/yellow]")
         console.print("  Try: more iterations, a larger/harder eval dataset, or a stronger --optimizer-model")
@@ -879,6 +979,12 @@ def evolve(
                 probes, skill["body"].strip(), evolved_body, lp.dspy_responder(task_lm))
         except BudgetExhausted:
             return budget_stop("lesson_probes")
+        # Bind offline repeats to the configured task route, not just the skill and its sidecar.
+        role = factory.roles["task"]
+        endpoint = role.endpoint or factory.endpoint
+        route = [role.model, role.expected_served_model, role.temperature, role.max_tokens,
+                 endpoint.api_base if endpoint else None]
+        probe_report.identity["responder"] = "task:" + _sha256(json.dumps(route))
         evolved_constraints.append(probe_result)
         (run_dir / "lesson_probes.json").write_text(json.dumps(probe_report.to_dict(), indent=2), encoding="utf-8")
         if probe_report.verdict in {"error", "invalid"}:
@@ -903,21 +1009,38 @@ def evolve(
             run_dir, metric=metric, models=factory.describe(), seed=config.seed,
             alpha=config.significance_alpha, trial_id=effective_trial, timestamp=timestamp,
             skill_name=skill["name"], baseline_sha256=metrics["baseline_sha256"],
-            evolved_sha256=metrics["evolved_sha256"], examples=len(holdout))
+            evolved_sha256=metrics["evolved_sha256"], examples=len(holdout),
+            holdout_rows=dataset.holdout,
+            protected_rule=protected,
+            dataset_digest=ph.dataset_digest(dataset) if protected is not None else None)
         console.print(f"  Recording holdout evidence to {recorder.path} (local only; may contain sensitive text)")
     holdout_judge = recorder.capture_judge(judge) if recorder is not None and judge is not None else judge
+    at, failed = {}, None
     try:
         with dspy.context(lm=task_lm):
             baseline_scores, evolved_scores, order = _score_pairs(
                 baseline_module, optimized_module, holdout,
                 make_skill_metric(holdout_judge, exact=metric == "exact", holdout=True),
-                units, config.seed, recorder=recorder)
-    except BudgetExhausted:
-        return budget_stop("holdout")
+                units, config.seed, recorder=recorder, at=at)
     except Exception as exc:
-        finish("evaluation_failed", failure_stage="holdout", failure_type=type(exc).__name__,
+        failed = (type(exc).__name__, isinstance(exc, BudgetExhausted))
+        metrics["holdout_failure"] = {**at, "timed_out": _is_timeout(exc)}
+    if failed is not None:
+        # Outside the handler, so the provider error is not chained: its message
+        # and traceback can carry the held-out request or the response.
+        kind, budget_spent = failed
+        if budget_spent:
+            return budget_stop("holdout")
+        finish("evaluation_failed", failure_stage="holdout", failure_type=kind,
                baseline_score=None, evolved_score=None, improvement=None, p_value=None)
-        raise EvolutionError(f"Incomplete holdout ({type(exc).__name__}); no verdict") from exc
+        where = f"{at['arm']} arm, case {at['case']}, {at['phase']}" if at else "before the first case"
+        raise EvolutionError(f"Incomplete holdout ({kind}): {where}; no verdict")
+    vetoed = False
+    if protected is not None:
+        # Exact scores, before the verdict's float conversion. Statistics stay as computed.
+        audit = protected.evaluate(dataset, units, baseline_scores, evolved_scores)
+        metrics["protected_holdout"] = audit
+        vetoed = audit["verdict"] != ph.PASSED
     verdict = _holdout_verdict(units, baseline_scores, evolved_scores, seed=config.seed,
                                alpha=config.significance_alpha, metric=metric)
     if judge is not None:
@@ -938,7 +1061,7 @@ def evolve(
     table.add_column("Baseline", justify="right")
     table.add_column("Evolved", justify="right")
     table.add_column("Change", justify="right")
-    change_color = "green" if significant and metric != "heuristic" else ("yellow" if improvement > 0 else "red")
+    change_color = "green" if significant and not vetoed and metric != "heuristic" else ("yellow" if improvement > 0 else "red")
     table.add_row(
         "Holdout Score",
         f"{avg_baseline:.3f}",
@@ -956,12 +1079,12 @@ def evolve(
     console.print()
     console.print(table)
 
-    if apply and significant and skill_path.read_text(encoding="utf-8") != baseline_full:
+    if apply and significant and not vetoed and skill_path.read_text(encoding="utf-8") != baseline_full:
         finish("source_changed")
         raise EvolutionError("Skill changed during optimization; refusing to overwrite it")
     status = "not_improved"
     if significant:
-        status = "improved" if metric != "heuristic" else "proxy_gain"
+        status = "protected_veto" if vetoed else "improved" if metric != "heuristic" else "proxy_gain"
     result = finish(
         status,
         constraints_passed=True,
@@ -978,7 +1101,17 @@ def evolve(
         evolved_scores=evolved_scores,
     )
 
-    if status == "proxy_gain":
+    if protected is not None:
+        for name, c in audit["categories"].items():
+            console.print(f"  Protected {name}: {c['regressed_rows']} of {c['baseline_passing_rows']} passing rows broken; "
+                          f"{c['baseline_passing_units']} passing units (need {protected.min_units})",
+                          style="yellow" if c["regressed_rows"] or not c["covered"] else None, markup=False)
+
+    if status == "protected_veto":
+        why = ("the edit broke protected rows" if audit["verdict"] == ph.REGRESSION
+               else "too few protected units passed before the edit to check for losses")
+        console.print(f"[red]✗ Not promoting: {why}. The skill is unchanged; see protected_holdout in metrics.json.[/red]")
+    elif status == "proxy_gain":
         console.print("[yellow]Keyword overlap increased, not evidence of task quality. "
                       "Confirm with an independent evaluator on fresh cases.[/yellow]")
     elif significant:
@@ -1001,7 +1134,9 @@ def evolve(
 
 @click.command()
 @click.option("--skill", required=True, help="Skill name, or path to a SKILL.md / skill directory")
-@click.option("--iterations", default=10, show_default=True, help="Optimization budget, in full train+val evaluations")
+@click.option("--iterations", default=10, show_default=True,
+              help="GEPA only: limit logical GEPA slots to this many times the train + val cases. "
+                   "Feedback scoring, reflection and the holdout are extra")
 @click.option("--eval-source", default="synthetic", show_default=True,
               type=click.Choice(["synthetic", "golden", "sessiondb"]),
               help="Source for evaluation dataset")
@@ -1048,6 +1183,16 @@ def evolve(
 @click.option("--allow-session-data", is_flag=True, help="Allow sending session content to model providers")
 @click.option("--score-saved-task", is_flag=True, help="Send the saved task to --eval-model for relevance scoring (first 2,000 raw characters, then scrubbed)")
 @click.option("--claude-projects", is_flag=True, help="Include Claude project transcripts with session consent")
+@click.option("--protect-category", "protected_categories", multiple=True,
+              help="Holdout category whose passing rows must keep passing. Repeat for more. "
+                   "Needs --protect-pass-threshold and --protect-min-units")
+@click.option("--protect-pass-threshold", "protected_pass_threshold", default=None, type=float,
+              help="Row score that counts as a pass for protected categories (above 0, at most 1)")
+@click.option("--protect-min-units", "protected_min_units", default=None, type=int,
+              help="Independent holdout units per protected category that must pass before the edit")
+@click.option("--cap-task-starts", is_flag=True,
+              help="GEPA only: start each search case once and count it. By default DSPy may repeat cases "
+                   "that run past 120s. LM retries, reflection and the holdout are extra")
 @click.option("--no-lesson-probes", is_flag=True, help="Skip the SKILL.probes.jsonl behavioral gate")
 @click.option("--record-holdout", is_flag=True,
               help="Write holdout_evidence.jsonl (responses, judge feedback, scores) for offline verdict replay. "
@@ -1058,7 +1203,8 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
          request_timeout, lm_retries, no_response_cache, max_lm_calls, max_wall_seconds,
          hermes_repo, output_dir, run_tests, apply, dry_run, allow_session_data, no_lesson_probes, claude_projects,
          score_saved_task, trial_id, served_task_model, served_judge_model, served_dataset_model,
-         served_relevance_model, served_reflection_model, record_holdout):
+         served_relevance_model, served_reflection_model, protected_categories, protected_pass_threshold,
+         protected_min_units, cap_task_starts, record_holdout):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     try:
         result = evolve(
@@ -1098,6 +1244,10 @@ def main(skill, iterations, eval_source, dataset_path, optimizer, metric, optimi
             max_lm_calls=max_lm_calls,
             max_wall_seconds=max_wall_seconds,
             trial_id=trial_id,
+            protected_categories=protected_categories,
+            protected_pass_threshold=protected_pass_threshold,
+            protected_min_units=protected_min_units,
+            cap_task_starts=cap_task_starts,
         )
     except GoldenCaseError as e:
         console.print(f"✗ {e}", style="red", markup=False)

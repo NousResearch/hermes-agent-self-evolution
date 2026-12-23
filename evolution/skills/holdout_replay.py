@@ -8,7 +8,10 @@ Consumes ``holdout_evidence.jsonl`` written by ``evolve_skill --record-holdout``
 and recomputes the verdict through the same fitness and aggregation code path
 as the live run (``make_skill_metric``, ``_score_holdout``, ``_holdout_verdict``).
 Judge dimensions are replayed from the record instead of re-asking a judge;
-heuristic and exact scores are recomputed from the recorded responses.
+heuristic and exact scores are recomputed from the recorded responses. When
+the run used protected categories, the header pins the rule and dataset digest
+and replay re-derives the protected audit and any promotion veto from the
+recorded rows and recomputed exact scores.
 
 Exit codes:
     0  the recorded verdict reproduces exactly from the evidence
@@ -29,6 +32,7 @@ from rich.console import Console
 
 from evolution.core.dataset_builder import EvalExample, task_vote_key
 from evolution.core.fitness import FitnessScore, make_skill_metric
+from evolution.skills import protected_holdout as ph
 from evolution.skills.evolve_skill import (
     EVIDENCE_FILENAME,
     EVIDENCE_SCHEMA,
@@ -96,6 +100,13 @@ def _check_row(row, header, metric):
         raise ReplayError(f"Example {i} arm {arm}: response does not match its recorded hash (truncated or edited)")
     if row["task_key"] != task_vote_key(row["task_input"]):
         raise ReplayError(f"Example {i} arm {arm}: task reference does not match the task text")
+    fields = row.get("example_fields")
+    if not isinstance(fields, dict) or fields.get("task_input") != row["task_input"] \
+            or fields.get("expected_behavior") != row["expected_behavior"]:
+        raise ReplayError(f"Example {i} arm {arm}: example fields do not match the recorded task")
+    for key in ("difficulty", "category", "source"):
+        if not isinstance(fields.get(key), str):
+            raise ReplayError(f"Example {i} arm {arm}: missing or non-text example {key}")
     roles = header["models"]["roles"]
     expected_models = {"task": roles["task"]["model"],
                        "judge": roles["judge"]["model"] if metric == "judge" else None}
@@ -135,6 +146,80 @@ def _recompute(row, metric):
         raise ReplayError(f"Example {row['example']} arm {row['arm']}: recorded score does not reproduce "
                           "from the response and judge record")
     return score
+
+
+def _check_protected(header, metrics, by_example, unit_ids, scores, n):
+    """Verify the protected-row audit against the evidence; return whether it vetoes."""
+    cfg = header.get("protected")
+    audit = metrics.get("protected_holdout")
+    if cfg is None:
+        if audit is not None:
+            raise VerdictMismatch("metrics.json claims a protected-row audit the evidence did not record")
+        return False
+    try:
+        rule = ph.ProtectedRule.build(cfg.get("categories"), cfg.get("pass_threshold"), cfg.get("min_units"))
+    except ValueError as exc:
+        raise ReplayError(f"Invalid protected rule in the evidence header ({exc})") from exc
+    if rule is None:
+        raise ReplayError("Invalid protected rule in the evidence header")
+    if not isinstance(audit, dict) or not isinstance(audit.get("rows"), list):
+        raise VerdictMismatch("metrics.json has no protected-row verdict audit to replay")
+    if audit.get("pass_threshold") != rule.pass_threshold or audit.get("min_units") != rule.min_units:
+        raise VerdictMismatch("Protected audit rule does not match the evidence header")
+    if audit.get("dataset_digest") != header.get("protected_dataset_digest"):
+        raise VerdictMismatch("Protected audit dataset digest does not match the evidence header")
+    bar = Fraction(str(rule.pass_threshold))
+    totals = {name: {"rows": 0, "units": set(), "passing_units": set(), "passing_rows": 0, "regressed_rows": 0}
+              for name in rule.categories}
+    seen = set()
+    for r in audit["rows"]:
+        if not isinstance(r, dict):
+            raise ReplayError("Expected one protected audit object per row")
+        case = r.get("case")
+        if type(case) is not int or not 1 <= case <= n or case in seen:
+            raise ReplayError("Invalid or duplicate case in the protected audit")
+        seen.add(case)
+        a, b = by_example[(case - 1, 0)], by_example[(case - 1, 1)]
+        fields = a["example_fields"]
+        if fields != b["example_fields"]:
+            raise ReplayError(f"Example {case - 1}: arms disagree on the example fields")
+        category = fields["category"]
+        if r.get("category") != category or category not in totals:
+            raise VerdictMismatch(f"Case {case}: protected audit category does not match the evidence")
+        if r.get("ref") != ph.row_ref(EvalExample.from_dict(fields)):
+            raise VerdictMismatch(f"Case {case}: protected row reference does not match the evidence")
+        before, after = scores[0][case - 1] >= bar, scores[1][case - 1] >= bar
+        if r.get("baseline_passed") is not before or r.get("evolved_passed") is not after:
+            raise VerdictMismatch(f"Case {case}: protected pass flags differ from the recomputed scores")
+        total = totals[category]
+        total["rows"] += 1
+        total["units"].add(unit_ids[case - 1])
+        if before:
+            total["passing_units"].add(unit_ids[case - 1])
+            total["passing_rows"] += 1
+            total["regressed_rows"] += not after
+    expected = {i + 1 for i in range(n) if by_example[(i, 0)]["example_fields"]["category"] in totals}
+    if seen != expected:
+        raise ReplayError("Protected audit does not cover every protected evidence row")
+    categories = {
+        name: {"rows": t["rows"], "units": len(t["units"]),
+               "baseline_passing_rows": t["passing_rows"],
+               "baseline_passing_units": len(t["passing_units"]),
+               "regressed_rows": t["regressed_rows"],
+               "covered": len(t["passing_units"]) >= rule.min_units}
+        for name, t in totals.items()
+    }
+    if audit.get("categories") != categories:
+        raise VerdictMismatch("Recomputed protected categories differ from metrics.json")
+    if any(c["regressed_rows"] for c in categories.values()):
+        verdict = ph.REGRESSION
+    elif not all(c["covered"] for c in categories.values()):
+        verdict = ph.INSUFFICIENT
+    else:
+        verdict = ph.PASSED
+    if audit.get("verdict") != verdict:
+        raise VerdictMismatch("Recomputed protected verdict differs from metrics.json")
+    return verdict != ph.PASSED
 
 
 def replay(run_dir: Path) -> dict:
@@ -203,6 +288,8 @@ def replay(run_dir: Path) -> dict:
             raise ReplayError(f"Example {i}: arms disagree on the inference unit")
         if a["task_input"] != b["task_input"] or a["expected_behavior"] != b["expected_behavior"]:
             raise ReplayError(f"Example {i}: arms disagree on the task or rubric")
+        if a["example_fields"] != b["example_fields"]:
+            raise ReplayError(f"Example {i}: arms disagree on the example fields")
         if a["first"] == b["first"]:
             raise ReplayError(f"Example {i}: arm order flags are inconsistent")
         unit_ids.append(a["unit"])
@@ -218,9 +305,12 @@ def replay(run_dir: Path) -> dict:
                               "e.g. source_changed); arm order cannot be verified against the run")
         raise ReplayError("Arm order does not reproduce from the recorded seed")
 
+    vetoed = _check_protected(header, metrics, by_example, unit_ids, scores, n)
     verdict = _holdout_verdict(unit_ids, scores[0], scores[1], seed=header["seed"], alpha=alpha,
                                metric=metric)
-    status = ("improved" if metric != "heuristic" else "proxy_gain") if verdict["significant"] else "not_improved"
+    status = "not_improved"
+    if verdict["significant"]:
+        status = "protected_veto" if vetoed else ("improved" if metric != "heuristic" else "proxy_gain")
     checks = {
         "baseline_scores": verdict["baseline_scores"], "evolved_scores": verdict["evolved_scores"],
         "baseline_unit_scores": verdict["baseline_unit_scores"], "evolved_unit_scores": verdict["evolved_unit_scores"],
