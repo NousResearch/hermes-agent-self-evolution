@@ -73,15 +73,84 @@ def code_span_retention(text: str, baseline: str) -> tuple[float, list[str]]:
     return 1.0 - len(lost) / len(baseline_spans), lost
 
 
+_WARNING = re.compile(r"^[ >*#_!\-]*(?:warning|important|caution|incident|never)\b", re.I)
+_BLOCK_MARK = re.compile(r"\s*(#{1,6}|[-*+]|\d+[.)])\s+")
+_FENCE = re.compile(r"\s*(?:(?:>|[-*+]|\d+[.)])\s+)*(`{3,}(?!.*`)|~{3,})(.*)")
+_SENTENCE_END = re.compile(r"[.!?][)\]\"'*_`]*(?=\s|$)")
+
+
+def _rule_blocks(text: str) -> list[tuple[str, list[str]]]:
+    """Preserve structural warning anchors, not bullet glyphs or list ordinals."""
+    blocks, fenced, joined = [], "", False
+    for raw in text.splitlines():
+        fence = _FENCE.match(raw)
+        if fence and (not fenced or fence[1].startswith(fenced) and not fence[2].strip()):
+            fenced, joined = "" if fenced else fence[1], False
+            continue
+        code = bool(fenced) or (not joined and raw.startswith(("    ", "\t")))
+        quote = None if code else re.match(r"\s*(?:>\s?)+", raw)
+        if quote and joined and re.match(r"\s+>\s*\d", raw) and blocks[-1][0] == "list":
+            quote = None  # an indented numeric comparison continuing a list item
+        depth = quote[0].count(">") if quote else 0
+        line = raw[quote.end():] if quote else raw
+        if not code and re.fullmatch(r"\s*([-*_])(?:\s*\1){2,}\s*", line):
+            joined = False
+            continue
+        mark = None if code else _BLOCK_MARK.match(line)
+        kind = "code" if code else "heading" if mark and mark[1].startswith("#") else "list" if mark else ""
+        words = " ".join(line[mark.end() if mark else 0:].split())
+        if not words:
+            joined = False
+            continue
+        if joined and not kind and not words.startswith("|") and not _WARNING.match(words) and depth == last_depth:
+            blocks[-1][1].append(words)
+        else:
+            blocks.append((">" * depth + kind, [words]))
+        last_depth = depth
+        joined = kind not in ("heading", "code") and not raw.endswith(("  ", "\\"))
+    return blocks
+
+
+def _warnings(text: str):
+    for kind, lines in _rule_blocks(text):
+        rule = lines[0]
+        if not _WARNING.match(rule):
+            continue
+        for following in lines[1:]:
+            if re.search(_SENTENCE_END.pattern + r"$", rule):
+                break
+            end = _SENTENCE_END.search(following)
+            rule += " " + (following[:end.end()] if end else following)
+            if end:
+                break
+        yield kind, rule
+
+
+def _keeps_warning(blocks, used, kind: str, rule: str) -> bool:
+    closed = bool(re.search(_SENTENCE_END.pattern + r"$", rule))
+    for index, (style, text) in enumerate(blocks):
+        if kind != style and (kind or style.endswith("code")):
+            continue
+        pos = text.find(rule)
+        while pos >= 0 and (not kind or pos == 0):
+            before, after = text[:pos].rstrip(), text[pos + len(rule):]
+            if ((index, pos) not in used and (not before or re.search(_SENTENCE_END.pattern + r"$", before))
+                    and (not after or (after.startswith(" ") if closed else _SENTENCE_END.match(after)))):
+                used.add((index, pos))
+                return True
+            pos = text.find(rule, pos + 1)
+    return False
+
+
 def prose_retention_failure(body: str, original: str) -> Optional[ConstraintResult]:
     """Check skill bodies, without frontmatter, at proposal and final validation."""
-    # Preserve prominent operational warnings even in skills with no code.
     # This is a literal guard, not a semantic equivalence test.
-    flat = " ".join(body.split())
-    for line in original.splitlines():
-        if re.match(r"^[ >*#_!\-]*(?:warning|important|caution|incident|never)\b", line, re.I):
-            if " ".join(line.split()) not in flat:
-                return ConstraintResult(False, "content_retention", "Removed or modified warning line")
+    blocks = [(kind, " ".join(lines)) for kind, lines in _rule_blocks(body)]
+    used = set()
+    # Place marked and longer rules first so a looser match cannot take their spot.
+    rules = sorted(_warnings(original), key=lambda rule: (not rule[0], -len(rule[1])))
+    if not all(_keeps_warning(blocks, used, *rule) for rule in rules):
+        return ConstraintResult(False, "content_retention", "Removed or modified warning line")
     if len(body) * 2 < len(original):
         _, lost = code_span_retention(body, original)
         return ConstraintResult(False, "content_retention", "Removed over half of the original body",
