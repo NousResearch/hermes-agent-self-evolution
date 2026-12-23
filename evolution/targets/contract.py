@@ -164,6 +164,14 @@ def validate_variants(required: list[str] | None, examples: list[DecisionExample
             raise ContractError(f"group {group!r}: variants have identical requests")
 
 
+def complete_scenarios(examples, scores) -> dict[str, bool]:
+    """Whether every row of each scenario is correct; callers validate the roster first."""
+    done: dict[str, bool] = {}
+    for e, score in zip(examples, scores, strict=True):
+        done[e.group] = done.get(e.group, True) and score == 1
+    return done
+
+
 def validate_suite(suite: Suite) -> None:
     t = suite.target
     if t.kind not in KINDS:

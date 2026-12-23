@@ -29,7 +29,7 @@ from fractions import Fraction
 
 from evolution.core.stats import paired_permutation_pvalue
 from evolution.targets.contract import (
-    ContractError, Splits, Suite, assert_disjoint, normalize_request, validate_variants,
+    ContractError, Splits, Suite, assert_disjoint, complete_scenarios, normalize_request, validate_variants,
 )
 from evolution.targets.policy import Policy
 from evolution.targets.search import score_text, target_problems
@@ -111,14 +111,6 @@ def _two_condition_tail(partial: int, full: int, observed_wins: int) -> float:
         hits += term * tails[needed]
         term = term * (full - y) // (y + 1)
     return hits / (1 << (partial + full))
-
-
-def complete_scenarios(examples, scores) -> dict[str, bool]:
-    """Whether every row of each scenario is correct; callers validate the roster first."""
-    done: dict[str, bool] = {}
-    for e, score in zip(examples, scores, strict=True):
-        done[e.group] = done.get(e.group, True) and score == 1
-    return done
 
 
 def _share(done: dict[str, bool]) -> Fraction:
