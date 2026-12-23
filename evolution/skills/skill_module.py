@@ -197,6 +197,18 @@ class SkillModule(dspy.Module):
         return dspy.Prediction(output=result.output)
 
 
+class CountedSkillModule(SkillModule):
+    """A skill module that claims a GEPA task start (``TaskStarts``) before each run."""
+
+    def __init__(self, skill_text: str, task_starts):
+        super().__init__(skill_text)
+        self.task_starts = task_starts
+
+    def forward(self, task_input: str) -> dspy.Prediction:
+        self.task_starts.claim()
+        return super().forward(task_input)
+
+
 def reassemble_skill(frontmatter: str, evolved_body: str) -> str:
     """Reassemble a skill file from frontmatter and evolved body.
 

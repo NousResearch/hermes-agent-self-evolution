@@ -9,8 +9,40 @@ import math
 from threading import Lock
 from typing import Callable
 
+from dspy.utils.callback import BaseCallback
+
 MINIBATCH = 3  # DSPy's default; GEPA pads smaller training sets up to it
 MERGE_SAMPLE = 5  # validation cases GEPA scores before fully validating a merge
+
+
+class TaskStarts(BaseCallback):
+    """Start each case of one GEPA run once, and never start more than ``limit``.
+
+    DSPy starts a case again when it runs past 120 seconds. ``dspy.GEPA`` has no
+    option for that, but DSPy hands callbacks each ``Evaluate`` before it runs, so
+    this clears the timer on the ones scoring our student. Other evaluators keep it.
+    """
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.started = self.refused = 0
+        self.armed = False  # DSPy only logs callback errors, so prove this one ran
+        self._lock = Lock()
+
+    def __deepcopy__(self, memo):
+        return self  # GEPA copies the student per candidate; all copies share one count
+
+    def on_evaluate_start(self, call_id, instance, inputs):
+        if getattr(inputs["program"], "task_starts", None) is self:
+            instance.timeout = 0  # documented: 0 disables resubmission
+            self.armed = True
+
+    def claim(self) -> None:
+        with self._lock:
+            if self.started >= self.limit:
+                self.refused += 1
+                raise RuntimeError("GEPA task-start limit reached")
+            self.started += 1
 
 
 class GepaBudget:
@@ -23,6 +55,7 @@ class GepaBudget:
         self.reserve = max(2 * MINIBATCH, MERGE_SAMPLE) + validation
         self.minimum = validation + self.reserve  # the baseline is validated first
         self._state = None
+        self.starts = None  # set by cap_starts()
         self._lock = Lock()
         self._calls = {"scoring": 0, "feedback": 0, "raised": 0}
 
@@ -47,10 +80,23 @@ class GepaBudget:
                 raise
         return wrapped
 
+    def cap_starts(self) -> TaskStarts:
+        self.starts = TaskStarts(self.limit)
+        return self.starts
+
+    @property
+    def starts_reconciled(self) -> bool:
+        """False when a refused, repeated or uncounted start makes the search scores unreliable."""
+        starts = self.starts
+        return starts is None or (starts.armed and not starts.refused and self._state is not None
+                                  and starts.started == self._state.total_num_evals)
+
     def report(self) -> dict:
         with self._lock:
             calls = dict(self._calls)
+        starts = self.starts
         return {
+            **({} if starts is None else {"task_starts": starts.started, "task_starts_refused": starts.refused}),
             "evaluation_limit": self.limit,
             "iteration_reserve": self.reserve,
             # None: the search stopped before the baseline validation finished.

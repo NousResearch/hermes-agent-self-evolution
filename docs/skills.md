@@ -103,6 +103,11 @@ logical slot can start multiple tasks. Metric counts are snapshots at reporting 
 late completions can add calls. None of these counters measures provider spending. Reflection, lesson probes and the holdout are also outside
 this limit; use `--max-lm-calls` to cap model calls. MIPROv2 ignores `--iterations`.
 
+By default DSPy may start a case a second time when it runs past 120 seconds, and both copies
+spend model calls. `--cap-task-starts` starts each search case once, waits for it, and adds
+`task_starts` to `gepa_budget`. LM retries, adapter fallbacks, reflection and the holdout are
+not task starts. A stuck case then waits for its request timeout instead of a second copy.
+
 | Exit code | Meaning |
 |-----------|---------|
 | 0 | Successful dry run, or improved: passed every constraint and significantly beat the baseline |

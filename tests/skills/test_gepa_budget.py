@@ -1,6 +1,8 @@
 """Run the installed DSPy and GEPA against the skill optimizer's budget. No model is used."""
 
 import random
+import threading
+import time
 
 import dspy
 import pytest
@@ -9,7 +11,7 @@ from click.testing import CliRunner
 from evolution.core.config import EvolutionConfig
 from evolution.core.dataset_builder import EvalDataset, EvalExample
 from evolution.skills import evolve_skill as cli
-from evolution.skills.gepa_budget import MERGE_SAMPLE, GepaBudget
+from evolution.skills.gepa_budget import MERGE_SAMPLE, GepaBudget, TaskStarts
 
 
 class Rules(dspy.Module):
@@ -159,3 +161,124 @@ def test_cli_refuses_a_limit_without_room_for_one_edit(tmp_path, monkeypatch, op
     assert roles == ([] if refused else ["task"])
     assert ("allows 8 logical GEPA slots, but GEPA needs 14" in text) == refused
     assert ("Use --iterations 2 or more" in text) == refused
+
+
+class SlowOnce(Rules):
+    """Task 100 outlives DSPy's straggler timer the first time it runs."""
+
+    def __init__(self, starts=None, inner=None):
+        super().__init__()
+        self.task_starts, self.inner = starts, inner
+        self.log = log = []
+        self.record = lambda task: (log.append(task), log.count(task))[1]  # copies share a function
+
+    def forward(self, task_input):
+        if self.task_starts is not None:
+            self.task_starts.claim()
+        if self.record(task_input) == 1 and task_input == "100":
+            time.sleep(2.5)
+            if self.inner:
+                self.inner()
+        return super().forward(task_input)
+
+
+@pytest.fixture
+def short_timer(monkeypatch):
+    from dspy.evaluate import Evaluate
+
+    monkeypatch.setitem(Evaluate.__init__.__kwdefaults__, "timeout", 0.5)  # 120s in DSPy
+
+
+def _slow_run(path, *, cap, limit=None, inner=None, on_propose=None):
+    path.mkdir()
+    budget = GepaBudget(2, 3, 3)
+    if limit is not None:
+        budget.limit = limit
+    starts = budget.cap_starts() if cap else None
+    student = SlowOnce(starts, inner)
+
+    def propose(candidate, reflective_dataset, components_to_update):
+        if on_propose:
+            on_propose()
+        return {name: f"{candidate[name]} rule1" for name in components_to_update}
+
+    def score(gold, pred, trace=None, pred_name=None, pred_trace=None):
+        value = float(pred.output == "yes")
+        return dspy.Prediction(score=value, feedback="x") if pred_name else value
+
+    config = EvolutionConfig(hermes_agent_path=path)
+    config.num_threads = 4
+    opt = cli._make_optimizer("gepa", score, config, None, None, path / "logs", proposer=propose, budget=budget)
+    with dspy.context(callbacks=[*dspy.settings.callbacks, *([starts] if cap else [])]):
+        opt.compile(student, trainset=_examples(range(3)), valset=_examples(range(100, 103)))
+    return budget, len(student.log)
+
+
+def _assert_capped(run):
+    budget, seen = run
+    report = budget.report()
+    assert seen == report["task_starts"] == report["evaluations_charged"] <= budget.limit
+    assert report["metric_calls"]["scoring"] == seen and budget.starts_reconciled
+
+
+def _assert_stock(run):
+    budget, seen = run
+    assert seen == budget.report()["evaluations_charged"] + 1  # the slow case ran twice
+    assert "task_starts" not in budget.report() and budget.starts_reconciled
+
+
+def test_cap_is_local_to_its_run_when_runs_overlap(tmp_path, short_timer):
+    runs, gate = {}, threading.Barrier(4)
+
+    def go(name, cap):
+        gate.wait()
+        runs[name] = _slow_run(tmp_path / name, cap=cap)
+
+    threads = [threading.Thread(target=go, args=(f"{cap}{i}", cap)) for cap in (True, False) for i in (0, 1)]
+    [t.start() for t in threads], [t.join() for t in threads]
+    assert len(runs) == 4
+    for name, run in runs.items():
+        (_assert_capped if name.startswith("True") else _assert_stock)(run)
+
+
+@pytest.mark.parametrize("where", ["inner", "on_propose"])
+@pytest.mark.parametrize("inner_cap", [True, False])
+def test_cap_ignores_a_gepa_run_nested_in_a_task_or_proposal(tmp_path, short_timer, where, inner_cap):
+    nested = []
+
+    def run_nested():
+        nested.append(_slow_run(tmp_path / f"nested{len(nested)}", cap=inner_cap))
+
+    _assert_capped(_slow_run(tmp_path / "outer", cap=True, **{where: run_nested}))
+    assert nested
+    for run in nested:
+        (_assert_capped if inner_cap else _assert_stock)(run)
+
+
+def test_refused_start_is_never_reconciled(tmp_path, short_timer):
+    budget, seen = _slow_run(tmp_path / "run", cap=True, limit=2)
+    assert seen == budget.report()["task_starts"] == 2 and budget.report()["task_starts_refused"] > 0
+    assert not budget.starts_reconciled
+
+
+def test_uncapped_evaluators_are_never_reconciled(tmp_path, monkeypatch):
+    """A DSPy that stops honouring the callback must not pass silently."""
+    from dspy.evaluate import Evaluate
+
+    monkeypatch.setattr(TaskStarts, "on_evaluate_start", lambda *a, **k: None)
+    budget, seen = _slow_run(tmp_path / "ignored", cap=True)  # no repeat, so only the missing callback shows
+    assert seen == budget.report()["evaluations_charged"] and not budget.starts_reconciled
+    # The callback ran but the timer stayed on: one repeat, inside the limit.
+    monkeypatch.setattr(TaskStarts, "on_evaluate_start", lambda self, *a, **k: setattr(self, "armed", True))
+    monkeypatch.setitem(Evaluate.__init__.__kwdefaults__, "timeout", 0.5)
+    budget, seen = _slow_run(tmp_path / "repeated", cap=True, limit=14)
+    assert seen == budget.report()["evaluations_charged"] + 1 and not budget.report()["task_starts_refused"]
+    assert not budget.starts_reconciled
+
+
+def test_cli_cap_task_starts_requires_gepa(tmp_path):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("---\nname: manual\ndescription: docs\n---\n\nFollow the instructions carefully.")
+    result = CliRunner().invoke(cli.main, ["--skill", str(skill), "--optimizer", "mipro", "--cap-task-starts",
+                                           "--dry-run", "--eval-model", "openai/t", "--optimizer-model", "openai/r"])
+    assert result.exit_code == cli.EXIT_ERROR and "--cap-task-starts requires --optimizer gepa" in result.output
