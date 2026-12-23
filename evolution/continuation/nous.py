@@ -152,7 +152,7 @@ def _framing_error(response, framing):
     is undetectable; it is left unread and still relies on [DONE] alone.
     """
     encodings = response.headers.get_all("Transfer-Encoding", [])
-    lengths = response.headers.get_all("Content-Length", [])
+    lengths = [value.strip(" \t") for value in response.headers.get_all("Content-Length", [])]
     if not encodings and not lengths:
         return None
     if encodings:
@@ -162,10 +162,14 @@ def _framing_error(response, framing):
         return "Nous response has unusable body framing"
     size, deadline = 0, time.monotonic() + _BILLING_SECONDS
     try:
-        while data := response.read1(_TAIL_BYTES):
+        while True:
+            # The final read may block on the zero chunk or trailers and return no data.
+            data = response.read1(_TAIL_BYTES)
             size += len(data)
             if size > _TAIL_BYTES or time.monotonic() > deadline:
                 return "Nous response kept going after [DONE]"
+            if not data:
+                break
     except (OSError, http.client.HTTPException):
         return "Nous response body was cut short"
     whole = (response.chunk_left is None and framing.last in (b"\r\n", b"\n")) if encodings else response.length == 0

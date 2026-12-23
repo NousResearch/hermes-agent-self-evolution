@@ -785,6 +785,8 @@ def _http(tmp_path, monkeypatch, name, raw):
             if self.parts and isinstance(self.parts[0], Exception):
                 raise self.parts[0]
             data = self.parts.pop(0) if self.parts else b""
+            if callable(data):
+                data = data()
             buffer[:len(data[:len(buffer)])] = data[:len(buffer)]
             if data[len(buffer):]:
                 self.parts.insert(0, data[len(buffer):])
@@ -832,6 +834,7 @@ def _length(body, declared=None):
 
 @pytest.mark.parametrize("raw", [
     _chunks(*SSE), _length(b"".join(SSE)),
+    _length(b"".join(SSE)).replace(b"\r\n\r\n", b" \t\r\n\r\n", 1),
     _chunks(b"".join(SSE)), _chunks(*[bytes([b]) for b in b"".join(SSE)]),       # chunks need not match events
     _chunks(PAID + b"\n\n", DONE), _length(PAID + b"\n\n" + DONE),                # [DONE] without a newline
     _chunks(*SSE, end=b"000;x=y\r\nX-Trailer: 1\r\n\r\n"),                       # extension and trailer
@@ -852,6 +855,21 @@ def test_every_cut_after_done_is_billing_only(tmp_path, monkeypatch, raw):
         assert (code, verified) == (3, 4), raw[cut - 8:cut]
         assert "cut short" in reason or reason.startswith("IncompleteRead"), reason  # cut inside the [DONE] line
     assert _http(tmp_path, monkeypatch, "whole", raw) == (0, 0, None)
+
+
+@pytest.mark.parametrize("prefix", [b"", b"0\r\nX-Trailer: ok\r\n"])
+def test_final_empty_read_counts_toward_deadline(tmp_path, monkeypatch, prefix):
+    now = 0
+    monkeypatch.setattr(nous.time, "monotonic", lambda: now)
+
+    def late_end():
+        nonlocal now
+        now += nous._BILLING_SECONDS + 1
+        return b"\r\n" if prefix else b"0\r\n\r\n"
+
+    raw = [_chunks(*SSE, end=prefix), late_end]
+    code, verified, reason = _http(tmp_path, monkeypatch, "late", raw)
+    assert (code, verified) == (3, 4) and "kept going" in reason
 
 
 @pytest.mark.parametrize("raw, reason", [
