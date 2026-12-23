@@ -30,7 +30,7 @@ from typing import Any
 from gepa.core.adapter import EvaluationBatch
 
 from evolution.core.constraints import code_span_retention
-from evolution.targets.contract import ContractError, DecisionExample, Suite
+from evolution.targets.contract import ContractError, DecisionExample, Suite, complete_scenarios
 from evolution.targets.policy import NO_DECISION, Policy, PolicyError, tokens
 
 COMPONENT = "target_text"
@@ -229,6 +229,31 @@ class LMProposer:
         return current
 
 
+def select_complete(result, val: list[DecisionExample]) -> tuple[int, list[int]]:
+    """Pick a candidate using only the validation rows GEPA already scored.
+
+    The gate refuses text that does not beat the baseline on both the mean and
+    complete scenarios, so prefer the best mean among candidates that do. Keep
+    GEPA's choice when none does; the gate then reports why it fails.
+    """
+    expected = set(range(len(val)))
+    if len(result.val_subscores) != len(result.candidates) or any(
+        set(sub) != expected for sub in result.val_subscores
+    ):
+        return result.best_idx, []  # Sparse evaluations cannot support a paired comparison.
+    rows = [[sub[i] for i in range(len(val))] for sub in result.val_subscores]
+    complete = [sum(complete_scenarios(val, r).values()) for r in rows]
+    keys = [(sum(r), c) for r, c in zip(rows, complete, strict=True)]
+    # Candidate 0 is the baseline; ties go to the earliest candidate.
+    baseline = result.candidates[0][COMPONENT].split()
+    eligible = [i for i, (total, c) in enumerate(keys)
+                if total > keys[0][0] and c > keys[0][1]
+                and result.candidates[i][COMPONENT].split() != baseline]
+    if result.best_idx in eligible:
+        return result.best_idx, complete  # Never replace a potentially deployable winner on a tie.
+    return max(eligible, key=keys.__getitem__, default=result.best_idx), complete
+
+
 DEFAULT_MINIBATCH = 4
 
 
@@ -282,7 +307,11 @@ def run_gepa(
     )
     if adapter.failure:
         raise adapter.failure
-    best = result.candidates[result.best_idx][COMPONENT]
+    best_idx, extra = result.best_idx, {}
+    if suite.required_variants is not None:
+        best_idx, complete = select_complete(result, val)
+        extra = {"val_complete": complete, "gepa_best_idx": result.best_idx, "selected_idx": best_idx}
+    best = result.candidates[best_idx][COMPONENT]
     return {
         "best_text": best,
         "num_candidates": len(result.candidates),
@@ -290,4 +319,5 @@ def run_gepa(
         "metric_calls": adapter.calls,
         "metric_limit": max_metric_calls,
         "proposer_rejections": getattr(proposer, "rejected", 0),
+        **extra,
     }

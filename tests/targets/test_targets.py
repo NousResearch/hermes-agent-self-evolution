@@ -732,3 +732,88 @@ def test_cli_search_report_and_promotion_with_required_variants(tmp_path, capsys
     assert ("complete" in doc) is declared
     assert code == (IMPROVED if improves else NO_IMPROVEMENT)
     assert (out / "candidate.txt").exists() is improves
+
+
+@pytest.mark.parametrize("declared", [False, True])
+@pytest.mark.parametrize("first", ["joint", "partial"])
+def test_search_hands_over_a_complete_candidate_it_already_scored(tmp_path, capsys, monkeypatch, declared, first):
+    # partial: 2 of 3 variants everywhere (mean 2/3, none complete); joint: all 3 on half the scenarios.
+    r = _roster_raw()
+    labels = sorted(r["labels"])
+    r["examples"] = [{"id": f"{i}-{v}", "request": f"scenario {i} {v}", "gold": labels[i % len(labels)],
+                      "group": f"g{i}", "variant": v} for i in range(80) for v in ("a", "b", "c")]
+    r["required_variants"] = ["a", "b", "c"]
+    if not declared:
+        del r["required_variants"]
+    base = r["target"]["text"]
+    texts = {k: f"{base} {k}" for k in ("joint", "partial")}
+    golds = {e["request"]: e["gold"] for e in r["examples"]}
+    order = [texts[first], *(t for k, t in texts.items() if k != first)]
+    calls = []
+
+    class ScriptedPolicy:
+        name = "scripted"
+
+        def decide(self, cards, request):
+            calls.append(request)
+            _, i, v = request.split()
+            text = cards[r["target"]["label"]]
+            ok = int(i) % 4 < 2 if text == texts["joint"] else text == texts["partial"] and v != "c"
+            return golds[request] if ok else NO_DECISION
+
+    def proposer():
+        count = iter(range(1000))
+        return lambda current, rows, suite: order[next(count) % 2]
+
+    monkeypatch.setattr(cli, "LexicalPolicy", ScriptedPolicy)
+    monkeypatch.setattr(cli, "TermFeedbackProposer", proposer)
+    searched = []
+    monkeypatch.setattr(cli, "gate", lambda *a, **k: (searched.append(len(calls)), gate(*a, **k))[1])
+    path, out = tmp_path / "suite.json", tmp_path / "out"
+    path.write_text(json.dumps(r))
+    code = cli.run([str(path), "--out", str(out), "--max-metric-calls", "600"])
+    doc = json.loads(capsys.readouterr().out)
+    search = doc["search"]
+    assert search["num_candidates"] >= 3  # both proposals were fully validated
+    assert searched == [search["metric_calls"]]  # selection made no decisions of its own
+    if not declared:
+        assert doc["evolved_text"] == texts["partial"] and "selected_idx" not in search
+        return
+    assert search["val_complete"][search["gepa_best_idx"]] == 0
+    assert doc["evolved_text"] == texts["joint"]
+    assert code == IMPROVED, doc["reasons"]
+
+
+@pytest.mark.parametrize("rows,gepa_best,expected", [
+    ([(0, 0, 0, 0), (1, 0, 1, 1), (1, 1, 0, 0)], 1, 1),  # eligible GEPA pick stays
+    ([(0, 0, 0, 0), (1, 0, 1, 0), (1, 1, 0, 0)], 1, 2),  # equal mean, only one completes a scenario
+    ([(1, 1, 0, 0), (1, 0, 1, 1), (1, 0, 0, 1)], 1, 1),  # completing no more than the baseline is not enough
+    ([(1, 0, 1, 0), (1, 1, 0, 0)], 0, 0),  # complete gain without a mean gain
+    ([(0, 0, 0, 0), (1, 1, 0, 0), (0, 0, 1, 1)], 1, 1),  # exact tie: earliest
+    # An eligible incumbent is not displaced even by a tie with more complete scenarios.
+    ([(0,) * 6, (1, 1, 1, 0, 1, 0), (1, 1, 1, 1, 0, 0)], 1, 1),
+    # The higher mean stays even if another completes more, so no validation pass is given up.
+    ([(0,) * 8, (1, 1, 1, 0, 1, 0, 1, 0), (1, 1, 1, 1, 0, 0, 0, 0)], 1, 1),
+])
+def test_select_complete_only_replaces_picks_the_gate_must_refuse(rows, gepa_best, expected):
+    from types import SimpleNamespace
+
+    from evolution.targets.contract import DecisionExample
+    from evolution.targets.search import select_complete
+    val = [DecisionExample(f"{g}{v}", f"{g} {v}", "x", g, v) for g in ("g1", "g2", "g3", "g4") for v in ("old", "new")][:len(rows[0])]
+    result = SimpleNamespace(val_subscores=[dict(enumerate(map(float, r))) for r in rows], best_idx=gepa_best)
+    result.candidates = [{"target_text": str(i)} for i in range(len(rows))]
+    assert select_complete(result, val)[0] == expected
+
+
+def test_handover_requires_complete_scores_and_a_real_edit():
+    from types import SimpleNamespace
+    from evolution.targets.search import COMPONENT, select_complete
+    _, splits, _ = _variant_suite([_arms(NEITHER, BOTH)] * 2)
+    result = SimpleNamespace(best_idx=1, candidates=[{COMPONENT: text} for text in
+                             ("Use this", "Use that", "Use\nthis", "Use either")],
+                             val_subscores=[dict(enumerate(row)) for row in
+                                            [(0, 0, 0, 0), (1, 0, 1, 0), (1, 1, 0, 0), (0, 0, 1, 1)]])
+    assert select_complete(result, splits.val)[0] == 3
+    del result.val_subscores[3][1]
+    assert select_complete(result, splits.val)[0] == 1
