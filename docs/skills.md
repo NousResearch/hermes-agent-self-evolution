@@ -209,6 +209,34 @@ This locates one failure. It does not compare failure rates between arms: later
 cases never ran. Do not drop the case and score the rest, since an edit
 that makes responses slower can cause its own timeouts.
 
+### Holdout evidence and offline replay
+
+`--record-holdout` is explicit and default off. When enabled, a completed run
+writes `holdout_evidence.jsonl` beside `metrics.json` with one fixed header and
+two rows per holdout example: task text, response, exact score, model IDs, and
+judge dimensions or heuristic feedback. The file is local-only and created with
+owner-only permissions. Recording stops cleanly at the 8 MiB cap and marks the
+evidence `complete: false`; incomplete evidence never replays.
+
+The file is JSON Lines split on literal `\n` bytes. Unicode line separators such
+as U+2028 and U+0085 remain inside JSON strings. `metrics.json` pins the file's
+SHA-256, byte count, row count, seed, arm order, and verdict fields.
+
+Replay is offline and never calls a model:
+
+```bash
+evolve holdout-replay output/<skill>/<timestamp>/
+evolve holdout-replay output/<skill>/<timestamp>/ --json
+```
+
+It rebuilds conversation units and arm order from the record, recomputes exact
+scores, unit means, paired p-value, status, and any protected-row audit, then
+compares them with `metrics.json`. Exit `0` reproduces the verdict, exit `1`
+refuses missing, incomplete, or tampered evidence (including rewritten digests
+with altered scores, deleted rows, truncated responses, or missing verdict
+fields), and exit `3` reports intact evidence that recomputes a different
+verdict.
+
 ### Observed token usage
 
 `metrics.json` → `lm_budget.observed_usage` reports model-response usage by role,

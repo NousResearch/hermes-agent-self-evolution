@@ -53,7 +53,8 @@ use crate::pyjson::PyJson;
 use crate::pytext;
 use crate::runner::{Model, ModelOutput, load_record};
 use crate::transport::{
-    HTTPS_TRANSPORT_REQUIRED_MESSAGE, HttpRequest, HttpTransport, ensure_request_size,
+    HTTPS_TRANSPORT_REQUIRED_MESSAGE, HttpBodyFraming, HttpRequest, HttpTransport,
+    ensure_request_size,
 };
 use crate::util::{MAX_RECORD_BYTES, read_text_bounded};
 
@@ -415,12 +416,24 @@ impl Nous {
     /// Observed usage is persisted even when the stream later fails; the
     /// retained receipt carries `stream_failed: true` and is rejected by
     /// [`verify_meter`] for episode scoring.
-    #[allow(clippy::cognitive_complexity)]
     pub fn call_stream<'a>(
         &self,
         lines: impl IntoIterator<Item = &'a str>,
         request_hash: &str,
         elapsed_seconds: f64,
+    ) -> Result<ModelOutput> {
+        self.call_stream_with(lines, request_hash, elapsed_seconds, 0, None)
+    }
+
+    /// Validate one streamed reply with explicit HTTP framing evidence.
+    #[allow(clippy::cognitive_complexity)]
+    fn call_stream_with<'a>(
+        &self,
+        lines: impl IntoIterator<Item = &'a str>,
+        request_hash: &str,
+        elapsed_seconds: f64,
+        tail_bytes: usize,
+        framing_error: Option<&str>,
     ) -> Result<ModelOutput> {
         if !elapsed_seconds.is_finite() || elapsed_seconds < 0.0 {
             return Err(ContinuationError::value(
@@ -429,8 +442,16 @@ impl Nous {
         }
         let mut state = StreamState::default();
         let read = match self.scope {
-            NousScope::Continuation => self.read_stream(&mut state, lines, request_hash),
-            NousScope::LessonSmoke => self.read_smoke_stream(&mut state, lines),
+            NousScope::Continuation => {
+                self.read_stream(&mut state, lines, request_hash, framing_error)
+            }
+            NousScope::LessonSmoke => self.read_smoke_stream_with(
+                &mut state,
+                lines,
+                SmokeLimits::default(),
+                tail_bytes,
+                framing_error,
+            ),
         };
         let mut receipt_line: Option<String> = None;
         if !state.usage.is_empty() || !state.costs.is_empty() {
@@ -490,11 +511,15 @@ impl Nous {
     }
 
     /// Assemble one streamed reply, retaining usage across stream failures.
+    ///
+    /// A transport framing error is raised after usage collection so reported
+    /// spend is still retained on the receipt.
     fn read_stream<'a>(
         &self,
         state: &mut StreamState,
         lines: impl IntoIterator<Item = &'a str>,
         request_hash: &str,
+        framing_error: Option<&str>,
     ) -> Result<()> {
         for line in lines {
             if line
@@ -546,6 +571,11 @@ impl Nous {
                 "partial Nous usage update; check billing before retrying",
             ));
         }
+        if let Some(error) = framing_error {
+            return Err(invalid_value(format!(
+                "{error}; check billing before retrying"
+            )));
+        }
         let stop = is_single_finish(&state.finishes, "stop");
         let length = is_single_finish(&state.finishes, "length");
         if let Some(position) = &self.action_position
@@ -566,27 +596,20 @@ impl Nous {
 
     /// Read one lesson-smoke stream under its closed grammar.
     ///
-    /// `[DONE]` is the terminal sentinel: nothing after it is read. Every
-    /// nonempty `choices` list must hold exactly one index-0 choice whose
+    /// `[DONE]` is the terminal sentinel: nothing after it is interpreted.
+    /// Every nonempty `choices` list must hold exactly one index-0 choice whose
     /// finish reason is absent, null, `stop` or `length`; no choice may follow
     /// the finish, while usage-only trailers may. The first violation is kept
     /// and raised after usage has been collected up to `[DONE]`, EOF or the
     /// billing bounds.
-    fn read_smoke_stream<'a>(
-        &self,
-        state: &mut StreamState,
-        lines: impl IntoIterator<Item = &'a str>,
-    ) -> Result<()> {
-        self.read_smoke_stream_with(state, lines, SmokeLimits::default())
-    }
-
-    /// Read a lesson-smoke stream with explicit billing bounds.
     #[allow(clippy::cognitive_complexity)]
     fn read_smoke_stream_with<'a>(
         &self,
         state: &mut StreamState,
         lines: impl IntoIterator<Item = &'a str>,
         limits: SmokeLimits,
+        tail_bytes: usize,
+        framing_error: Option<&str>,
     ) -> Result<()> {
         let mut violation: Option<ContinuationError> = None;
         let mut done = false;
@@ -628,6 +651,17 @@ impl Nous {
             return Err(ContinuationError::value(
                 "Nous stream ended without [DONE]; check billing before retrying",
             ));
+        }
+        if tail_bytes > SMOKE_TAIL_BYTES {
+            smoke_refuse(&mut violation, "Nous response kept going after [DONE]");
+        }
+        if violation.is_none()
+            && let Some(error) = framing_error
+        {
+            smoke_refuse(&mut violation, error);
+        }
+        if let Some(failure) = violation {
+            return Err(failure);
         }
         if state.costs.len() > 1 {
             return Err(ContinuationError::value(
@@ -678,11 +712,21 @@ impl Model for Nous {
         let started = Instant::now();
         let response = self.transport.send(&request)?;
         validate_nous_status(response.status).map_err(ContinuationError::from_lm)?;
+        let framing = response.framing;
+        let body_len = response.body.len();
         let text = String::from_utf8(response.body).map_err(|error| {
             ContinuationError::value(format!("invalid UTF-8 response: {error}"))
         })?;
         let elapsed = started.elapsed().as_secs_f64();
-        self.call_stream(text.split('\n'), &request_hash, elapsed)
+        let tail_bytes = smoke_tail_bytes(&text);
+        let framing_error = smoke_framing_error(framing, body_len);
+        self.call_stream_with(
+            text.split('\n'),
+            &request_hash,
+            elapsed,
+            tail_bytes,
+            framing_error,
+        )
     }
 }
 
@@ -690,6 +734,8 @@ impl Model for Nous {
 pub const SMOKE_BILLING_LINES: usize = 16_384;
 /// Maximum seconds spent after a smoke reply ends while waiting for `[DONE]`.
 pub const SMOKE_BILLING_SECONDS: u64 = 60;
+/// Maximum bytes accepted after the terminal `[DONE]` line.
+pub const SMOKE_TAIL_BYTES: usize = 65_536;
 
 /// Billing collection bounds for one lesson-smoke stream.
 #[derive(Debug, Clone, Copy)]
@@ -713,6 +759,39 @@ fn smoke_refuse(violation: &mut Option<ContinuationError>, message: &str) {
         *violation = Some(ContinuationError::value(format!(
             "{message}; check billing before retrying"
         )));
+    }
+}
+
+/// Count decoded body bytes after the terminal `[DONE]` line.
+///
+/// The returned byte count excludes the line break that ends `[DONE]` itself,
+/// matching the reference reader that stops after consuming that line.
+fn smoke_tail_bytes(text: &str) -> usize {
+    let mut consumed = 0_usize;
+    for line in text.split_inclusive('\n') {
+        let content = line.trim_end_matches('\n').trim_end_matches('\r');
+        if content
+            .strip_prefix("data:")
+            .is_some_and(|rest| rest.trim() == "[DONE]")
+        {
+            return text
+                .len()
+                .saturating_sub(consumed.saturating_add(line.len()));
+        }
+        consumed = consumed.saturating_add(line.len());
+    }
+    0
+}
+
+/// Refuse a declared framing whose body did not arrive whole.
+fn smoke_framing_error(framing: HttpBodyFraming, body_len: usize) -> Option<&'static str> {
+    match framing {
+        HttpBodyFraming::Unusable => Some("Nous response body framing is unusable"),
+        HttpBodyFraming::Eof | HttpBodyFraming::Chunked => None,
+        HttpBodyFraming::Truncated => Some("Nous response body was cut short"),
+        HttpBodyFraming::ContentLength { declared } => {
+            (declared != body_len).then_some("Nous response body was cut short")
+        }
     }
 }
 
@@ -1481,6 +1560,7 @@ mod smoke_scope_tests {
             Ok(HttpResponse {
                 status: 200,
                 body: self.body.clone().into_bytes(),
+                framing: HttpBodyFraming::Eof,
             })
         }
     }
@@ -1658,6 +1738,77 @@ mod smoke_scope_tests {
                 .is_some_and(|error| error.to_string().contains("exactly one request"))
         }));
         assert_eq!(receipts(&receipts_path).len(), 1);
+    }
+
+    #[test]
+    fn tail_bytes_are_counted_after_the_terminal_done_line() {
+        assert_eq!(smoke_tail_bytes("data: [DONE]\n"), 0);
+        assert_eq!(smoke_tail_bytes("data: [DONE]\nrest"), 4);
+        assert_eq!(smoke_tail_bytes("data: [DONE]"), 0);
+        assert_eq!(smoke_tail_bytes("data: {}\n"), 0);
+        assert_eq!(
+            smoke_tail_bytes("data: [DONE]\nrest\nmore"),
+            "rest\nmore".len()
+        );
+    }
+
+    #[test]
+    fn oversized_tail_and_incomplete_framing_are_billing_only() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = LESSON_SMOKE_MODELS[0];
+        let path = temp.path().join("receipts.jsonl");
+        let Some(client) = smoke_client(model, &path) else {
+            return;
+        };
+        let lines = [
+            reply(
+                model,
+                "ANSWER: do-not-commit",
+                Some("stop"),
+                Some(usage(0.0004)),
+            ),
+            "data: [DONE]".to_owned(),
+        ];
+        let result = client.call_stream_with(
+            lines.iter().map(String::as_str),
+            &hash(),
+            0.0,
+            SMOKE_TAIL_BYTES + 1,
+            None,
+        );
+        let error = match result {
+            Ok(_) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("kept going"), "{error}");
+        let records = receipts(&path);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].get("cost").and_then(Value::as_f64), Some(0.0004));
+
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let path = temp.path().join("receipts.jsonl");
+        let Some(client) = smoke_client(model, &path) else {
+            return;
+        };
+        let result = client.call_stream_with(
+            lines.iter().map(String::as_str),
+            &hash(),
+            0.0,
+            0,
+            Some("Nous response body was cut short"),
+        );
+        let error = match result {
+            Ok(_) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("cut short"), "{error}");
+        let records = receipts(&path);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].get("cost").and_then(Value::as_f64), Some(0.0004));
     }
 
     #[test]
@@ -2005,6 +2156,8 @@ mod smoke_scope_tests {
                 lines: 5,
                 seconds: 60,
             },
+            0,
+            None,
         );
         let error = match result {
             Ok(()) => String::new(),

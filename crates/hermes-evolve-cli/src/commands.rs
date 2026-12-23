@@ -54,12 +54,12 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::args::{
-    DatasetArgs, DatasetAuditArgs, DatasetCommand, DatasetSplitArgs, ForwardArgs, LessonProbesArgs,
-    LessonSmokeArgs, LessonSmokeCommand, MonitorArgs, MonitorCommand, MonitorDiffArgs,
-    MonitorDuplicatesArgs, MonitorInspectArgs, MonitorInventoryArgs, MonitorPortableArgs,
-    MonitorSnapshotArgs, PairGateArgs, ReportArgs, RoutingArgs, RoutingBenchmarkArgs,
-    RoutingCatalogArgs, RoutingCommand, RoutingDatasetArgs, RoutingOrderArgs, RoutingShortlistArgs,
-    SkillArgs, ValidateArgs, VerifyArgs,
+    DatasetArgs, DatasetAuditArgs, DatasetCommand, DatasetSplitArgs, ForwardArgs,
+    HoldoutReplayArgs, LessonProbesArgs, LessonSmokeArgs, LessonSmokeCommand, MonitorArgs,
+    MonitorCommand, MonitorDiffArgs, MonitorDuplicatesArgs, MonitorInspectArgs,
+    MonitorInventoryArgs, MonitorPortableArgs, MonitorSnapshotArgs, PairGateArgs, ReportArgs,
+    RoutingArgs, RoutingBenchmarkArgs, RoutingCatalogArgs, RoutingCommand, RoutingDatasetArgs,
+    RoutingOrderArgs, RoutingShortlistArgs, SkillArgs, ValidateArgs, VerifyArgs,
 };
 use crate::{Cli, CliError, Command, ExitCode};
 
@@ -83,6 +83,7 @@ pub(crate) fn execute(cli: &Cli, context: &CliContext) -> Result<CommandOutput, 
     match &cli.command {
         Command::Skill(args) => run_skill(args.as_ref(), cli.json),
         Command::Report(args) => run_report(args, cli.json),
+        Command::HoldoutReplay(args) => run_holdout_replay(args, cli.json),
         Command::Validate(args) => run_validate(args, cli.json),
         Command::Verify(args) => Ok(run_verify(args)),
         Command::LessonSmoke(args) => run_lesson_smoke(args, context),
@@ -270,7 +271,41 @@ fn validate_skill_paths(args: &SkillArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Inspect one run directory with bounded, symlink-aware report reads.
+/// Replay one recorded holdout verdict offline and render the result.
+fn run_holdout_replay(args: &HoldoutReplayArgs, json: bool) -> Result<CommandOutput, CliError> {
+    match hermes_evolve_pipeline::holdout_replay::replay(&args.run_dir) {
+        Ok(report) => {
+            let stdout = if json {
+                format!("{}\n", serde_json::to_string_pretty(&report)?)
+            } else {
+                format!(
+                    "Verdict reproduced ({} rows, {} votes)\n  {}: baseline {:.3} -> evolved {:.3} ({:+.3}, p={:.3})\n",
+                    report.rows,
+                    report.units,
+                    report.status,
+                    report.baseline_score,
+                    report.evolved_score,
+                    report.improvement,
+                    report.p_value,
+                )
+            };
+            Ok(CommandOutput {
+                code: ExitCode::Success,
+                stdout,
+                stderr: String::new(),
+            })
+        }
+        Err(error) => {
+            let code = ExitCode::from_i32(i32::from(error.exit_code()));
+            Ok(CommandOutput {
+                code,
+                stdout: String::new(),
+                stderr: format!("holdout replay: {error}\n"),
+            })
+        }
+    }
+}
+
 fn run_report(args: &ReportArgs, json: bool) -> Result<CommandOutput, CliError> {
     validate_directory(args.run_dir.as_path(), "run directory")?;
     let info = inspect_run(args.run_dir.as_path(), false);

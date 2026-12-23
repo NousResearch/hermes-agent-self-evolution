@@ -12,6 +12,8 @@ pub mod dataset;
 pub mod diff;
 pub mod error;
 pub mod fsutil;
+pub mod holdout_evidence;
+pub mod holdout_replay;
 pub mod judge_client;
 pub mod keyword_tail;
 pub mod mock;

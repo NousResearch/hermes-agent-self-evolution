@@ -1,12 +1,31 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`5fb6294e27a4` (2026-12-23). The previous recorded snapshot was
-`cb7d94cda0b0`.
+`21e46df2318c` (2026-12-23). The previous recorded snapshot was
+`5fb6294e27a4`.
 
 ## Recorded delta
 
-- `cb7d94c..5fb6294` is **verified** as PR #545 (`5fb6294e27a4`,
+- `5fb6294..21e46df` is **verified** as PRs #546–#549 (`21e46df2318c`,
+  `21e46df2318c4633b0c6fc21455b5fc063813c7f`; 15 commits, 0 Python files added):
+  - PR #546 (`7570fb2`, `6323c35`, `5a1001c`): two-stage sealed code-repair
+    verifier (`verified_search`) with deterministic source-to-program binding,
+    pre-freeze leak scanning across JSON and Python tuple spellings, one-shot
+    confirmation reservation, and deterministic trace/cache replay in
+    `hermes-evolve-code`.
+  - PR #547 (`37ecafe`, `3603dc9`, `f112629`, `6961096`): opt-in holdout
+    evidence recording (`--record-holdout`, pre-write byte-cap enforcement,
+    newline-only splitting) and offline verdict replay (`evolve holdout-replay`)
+    reconstructing conversation votes in `hermes-evolve-pipeline` and
+    `hermes-evolve-cli`.
+  - PR #548 (`e0e2418`, `40185b5`) & PR #549 (`21e46df`, `4125e77`): complete
+    HTTP framing verification across loopback and HTTPS transports (strict
+    repeated `Transfer-Encoding` and `Content-Length` checks, whitespace
+    normalization, deadline accounting for final framing waits, and preserving
+    observed post-`[DONE]` usage charges in both rows and receipts while failing
+    closed on truncated streams) in `hermes-evolve-continuation`,
+    `hermes-evolve-http`, and `hermes-evolve-cli`.
+- Previous delta `cb7d94c..5fb6294` is **verified** as PR #545 (`5fb6294e27a4`,
   `5fb6294e27a40bba2cfc45192a57cda75c165b0e`; 2 commits, 0 Python files added):
   - PR #545 (`f0f2d77`): matched-baseline four-arm skill outcome comparison
     (`candidate`, `current`, `handwritten`, `absent`) against pinned plans and

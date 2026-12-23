@@ -29,7 +29,7 @@ use hermes_evolve_continuation::runner::{
 use hermes_evolve_continuation::stats;
 use hermes_evolve_continuation::tasks::{self, Group, Spec};
 use hermes_evolve_continuation::transport::{
-    BuiltinTransport, HttpRequest, HttpResponse, HttpTransport, MAX_REQUEST_BYTES,
+    BuiltinTransport, HttpBodyFraming, HttpRequest, HttpResponse, HttpTransport, MAX_REQUEST_BYTES,
 };
 #[cfg(unix)]
 use hermes_evolve_continuation::util::write_fresh_atomic;
@@ -139,6 +139,7 @@ impl FixtureTransport {
             reply: HttpResponse {
                 status,
                 body: body.into(),
+                framing: HttpBodyFraming::Eof,
             },
             captured: Mutex::new(Vec::new()),
         })
@@ -179,6 +180,7 @@ fn ollama_reply(model: &str, reason: &str, content: &str) -> HttpResponse {
     HttpResponse {
         status: 200,
         body: body.to_string().into_bytes(),
+        framing: HttpBodyFraming::Eof,
     }
 }
 

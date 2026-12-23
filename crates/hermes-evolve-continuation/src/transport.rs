@@ -45,6 +45,27 @@ pub struct HttpRequest<'a> {
     pub timeout_seconds: f64,
 }
 
+/// Complete-body framing proven by an HTTP transport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HttpBodyFraming {
+    /// No length or chunk framing was declared; the body ended at EOF.
+    #[default]
+    Eof,
+    /// A single `Content-Length` header declared the complete body length.
+    ContentLength {
+        /// Declared body length in bytes.
+        declared: usize,
+    },
+    /// A single `Transfer-Encoding: chunked` header framed the body.
+    Chunked,
+    /// A declared framing existed but the body did not arrive whole; the
+    /// response still carries the bytes that did arrive so observed usage
+    /// can be billed while the reply is refused.
+    Truncated,
+    /// The transport could not prove a safe, unambiguous framing.
+    Unusable,
+}
+
 /// One HTTP response returned by a transport.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpResponse {
@@ -52,6 +73,8 @@ pub struct HttpResponse {
     pub status: u16,
     /// Response body bytes.
     pub body: Vec<u8>,
+    /// Framing that proves the body arrived whole, when it was declared.
+    pub framing: HttpBodyFraming,
 }
 
 /// Synchronous transport used by route clients.
@@ -311,9 +334,8 @@ fn parse_response(bytes: &[u8]) -> Result<HttpResponse> {
         .next()
         .and_then(|text| text.parse::<u16>().ok())
         .ok_or_else(|| ContinuationError::runtime("invalid HTTP response: invalid status code"))?;
-    let mut transfer_encoding = false;
-    let mut chunked = false;
-    let mut content_length: Option<usize> = None;
+    let mut transfer_encodings: Vec<String> = Vec::new();
+    let mut content_lengths: Vec<String> = Vec::new();
     for line in lines {
         if line.is_empty() {
             continue;
@@ -329,49 +351,76 @@ fn parse_response(bytes: &[u8]) -> Result<HttpResponse> {
             ));
         }
         let lowered = name.to_ascii_lowercase();
-        let trimmed = value.trim();
+        // HTTP field values permit optional leading and trailing space/tab.
+        // Only those two bytes are framing whitespace; anything else stays
+        // literal and is rejected by the token/grammar checks below.
+        let trimmed = value.trim_matches(|character| character == ' ' || character == '\t');
         if lowered == "transfer-encoding" {
-            transfer_encoding = true;
-            if trimmed
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
-            {
-                chunked = true;
-            }
+            transfer_encodings.push(trimmed.to_owned());
         } else if lowered == "content-length" {
-            let parsed = trimmed.parse::<usize>().map_err(|_| {
-                ContinuationError::runtime("invalid HTTP response: invalid content-length")
-            })?;
-            if let Some(existing) = content_length {
-                if existing != parsed {
-                    return Err(ContinuationError::runtime(
-                        "invalid HTTP response: conflicting content-length headers",
-                    ));
-                }
-            } else {
-                content_length = Some(parsed);
-            }
+            content_lengths.push(trimmed.to_owned());
         }
     }
-    if transfer_encoding && content_length.is_some() {
-        return Err(ContinuationError::runtime(
-            "invalid HTTP response: both transfer-encoding and content-length are present",
-        ));
-    }
-    let raw_body = bytes.get(boundary.saturating_add(4)..).unwrap_or(&[]);
-    let body = if chunked {
-        decode_chunked(raw_body)?
-    } else if let Some(length) = content_length {
-        if raw_body.len() != length {
+    let framing = if !transfer_encodings.is_empty() {
+        if !content_lengths.is_empty() || transfer_encodings.len() != 1 {
             return Err(ContinuationError::runtime(
-                "invalid HTTP response: content-length does not match body",
+                "invalid HTTP response: unusable body framing",
             ));
         }
-        raw_body.to_vec()
+        let encoding = transfer_encodings.first().map_or("", String::as_str);
+        if !encoding.eq_ignore_ascii_case("chunked") {
+            return Err(ContinuationError::runtime(
+                "invalid HTTP response: unusable body framing",
+            ));
+        }
+        HttpBodyFraming::Chunked
+    } else if let Some(first) = content_lengths.first() {
+        if content_lengths.iter().any(|value| value != first)
+            || first.is_empty()
+            || !first.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(ContinuationError::runtime(
+                "invalid HTTP response: unusable body framing",
+            ));
+        }
+        let declared = first.parse::<usize>().map_err(|_| {
+            ContinuationError::runtime("invalid HTTP response: unusable body framing")
+        })?;
+        HttpBodyFraming::ContentLength { declared }
     } else {
-        raw_body.to_vec()
+        HttpBodyFraming::Eof
     };
-    Ok(HttpResponse { status, body })
+    let raw_body = bytes.get(boundary.saturating_add(4)..).unwrap_or(&[]);
+    // An incomplete chunked body or a length that does not match the
+    // received bytes keeps those bytes: the caller can still bill observed
+    // usage while the framing metadata proves the body was not whole.
+    let (body, framing) = if framing == HttpBodyFraming::Chunked {
+        let (decoded, complete) = decode_chunked(raw_body);
+        let proven = if complete {
+            HttpBodyFraming::Chunked
+        } else {
+            HttpBodyFraming::Truncated
+        };
+        (decoded, proven)
+    } else {
+        (raw_body.to_vec(), framing)
+    };
+    Ok(HttpResponse {
+        status,
+        body,
+        framing,
+    })
+}
+
+/// Parse one complete HTTP/1.1 response, including declared framing.
+///
+/// Exposed for offline transport fixtures: the caller supplies the exact bytes
+/// a server would send. Contradictory framing headers are refused before any
+/// body content is accepted; an incomplete body is returned with
+/// [`HttpBodyFraming::Truncated`] (or a mismatched declared length) so its
+/// observed content can still be billed.
+pub fn parse_http_response(bytes: &[u8]) -> Result<HttpResponse> {
+    parse_response(bytes)
 }
 
 /// Find the header terminator sequence.
@@ -379,66 +428,92 @@ fn find_boundary(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-/// Decode a chunked transfer-encoded body.
-fn decode_chunked(data: &[u8]) -> Result<Vec<u8>> {
-    let invalid = || ContinuationError::runtime("invalid HTTP response: malformed chunked body");
+/// Decode a chunked transfer-encoded body, keeping the bytes decoded so far.
+///
+/// Returns the decoded bytes and whether the chunked stream terminated
+/// cleanly; a truncated or malformed stream keeps its partial payload for
+/// billing instead of discarding it.
+fn decode_chunked(data: &[u8]) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut position = 0_usize;
     loop {
         let rest = data.get(position..).unwrap_or(&[]);
         let Some(line_end) = rest.windows(2).position(|window| window == b"\r\n") else {
-            return Err(invalid());
+            return (out, false);
         };
         let size_line = rest.get(..line_end).unwrap_or(&[]);
-        let size_text = std::str::from_utf8(size_line).map_err(|_| invalid())?;
+        let Ok(size_text) = std::str::from_utf8(size_line) else {
+            return (out, false);
+        };
         let size_token = size_text.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_token, 16).map_err(|_| invalid())?;
-        position = position
+        let Ok(size) = usize::from_str_radix(size_token, 16) else {
+            return (out, false);
+        };
+        let Some(next) = position
             .checked_add(line_end)
             .and_then(|value| value.checked_add(2))
-            .ok_or_else(invalid)?;
+        else {
+            return (out, false);
+        };
+        position = next;
         if size == 0 {
-            finish_chunked(data, position)?;
-            return Ok(out);
+            return (out, finish_chunked(data, position));
         }
-        let end = position.checked_add(size).ok_or_else(invalid)?;
-        let chunk = data.get(position..end).ok_or_else(invalid)?;
+        let Some(end) = position.checked_add(size) else {
+            return (out, false);
+        };
+        // A chunk cut short keeps the bytes that did arrive so complete
+        // lines inside the prefix can still be billed.
+        let Some(chunk) = data.get(position..end) else {
+            out.extend_from_slice(data.get(position..).unwrap_or(&[]));
+            return (out, false);
+        };
         out.extend_from_slice(chunk);
         let terminator = data.get(end..end.saturating_add(2)).unwrap_or(&[]);
         if terminator != b"\r\n" {
-            return Err(invalid());
+            return (out, false);
         }
-        position = end.checked_add(2).ok_or_else(invalid)?;
+        let Some(next) = end.checked_add(2) else {
+            return (out, false);
+        };
+        position = next;
     }
 }
 
 /// Require a chunked stream to end with an empty or valid trailer terminator.
-fn finish_chunked(data: &[u8], position: usize) -> Result<()> {
-    let invalid = || ContinuationError::runtime("invalid HTTP response: malformed chunked body");
-    let rest = data.get(position..).ok_or_else(invalid)?;
+///
+/// Returns whether the terminator (and any trailer) was well formed.
+fn finish_chunked(data: &[u8], position: usize) -> bool {
+    let Some(rest) = data.get(position..) else {
+        return false;
+    };
     if rest == b"\r\n" {
-        return Ok(());
+        return true;
     }
     let Some(terminator) = rest.windows(4).position(|window| window == b"\r\n\r\n") else {
-        return Err(invalid());
+        return false;
     };
     if terminator.saturating_add(4) != rest.len() {
-        return Err(invalid());
+        return false;
     }
-    let trailer_bytes = rest.get(..terminator).ok_or_else(invalid)?;
-    let trailer_text = std::str::from_utf8(trailer_bytes).map_err(|_| invalid())?;
+    let Some(trailer_bytes) = rest.get(..terminator) else {
+        return false;
+    };
+    let Ok(trailer_text) = std::str::from_utf8(trailer_bytes) else {
+        return false;
+    };
     if trailer_text.is_empty() {
-        return Err(invalid());
+        return false;
     }
     for line in trailer_text.split("\r\n") {
         let Some((name, value)) = line.split_once(':') else {
-            return Err(invalid());
+            return false;
         };
         if !is_header_name_token(name) || value.bytes().any(|byte| byte <= 0x1f || byte == 0x7f) {
-            return Err(invalid());
+            return false;
         }
     }
-    Ok(())
+    true
 }
 
 #[cfg(test)]
@@ -507,14 +582,29 @@ mod tests {
         let conflict = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nx";
         assert!(parse_response(conflict).is_err());
 
+        // A length that does not match the received body keeps the received
+        // bytes so observed usage can be billed; the framing metadata still
+        // proves the body was not whole.
         let short = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx";
-        assert!(parse_response(short).is_err());
-        let long = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nxy";
-        assert!(parse_response(long).is_err());
-        let exact = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx";
+        let response = parse_response(short).expect("short body is kept");
+        assert_eq!(response.body, b"x".to_vec());
         assert_eq!(
-            parse_response(exact).expect("exact body").body,
-            b"x".to_vec()
+            response.framing,
+            HttpBodyFraming::ContentLength { declared: 2 }
+        );
+        let long = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nxy";
+        let response = parse_response(long).expect("long body is kept");
+        assert_eq!(response.body, b"xy".to_vec());
+        assert_eq!(
+            response.framing,
+            HttpBodyFraming::ContentLength { declared: 1 }
+        );
+        let exact = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx";
+        let response = parse_response(exact).expect("exact body");
+        assert_eq!(response.body, b"x".to_vec());
+        assert_eq!(
+            response.framing,
+            HttpBodyFraming::ContentLength { declared: 1 }
         );
     }
 
@@ -525,16 +615,93 @@ mod tests {
             parse_response(valid).expect("valid chunks").body,
             b"Wikipedia".to_vec()
         );
+        // A cut or malformed terminator keeps the decoded bytes for billing
+        // while the truncated framing proves the stream was not whole.
         let missing = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
-        assert!(parse_response(missing).is_err());
-        let trailing = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\njunk";
-        assert!(parse_response(trailing).is_err());
+        let response = parse_response(missing).expect("cut terminator keeps the body");
+        assert_eq!(response.framing, HttpBodyFraming::Truncated);
+        let trailing = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\njunk";
+        let response = parse_response(trailing).expect("junk after the terminator is unproven");
+        assert_eq!(response.framing, HttpBodyFraming::Truncated);
+        assert_eq!(response.body, b"Wikipedia".to_vec());
         let trailer =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Checksum: abc\r\n\r\n";
         assert!(parse_response(trailer).is_ok());
         let invalid_trailer =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nnot-a-header\r\n\r\n";
-        assert!(parse_response(invalid_trailer).is_err());
+        let response = parse_response(invalid_trailer).expect("invalid trailer keeps the body");
+        assert_eq!(response.framing, HttpBodyFraming::Truncated);
+    }
+
+    #[test]
+    fn truncated_chunked_body_keeps_decoded_content_for_billing() {
+        let mut cut = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        // One complete chunk carrying the terminal SSE line, then the final
+        // zero chunk cut before its terminator: the decoded prefix survives.
+        cut.extend_from_slice(b"d\r\ndata: [DONE]\n\r\n0");
+        let response = parse_response(&cut).expect("cut chunked stream keeps its prefix");
+        assert_eq!(response.body, b"data: [DONE]\n".to_vec());
+        assert_eq!(response.framing, HttpBodyFraming::Truncated);
+    }
+
+    #[test]
+    fn chunk_cut_mid_data_keeps_the_arrived_prefix() {
+        let mut cut = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        // A chunk declared longer than the bytes that arrived keeps the
+        // prefix that did arrive so complete lines can still be billed.
+        cut.extend_from_slice(b"5\r\nhel");
+        let response = parse_response(&cut).expect("cut chunk keeps its prefix");
+        assert_eq!(response.body, b"hel".to_vec());
+        assert_eq!(response.framing, HttpBodyFraming::Truncated);
+    }
+
+    #[test]
+    fn content_length_whitespace_and_duplicates_are_normalized() {
+        let padded = b"HTTP/1.1 200 OK\r\nContent-Length: \t5 \t\r\n\r\nhello";
+        let response = parse_http_response(padded).expect("padded length");
+        assert_eq!(response.body, b"hello".to_vec());
+        assert_eq!(
+            response.framing,
+            HttpBodyFraming::ContentLength { declared: 5 }
+        );
+
+        let duplicate = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length:\t5 \r\n\r\nhello";
+        let response = parse_http_response(duplicate).expect("equal duplicates");
+        assert_eq!(
+            response.framing,
+            HttpBodyFraming::ContentLength { declared: 5 }
+        );
+    }
+
+    #[test]
+    fn unusable_body_framing_is_refused() {
+        let cases: [&[u8]; 9] = [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello"[..],
+            b"HTTP/1.1 200 OK\r\nContent-Length: many\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5.0\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nhello",
+        ];
+        for raw in cases {
+            assert!(parse_http_response(raw).is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn chunked_framing_is_reported_and_case_insensitive() {
+        let raw = b"HTTP/1.1 200 OK\r\ntransfer-encoding: Chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let response = parse_http_response(raw).expect("chunked");
+        assert_eq!(response.body, b"hello".to_vec());
+        assert_eq!(response.framing, HttpBodyFraming::Chunked);
+        let eof = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello";
+        assert_eq!(
+            parse_http_response(eof).expect("eof").framing,
+            HttpBodyFraming::Eof
+        );
     }
 
     #[test]
@@ -543,6 +710,29 @@ mod tests {
             request_timeout(10_000.0).expect("capped timeout"),
             Duration::from_secs(3600)
         );
+    }
+
+    #[test]
+    fn final_chunked_framing_wait_counts_toward_the_deadline() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
+                )
+                .expect("write");
+            stream.flush().expect("flush");
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let stream = TcpStream::connect(address).expect("client");
+        let started = Instant::now();
+        let error = read_bounded_response(stream, Duration::from_millis(50))
+            .expect_err("final framing wait must count toward the deadline");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(error.to_string().contains("deadline"));
+        server.join().expect("server");
     }
 
     #[test]

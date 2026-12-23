@@ -187,6 +187,8 @@ pub struct PipelineOptions {
     pub allow_session_data: bool,
     /// Whether to load and apply the lesson-probe sidecar gate.
     pub lesson_probes: bool,
+    /// Whether to write local-only holdout evidence for offline replay.
+    pub record_holdout: bool,
     /// Whether to include local project transcripts in session import.
     pub claude_projects: bool,
     /// Whether the session judge sees the saved task instead of a preview.
@@ -250,6 +252,7 @@ impl PipelineOptions {
             output_dir: None,
             allow_session_data: false,
             lesson_probes: true,
+            record_holdout: false,
             claude_projects: false,
             score_saved_task: false,
             api_base: None,

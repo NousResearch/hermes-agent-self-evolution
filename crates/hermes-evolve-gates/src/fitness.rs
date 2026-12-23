@@ -61,6 +61,15 @@ pub struct FitnessScore {
     pub feedback: String,
 }
 
+/// Parse one signed integer component of a recorded ratio.
+fn parse_integer(text: &str) -> Option<BigInt> {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('+') {
+        return BigInt::parse_bytes(rest.as_bytes(), 10);
+    }
+    BigInt::parse_bytes(text.as_bytes(), 10)
+}
+
 /// Reference `max(0.0, value)`: negatives, negative zero, and NaN become
 /// positive zero.
 pub(crate) fn at_least_zero(value: f64) -> f64 {
@@ -156,6 +165,29 @@ impl Fraction {
             value,
             decimal: None,
         }
+    }
+
+    /// Parse a recorded score as an exact rational.
+    ///
+    /// Accepts the two forms the evidence recorder emits: a finite decimal
+    /// such as `0.3` (optionally with an exponent) and an exact ratio such as
+    /// `3/10`. Returns `None` for malformed text or a zero denominator.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        if let Some((numerator, denominator)) = text.split_once('/') {
+            let numerator = parse_integer(numerator)?;
+            let denominator = parse_integer(denominator)?;
+            if denominator.is_zero() {
+                return None;
+            }
+            return Some(Self::from_ratio(BigRational::new(numerator, denominator)));
+        }
+        Decimal::parse(text)
+            .and_then(|decimal| decimal.to_rational())
+            .map(Self::from_ratio)
     }
 }
 

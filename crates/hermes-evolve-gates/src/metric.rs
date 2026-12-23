@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{GatesError, Result};
 use crate::fitness::{
-    Fraction, at_least_zero, at_most, canonical_object, exact_target, heuristic_ratio,
-    heuristic_score,
+    FitnessScore, Fraction, at_least_zero, at_most, canonical_object, exact_target,
+    heuristic_ratio, heuristic_score,
 };
 use crate::judge::LLMJudge;
 use crate::pycompat::trim_python;
@@ -135,6 +135,11 @@ impl SkillMetric {
         self.holdout
     }
 
+    /// Report whether this metric compares literal exact or JSON labels.
+    pub fn is_exact(&self) -> bool {
+        self.exact
+    }
+
     /// Report whether the attached judge recorded any rejected evaluation.
     pub fn judge_failed(&self) -> bool {
         self.judge.as_ref().is_some_and(LLMJudge::failed)
@@ -146,26 +151,43 @@ impl SkillMetric {
     /// heuristic metrics return the exact keyword ratio. Never pass a holdout
     /// metric to the optimizer; use [`Self::evaluate`] instead.
     pub fn holdout_score(&self, gold: &GoldExample, prediction: &Prediction) -> Result<Fraction> {
+        self.holdout_score_with_fitness(gold, prediction)
+            .map(|(score, _)| score)
+    }
+
+    /// Score one holdout prediction and retain the judge dimensions when used.
+    ///
+    /// The returned fitness score lets an opt-in evidence recorder persist the
+    /// exact judge fields without asking the judge twice. Heuristic metrics
+    /// return `None` because no model judgment contributed to the score.
+    pub fn holdout_score_with_fitness(
+        &self,
+        gold: &GoldExample,
+        prediction: &Prediction,
+    ) -> Result<(Fraction, Option<FitnessScore>)> {
         if !self.holdout || self.exact {
             return Err(GatesError::Value(
                 "Holdout scoring requires a judge or heuristic metric".to_owned(),
             ));
         }
         if trim_python(&prediction.output).is_empty() {
-            return Ok(Fraction::zero());
+            return Ok((Fraction::zero(), None));
         }
         let Some(judge) = &self.judge else {
-            return Ok(heuristic_ratio(&gold.expected_behavior, &prediction.output));
+            return Ok((
+                heuristic_ratio(&gold.expected_behavior, &prediction.output),
+                None,
+            ));
         };
-        judge
-            .score(
-                &gold.task_input,
-                &gold.expected_behavior,
-                &prediction.output,
-                self.artifact_size,
-                self.max_size,
-            )?
-            .holdout_composite()
+        let fitness = judge.score(
+            &gold.task_input,
+            &gold.expected_behavior,
+            &prediction.output,
+            self.artifact_size,
+            self.max_size,
+        )?;
+        let score = fitness.holdout_composite()?;
+        Ok((score, Some(fitness)))
     }
 
     /// Score one prediction, returning both the clamped score and feedback.

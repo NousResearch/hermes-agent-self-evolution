@@ -21,7 +21,7 @@ pub(crate) fn canonical_digest(value: &Value) -> Result<String> {
 }
 
 /// Encode a JSON value with sorted object keys and compact separators.
-fn canonical_json(value: &Value) -> Result<String> {
+pub(crate) fn canonical_json(value: &Value) -> Result<String> {
     let mut wrapper = Map::new();
     wrapper.insert("x".to_owned(), value.clone());
     match canonical_json_value(&Value::Object(wrapper)) {

@@ -14,6 +14,7 @@ pub mod int_bridge;
 pub mod replay;
 pub mod search;
 pub mod summary;
+pub mod verified_search;
 
 mod fsutil;
 mod json;

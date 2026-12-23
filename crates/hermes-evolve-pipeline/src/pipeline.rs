@@ -42,10 +42,11 @@ use crate::dataset::{
 use crate::diff::unified_diff;
 use crate::error::{PipelineError, Result};
 use crate::fsutil;
+use crate::holdout_evidence::{EvidenceMetadata, HoldoutRecorder, ProtectedEvidenceHeader};
 use crate::keyword_tail::keyword_tail;
 use crate::optimizer::{OptimizeRequest, SkillOptimizer, body_char_budget};
 use crate::options::{EvalSource, MetricKind, PipelineOptions};
-use crate::protected_holdout::{ProtectedReport, ProtectedRule, ProtectedVerdict};
+use crate::protected_holdout::{ProtectedReport, ProtectedRule, ProtectedVerdict, dataset_digest};
 use crate::scoring::{ScoreFailure, ScoredHoldout, score_pairs};
 use crate::util::{elapsed_seconds, ensure_finite, json_count, json_f64, seed_i64};
 use crate::{
@@ -991,6 +992,7 @@ fn execute_run(
         base_metrics: base,
         run_start,
         stages: &stages,
+        holdout_evidence: RefCell::new(None),
     };
     if let Some(result) = state.early_after_optimization(&evolved_full, &metric)? {
         return Ok(result);
@@ -1174,6 +1176,12 @@ fn verify_and_finish(
         return state.finish(RunStatus::ConstraintsFailed, extras);
     }
     state.stages.start("holdout", prepared.factory.budget());
+    if prepared.options.record_holdout {
+        let metadata = evidence_metadata(prepared, context, state)?;
+        let recorder = HoldoutRecorder::open(context.run.path(), metadata)?;
+        *state.holdout_evidence.borrow_mut() = Some(recorder);
+    }
+    let mut evidence = state.holdout_evidence.borrow_mut().take();
     let scored = match score_pairs(
         &prepared.baseline_body,
         context.evolved_body,
@@ -1182,15 +1190,19 @@ fn verify_and_finish(
         context.units,
         prepared.config.seed,
         predictor,
+        evidence.as_mut(),
     ) {
         Ok(scored) => scored,
         Err(failure) if failure.is_budget() => {
+            *state.holdout_evidence.borrow_mut() = evidence;
             return state.holdout_budget_stop(context.evolved_full, &failure);
         }
         Err(failure) => {
+            *state.holdout_evidence.borrow_mut() = evidence;
             return state.holdout_failed(context.evolved_full, &failure);
         }
     };
+    *state.holdout_evidence.borrow_mut() = evidence;
     if has_recorded_evaluation_failures(prepared, context.metric) {
         return state.optimization_failed(context.evolved_full);
     }
@@ -1238,6 +1250,47 @@ fn verify_and_finish(
         fsutil::write_atomic(&prepared.skill_path, context.evolved_full.as_bytes())?;
     }
     Ok(result)
+}
+
+/// Build the fixed evidence metadata for one holdout recording.
+fn evidence_metadata(
+    prepared: &PreparedRun,
+    context: &FinishContext<'_>,
+    state: &RunState<'_>,
+) -> Result<EvidenceMetadata> {
+    let seed = i64::try_from(prepared.config.seed)
+        .map_err(|_| PipelineError::Value("seed must fit in a signed 64-bit integer".to_owned()))?;
+    let protected = prepared
+        .protected
+        .as_ref()
+        .map(|rule| ProtectedEvidenceHeader {
+            categories: rule.categories().to_vec(),
+            pass_threshold: rule.pass_threshold(),
+            min_units: rule.min_units(),
+        });
+    let protected_dataset_digest = if prepared.protected.is_some() {
+        Some(dataset_digest(context.dataset)?)
+    } else {
+        None
+    };
+    Ok(EvidenceMetadata {
+        metric: prepared.options.metric,
+        models: serde_json::to_value(prepared.factory.describe())?,
+        seed,
+        alpha: prepared.config.significance_alpha,
+        trial_id: prepared.options.trial_id.clone().unwrap_or_default(),
+        timestamp: state.run.timestamp().to_owned(),
+        skill_name: prepared.skill.name.clone(),
+        baseline_sha256: sha256_str(prepared.baseline_body.trim()),
+        evolved_sha256: sha256_str(context.evolved_body),
+        examples: context.dataset.holdout.len(),
+        holdout_rows: context.dataset.holdout.clone(),
+        task_model: role_model(&prepared.factory, Role::Task),
+        judge_model: (prepared.options.metric == MetricKind::Judge)
+            .then(|| role_model(&prepared.factory, Role::Judge)),
+        protected,
+        protected_dataset_digest,
+    })
 }
 
 /// Build the dataset request view for the current run.
@@ -1462,6 +1515,7 @@ struct RunState<'a> {
     base_metrics: Map<String, Value>,
     run_start: Instant,
     stages: &'a StageRecorder,
+    holdout_evidence: RefCell<Option<HoldoutRecorder>>,
 }
 
 impl RunState<'_> {
@@ -1484,6 +1538,9 @@ impl RunState<'_> {
             "status".to_owned(),
             Value::String(status.as_str().to_owned()),
         );
+        if let Some(recorder) = self.holdout_evidence.borrow_mut().take() {
+            metrics.insert("holdout_evidence".to_owned(), recorder.finalize()?);
+        }
         let document = Value::Object(metrics.clone());
         validate_metric_numbers(&document, 0)?;
         let text = serde_json::to_string_pretty(&document)?;
@@ -1694,6 +1751,10 @@ fn early_stop_result(
         "models".to_owned(),
         serde_json::to_value(prepared.factory.describe())?,
     );
+    metrics.insert(
+        "trial_id".to_owned(),
+        Value::String(prepared.options.trial_id.clone().unwrap_or_default()),
+    );
     metrics.insert("seed".to_owned(), Value::from(prepared.config.seed));
     metrics.insert("lm_budget".to_owned(), budget_value(prepared, stages)?);
     metrics.insert(
@@ -1782,6 +1843,10 @@ fn base_metrics(
     metrics.insert(
         "models".to_owned(),
         serde_json::to_value(prepared.factory.describe())?,
+    );
+    metrics.insert(
+        "trial_id".to_owned(),
+        Value::String(prepared.options.trial_id.clone().unwrap_or_default()),
     );
     metrics.insert("seed".to_owned(), Value::from(prepared.config.seed));
     metrics.insert(

@@ -40,6 +40,8 @@ pub enum Command {
     Skill(Box<SkillArgs>),
     /// Inspect one evolution run directory.
     Report(ReportArgs),
+    /// Recompute a recorded holdout verdict offline; never calls a model.
+    HoldoutReplay(HoldoutReplayArgs),
     /// Validate a skill document or target suite JSON file.
     Validate(ValidateArgs),
     /// Run an offline verification subcommand with safe file transport.
@@ -203,6 +205,9 @@ pub struct SkillArgs {
     /// Independent baseline-passing holdout units required per protected category.
     #[arg(long = "protect-min-units", value_name = "N")]
     pub protected_min_units: Option<usize>,
+    /// Write local-only holdout evidence for offline verdict replay.
+    #[arg(long = "record-holdout")]
+    pub record_holdout: bool,
     /// Seed for deterministic runs.
     #[arg(long, default_value_t = 0)]
     pub seed: u64,
@@ -262,6 +267,14 @@ pub struct PairGateArgs {
         num_args = 1..=2
     )]
     pub prior: Vec<PathBuf>,
+}
+
+/// Flags for `evolve holdout-replay`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct HoldoutReplayArgs {
+    /// Run directory containing `metrics.json` and `holdout_evidence.jsonl`.
+    #[arg(value_name = "RUN_DIR")]
+    pub run_dir: PathBuf,
 }
 
 /// Flags for `evolve report`.
@@ -897,6 +910,7 @@ impl SkillArgs {
             .clone_from(&self.protected_categories);
         options.protected_pass_threshold = self.protected_pass_threshold;
         options.protected_min_units = self.protected_min_units;
+        options.record_holdout = self.record_holdout;
         options
             .config
             .hermes_agent_path

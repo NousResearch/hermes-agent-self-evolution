@@ -4,12 +4,15 @@ use std::collections::BTreeMap;
 
 use hermes_evolve_core::pyrand::PyRandom;
 use hermes_evolve_dataset::types::EvalExample;
-use hermes_evolve_gates::{Fraction, GatesError, GoldExample, Prediction, SkillMetric};
+use hermes_evolve_gates::{
+    FitnessScore, Fraction, GatesError, GoldExample, Prediction, SkillMetric,
+};
 use hermes_evolve_lm::LmError;
 use hermes_evolve_optimize::skill_module::{SkillModule, SkillPredictor};
 use serde_json::Value;
 
 use crate::dataset::{HoldoutUnit, validate_examples_limits};
+use crate::holdout_evidence::{HoldoutRecorder, float_score_text};
 
 /// Exact measurement in progress when holdout scoring stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,14 +159,17 @@ pub(crate) struct ScoredHoldout {
     pub first_arm: Vec<u8>,
 }
 
-/// One score in either the ordinary float or exact holdout representation.
-enum ExampleScore {
-    Float(f64),
-    Exact(Fraction, f64),
+/// One scored response with the exact value and optional judge dimensions.
+struct ExampleScore {
+    value: Fraction,
+    rendered: f64,
+    fitness: Option<FitnessScore>,
+    feedback: String,
+    response: String,
 }
 
 /// Score baseline and candidate outputs on the holdout with one order draw per unit.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn score_pairs(
     baseline_body: &str,
     evolved_body: &str,
@@ -172,6 +178,7 @@ pub(crate) fn score_pairs(
     units: &[HoldoutUnit],
     seed: u64,
     predictor: &dyn SkillPredictor,
+    mut evidence: Option<&mut HoldoutRecorder>,
 ) -> std::result::Result<ScoredHoldout, ScoreFailure> {
     if examples.len() != units.len() {
         return Err(ScoreFailure::failed("ValueError", false, None));
@@ -197,10 +204,13 @@ pub(crate) fn score_pairs(
     let mut baseline_exact_scores = exact_holdout.then(|| Vec::with_capacity(examples.len()));
     let mut evolved_exact_scores = exact_holdout.then(|| Vec::with_capacity(examples.len()));
     let mut first_arm = Vec::with_capacity(examples.len());
+    let mut unit_ids: BTreeMap<HoldoutUnit, usize> = BTreeMap::new();
     for (index, (example, unit)) in examples.iter().zip(units).enumerate() {
         let case = index.saturating_add(1);
         let arm = first.get(unit).copied().unwrap_or(0);
         first_arm.push(arm);
+        let next_unit = unit_ids.len();
+        let unit_id = *unit_ids.entry(unit.clone()).or_insert(next_unit);
         let (baseline_position, evolved_position) = if arm == 0 { (1, 2) } else { (2, 1) };
         let (baseline_score, evolved_score) = if arm == 0 {
             let baseline_location = Some(HoldoutLocation::new(
@@ -209,16 +219,46 @@ pub(crate) fn score_pairs(
                 baseline_position,
                 "response",
             ));
-            let baseline_score =
-                score_one(predictor, baseline_body, example, metric, baseline_location)?;
+            let baseline_score = score_one(
+                predictor,
+                baseline_body,
+                example,
+                metric,
+                baseline_location.clone(),
+            )?;
+            record_score(
+                &mut evidence,
+                index,
+                unit_id,
+                0,
+                true,
+                &baseline_score,
+                metric,
+                baseline_location,
+            )?;
             let evolved_location = Some(HoldoutLocation::new(
                 "evolved",
                 case,
                 evolved_position,
                 "response",
             ));
-            let evolved_score =
-                score_one(predictor, evolved_body, example, metric, evolved_location)?;
+            let evolved_score = score_one(
+                predictor,
+                evolved_body,
+                example,
+                metric,
+                evolved_location.clone(),
+            )?;
+            record_score(
+                &mut evidence,
+                index,
+                unit_id,
+                1,
+                false,
+                &evolved_score,
+                metric,
+                evolved_location,
+            )?;
             (baseline_score, evolved_score)
         } else {
             let evolved_location = Some(HoldoutLocation::new(
@@ -227,83 +267,80 @@ pub(crate) fn score_pairs(
                 evolved_position,
                 "response",
             ));
-            let evolved_score =
-                score_one(predictor, evolved_body, example, metric, evolved_location)?;
+            let evolved_score = score_one(
+                predictor,
+                evolved_body,
+                example,
+                metric,
+                evolved_location.clone(),
+            )?;
+            record_score(
+                &mut evidence,
+                index,
+                unit_id,
+                1,
+                true,
+                &evolved_score,
+                metric,
+                evolved_location,
+            )?;
             let baseline_location = Some(HoldoutLocation::new(
                 "baseline",
                 case,
                 baseline_position,
                 "response",
             ));
-            let baseline_score =
-                score_one(predictor, baseline_body, example, metric, baseline_location)?;
+            let baseline_score = score_one(
+                predictor,
+                baseline_body,
+                example,
+                metric,
+                baseline_location.clone(),
+            )?;
+            record_score(
+                &mut evidence,
+                index,
+                unit_id,
+                0,
+                false,
+                &baseline_score,
+                metric,
+                baseline_location,
+            )?;
             (baseline_score, evolved_score)
         };
-        match baseline_score {
-            ExampleScore::Float(score) => {
-                if exact_holdout {
-                    return Err(ScoreFailure::failed(
-                        "ValueError",
-                        false,
-                        Some(HoldoutLocation::new(
-                            "baseline",
-                            case,
-                            baseline_position,
-                            "grading",
-                        )),
-                    ));
-                }
-                baseline_scores.push(score);
-            }
-            ExampleScore::Exact(score, rendered) => {
-                let scores = baseline_exact_scores.as_mut().ok_or_else(|| {
-                    ScoreFailure::failed(
-                        "ValueError",
-                        false,
-                        Some(HoldoutLocation::new(
-                            "baseline",
-                            case,
-                            baseline_position,
-                            "grading",
-                        )),
-                    )
-                })?;
-                scores.push(score);
-                baseline_scores.push(rendered);
-            }
-        }
-        match evolved_score {
-            ExampleScore::Float(score) => {
-                if exact_holdout {
-                    return Err(ScoreFailure::failed(
-                        "ValueError",
-                        false,
-                        Some(HoldoutLocation::new(
-                            "evolved",
-                            case,
-                            evolved_position,
-                            "grading",
-                        )),
-                    ));
-                }
-                evolved_scores.push(score);
-            }
-            ExampleScore::Exact(score, rendered) => {
-                let scores = evolved_exact_scores.as_mut().ok_or_else(|| {
-                    ScoreFailure::failed(
-                        "ValueError",
-                        false,
-                        Some(HoldoutLocation::new(
-                            "evolved",
-                            case,
-                            evolved_position,
-                            "grading",
-                        )),
-                    )
-                })?;
-                scores.push(score);
-                evolved_scores.push(rendered);
-            }
+        if exact_holdout {
+            let baseline_values = baseline_exact_scores.as_mut().ok_or_else(|| {
+                ScoreFailure::failed(
+                    "ValueError",
+                    false,
+                    Some(HoldoutLocation::new(
+                        "baseline",
+                        case,
+                        baseline_position,
+                        "grading",
+                    )),
+                )
+            })?;
+            baseline_values.push(baseline_score.value.clone());
+            baseline_scores.push(baseline_score.rendered);
+            let evolved_values = evolved_exact_scores.as_mut().ok_or_else(|| {
+                ScoreFailure::failed(
+                    "ValueError",
+                    false,
+                    Some(HoldoutLocation::new(
+                        "evolved",
+                        case,
+                        evolved_position,
+                        "grading",
+                    )),
+                )
+            })?;
+            evolved_values.push(evolved_score.value.clone());
+            evolved_scores.push(evolved_score.rendered);
+        } else {
+            baseline_scores.push(baseline_score.rendered);
+            evolved_scores.push(evolved_score.rendered);
         }
     }
     Ok(ScoredHoldout {
@@ -313,6 +350,41 @@ pub(crate) fn score_pairs(
         evolved_exact_scores,
         first_arm,
     })
+}
+
+/// Record one scored arm when evidence recording is enabled.
+#[allow(clippy::too_many_arguments)]
+fn record_score(
+    evidence: &mut Option<&mut HoldoutRecorder>,
+    example_index: usize,
+    unit_id: usize,
+    arm: u8,
+    first: bool,
+    score: &ExampleScore,
+    metric: &SkillMetric,
+    location: Option<HoldoutLocation>,
+) -> std::result::Result<(), ScoreFailure> {
+    let Some(recorder) = evidence.as_deref_mut() else {
+        return Ok(());
+    };
+    let text = if metric.is_holdout() && !metric.is_exact() {
+        score.value.to_string()
+    } else {
+        float_score_text(score.rendered)
+    };
+    let detail = score.fitness.is_none().then_some(score.feedback.as_str());
+    recorder
+        .record(
+            example_index,
+            unit_id,
+            arm,
+            first,
+            &score.response,
+            &text,
+            score.fitness.as_ref(),
+            detail,
+        )
+        .map_err(|_| ScoreFailure::failed("EvidenceError", false, location))
 }
 
 /// Execute one module call and score its output against the example rubric.
@@ -347,10 +419,10 @@ fn score_one(
         example.task_input.clone(),
         example.expected_behavior.clone(),
     );
-    let prediction = Prediction::new(output);
+    let prediction = Prediction::new(output.clone());
     if metric.is_holdout() {
-        let score = metric
-            .holdout_score(&gold, &prediction)
+        let (score, fitness) = metric
+            .holdout_score_with_fitness(&gold, &prediction)
             .map_err(|error| gates_score_failure(&error, location.clone()))?;
         if !score.is_in_unit_interval() {
             return Err(ScoreFailure::failed("ValueError", false, location));
@@ -358,16 +430,38 @@ fn score_one(
         let rendered = score
             .to_f64()
             .filter(|value| value.is_finite())
-            .ok_or_else(|| ScoreFailure::failed("ValueError", false, location))?;
-        return Ok(ExampleScore::Exact(score, rendered));
+            .ok_or_else(|| ScoreFailure::failed("ValueError", false, location.clone()))?;
+        let feedback = if let Some(fitness) = &fitness {
+            fitness.feedback.clone()
+        } else {
+            let detail = SkillMetric::new(None, None, None, metric.is_exact())
+                .evaluate(&gold, &prediction)
+                .map_err(|error| gates_score_failure(&error, location.clone()))?;
+            detail.feedback
+        };
+        return Ok(ExampleScore {
+            value: score,
+            rendered,
+            fitness,
+            feedback,
+            response: output,
+        });
     }
-    let score = metric
-        .score(&gold, &prediction)
+    let detail = metric
+        .evaluate(&gold, &prediction)
         .map_err(|error| gates_score_failure(&error, location.clone()))?;
-    if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+    if !detail.score.is_finite() || !(0.0..=1.0).contains(&detail.score) {
         return Err(ScoreFailure::failed("ValueError", false, location));
     }
-    Ok(ExampleScore::Float(score))
+    let value = Fraction::from_f64(detail.score)
+        .map_err(|_| ScoreFailure::failed("ValueError", false, None))?;
+    Ok(ExampleScore {
+        value,
+        rendered: detail.score,
+        fitness: None,
+        feedback: detail.feedback,
+        response: output,
+    })
 }
 
 /// Classify metric errors without exposing judge response contents.
@@ -534,6 +628,7 @@ mod tests {
             &units(),
             0,
             &Answering,
+            None,
         )
         .unwrap()
         .first_arm
@@ -568,6 +663,7 @@ mod tests {
                 &units(),
                 0,
                 &response,
+                None,
             )
             .unwrap_err();
             let location = location_of(&failure);
@@ -590,6 +686,7 @@ mod tests {
                 &units(),
                 0,
                 &Answering,
+                None,
             )
             .unwrap_err();
             let location = location_of(&failure);
@@ -621,6 +718,7 @@ mod tests {
                     case: FAILED_CASE,
                     fault,
                 },
+                None,
             )
             .unwrap_err();
             assert_eq!(failure.type_name(), "RuntimeError");
@@ -644,6 +742,7 @@ mod tests {
                 &units(),
                 0,
                 &Answering,
+                None,
             )
             .unwrap_err();
             assert_eq!(failure.type_name(), "RuntimeError");
@@ -666,6 +765,7 @@ mod tests {
                 case: FAILED_CASE,
                 fault: Fault::Blank,
             },
+            None,
         )
         .unwrap_err();
         let location = location_of(&failure);
@@ -687,6 +787,7 @@ mod tests {
             &units(),
             0,
             &Answering,
+            None,
         )
         .unwrap_err();
         let location = location_of(&failure);
@@ -712,6 +813,7 @@ mod tests {
                 case: FAILED_CASE,
                 fault: Fault::Budget,
             },
+            None,
         )
         .unwrap_err();
         assert!(failure.is_budget());
@@ -737,6 +839,7 @@ mod tests {
                 case: FAILED_CASE,
                 fault: Fault::Timeout,
             },
+            None,
         )
         .unwrap_err();
         let value = failure.failure_value();

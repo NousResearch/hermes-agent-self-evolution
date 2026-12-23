@@ -2,19 +2,23 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use hermes_evolve_continuation::error::ContinuationError;
 use hermes_evolve_continuation::transport::{
-    HttpRequest, HttpResponse, HttpTransport, MAX_HTTP_RESPONSE_BYTES, MAX_REQUEST_BYTES,
+    HttpBodyFraming, HttpRequest, HttpResponse, HttpTransport, MAX_HTTP_RESPONSE_BYTES,
+    MAX_REQUEST_BYTES,
 };
 use ureq::tls::TlsConfig;
 
 use crate::{build_agent, is_public_ip, native_tls_config};
 
 const MAX_TIMEOUT_SECONDS: f64 = 300.0;
+/// Read buffer size used while assembling the response body.
+const READ_BUFFER_BYTES: usize = 8192;
 
 /// A direct HTTPS transport with bounded request and response bodies.
 #[derive(Clone)]
@@ -50,23 +54,106 @@ impl HttpsTransport {
                 target.host
             ))
         })?;
+        let framing = response_framing(response.headers());
         let status = response.status().as_u16();
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_HTTP_RESPONSE_BYTES as u64)
-            .read_to_vec()
-            .map_err(|error| match error {
-                ureq::Error::BodyExceedsLimit(_) => ContinuationError::FileTooLarge(format!(
-                    "HTTP response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
-                )),
-                _ => ContinuationError::Runtime(format!(
-                    "response from {} could not be read",
-                    target.host
-                )),
-            })?;
-        Ok(HttpResponse { status, body })
+        // The byte cap is enforced locally: the config limit would surface as
+        // an opaque read error, which stays reserved for bodies cut midway.
+        // Reading in bounded slices keeps the bytes that did arrive when the
+        // stream breaks, so observed usage can still be billed.
+        let mut reader = response.body_mut().with_config().reader();
+        let mut body = Vec::new();
+        let mut buffer = [0_u8; READ_BUFFER_BYTES];
+        let mut truncated = false;
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    body.extend_from_slice(&buffer[..count]);
+                    if body.len() > MAX_HTTP_RESPONSE_BYTES {
+                        return Err(ContinuationError::FileTooLarge(format!(
+                            "HTTP response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
+                        )));
+                    }
+                }
+                Err(_) => {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        if truncated {
+            // A body that did not arrive whole keeps its observed bytes: the
+            // truncated framing lets the caller bill usage while refusing
+            // the reply.
+            return Ok(HttpResponse {
+                status,
+                body,
+                framing: HttpBodyFraming::Truncated,
+            });
+        }
+        Ok(HttpResponse {
+            status,
+            body,
+            framing,
+        })
     }
+}
+
+/// Recover declared framing from the HTTPS response headers.
+///
+/// The client library already de-chunks the body. This metadata lets a lesson
+/// smoke prove that a declared length or chunked framing was complete rather
+/// than inferring it from an EOF-terminated read. Repeated headers are
+/// refused: at most one `Transfer-Encoding` (exactly `chunked`) is usable,
+/// and every `Content-Length` must be one textually identical valid
+/// nonnegative integer.
+fn response_framing(headers: &ureq::http::HeaderMap) -> HttpBodyFraming {
+    let transfer_encodings = header_values(headers, "transfer-encoding");
+    let content_lengths = header_values(headers, "content-length");
+    if !transfer_encodings.is_empty() {
+        let single_chunked = transfer_encodings.len() == 1
+            && content_lengths.is_empty()
+            && transfer_encodings
+                .first()
+                .is_some_and(|encoding| encoding.eq_ignore_ascii_case("chunked"));
+        return if single_chunked {
+            HttpBodyFraming::Chunked
+        } else {
+            HttpBodyFraming::Unusable
+        };
+    }
+    let Some(first) = content_lengths.first() else {
+        return HttpBodyFraming::Eof;
+    };
+    let identical = content_lengths.iter().all(|value| value == first)
+        && !first.is_empty()
+        && first.bytes().all(|byte| byte.is_ascii_digit());
+    if !identical {
+        return HttpBodyFraming::Unusable;
+    }
+    let Some(declared) = first.parse::<usize>().ok() else {
+        return HttpBodyFraming::Unusable;
+    };
+    HttpBodyFraming::ContentLength { declared }
+}
+
+/// Collect every value of one header, trimmed of optional framing whitespace.
+///
+/// A value that is not valid UTF-8 stays empty, which no framing rule accepts.
+fn header_values(headers: &ureq::http::HeaderMap, name: &str) -> Vec<String> {
+    headers
+        .get_all(name)
+        .iter()
+        .map(|value| {
+            value.to_str().map_or_else(
+                |_| String::new(),
+                |text| {
+                    text.trim_matches(|character| character == ' ' || character == '\t')
+                        .to_owned()
+                },
+            )
+        })
+        .collect()
 }
 
 impl fmt::Debug for HttpsTransport {
@@ -426,5 +513,58 @@ mod tests {
             };
             assert_eq!(target.host, "example.com", "{path}");
         }
+    }
+
+    fn response_with_headers(name: &'static str, values: &[&str]) -> ureq::http::HeaderMap {
+        let mut headers = ureq::http::HeaderMap::new();
+        for value in values {
+            let parsed = match ureq::http::HeaderValue::from_str(value) {
+                Ok(parsed) => parsed,
+                Err(error) => panic!("invalid test header {value}: {error}"),
+            };
+            headers.append(name, parsed);
+        }
+        headers
+    }
+
+    #[test]
+    fn repeated_or_non_chunked_transfer_encoding_is_unusable() {
+        let headers = response_with_headers("transfer-encoding", &["chunked", "chunked"]);
+        assert_eq!(response_framing(&headers), HttpBodyFraming::Unusable);
+        let headers = response_with_headers("transfer-encoding", &["gzip, chunked"]);
+        assert_eq!(response_framing(&headers), HttpBodyFraming::Unusable);
+        let headers = response_with_headers("transfer-encoding", &["identity"]);
+        assert_eq!(response_framing(&headers), HttpBodyFraming::Unusable);
+        let mut headers = response_with_headers("transfer-encoding", &["chunked"]);
+        headers.append("content-length", ureq::http::HeaderValue::from_static("9"));
+        assert_eq!(response_framing(&headers), HttpBodyFraming::Unusable);
+        let headers = response_with_headers("transfer-encoding", &["Chunked"]);
+        assert_eq!(response_framing(&headers), HttpBodyFraming::Chunked);
+    }
+
+    #[test]
+    fn content_length_values_must_match_textually() {
+        // `5` and `05` are numerically equal but textually different.
+        let headers = response_with_headers("content-length", &["5", "05"]);
+        assert_eq!(response_framing(&headers), HttpBodyFraming::Unusable);
+        let headers = response_with_headers("content-length", &["5", "6"]);
+        assert_eq!(response_framing(&headers), HttpBodyFraming::Unusable);
+        let headers = response_with_headers("content-length", &["many"]);
+        assert_eq!(response_framing(&headers), HttpBodyFraming::Unusable);
+        let headers = response_with_headers("content-length", &["5.0"]);
+        assert_eq!(response_framing(&headers), HttpBodyFraming::Unusable);
+        // Identical duplicates (after optional space/tab trimming) stay usable.
+        let headers = response_with_headers("content-length", &["5", " 5 "]);
+        assert_eq!(
+            response_framing(&headers),
+            HttpBodyFraming::ContentLength { declared: 5 }
+        );
+        let headers = response_with_headers("content-length", &["5"]);
+        assert_eq!(
+            response_framing(&headers),
+            HttpBodyFraming::ContentLength { declared: 5 }
+        );
+        let headers = ureq::http::HeaderMap::new();
+        assert_eq!(response_framing(&headers), HttpBodyFraming::Eof);
     }
 }
