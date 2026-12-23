@@ -804,6 +804,61 @@ fn run_matched_baselines(transport: &dyn CliTransport, args: &Args) -> Result<Cl
     })
 }
 
+fn run_queue_outcome(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
+    let traces_path = positional(args, 0, 1)?;
+    let plan_path = required(args, "--plan")?;
+    let labels_path = required(args, "--labels")?;
+    let expected = required(args, "--plan-sha256")?;
+    let order_weights_path = args.options.get("--order-weights");
+    let plan_raw = transport.read_bytes(plan_path)?;
+    let traces_raw = transport.read_bytes(traces_path)?;
+    let labels_raw = transport.read_bytes(labels_path)?;
+    let order_weights_raw = order_weights_path
+        .map(|path| transport.read_bytes(path))
+        .transpose()?;
+    let plan_sha256 = sha256(&plan_raw);
+    if plan_sha256 != expected {
+        return Err(VerificationError::Value("plan digest mismatch".to_owned()));
+    }
+    let parse = |raw: &[u8]| -> Result<Value> {
+        let text = std::str::from_utf8(raw)
+            .map_err(|error| VerificationError::Value(format!("invalid utf-8: {error}")))?;
+        parse_unique(text)
+    };
+    let plan = parse(&plan_raw)?;
+    let traces = parse(&traces_raw)?;
+    let labels = parse(&labels_raw)?;
+    let order_weights = order_weights_raw.as_deref().map(&parse).transpose()?;
+    let mut result = crate::queue_outcome::evaluate(&plan, &traces, &labels)?;
+    let labels_sha256 = sha256(&labels_raw);
+    if plan.get("labels_sha256").and_then(Value::as_str) != Some(labels_sha256.as_str()) {
+        return Err(VerificationError::Value(
+            "outcome labels digest mismatch".to_owned(),
+        ));
+    }
+    if let Some(weights) = order_weights.as_ref() {
+        let order = crate::queue_order::order_sensitivity(&plan, &traces, &labels, weights)?;
+        let object = result
+            .as_object_mut()
+            .ok_or_else(|| VerificationError::Value("queue report is malformed".to_owned()))?;
+        object.insert("order".to_owned(), order);
+    }
+    let object = result
+        .as_object_mut()
+        .ok_or_else(|| VerificationError::Value("queue report is malformed".to_owned()))?;
+    object.insert("plan_sha256".to_owned(), Value::from(plan_sha256));
+    object.insert("traces_sha256".to_owned(), Value::from(sha256(&traces_raw)));
+    object.insert("labels_sha256".to_owned(), Value::from(labels_sha256));
+    if let Some(raw) = order_weights_raw.as_ref() {
+        object.insert("order_weights_sha256".to_owned(), Value::from(sha256(raw)));
+    }
+    Ok(CliOutcome {
+        exit_code: 1,
+        stdout: pretty_line(&result)?,
+        stderr: String::new(),
+    })
+}
+
 fn run_cache_sensitivity(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
     let panel = read_doc(transport, positional(args, 0, 1)?, false)?;
     let object = doc_object(&panel, "expected a panel object")?;
@@ -1366,6 +1421,14 @@ fn dispatch_analysis(
         "matched-baselines" => {
             let args = parse_args(rest, &["--plan", "--plan-sha256", "--gate"], &[])?;
             run_matched_baselines(transport, &args)?
+        }
+        "queue-outcome" => {
+            let args = parse_args(
+                rest,
+                &["--labels", "--plan", "--plan-sha256", "--order-weights"],
+                &[],
+            )?;
+            run_queue_outcome(transport, &args)?
         }
         "cache-sensitivity" => plain(run_cache_sensitivity)?,
         "evidence-stop" => plain(run_evidence_stop)?,

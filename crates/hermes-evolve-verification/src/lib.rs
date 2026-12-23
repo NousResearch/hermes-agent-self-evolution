@@ -47,6 +47,10 @@ pub mod placement;
 pub mod pytest_evidence;
 /// Pytest freshness and snapshot comparisons.
 pub mod pytest_freshness;
+/// Exact proposal-order sensitivity under matched check budgets.
+pub mod queue_order;
+/// Matched queue replay without statistical clearance.
+pub mod queue_outcome;
 /// Ratchet comparison of required check sets.
 pub mod ratchet;
 /// Destination and declared user-split checks for text relay packets.
@@ -77,6 +81,8 @@ pub mod selector_ceiling;
 pub mod skill_gate_report;
 /// Three-arm execution-order checks under pair-specific carryover.
 pub mod three_arm_order;
+/// Hindsight gains available from identical selector-visible transcripts.
+pub mod transcript_ceiling;
 /// Restricted Unicode normalization helpers.
 pub mod unicode;
 /// Bounded file access and numeric helpers.

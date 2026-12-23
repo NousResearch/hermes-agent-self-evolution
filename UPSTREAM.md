@@ -1,12 +1,28 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`21e46df2318c` (2026-12-23). The previous recorded snapshot was
-`5fb6294e27a4`.
+`60405efee539` (2026-12-23). The previous recorded snapshot was
+`21e46df2318c`.
 
 ## Recorded delta
 
-- `5fb6294..21e46df` is **verified** as PRs #546–#549 (`21e46df2318c`,
+- `21e46df..60405ef` is **verified** as PRs #550-#552 (`60405efee539`,
+  `60405efee539e99edd97c68655c4d38ddca25023`; 7 commits, 0 Python files added):
+  - PR #550 (`ff6bf3e`, `7c531f7`): selector-transcript hindsight ceiling
+    (`transcript_ceiling`) computing exact harm frontiers, component-decomposed
+    group frontiers with certified lower/upper brackets when state caps trigger,
+    iterative container encoding, and strict mapping-order preservation
+    (`preserve_order`) in `hermes-evolve-verification`.
+  - PR #551 (`a6d307e`): matched proposal-queue replay without granting
+    statistical clearance (`queue_outcome`, `evolve verify queue-outcome`, and
+    `docs/queue-outcome.md`) enforcing pinned plan/label SHA-256 digests,
+    strict duplicate/non-finite JSON refusal, workflow-clustered confidence
+    intervals, and harm-veto checks in `hermes-evolve-verification`.
+  - PR #552 (`3520443`): exact queue-order sensitivity under matched check
+    budgets (`queue_order`, `--order-weights`) evaluating weighted random
+    arrival permutations and worst/best-case order bounds in
+    `hermes-evolve-verification`.
+- Previous delta `5fb6294..21e46df` is **verified** as PRs #546-#549 (`21e46df2318c`,
   `21e46df2318c4633b0c6fc21455b5fc063813c7f`; 15 commits, 0 Python files added):
   - PR #546 (`7570fb2`, `6323c35`, `5a1001c`): two-stage sealed code-repair
     verifier (`verified_search`) with deterministic source-to-program binding,
