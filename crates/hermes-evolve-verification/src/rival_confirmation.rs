@@ -1,0 +1,773 @@
+//! Select the best of several learned skills on one set of families, then
+//! confirm only that skill on fresh families.
+//!
+//! `check DIR --campaign-sha256 DIGEST` refuses unsound campaign plans
+//! before anything is spent, `select` names the leader from the selection
+//! ledgers and opens its confirmation ledger, and `confirm` scores that
+//! leader on fresh families. Every subcommand refuses a campaign `DIR` that
+//! is itself a symbolic link or that reaches through one in its ancestors.
+//! Each stage uses the content-placebo scorer and its attempt ledger. It
+//! runs no model. Exit codes: 0 plans are sound, leader selected or
+//! confirmed; 1 hold or unknown; 2 refused.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use num_rational::BigRational;
+use serde_json::{Map, Value};
+
+use crate::attempt_ledger::{self, Cell, LedgerOutcome, Recorded};
+use crate::content_placebo::{
+    ARMS, Comparison, PlaceboPlan, check_placebo_plan, compare_gains, round_two,
+};
+use crate::error::{Result, VerificationError};
+use crate::harness::sha256;
+use crate::json::{dumps_default, is_sha256, is_sha256_str, parse_unique};
+use crate::util::{
+    MAX_DOCUMENT_BYTES, ensure_no_symlink_components, finite_f64_value, rational_to_f64,
+    read_bounded, write_bytes,
+};
+
+/// Limit of the claim supported by this report.
+pub const SCOPE: &str = "recorded rival campaign only; not permission to apply";
+/// The two stages of a campaign, in the order they run.
+pub const STAGES: [&str; 2] = ["select", "confirm"];
+/// Plan fields that may differ between the two stages of one rival.
+const PANEL: [&str; 3] = ["tasks_sha256", "families", "repeats"];
+/// Plan fields that may differ between rivals in one stage.
+const RIVAL: [&str; 4] = ["arms", "terms", "learned_from", "matched_sha256"];
+
+fn value_error(message: impl Into<String>) -> VerificationError {
+    VerificationError::Value(message.into())
+}
+
+/// One learned skill in the campaign: its two pinned stage plans, its texts
+/// and the matched-baselines report that cleared it.
+pub struct Rival {
+    /// Folder name inside the campaign directory.
+    name: String,
+    /// The selection-stage placebo plan.
+    select: Value,
+    /// The confirmation-stage placebo plan.
+    confirm: Value,
+    /// The three arm texts.
+    texts: Value,
+    /// The matched-baselines plan the texts follow.
+    matched_plan: Value,
+    /// The matched-baselines report.
+    matched: Value,
+    /// Digest of the selection plan file.
+    select_sha256: String,
+    /// Digest of the confirmation plan file.
+    confirm_sha256: String,
+}
+
+impl Rival {
+    /// The rival's folder name inside the campaign directory.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// One stage's plan, identified by its stage name.
+    pub fn plan(&self, stage: &str) -> &Value {
+        if stage == "select" {
+            &self.select
+        } else {
+            &self.confirm
+        }
+    }
+
+    /// One stage's plan file digest, identified by its stage name.
+    pub fn plan_sha256(&self, stage: &str) -> &str {
+        if stage == "select" {
+            &self.select_sha256
+        } else {
+            &self.confirm_sha256
+        }
+    }
+}
+
+/// Rival names are strict lowercase folder names, so no name can carry a
+/// path separator, a parent reference, a dot, a NUL, an absolute path or an
+/// empty string out of the campaign folder.
+fn is_rival_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    match characters.next() {
+        Some(first) if first.is_ascii_lowercase() || first.is_ascii_digit() => {}
+        _ => return false,
+    }
+    characters.all(|character| {
+        character.is_ascii_lowercase()
+            || character.is_ascii_digit()
+            || matches!(character, '-' | '_')
+    })
+}
+
+/// Parse a strict JSON document from raw bytes.
+fn parse_document(raw: &[u8]) -> Result<Value> {
+    let text =
+        std::str::from_utf8(raw).map_err(|error| value_error(format!("invalid utf-8: {error}")))?;
+    parse_unique(text)
+}
+
+/// Compare two objects ignoring the given keys.
+fn same(a: &Value, b: &Value, free: &[&str], why: &str) -> Result<()> {
+    fn strip<'a>(value: &'a Value, free: &[&str]) -> BTreeMap<&'a str, &'a Value> {
+        value.as_object().map_or_default(|object| {
+            object
+                .iter()
+                .filter(|(key, _)| !free.contains(&key.as_str()))
+                .map(|(key, value)| (key.as_str(), value))
+                .collect()
+        })
+    }
+    if strip(a, free) == strip(b, free) {
+        Ok(())
+    } else {
+        Err(value_error(why))
+    }
+}
+
+/// Refuse a rival folder that is not a real directory, so no rival name can
+/// reach files outside the campaign through a symbolic link.
+fn check_rival_folder(folder: &Path, name: &str) -> Result<()> {
+    let path = folder.join(name);
+    let metadata = fs::symlink_metadata(&path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(value_error(format!(
+            "symbolic link refused: {}",
+            path.display()
+        )));
+    }
+    if !metadata.is_dir() {
+        return Err(value_error(format!(
+            "expected a directory: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Read one campaign file, refusing symbolic links and oversized files.
+fn read_campaign_file(folder: &Path, name: &str, file: &str) -> Result<Vec<u8>> {
+    read_bounded(&folder.join(name).join(file), MAX_DOCUMENT_BYTES)
+}
+
+/// Build an all-unfinished panel for one plan: every planned cell holds one
+/// attempt without a score.
+fn blank_panel(placebo: &PlaceboPlan<'_>) -> Recorded {
+    let mut cells: Vec<(Cell, Vec<Value>)> = Vec::new();
+    let mut index = 0_i64;
+    for arm in ARMS {
+        for (task, variants) in &placebo.tasks {
+            for variant in variants {
+                for repeat in 0..placebo.repeats {
+                    let mut attempt = Map::new();
+                    attempt.insert("run".to_owned(), Value::from(index.to_string()));
+                    attempt.insert("passed".to_owned(), Value::Null);
+                    cells.push((
+                        (
+                            (*arm).to_owned(),
+                            (*task).to_owned(),
+                            (*variant).to_owned(),
+                            repeat,
+                        ),
+                        vec![Value::Object(attempt)],
+                    ));
+                    index += 1;
+                }
+            }
+        }
+    }
+    Recorded::from_cells(cells)
+}
+
+/// Score one stage's recorded cells against its plan and matched report,
+/// ranking the selection stage by exact unrounded gains.
+fn score(rival: &Rival, stage: &str, cells: &Recorded) -> Result<Comparison> {
+    let plan = rival.plan(stage);
+    let mut results = Map::new();
+    for field in ["tasks_sha256", "grader_sha256"] {
+        results.insert(
+            field.to_owned(),
+            plan.get(field)
+                .cloned()
+                .ok_or_else(|| value_error("plan has missing or extra fields"))?,
+        );
+    }
+    results.insert("rows".to_owned(), attempt_ledger::rows_value(cells)?);
+    compare_gains(
+        plan,
+        &rival.texts,
+        &Value::Object(results),
+        &rival.matched_plan,
+        &rival.matched,
+        Some(cells),
+        stage == "select",
+    )
+}
+
+/// Sum one per-arm count map in a placebo report.
+fn per_arm_total(report: &Value, field: &str) -> Result<u64> {
+    let counts = report
+        .get(field)
+        .and_then(Value::as_object)
+        .ok_or_else(|| value_error("placebo report is malformed"))?;
+    let mut total = 0_u64;
+    for count in counts.values() {
+        let count = count
+            .as_u64()
+            .ok_or_else(|| value_error("placebo report is malformed"))?;
+        total = total
+            .checked_add(count)
+            .ok_or_else(|| value_error("row count exceeds the JSON integer range"))?;
+    }
+    Ok(total)
+}
+
+/// Read one stage's ledger and refuse any run ID already recorded in another
+/// ledger.
+fn read_ledger(
+    folder: &Path,
+    rival: &Rival,
+    stage: &str,
+    runs: &mut BTreeSet<String>,
+) -> Result<(Recorded, String)> {
+    let raw = read_bounded(
+        &folder.join(rival.name()).join(format!("{stage}.jsonl")),
+        MAX_DOCUMENT_BYTES,
+    )?;
+    let cells = attempt_ledger::read(raw.as_slice(), rival.plan(stage), rival.plan_sha256(stage))?;
+    for (_, group) in cells.cells() {
+        for one in group {
+            let run = one
+                .get("run")
+                .and_then(Value::as_str)
+                .ok_or_else(|| value_error("run is unnamed or reused"))?;
+            if !runs.insert(run.to_owned()) {
+                return Err(value_error("one run is recorded in two ledgers"));
+            }
+        }
+    }
+    Ok((cells, sha256(&raw)))
+}
+
+/// Refuse rivals whose confirmation ledger already exists.
+fn no_confirmation(folder: &Path, names: &[&str]) -> Result<()> {
+    for name in names {
+        if fs::symlink_metadata(folder.join(name).join("confirm.jsonl")).is_ok() {
+            return Err(value_error(format!(
+                "{name}: confirmation was already started"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Convert a name-to-digest map into a JSON object.
+fn digest_values(digests: BTreeMap<String, String>) -> Value {
+    Value::Object(
+        digests
+            .into_iter()
+            .map(|(name, digest)| (name, Value::from(digest)))
+            .collect(),
+    )
+}
+
+/// Convert a name-to-count map into a JSON object.
+fn count_values(counts: BTreeMap<String, u64>) -> Value {
+    Value::Object(
+        counts
+            .into_iter()
+            .map(|(name, count)| (name, Value::from(count)))
+            .collect(),
+    )
+}
+
+/// Read every pinned plan and refuse a campaign whose runs could not count.
+///
+/// Every check that needs no outcome runs here, before anything is spent. The
+/// campaign folder itself and every existing ancestor must be reached without
+/// symbolic links, so no campaign file can be read or written through one.
+///
+/// # Errors
+///
+/// Returns [`VerificationError::Value`] for an unpinned or unsound campaign
+/// and [`VerificationError::Io`] when a pinned file cannot be read.
+#[allow(clippy::cognitive_complexity)]
+#[allow(clippy::too_many_lines)]
+pub fn load(folder: &Path, pin: &str) -> Result<Vec<Rival>> {
+    ensure_no_symlink_components(folder)?;
+    let raw = read_bounded(&folder.join("campaign.json"), MAX_DOCUMENT_BYTES)?;
+    if !is_sha256_str(pin) || sha256(&raw) != pin {
+        return Err(value_error("campaign digest mismatch"));
+    }
+    let campaign = parse_document(&raw)?;
+    let campaign_object = campaign
+        .as_object()
+        .ok_or_else(|| value_error("campaign must list at least two rivals and nothing else"))?;
+    if campaign_object.len() != 1 || !campaign_object.contains_key("rivals") {
+        return Err(value_error(
+            "campaign must list at least two rivals and nothing else",
+        ));
+    }
+    let entries = campaign_object
+        .get("rivals")
+        .and_then(Value::as_array)
+        .ok_or_else(|| value_error("campaign must list at least two rivals and nothing else"))?;
+    if entries.len() < 2 {
+        return Err(value_error(
+            "campaign must list at least two rivals and nothing else",
+        ));
+    }
+    let mut rivals: Vec<Rival> = Vec::new();
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for entry in entries {
+        let entry = entry
+            .as_object()
+            .ok_or_else(|| value_error("rival has missing or extra fields"))?;
+        if entry.len() != 3
+            || !["name", "select_sha256", "confirm_sha256"]
+                .iter()
+                .all(|field| entry.contains_key(*field))
+        {
+            return Err(value_error("rival has missing or extra fields"));
+        }
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| value_error("rival names must be distinct lowercase folder names"))?;
+        if !is_rival_name(name) || !names.insert(name.to_owned()) {
+            return Err(value_error(
+                "rival names must be distinct lowercase folder names",
+            ));
+        }
+        check_rival_folder(folder, name)?;
+        let raw_select = read_campaign_file(folder, name, "select.json")?;
+        let raw_confirm = read_campaign_file(folder, name, "confirm.json")?;
+        let raw_texts = read_campaign_file(folder, name, "texts.json")?;
+        let raw_matched_plan = read_campaign_file(folder, name, "matched-plan.json")?;
+        let raw_matched = read_campaign_file(folder, name, "matched.json")?;
+        let matched_digest = sha256(&raw_matched);
+        let matched_plan_digest = sha256(&raw_matched_plan);
+        let rival = Rival {
+            name: name.to_owned(),
+            select: parse_document(&raw_select)?,
+            confirm: parse_document(&raw_confirm)?,
+            texts: parse_document(&raw_texts)?,
+            matched_plan: parse_document(&raw_matched_plan)?,
+            matched: parse_document(&raw_matched)?,
+            select_sha256: sha256(&raw_select),
+            confirm_sha256: sha256(&raw_confirm),
+        };
+        for stage in STAGES {
+            let (plan, plan_digest, field) = if stage == "select" {
+                (&rival.select, rival.select_sha256.as_str(), "select_sha256")
+            } else {
+                (
+                    &rival.confirm,
+                    rival.confirm_sha256.as_str(),
+                    "confirm_sha256",
+                )
+            };
+            let pinned = entry
+                .get(field)
+                .ok_or_else(|| value_error("rival has missing or extra fields"))?;
+            if !is_sha256(pinned) || pinned.as_str() != Some(plan_digest) {
+                return Err(value_error(format!("{name}: {stage} plan digest mismatch")));
+            }
+            let placebo = check_placebo_plan(plan)?;
+            if plan.get("matched_sha256").and_then(Value::as_str) != Some(matched_digest.as_str()) {
+                return Err(value_error(format!(
+                    "{name}: matched report digest mismatch"
+                )));
+            }
+            if plan.get("attempt_ledger") != Some(&Value::Bool(true)) {
+                return Err(value_error(format!(
+                    "{name}: {stage} plan must set attempt_ledger"
+                )));
+            }
+            // Score an all-unfinished panel: every check that needs no outcome
+            // runs before money is spent.
+            let blank = blank_panel(&placebo);
+            let scored = score(&rival, stage, &blank)?;
+            let decision = scored
+                .report
+                .get("decision")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if decision != "unknown" {
+                return Err(value_error(format!(
+                    "{name}: matched baselines did not clear"
+                )));
+            }
+        }
+        if rival.matched.get("plan_sha256").and_then(Value::as_str)
+            != Some(matched_plan_digest.as_str())
+        {
+            return Err(value_error(format!(
+                "{name}: matched report used another plan"
+            )));
+        }
+        same(
+            &rival.select,
+            &rival.confirm,
+            &PANEL,
+            &format!("{name}: stages differ in more than their tasks"),
+        )?;
+        rivals.push(rival);
+    }
+    let first = rivals
+        .first()
+        .ok_or_else(|| value_error("campaign must list at least two rivals and nothing else"))?;
+    for rival in &rivals {
+        for stage in STAGES {
+            same(
+                rival.plan(stage),
+                first.plan(stage),
+                &RIVAL,
+                &format!(
+                    "{}: rivals must share the {stage} panel, settings and limits",
+                    rival.name
+                ),
+            )?;
+        }
+    }
+    let mut learned: BTreeSet<&str> = BTreeSet::new();
+    for rival in &rivals {
+        let digest = rival
+            .select
+            .pointer("/arms/learned")
+            .and_then(Value::as_str)
+            .ok_or_else(|| value_error("plan must name the four arms, with no skill for absent"))?;
+        learned.insert(digest);
+    }
+    if learned.len() != rivals.len() {
+        return Err(value_error("two rivals are the same skill"));
+    }
+    let select_plan = first.plan("select");
+    let confirm_plan = first.plan("confirm");
+    if select_plan.get("tasks_sha256") == confirm_plan.get("tasks_sha256") {
+        return Err(value_error("both stages use one task set"));
+    }
+    let family_names = |plan: &Value| -> Result<BTreeSet<String>> {
+        plan.get("families")
+            .and_then(Value::as_object)
+            .ok_or_else(|| value_error("plan needs named task families"))
+            .map(|families| families.keys().cloned().collect())
+    };
+    let task_names = |plan: &Value| -> Result<BTreeSet<String>> {
+        let families = plan
+            .get("families")
+            .and_then(Value::as_object)
+            .ok_or_else(|| value_error("plan needs named task families"))?;
+        let mut tasks = BTreeSet::new();
+        for members in families.values() {
+            let members = members
+                .as_object()
+                .ok_or_else(|| value_error("each family needs named tasks"))?;
+            for task in members.keys() {
+                tasks.insert(task.clone());
+            }
+        }
+        Ok(tasks)
+    };
+    if !family_names(select_plan)?.is_disjoint(&family_names(confirm_plan)?) {
+        return Err(value_error("a selection family is used for confirmation"));
+    }
+    if !task_names(select_plan)?.is_disjoint(&task_names(confirm_plan)?) {
+        return Err(value_error("a selection task is used for confirmation"));
+    }
+    Ok(rivals)
+}
+
+/// Rank by the smallest of the three control gains. Ties go to the rival
+/// listed first.
+///
+/// Gains rank by exact unrounded value; the displayed scores round only for
+/// reading, so close gains can look identical without being tied.
+///
+/// # Errors
+///
+/// Returns [`VerificationError::Value`] for unsound evidence and
+/// [`VerificationError::Io`] when a ledger cannot be read.
+#[allow(clippy::cognitive_complexity)]
+#[allow(clippy::too_many_lines)]
+fn choose_with_runs(
+    folder: &Path,
+    rivals: &[Rival],
+    pin: &str,
+) -> Result<(Value, BTreeSet<String>)> {
+    let mut runs: BTreeSet<String> = BTreeSet::new();
+    let mut ledgers: BTreeMap<String, String> = BTreeMap::new();
+    let mut unscored: BTreeMap<String, u64> = BTreeMap::new();
+    let mut retried: BTreeMap<String, u64> = BTreeMap::new();
+    let mut gains: Vec<(String, BigRational)> = Vec::new();
+    for rival in rivals {
+        let (cells, digest) = read_ledger(folder, rival, "select", &mut runs)?;
+        ledgers.insert(rival.name.clone(), digest);
+        let got = score(rival, "select", &cells)?;
+        unscored.insert(
+            rival.name.clone(),
+            per_arm_total(&got.report, "unscored_rows")?,
+        );
+        retried.insert(
+            rival.name.clone(),
+            per_arm_total(&got.report, "retried_rows")?,
+        );
+        if !got.gains.is_empty() {
+            let worst = got
+                .gains
+                .values()
+                .min()
+                .ok_or_else(|| value_error("placebo report is malformed"))?;
+            gains.push((rival.name.clone(), worst.clone()));
+        }
+    }
+    let mut report = Map::new();
+    report.insert("scope".to_owned(), Value::from(SCOPE));
+    report.insert("campaign_sha256".to_owned(), Value::from(pin));
+    report.insert("ledgers_sha256".to_owned(), digest_values(ledgers));
+    report.insert("unscored_rows".to_owned(), count_values(unscored.clone()));
+    report.insert("retried_rows".to_owned(), count_values(retried));
+    if unscored.values().any(|count| *count > 0) {
+        // Show no gains: they could steer which rows get retried.
+        report.insert("decision".to_owned(), Value::from("unknown"));
+        report.insert("winner".to_owned(), Value::Null);
+        return Ok((Value::Object(report), runs));
+    }
+    // Round only for display: close gains can look identical without being
+    // tied.
+    let mut shown = Map::new();
+    let mut best: Option<BigRational> = None;
+    let mut winner: Option<String> = None;
+    for (name, gain) in &gains {
+        let display = finite_f64_value(round_two(rational_to_f64(gain)?)?)?;
+        shown.insert(name.clone(), display);
+        let better = best.as_ref().is_none_or(|best| gain > best);
+        if better {
+            best = Some(gain.clone());
+            winner = Some(name.clone());
+        }
+    }
+    let Some(winner) = winner else {
+        return Err(value_error("no rival has a gain over every control"));
+    };
+    report.insert("decision".to_owned(), Value::from("selected"));
+    report.insert("winner".to_owned(), Value::from(winner));
+    report.insert("gain_points".to_owned(), Value::Object(shown));
+    Ok((Value::Object(report), runs))
+}
+
+/// Rank the rivals by their selection ledgers and report the leader.
+///
+/// # Errors
+///
+/// Returns [`VerificationError::Value`] for unsound evidence and
+/// [`VerificationError::Io`] when a ledger cannot be read.
+pub fn choose(folder: &Path, rivals: &[Rival], pin: &str) -> Result<Value> {
+    choose_with_runs(folder, rivals, pin).map(|(report, _)| report)
+}
+
+/// Name the leader, record the selection, and open its confirmation ledger.
+///
+/// Refuses when a leader was already selected or any rival already started
+/// its confirmation. The campaign folder itself and every existing ancestor
+/// must be reached without symbolic links.
+///
+/// # Errors
+///
+/// Returns [`VerificationError::Value`] when the selection cannot be made
+/// from the ledgers and [`VerificationError::Io`] on filesystem failures.
+pub fn select(folder: &Path, rivals: &[Rival], pin: &str) -> Result<Value> {
+    ensure_no_symlink_components(folder)?;
+    if fs::symlink_metadata(folder.join("selection.json")).is_ok() {
+        return Err(value_error("a leader was already selected"));
+    }
+    let names: Vec<&str> = rivals.iter().map(Rival::name).collect();
+    no_confirmation(folder, &names)?;
+    let (report, _) = choose_with_runs(folder, rivals, pin)?;
+    let winner = report
+        .get("winner")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty());
+    if let Some(winner) = winner {
+        let bytes = dumps_default(&report)?;
+        write_bytes(&folder.join("selection.json"), bytes.as_bytes(), true)?;
+        let rival = rivals
+            .iter()
+            .find(|rival| rival.name() == winner)
+            .ok_or_else(|| value_error("rival names must be distinct lowercase folder names"))?;
+        attempt_ledger::create(
+            &folder.join(winner).join("confirm.jsonl"),
+            rival.plan("confirm"),
+            rival.plan_sha256("confirm"),
+        )?;
+    }
+    Ok(report)
+}
+
+/// Score the selected leader's confirmation ledger on fresh families.
+///
+/// The selection record must still follow from the selection ledgers, and no
+/// other rival may have started a confirmation. The campaign folder itself
+/// and every existing ancestor must be reached without symbolic links.
+///
+/// # Errors
+///
+/// Returns [`VerificationError::Value`] for unsound evidence and
+/// [`VerificationError::Io`] on filesystem failures.
+pub fn confirm(folder: &Path, rivals: &[Rival], pin: &str) -> Result<Value> {
+    ensure_no_symlink_components(folder)?;
+    let raw = read_bounded(&folder.join("selection.json"), MAX_DOCUMENT_BYTES)?;
+    let (chosen, mut runs) = choose_with_runs(folder, rivals, pin)?;
+    if parse_document(&raw)? != chosen {
+        return Err(value_error(
+            "selection record does not follow from the selection ledgers",
+        ));
+    }
+    let name = chosen
+        .get("winner")
+        .and_then(Value::as_str)
+        .ok_or_else(|| value_error("selection record has no winner"))?;
+    let rival = rivals
+        .iter()
+        .find(|rival| rival.name() == name)
+        .ok_or_else(|| value_error("rival names must be distinct lowercase folder names"))?;
+    let others: Vec<&str> = rivals
+        .iter()
+        .map(Rival::name)
+        .filter(|other| *other != name)
+        .collect();
+    no_confirmation(folder, &others)?;
+    let (cells, digest) = read_ledger(folder, rival, "confirm", &mut runs)?;
+    let mut report = score(rival, "confirm", &cells)?.report;
+    let object = report
+        .as_object_mut()
+        .ok_or_else(|| value_error("placebo report is malformed"))?;
+    object.insert("scope".to_owned(), Value::from(SCOPE));
+    object.insert("winner".to_owned(), Value::from(name));
+    object.insert("campaign_sha256".to_owned(), Value::from(pin));
+    object.insert("selection_sha256".to_owned(), Value::from(sha256(&raw)));
+    object.insert("attempts_sha256".to_owned(), Value::from(digest));
+    Ok(report)
+}
+
+/// Parsed arguments of one rival-confirmation subcommand.
+struct RivalArgs {
+    folder: PathBuf,
+    campaign_sha256: String,
+}
+
+fn parse_rival_args(tokens: &[String]) -> Result<RivalArgs> {
+    let mut folder: Option<String> = None;
+    let mut campaign: Option<String> = None;
+    let mut index = 0_usize;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if let Some(rest) = token.strip_prefix("--") {
+            let (name, inline) = match rest.split_once('=') {
+                Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
+                None => (rest.to_owned(), None),
+            };
+            if name != "campaign-sha256" {
+                return Err(value_error(format!("unrecognized option: --{name}")));
+            }
+            let value = if let Some(value) = inline {
+                index += 1;
+                value
+            } else {
+                let Some(value) = tokens.get(index + 1) else {
+                    return Err(value_error("expected a value for --campaign-sha256"));
+                };
+                index += 2;
+                value.clone()
+            };
+            if campaign.replace(value).is_some() {
+                return Err(value_error("repeated option --campaign-sha256"));
+            }
+        } else {
+            if folder.is_some() {
+                return Err(value_error("expected one campaign folder"));
+            }
+            folder = Some(token.clone());
+            index += 1;
+        }
+    }
+    Ok(RivalArgs {
+        folder: PathBuf::from(
+            folder.ok_or_else(|| value_error("missing required campaign folder"))?,
+        ),
+        campaign_sha256: campaign
+            .ok_or_else(|| value_error("missing required option --campaign-sha256"))?,
+    })
+}
+
+/// Run one rival-confirmation subcommand and capture its output.
+///
+/// `check DIR --campaign-sha256 DIGEST` refuses unsound plans, `select DIR
+/// --campaign-sha256 DIGEST` writes `selection.json` and opens the winner's
+/// confirmation ledger, and `confirm DIR --campaign-sha256 DIGEST` scores
+/// that ledger.
+pub fn run_with_output(args: &[String]) -> LedgerOutcome {
+    let result = (|| -> Result<LedgerOutcome> {
+        let Some(command) = args.first() else {
+            return Err(value_error("missing command"));
+        };
+        if !matches!(command.as_str(), "check" | "select" | "confirm") {
+            return Err(value_error(format!("unknown command: {command}")));
+        }
+        let parsed = parse_rival_args(&args[1..])?;
+        let rivals = load(&parsed.folder, &parsed.campaign_sha256)?;
+        let report = match command.as_str() {
+            "check" => {
+                let mut report = Map::new();
+                report.insert("scope".to_owned(), Value::from(SCOPE));
+                report.insert("decision".to_owned(), Value::from("ready"));
+                report.insert(
+                    "rivals".to_owned(),
+                    Value::Array(
+                        rivals
+                            .iter()
+                            .map(|rival| Value::from(rival.name().to_owned()))
+                            .collect(),
+                    ),
+                );
+                Value::Object(report)
+            }
+            "select" => select(&parsed.folder, &rivals, &parsed.campaign_sha256)?,
+            _ => confirm(&parsed.folder, &rivals, &parsed.campaign_sha256)?,
+        };
+        let decision = report
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let code = i32::from(!matches!(
+            decision,
+            "ready" | "selected" | "content_supported"
+        ));
+        Ok(LedgerOutcome {
+            exit_code: code,
+            stdout: format!("{}\n", dumps_default(&report)?),
+            stderr: String::new(),
+        })
+    })();
+    match result {
+        Ok(outcome) => outcome,
+        Err(error) => LedgerOutcome {
+            exit_code: 2,
+            stdout: String::new(),
+            stderr: format!("integrity failure: {}: {}\n", error.kind_name(), error),
+        },
+    }
+}
+
+/// Run one rival-confirmation subcommand, print its output, and return the
+/// code.
+pub fn run(args: &[String]) -> i32 {
+    let outcome = run_with_output(args);
+    print!("{}", outcome.stdout);
+    eprint!("{}", outcome.stderr);
+    outcome.exit_code
+}

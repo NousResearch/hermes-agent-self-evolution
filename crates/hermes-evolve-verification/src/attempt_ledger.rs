@@ -106,6 +106,11 @@ impl Recorded {
     pub fn cells(&self) -> &[(Cell, Vec<Value>)] {
         &self.cells
     }
+
+    /// Build a recorded panel directly from cells and their attempts.
+    pub(crate) fn from_cells(cells: Vec<(Cell, Vec<Value>)>) -> Self {
+        Self { cells }
+    }
 }
 
 /// Where one started run's attempt record lives inside `cells`.

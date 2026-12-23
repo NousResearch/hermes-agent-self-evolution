@@ -4,13 +4,32 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 68 | 0 | 0 | 1 | 69 |
+| 69 | 0 | 0 | 1 | 70 |
 
-Scope: PAR-01 through PAR-69.
+Scope: PAR-01 through PAR-70.
 
-Upstream reference: `56eeb7650341`.
+Upstream reference: `f60cf0c3ed1a`.
 
-Current delta: `026ffd0..56eeb76` is **verified** with PRs #560-#561:
+Current delta: `56eeb76..f60cf0c3` is **verified** with PR #562:
+learned-rival selection separated from fresh-family confirmation (`PAR-70`).
+The placebo comparison now carries the exact unrounded rational gain over
+each control out of its report (`content_placebo::compare_gains`), so
+`rival_confirmation` ranks rivals by the smallest exact gain across the
+three controls and only the displayed `gain_points` round to two decimals,
+with ties going to the rival listed first. The command pins `campaign.json`
+by SHA-256, validates strict lowercase rival folder names, refuses symbolic
+links and oversized files, replays every outcome-free check on an
+all-unfinished panel before anything is spent, requires per-stage plans
+pinned by digest that set `attempt_ledger` and whose matched report cleared,
+enforces shared stage panels, settings and limits, requires distinct
+learned skills and disjoint stage families, tasks and task-set digests,
+refuses run IDs recorded in two ledgers, writes `selection.json` atomically
+with exclusive creation, opens only the winner's confirmation ledger, and
+requires the selection record to follow from the selection ledgers on
+confirmation. Contract tests port every upstream case plus path-traversal,
+symlink-escape, oversized-file and exact tie-break hardening.
+
+Previous delta: `026ffd0..56eeb76` is **verified** with PRs #560-#561:
 learned-text placebo comparison over fresh task families (`PAR-68`) and
 pre-launch attempt recording with retry reconciliation (`PAR-69`). The
 placebo command enforces stripped, digest-pinned control texts within 2% in
@@ -89,7 +108,7 @@ Earlier history: the prior revision ported `02dd285b8dfbd8c7ac08f7c321956392adbc
 | format | PASS - `cargo fmt --all -- --check` |
 | lint | PASS - `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings across 20 library crates and the root package) |
 | docs | PASS - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` |
-| tests | PASS - `cargo test --workspace --locked` (1,340 passed, 0 failed, 0 ignored across all 21 workspace packages, with 0 tracked Python files) |
+| tests | PASS - `cargo test --workspace --locked` (1,364 passed, 0 failed, 0 ignored across all 21 workspace packages, with 0 tracked Python files) |
 | advisories | PASS - `cargo audit` (0 vulnerabilities across 160 crate dependencies; 1 unmaintained warning: `unsafe-libyaml 0.2.11`, `RUSTSEC-2024-0449`) |
 | policy | PASS - `cargo deny check` (`advisories ok, bans ok, licenses ok, sources ok`) |
 
@@ -177,3 +196,4 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-67 | targets | preserving user-authored baseline Covers clauses during offline optimization | verified | PR #544 (`1e20993`); `targets::search::find_covers_tail` anchors edits strictly after `suite.target.text` when present so author-written `Covers:` lines stay untouched while appended terms remain editable; `policy_and_search` covers all four upstream baseline endings |
 | PAR-68 | verification | learned-text placebo comparison against reminder and plain-text controls | verified | PR #560 (`4925ece`); `verification::content_placebo` and `evolve verify content-placebo` enforce stripped digest-pinned texts, 2% byte and word matching, key-term presence and absence, eight-word overlap, one-line reminder bounds, matched task-set and run non-reuse, per-arm request and retry accounting, and one-sided family-permutation contrasts at `min_gain_points` with p < 0.05, counting retried rows against the learned text; `content_placebo_contracts` covers the supported decision, every control hold, small significant gains, family-unit evidence, repeat scoring, matched holds, retry worst cases, unscored rows, all 49 refusal faults, plan pinning, and plans without the ledger key; `docs/content-placebo.md` records rules and limits |
 | PAR-69 | verification | pre-launch attempt recording and retry reconciliation for placebo panels | verified | PR #561 (`56eeb76`); `verification::attempt_ledger` and `evolve verify attempt-ledger new|run|results` keep an append-only newline-acknowledged JSONL ledger with an exclusive-create header, per-cell advisory locks through std `File::lock`/`try_lock`, crash-safe truncation of half-written lines, a start line on disk before launch, scored-run and attempt-limit refusals before launch, and unfinished `{"run", "passed": null}` attempts that consume the limit; `content-placebo --attempts` requires the ledger exactly when the plan sets `attempt_ledger`, refuses results that omit, add, move or change recorded runs, and reports `unfinished_attempts` with lower-bound request totals; `attempt_ledger_contracts` covers live overlap refusal, nonzero-exit failures, complete panels, lost runs, start-line durability, refusals leaving no line, half-written lines, and all four results-vs-ledger faults |
+| PAR-70 | verification | learned-rival selection and fresh-family confirmation | verified | PR #562 (`f60cf0c3ed1a`); `verification::content_placebo::compare_gains` carries the exact unrounded rational gain over each control out of the report while display values round to two decimals; `verification::rival_confirmation` and `evolve verify rival-confirmation check, select and confirm DIR --campaign-sha256 DIGEST` pin `campaign.json` by digest, validate strict lowercase rival folder names, refuse symlinked rival folders and oversized or symlinked files, replay every outcome-free check on an all-unfinished panel before anything is spent, require pinned stage plans that set `attempt_ledger` and whose matched report cleared, enforce shared stage panels, settings and limits, require distinct learned skills and disjoint stage families, tasks and task-set digests, refuse run IDs recorded in two ledgers, write `selection.json` atomically with exclusive creation, open only the winner's confirmation ledger, and require the selection record to follow from the selection ledgers on confirmation; `rival_confirmation_contracts` covers the confirmed leader, the lucky-leader hold, first-listed ties, close gains that display alike but rank exactly, smallest-gain ranking, unscored and retried selections and confirmations, unfinished stages, all unsound-plan refusals, campaign pinning, duplicate skills, failed matched reports, changed matched plans, and path-traversal, symlink-escape, oversized-file and exact tie-break hardening; `docs/content-placebo.md` records the campaign rules |

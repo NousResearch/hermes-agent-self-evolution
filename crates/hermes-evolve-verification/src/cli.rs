@@ -1897,6 +1897,17 @@ fn dispatch(transport: &dyn CliTransport, command: &str, rest: &[String]) -> Res
             stderr: outcome.stderr,
         });
     }
+    if command == "rival-confirmation" {
+        // The campaign reader opens ledgers and writes the selection record,
+        // so it owns the filesystem directly instead of the injected
+        // transport.
+        let outcome = crate::rival_confirmation::run_with_output(rest);
+        return Ok(CliOutcome {
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        });
+    }
     if let Some(outcome) = dispatch_harness(transport, command, rest)? {
         return Ok(outcome);
     }

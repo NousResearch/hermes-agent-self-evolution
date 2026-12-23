@@ -1,11 +1,37 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`56eeb76` (2026-12-23). The previous recorded snapshot was
-`026ffd0624c2`.
+`f60cf0c` (2026-12-23). The previous recorded snapshot was
+`56eeb7650341`.
 
 ## Recorded delta
 
+- `56eeb76..f60cf0c3` is **verified** as PR #562 (`f60cf0c3ed1a`,
+  `f60cf0c3ed1ae081205ac6e1df14fb9cb2eefaa2`; 1 commit, 1 upstream Python
+  module ported in Rust):
+  - PR #562 (`f60cf0c3`): selecting learned skills separately from
+    fresh-family confirmation
+    (`docs/content-placebo.md` gained the "Choosing between several learned
+    skills" section;
+    `hermes-evolve-verification::content_placebo::compare_gains` now carries
+    the exact unrounded rational gain over each control out of the report
+    while every displayed `gain_points` still rounds to two decimals;
+    `hermes-evolve-verification::rival_confirmation` reads a pinned
+    `campaign.json`, validates strict lowercase rival folder names, refuses
+    symbolic links and oversized files, replays every outcome-free check on
+    an all-unfinished panel before anything is spent, requires per-stage
+    plans pinned by digest that set `attempt_ledger` and whose matched
+    report cleared, enforces shared stage panels, settings and limits across
+    rivals and stages, requires distinct learned skills and disjoint stage
+    families, tasks and task-set digests, refuses run IDs recorded in two
+    ledgers, ranks rivals by the smallest exact gain over the three controls
+    with ties going to the rival listed first, writes `selection.json`
+    atomically with exclusive creation, opens only the winner's confirmation
+    ledger, and requires the selection record to follow from the selection
+    ledgers on confirmation; `evolve verify rival-confirmation
+    check|select|confirm DIR --campaign-sha256 DIGEST` drives all three
+    stages with exit 0 for `ready`, `selected` and `content_supported`,
+    1 for `hold` and `unknown`, and 2 for refusals).
 - `026ffd0..56eeb76` is **verified** as PRs #560-#561 (`56eeb7650341`,
   `56eeb76503412532f30421f22c9b743fd70acdd4`; 4 commits, 2 upstream Python
   modules ported in Rust):

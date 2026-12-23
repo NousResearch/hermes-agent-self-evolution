@@ -559,7 +559,7 @@ fn cell_score(
 }
 
 /// Round like Python's `round(value, 2)` for finite values.
-fn round_two(value: f64) -> Result<f64> {
+pub(crate) fn round_two(value: f64) -> Result<f64> {
     if !value.is_finite() || value == 0.0 {
         return Ok(value);
     }
@@ -594,11 +594,14 @@ fn round_two(value: f64) -> Result<f64> {
 }
 
 /// Mean gain over equally weighted families, tested by flipping whole families.
+///
+/// Returns the report entry, whose `gain_points` is rounded for display, and
+/// the exact unrounded gain in points.
 fn contrast(
     plan: &PlaceboPlan<'_>,
     score: &BTreeMap<Cell, Option<bool>>,
     control: &str,
-) -> Result<Value> {
+) -> Result<(Value, BigRational)> {
     let repeats = BigInt::from(plan.repeats);
     let mut learned_means: Vec<BigRational> = Vec::with_capacity(plan.families.len());
     let mut control_means: Vec<BigRational> = Vec::with_capacity(plan.families.len());
@@ -639,14 +642,15 @@ fn contrast(
         ..PairedPermutationOptions::default()
     };
     let p_value = paired_permutation_pvalue_exact(&control_means, &learned_means, options)?;
+    let points = gain * BigInt::from(100);
     let margin = BigRational::from_integer(BigInt::from(plan.min_gain_points));
-    let shown = gain.clone() * BigInt::from(100) >= margin && p_value < ALPHA;
-    let gain_points = round_two(rational_to_f64(&(gain * BigInt::from(100)))?)?;
+    let shown = points >= margin && p_value < ALPHA;
+    let gain_points = round_two(rational_to_f64(&points)?)?;
     let mut entry = Map::new();
     entry.insert("gain_points".to_owned(), finite_f64_value(gain_points)?);
     entry.insert("p_value".to_owned(), finite_f64_value(p_value)?);
     entry.insert("shown".to_owned(), Value::from(shown));
-    Ok(Value::Object(entry))
+    Ok((Value::Object(entry), points))
 }
 
 /// Scores, retried cells, and request totals collected from the results rows.
@@ -826,6 +830,18 @@ fn per_arm_counts(count: impl Fn(&str) -> Result<u64>) -> Result<Value> {
     Ok(Value::Object(map))
 }
 
+/// A placebo comparison report plus the exact gains behind its display
+/// values.
+pub struct Comparison {
+    /// The JSON report; every `gain_points` is rounded for display.
+    pub report: Value,
+    /// The exact unrounded gain over each control, in points, filled only
+    /// when exact gains were requested and every row has a score. Exact
+    /// rationals compare without float precision loss, so two gains that
+    /// display alike still rank correctly.
+    pub gains: BTreeMap<String, BigRational>,
+}
+
 /// Compare a recorded placebo panel against its plan, texts, and the matched
 /// report that cleared the learned skill.
 ///
@@ -841,6 +857,31 @@ pub fn compare(
     matched: &Value,
     recorded: Option<&Recorded>,
 ) -> Result<Value> {
+    compare_gains(plan, texts, results, matched_plan, matched, recorded, false)
+        .map(|got| got.report)
+}
+
+/// Compare a recorded placebo panel, optionally carrying the exact unrounded
+/// gain over each control out of the report.
+///
+/// The report always displays rounded gains. When `exact_gains` is set and no
+/// row is unscored, `gains` holds the exact rational gain in points for every
+/// control, so a caller can rank rivals before rounding.
+///
+/// # Errors
+///
+/// Returns [`VerificationError::Value`] for malformed, extra, missing,
+/// repeated or contradictory evidence.
+#[allow(clippy::too_many_lines)]
+pub fn compare_gains(
+    plan: &Value,
+    texts: &Value,
+    results: &Value,
+    matched_plan: &Value,
+    matched: &Value,
+    recorded: Option<&Recorded>,
+    exact_gains: bool,
+) -> Result<Comparison> {
     let placebo = check_placebo_plan(plan)?;
     if placebo.object.contains_key("attempt_ledger") != recorded.is_some() {
         return Err(value_error(
@@ -926,14 +967,19 @@ pub fn compare(
         reasons.push("unscored rows".to_owned());
         report.insert("reasons".to_owned(), string_values(&reasons));
         report.insert("against".to_owned(), Value::Null);
-        return Ok(Value::Object(report));
+        return Ok(Comparison {
+            report: Value::Object(report),
+            gains: BTreeMap::new(),
+        });
     }
     let mut against = Map::new();
+    let mut gains = BTreeMap::new();
     for control in ARMS.iter().copied().skip(1) {
-        against.insert(
-            control.to_owned(),
-            contrast(&placebo, &panel.score, control)?,
-        );
+        let (entry, exact) = contrast(&placebo, &panel.score, control)?;
+        if exact_gains {
+            gains.insert(control.to_owned(), exact);
+        }
+        against.insert(control.to_owned(), entry);
     }
     for control in ARMS.iter().copied().skip(1) {
         let missing = against
@@ -959,6 +1005,7 @@ pub fn compare(
         }
         for control in ARMS.iter().copied().skip(1) {
             if !contrast(&placebo, &worst, control)?
+                .0
                 .get("shown")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
@@ -973,7 +1020,10 @@ pub fn compare(
     report.insert("decision".to_owned(), Value::from(decision));
     report.insert("reasons".to_owned(), string_values(&reasons));
     report.insert("against".to_owned(), Value::Object(against));
-    Ok(Value::Object(report))
+    Ok(Comparison {
+        report: Value::Object(report),
+        gains,
+    })
 }
 
 fn string_values(values: &[String]) -> Value {

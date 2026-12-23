@@ -79,6 +79,8 @@ pub mod repair_sources;
 pub mod repair_transitions;
 /// Search-replace edit footprints and their interaction plans.
 pub mod replace_plan;
+/// Rival-skill selection and fresh-family confirmation.
+pub mod rival_confirmation;
 /// Required scope evidence validation against pipeline runs.
 pub mod scope_evidence;
 /// Exact rational selection bounds and suggestions.

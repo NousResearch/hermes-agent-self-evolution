@@ -117,10 +117,15 @@ pub fn read_text(path: &Path, max: u64) -> Result<String> {
 /// existing ancestor is rejected when it is a symbolic link. The target must
 /// be absent or a regular non-symlink file. Bytes are written to a sibling
 /// temporary file created exclusively with mode `0o600` on Unix, flushed and
-/// synced with [`File::sync_all`], then renamed into place. On Unix the parent
-/// directory's device and inode are verified before and after temporary file
-/// creation and again immediately before the rename; the target and temporary
-/// file are re-verified before the rename.
+/// synced with [`File::sync_all`], then published atomically. A
+/// non-exclusive write renames the temporary file over the target. An
+/// exclusive write links it into place, so a target another process created
+/// after the pre-checks fails with `AlreadyExists` instead of being
+/// overwritten, and the temporary file is removed whether the link
+/// succeeded or failed. On Unix the parent directory's device and inode are
+/// verified before and after temporary file creation and again immediately
+/// before publication; the target and temporary file are re-verified
+/// before it.
 pub fn write_bytes(path: &Path, bytes: &[u8], exclusive: bool) -> Result<()> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -187,7 +192,14 @@ fn temporary_open_options() -> OpenOptions {
     options
 }
 
-/// Write, flush, sync, re-verify, and rename a temporary file into place.
+/// Write, flush, sync, re-verify, and publish a temporary file.
+///
+/// A non-exclusive write renames the temporary file over the target. An
+/// exclusive write links it into place, which is atomic and strictly
+/// exclusive, so a target another process created between the checks above
+/// and the publication fails with `AlreadyExists` instead of being
+/// overwritten; the temporary file is removed on every path, success or
+/// failure.
 fn finish_atomic_write(
     mut file: File,
     temporary: &Path,
@@ -211,7 +223,13 @@ fn finish_atomic_write(
     ensure_no_symlink_components(target)?;
     validate_target_path(target, exclusive)?;
     verify_temporary(temporary, &opened)?;
-    fs::rename(temporary, target).map_err(VerificationError::Io)?;
+    if exclusive {
+        let linked = fs::hard_link(temporary, target);
+        let _ = fs::remove_file(temporary);
+        linked.map_err(VerificationError::Io)?;
+    } else {
+        fs::rename(temporary, target).map_err(VerificationError::Io)?;
+    }
     if let Ok(directory) = File::open(parent) {
         let _ = directory.sync_all();
     }
@@ -241,7 +259,7 @@ fn is_untrusted_symlink(path: &Path, is_leaf: bool) -> bool {
 /// `/etc` are accepted as strict ancestors of a longer path; the leaf target
 /// and every other link are refused, matching the shared trust contract in
 /// [`hermes_evolve_core::fs::is_trusted_os_symlink`].
-fn ensure_no_symlink_components(path: &Path) -> Result<()> {
+pub fn ensure_no_symlink_components(path: &Path) -> Result<()> {
     let anchored = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -282,8 +300,8 @@ fn ensure_no_symlink_components(path: &Path) -> Result<()> {
 /// and a trailing separator never reach the filesystem, a `..` component pops
 /// the walked prefix and re-probes the physical prefix it resolves through,
 /// and a trailing `..` re-checks the popped prefix as the effective leaf.
-/// Existing components must be real directories — the root-owned macOS
-/// operating-system links are accepted as strict ancestors — so a path like
+/// Existing components must be real directories - the root-owned macOS
+/// operating-system links are accepted as strict ancestors - so a path like
 /// `/var/folders/..` or `symlink/child/..` can never accept a symbolic link
 /// as its effective leaf or create a directory through one.
 fn create_dir_all_checked(path: &Path) -> Result<()> {
@@ -789,10 +807,13 @@ impl<const N: usize> StringList for [&str; N] {
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
-    use crate::error::Result;
+    use crate::error::{Result, VerificationError};
 
-    use super::{create_dir_all_checked, ensure_no_symlink_components, same_file_identity};
+    use super::{
+        create_dir_all_checked, ensure_no_symlink_components, same_file_identity, write_bytes,
+    };
 
     #[test]
     fn file_identity_compares_device_and_inode() -> Result<()> {
@@ -901,6 +922,62 @@ mod tests {
                 "{leaf} must refuse the root-owned link as its effective leaf"
             );
         }
+    }
+
+    /// Assert no sibling temporary files remain next to `name`.
+    fn assert_no_temp_files(parent: &Path, name: &str) -> Result<()> {
+        let prefix = format!(".{name}.");
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            let raw_name = entry.file_name();
+            let file_name = raw_name.to_string_lossy();
+            assert!(
+                !file_name.starts_with(prefix.as_str()),
+                "temporary file left behind: {file_name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_write_publishes_one_new_file_and_removes_its_temporary() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("selection.json");
+        write_bytes(&target, b"first", true)?;
+        assert_eq!(fs::read(&target)?, b"first");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&target)?.permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_no_temp_files(temp.path(), "selection.json")?;
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_write_refuses_an_existing_target_without_touching_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("selection.json");
+        fs::write(&target, b"existing")?;
+        let error = match write_bytes(&target, b"replacement", true) {
+            Ok(()) => {
+                return Err(VerificationError::Value(
+                    "an exclusive write must refuse an existing target".to_owned(),
+                ));
+            }
+            Err(error) => error,
+        };
+        let already_exists = match &error {
+            VerificationError::Io(error) => error.kind() == std::io::ErrorKind::AlreadyExists,
+            _ => false,
+        };
+        assert!(
+            already_exists,
+            "exclusive writes must fail with AlreadyExists: {error}"
+        );
+        assert_eq!(fs::read(&target)?, b"existing");
+        assert_no_temp_files(temp.path(), "selection.json")?;
+        Ok(())
     }
 }
 
