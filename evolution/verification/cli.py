@@ -202,6 +202,10 @@ def main(argv=None) -> int:
     sub.add_parser("trace-audit", help="compare trace reach with observed failure recall").add_argument("panel")
     sub.add_parser("blind-witness", help="select unlabeled component probes for review").add_argument("panel")
     sub.add_parser("page-coverage", help="reconcile read-only page receipts").add_argument("panel")
+    exposure = sub.add_parser("evidence-exposure", help="grade exact source rows shown before and after follow-up calls")
+    exposure.add_argument("plan")
+    exposure.add_argument("receipts")
+    exposure.add_argument("--sha256", required=True)
     a = p.parse_args(argv)
     try:
         if a.cmd == "three-arm-order":
@@ -309,6 +313,15 @@ def main(argv=None) -> int:
         if a.cmd == "page-coverage":
             from .page_coverage import check
             result = check(**_read(a.panel))
+            print(json.dumps(result, sort_keys=True))
+            return int(result["decision"] == "hold")
+        if a.cmd == "evidence-exposure":
+            from hashlib import sha256
+            from .evidence_exposure import compare
+            raw = Path(a.plan).read_bytes()
+            if sha256(raw).hexdigest() != a.sha256:
+                raise ValueError("evidence plan digest mismatch")
+            result = compare(json.loads(raw, object_pairs_hook=_unique), _read(a.receipts))
             print(json.dumps(result, sort_keys=True))
             return int(result["decision"] == "hold")
         if a.cmd == "intent-invariance":
