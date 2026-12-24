@@ -21,6 +21,7 @@ mod fsutil;
 mod pyjson;
 mod pysource;
 mod rational;
+mod unicode_tables;
 mod value;
 
 /// Shared instrument error and result types.
@@ -54,6 +55,8 @@ pub mod dispatch_contract;
 pub mod effort_contrasts;
 /// Scratch capability probes and same-action replay comparison.
 pub mod environment_parity;
+/// Grade exact source rows exposed before and after follow-up calls.
+pub mod evidence_exposure;
 /// Offline prerequisite timing screen.
 pub mod instruction_timing;
 /// Check paired runtime-insertion and human-authored intent controls.

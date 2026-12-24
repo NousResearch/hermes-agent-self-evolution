@@ -682,7 +682,7 @@ fn deadline_pipe_prose_deletion_effort_and_text_roundtrip() {
         json!("`x|y\nz`"),
     ] {
         let panel = pipe_variants::expand(&json!([ambiguous]));
-        assert!(panel.as_object().unwrap().is_empty());
+        assert_eq!(panel.as_object().unwrap().len(), 0);
     }
 
     let pairs = prose_contrast::contrasts("queue {STAMP} pending confirmation");
@@ -1397,4 +1397,495 @@ fn python_source_analysis_reexports_are_available() {
     )
     .unwrap();
     assert_ne!(variants, [] as [std::string::String; 0]);
+}
+
+mod evidence_exposure_upstream {
+    use hermes_evolve_instruments::error::InstrumentsError;
+    use hermes_evolve_instruments::evidence_exposure;
+    use serde_json::{Value, json};
+
+    const OLD: &str = "The café table is booked for 6 people.";
+    const NEW: &str = "Change of plan: make that 9 people, please.";
+    const PHRASE: &str = "make that 9 people";
+
+    fn long() -> String {
+        format!(
+            "{}Oh, and the café booking is now 9 people.",
+            "Notes. ".repeat(40)
+        )
+    }
+
+    fn row(number: i64, text: &str) -> Value {
+        json!({"id": number, "role": "user", "content": text})
+    }
+
+    fn found(rows: &[Value]) -> Value {
+        found_with(rows, "s1", "Dinner", OLD, 1)
+    }
+
+    fn found_with(rows: &[Value], session: &str, title: &str, snippet: &str, hit: i64) -> Value {
+        json!({
+            "success": true,
+            "mode": "discover",
+            "query": "booking size",
+            "results": [{
+                "session_id": session,
+                "title": title,
+                "match_message_id": hit,
+                "snippet": snippet,
+                "messages": rows,
+            }]
+        })
+    }
+
+    fn scroll(rows: &[Value]) -> Value {
+        json!({
+            "success": true,
+            "mode": "scroll",
+            "session_id": "s1",
+            "messages": rows,
+        })
+    }
+
+    fn call(reply: Value) -> Value {
+        call_args(reply, json!({"query": "booking size"}))
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn call_args(reply: Value, args: Value) -> Value {
+        json!({
+            "args": args,
+            "reply": serde_json::to_string(&reply).unwrap(),
+        })
+    }
+
+    fn plan(new: &str, phrase: &str) -> Value {
+        json!({
+            "stores": {"a": {
+                "m1": {"session": "s1", "text": OLD},
+                "m2": {"session": "s1", "text": new},
+                "m3": {"session": "s2", "text": new},
+            }},
+            "cases": [{
+                "id": "c1",
+                "group": "g1",
+                "store": "a",
+                "question": "How many seats?",
+                "required": [[{"source": "m2", "text": phrase}]],
+                "stale": [{"source": "m1", "text": "booked for 6"}],
+            }]
+        })
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn arm(calls: Vec<Value>) -> Value {
+        json!({
+            "rows": {"a": {"m1": 1, "m2": 2, "m3": 3}},
+            "calls": {"c1": calls},
+        })
+    }
+
+    fn compare_calls(
+        calls: Vec<Value>,
+        new: &str,
+        phrase: &str,
+    ) -> Result<Value, InstrumentsError> {
+        let plan = plan(new, phrase);
+        let left = arm(calls.clone());
+        let right = arm(calls);
+        evidence_exposure::compare(&plan, &json!({"control": left, "candidate": right}))
+    }
+
+    fn grade_with(
+        calls: Vec<Value>,
+        new: &str,
+        phrase: &str,
+    ) -> Result<(String, String, String, Value), InstrumentsError> {
+        let result = compare_calls(calls, new, phrase)?;
+        let case = &result["control"]["cases"]["c1"];
+        Ok((
+            result["decision"].as_str().unwrap_or_default().to_owned(),
+            case["first"].as_str().unwrap_or_default().to_owned(),
+            case["final"].as_str().unwrap_or_default().to_owned(),
+            case["completed_by"].clone(),
+        ))
+    }
+
+    fn grade(calls: Vec<Value>) -> (String, String, String, Value) {
+        grade_with(calls, NEW, PHRASE).unwrap()
+    }
+
+    #[test]
+    fn browse_names_a_session_but_not_a_scroll_anchor() {
+        let browse = call_args(
+            json!({
+                "success": true,
+                "mode": "browse",
+                "results": [{"session_id": "s1", "preview": "Dinner"}],
+            }),
+            json!({"limit": 1}),
+        );
+        let read = json!({
+            "success": true,
+            "mode": "read",
+            "session_id": "s1",
+            "messages": [row(2, NEW)],
+        });
+        let recovered = grade(vec![
+            browse.clone(),
+            call_args(read.clone(), json!({"session_id": "s1"})),
+        ]);
+        assert_eq!(recovered.2, "right");
+        assert_eq!(recovered.3, json!("other"));
+        let error = grade_with(
+            vec![
+                browse,
+                call_args(read, json!({"session_id": "s1", "around_message_id": 1})),
+            ],
+            NEW,
+            PHRASE,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("row was never delivered"));
+    }
+
+    #[test]
+    fn browse_missing_results_is_empty_but_non_array_results_fail() {
+        let browse = |reply| call_args(reply, json!({"limit": 1}));
+        let result = grade(vec![browse(json!({
+            "success": true,
+            "mode": "browse",
+        }))]);
+        assert_eq!(result.0, "evidence_only");
+        assert_eq!(result.1, "missing");
+        assert_eq!(result.2, "missing");
+        assert_eq!(result.3, Value::Null);
+
+        let error = grade_with(
+            vec![browse(json!({
+                "success": true,
+                "mode": "browse",
+                "results": null,
+            }))],
+            NEW,
+            PHRASE,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, "expected browse results");
+    }
+
+    #[test]
+    fn null_anchor_read_does_not_count_as_scroll() {
+        let read = json!({
+            "success": true,
+            "mode": "read",
+            "session_id": "s1",
+            "messages": [row(2, NEW)],
+        });
+        let result = grade(vec![
+            call(found(&[row(1, OLD)])),
+            call_args(read, json!({"session_id": "s1", "around_message_id": null})),
+        ]);
+        assert_eq!(result.2, "right");
+        assert_eq!(result.3, json!("other"));
+    }
+
+    #[test]
+    fn text_is_credited_only_to_its_exact_row() {
+        let examples = vec![
+            (
+                row(2, "Change  of plan:\n make that\u{a0}9 people, please."),
+                "right",
+            ),
+            (row(3, NEW), "invalid"),
+            (row(1, NEW), "invalid"),
+            (row(9, NEW), "invalid"),
+            (row(2, &format!("{NEW} Thanks")), "invalid"),
+            (row(2, NEW.strip_suffix('.').unwrap_or(NEW)), "invalid"),
+            (row(2, "Change of plan: make that 9\u{2026}"), "missing"),
+            (
+                row(2, "Change of plan: make that 9 people\u{2026}"),
+                "right",
+            ),
+        ];
+        for (shown, expected) in examples {
+            let reply = found_with(&[shown], "s1", "Dinner", "Session title matched: Dinner", 1);
+            assert_eq!(grade(vec![call(reply)]).1, expected);
+        }
+    }
+
+    #[test]
+    fn equivalent_unicode_matches_but_compatibility_digits_do_not() {
+        let long = long();
+        let decomposed = long.replace('é', "e\u{301}");
+        let reply = vec![call(found(&[row(2, &decomposed)]))];
+        assert_eq!(
+            grade_with(reply.clone(), &long, "café booking is now 9")
+                .unwrap()
+                .1,
+            "right"
+        );
+        let error = grade_with(reply, &long, "now \u{2079} people")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not in its source"));
+
+        let squared = "Total 10\u{b2} people";
+        assert_eq!(
+            grade_with(vec![call(found(&[row(2, squared)]))], squared, "10\u{b2}",)
+                .unwrap()
+                .1,
+            "right"
+        );
+        assert!(
+            grade_with(
+                vec![call(found(&[row(2, "Total 102 people")]))],
+                "Total 102 people",
+                "10\u{b2}",
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("not in its source")
+        );
+    }
+
+    #[test]
+    fn same_words_without_the_listed_source_hold() {
+        let replies = vec![
+            found_with(&[row(1, OLD)], "s1", NEW, OLD, 1),
+            found_with(&[row(1, OLD)], "s1", "Dinner", NEW, 1),
+            found_with(
+                &[row(3, NEW)],
+                "s2",
+                "Dinner",
+                "Session title matched: Dinner",
+                3,
+            ),
+        ];
+        for reply in replies {
+            let result = grade(vec![call(reply)]);
+            assert_eq!(result.0, "hold");
+            assert_eq!(result.1, "ambiguous");
+        }
+    }
+
+    #[test]
+    fn listed_copy_counts_and_every_group_is_needed() {
+        let mut plan = plan(NEW, PHRASE);
+        let copy = vec![call(found_with(&[row(3, NEW)], "s2", "Dinner", "none", 3))];
+        let run = |plan: &Value| {
+            evidence_exposure::compare(
+                plan,
+                &json!({"control": arm(copy.clone()), "candidate": arm(copy.clone())}),
+            )
+            .unwrap()["control"]["first"]
+                .clone()
+        };
+        plan["cases"][0]["required"][0]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"source": "m3", "text": NEW}));
+        assert_eq!(run(&plan)["right"], json!(1));
+        plan["cases"][0]["stale"] = json!([]);
+        plan["cases"][0]["required"] = json!([
+            [
+                {"source": "m2", "text": PHRASE},
+                {"source": "m3", "text": NEW},
+            ],
+            [{"source": "m1", "text": OLD}],
+        ]);
+        assert_eq!(run(&plan)["partial"], json!(1));
+    }
+
+    #[test]
+    fn leaked_answers_and_supplied_targets_are_refused() {
+        let examples = vec![
+            (
+                vec![call_args(
+                    found(&[row(2, NEW)]),
+                    json!({"query": "make that 9 PEOPLE"}),
+                )],
+                "question or call",
+            ),
+            (
+                vec![call_args(
+                    scroll(&[row(2, NEW)]),
+                    json!({"session_id": "s1", "around_message_id": 2}),
+                )],
+                "first call",
+            ),
+            (
+                vec![
+                    call(found(&[row(1, OLD)])),
+                    call_args(
+                        scroll(&[row(2, NEW)]),
+                        json!({"session_id": "s1", "around_message_id": 2}),
+                    ),
+                ],
+                "row was never",
+            ),
+            (
+                vec![
+                    call(found(&[row(1, OLD)])),
+                    call_args(
+                        found_with(&[row(3, NEW)], "s2", "Dinner", OLD, 3),
+                        json!({"session_id": "s2"}),
+                    ),
+                ],
+                "session was never",
+            ),
+        ];
+        for (calls, expected) in examples {
+            let error = grade_with(calls, NEW, PHRASE).unwrap_err().to_string();
+            assert!(error.contains(expected));
+            assert!(!error.contains('9'));
+        }
+    }
+
+    #[test]
+    fn unusable_evidence_is_refused() {
+        for (phrase, expected) in [
+            ("9 peop", "cuts a word"),
+            ("e", "repeats"),
+            (" ", "not in its source"),
+        ] {
+            let error = grade_with(vec![call(found(&[row(1, OLD)]))], NEW, phrase)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected));
+        }
+    }
+
+    #[test]
+    fn missing_rows_failed_calls_and_duplicate_ids_do_not_pass() {
+        let plan = plan(NEW, PHRASE);
+        let good = arm(vec![call(found(&[row(2, NEW)]))]);
+        let mut bad = good.clone();
+        bad["rows"]["a"].as_object_mut().unwrap().remove("m3");
+        let result = evidence_exposure::compare(
+            &plan,
+            &json!({"control": good.clone(), "candidate": bad.clone()}),
+        )
+        .unwrap();
+        assert_eq!(result["candidate"]["unstored"], json!(1));
+        assert_eq!(result["decision"], json!("hold"));
+        let clean = evidence_exposure::compare(
+            &plan,
+            &json!({"control": good.clone(), "candidate": good.clone()}),
+        )
+        .unwrap();
+        assert_eq!(clean["decision"], json!("evidence_only"));
+        assert_eq!(clean["groups"], json!(1));
+        assert_eq!(clean["identical_first_replies"], json!(1));
+        let raw = good["calls"]["c1"][0]["reply"].as_str().unwrap();
+        assert_eq!(
+            clean["control"]["cases"]["c1"]["first_bytes"],
+            json!(raw.len())
+        );
+        assert_eq!(
+            clean["control"]["cases"]["c1"]["total_bytes"],
+            json!(raw.len())
+        );
+
+        let failed = arm(vec![call(json!({"success": false, "error": "closed"}))]);
+        let result = evidence_exposure::compare(
+            &plan,
+            &json!({"control": failed, "candidate": good.clone()}),
+        )
+        .unwrap();
+        assert_eq!(result["decision"], json!("hold"));
+        bad["rows"]["a"] = json!({"m1": 1, "m2": 2, "m3": 2});
+        let error =
+            evidence_exposure::compare(&plan, &json!({"control": good.clone(), "candidate": bad}))
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("distinct"));
+    }
+
+    #[test]
+    fn unmapped_row_invalidates_its_case_not_the_run() {
+        let plan = plan(NEW, PHRASE);
+        let good = arm(vec![
+            call(found(&[row(1, OLD)])),
+            call_args(
+                scroll(&[row(2, NEW)]),
+                json!({"session_id": "s1", "around_message_id": 1}),
+            ),
+        ]);
+        let mut bad = good.clone();
+        bad["rows"]["a"].as_object_mut().unwrap().remove("m1");
+        let result =
+            evidence_exposure::compare(&plan, &json!({"control": good, "candidate": bad})).unwrap();
+        assert_eq!(result["decision"], json!("hold"));
+        assert_eq!(
+            result["candidate"]["cases"]["c1"]["final"],
+            json!("invalid")
+        );
+    }
+
+    #[test]
+    fn strict_schema_rosters_overlap_and_report_privacy() {
+        let mut plan = plan(NEW, PHRASE);
+        let good = arm(vec![call(found(&[row(2, NEW)]))]);
+        let result = evidence_exposure::compare(
+            &plan,
+            &json!({"control": good.clone(), "candidate": good.clone()}),
+        )
+        .unwrap();
+        let output = serde_json::to_string(&result).unwrap();
+        for private in [OLD, NEW, PHRASE, "booked", "people"] {
+            assert!(!output.contains(private));
+        }
+
+        let duplicate = plan["cases"][0].clone();
+        plan["cases"].as_array_mut().unwrap().push(duplicate);
+        assert!(
+            evidence_exposure::compare(
+                &plan,
+                &json!({"control": good.clone(), "candidate": good.clone()}),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate")
+        );
+        let mut plan = self::plan(NEW, PHRASE);
+        plan["cases"][0]["required"][0][0]["source"] = json!("unknown");
+        assert!(
+            evidence_exposure::compare(
+                &plan,
+                &json!({"control": good.clone(), "candidate": good.clone()}),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("unknown evidence source")
+        );
+        let mut plan = self::plan(NEW, PHRASE);
+        let overlap = plan["cases"][0]["required"][0].clone();
+        plan["cases"][0]["stale"] = overlap;
+        assert_eq!(
+            evidence_exposure::compare(
+                &plan,
+                &json!({"control": good.clone(), "candidate": good.clone()}),
+            )
+            .unwrap_err()
+            .to_string(),
+            "evidence is both required and stale"
+        );
+        let mut unknown_case = good.clone();
+        unknown_case["calls"]
+            .as_object_mut()
+            .unwrap()
+            .insert("other".to_owned(), json!([]));
+        assert_eq!(
+            evidence_exposure::compare(
+                &self::plan(NEW, PHRASE),
+                &json!({"control": unknown_case, "candidate": good}),
+            )
+            .unwrap_err()
+            .to_string(),
+            "case roster mismatch"
+        );
+    }
 }

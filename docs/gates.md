@@ -1872,6 +1872,48 @@ reads four pages but misses `a` at offset 3. The second returns that page
 then raises. Feed the full panel and then the first cell alone to the CLI;
 expect coverage and a hold respectively. This tests the local kernel only.
 
+### Did the first reply show the evidence, or only a later scroll?
+
+`evolve verify evidence-exposure plan.json receipts.json --sha256 DIGEST`
+compares two arms of a recall experiment without a model. A better scroll page
+cannot help a reader who never opens it, so first replies and all replies
+together are graded separately.
+
+The plan holds the answers. Keep it away from whatever makes the calls:
+
+- `stores`: store name to source ID to `{"session", "text"}`, for every stored row.
+- `cases`: `id`, independent `group`, `store`, `question`, `required` and `stale`.
+  Each `required` group is a list of acceptable `{"source", "text"}` items. All
+  groups must be shown. List an equivalent statement in another row as an
+  alternative if it should count. `stale` lists superseded statements.
+
+Receipts have `control` and `candidate`. Each has `rows` (store to source ID to
+integer row ID, recorded at insertion) and `calls` (case to ordered
+`{"args", "reply"}`, with the raw `session_search` reply).
+
+| Outcome | Meaning |
+|---|---|
+| `right` | Every group was shown in its own source row. |
+| `partial`, `stale`, `missing` | Some groups, only a superseded statement, or neither. |
+| `ambiguous` | The words were shown, but in a title, snippet or row that is not the listed source. |
+| `invalid` | A row's text, ID or session does not match the store. |
+
+Text matches after canonical Unicode and whitespace normalization. Case,
+punctuation and wording must match. A phrase must sit whole inside one unclipped
+piece. The command refuses evidence that repeats inside its source or cuts a word,
+questions or calls that contain evidence, and follow-ups to a row or session that no
+earlier reply showed.
+
+Exit 1 is `hold`: a lost case, an ambiguous or invalid case, a failed call or
+an unstored source. Exit 2 is unusable input. Exit 0 is `evidence_only`, never
+approval. The report has IDs, counts and bytes, not source text, so use opaque IDs.
+Count `groups`, not cases, as independent. `identical_first_replies` equal to `n`
+means only follow-ups could differ.
+
+Limits: the runner must be trusted to record rows and calls. Swapped labels on two
+rows with the same text and session cannot be detected. Compaction children,
+redacted rows and paraphrases are not supported. Seeing evidence is not using it.
+
 ## Recombining rejected Python repairs (experimental)
 
 `evolution.verification.recombine.proposals(base, current, donor, limit=8)`

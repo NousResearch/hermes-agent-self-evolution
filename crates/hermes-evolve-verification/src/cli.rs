@@ -136,6 +136,21 @@ fn exit_flag(flag: bool) -> i32 {
     i32::from(flag)
 }
 
+fn digests_equal(actual: &str, expected: &str) -> bool {
+    let actual = <&[u8; 64]>::try_from(actual.as_bytes());
+    let expected = <&[u8; 64]>::try_from(expected.as_bytes());
+    let (Ok(actual), Ok(expected)) = (actual, expected) else {
+        return false;
+    };
+    actual
+        .iter()
+        .zip(expected)
+        .fold(0_u8, |difference, (left, right)| {
+            difference | (*left ^ *right)
+        })
+        == 0
+}
+
 fn parse_int_arg(text: &str, message: &str) -> Result<i64> {
     text.parse::<i64>()
         .map_err(|_| VerificationError::Value(message.to_owned()))
@@ -1725,6 +1740,32 @@ fn dispatch_instruments(
             .map_err(|error| VerificationError::Value(error.to_string()))?;
             CliOutcome {
                 exit_code: exit_flag(result.get("hold").and_then(Value::as_bool) == Some(true)),
+                stdout: pretty_line(&result)?,
+                stderr: String::new(),
+            }
+        }
+        "evidence-exposure" => {
+            let args = parse_args(rest, &["--sha256"], &[])?;
+            let plan_path = positional(&args, 0, 2)?;
+            let receipts_path = positional(&args, 1, 2)?;
+            let expected = required(&args, "--sha256")?;
+            let raw = transport.read_bytes(plan_path)?;
+            if !digests_equal(&sha256(&raw), expected) {
+                return Err(VerificationError::Value(
+                    "evidence plan digest mismatch".to_owned(),
+                ));
+            }
+            let plan_text = std::str::from_utf8(&raw)
+                .map_err(|error| VerificationError::Value(format!("invalid utf-8: {error}")))?;
+            let plan_doc = parse_unique(plan_text)?;
+            let receipts_doc = read_doc(transport, receipts_path, false)?;
+            let result =
+                hermes_evolve_instruments::evidence_exposure::compare(&plan_doc, &receipts_doc)
+                    .map_err(|error| VerificationError::Value(error.to_string()))?;
+            CliOutcome {
+                exit_code: exit_flag(
+                    result.get("decision").and_then(Value::as_str) == Some("hold"),
+                ),
                 stdout: pretty_line(&result)?,
                 stderr: String::new(),
             }
