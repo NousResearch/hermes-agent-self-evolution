@@ -20,7 +20,7 @@ use crate::content_placebo::check_placebo_plan;
 use crate::error::{Result, VerificationError};
 use crate::harness::sha256;
 use crate::json::{dumps_default, is_sha256, parse_unique};
-use crate::util::{MAX_DOCUMENT_BYTES, resolve_path};
+use crate::util::{MAX_DOCUMENT_BYTES, ensure_no_symlink_components, resolve_path};
 
 /// One planned run cell: arm, task, variant, and repeat index.
 pub type Cell = (String, String, String, i64);
@@ -47,6 +47,36 @@ fn python_whitespace(character: char) -> bool {
 
 fn named(text: &str) -> bool {
     !text.chars().all(python_whitespace)
+}
+
+/// Refuse a file path that is a symbolic link, that reaches its folder
+/// through one, or that exists as anything but a regular file, so no
+/// external target is ever opened, appended to or truncated.
+fn refuse_linked_file(path: &Path) -> Result<()> {
+    ensure_no_symlink_components(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_file() => Err(value_error(format!(
+            "expected a regular ledger file: {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Refuse a lock folder that is a symbolic link or a non-directory, so no
+/// lock file is ever created outside the ledger's own folder.
+fn refuse_linked_directory(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_dir() => Err(value_error(format!(
+            "expected a lock directory: {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Build a unique 32-hex-digit run name for one launch.
@@ -391,6 +421,7 @@ fn append<F>(path: &Path, plan: &Value, plan_sha256: &str, line: &Value, admit: 
 where
     F: FnOnce(&Recorded) -> Result<()>,
 {
+    refuse_linked_file(path)?;
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     file.lock()?;
     if file.metadata()?.len() > MAX_DOCUMENT_BYTES {
@@ -443,12 +474,16 @@ where
 /// # Errors
 ///
 /// Returns [`VerificationError::Value`] when the plan does not ask for a
-/// ledger, and [`VerificationError::Io`] when the file already exists.
+/// ledger, and [`VerificationError::Io`] when the file already exists or
+/// the path reaches through a symbolic link.
 pub fn create(path: &Path, plan: &Value, plan_sha256: &str) -> Result<()> {
     check_placebo_plan(plan)?;
     if plan.get("attempt_ledger") != Some(&Value::Bool(true)) {
         return Err(value_error("plan does not ask for an attempt ledger"));
     }
+    // Refuse a path reached through a symbolic link, so a new ledger is
+    // never created outside its own folder.
+    ensure_no_symlink_components(path)?;
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut header = Map::new();
     header.insert("n".to_owned(), Value::from(0));
@@ -553,12 +588,15 @@ where
 /// left no usable outcome, the reason.
 ///
 /// The start line is on disk before the command launches. A concurrent
-/// launch of the same cell is refused until the recorder exits.
+/// launch of the same cell is refused until the recorder exits. A ledger
+/// path that is a symbolic link, or that reaches its folder through one,
+/// is refused before anything is opened or created.
 ///
 /// # Errors
 ///
 /// Returns [`VerificationError::Value`] when the cell is already running,
-/// already scored, over the attempt limit, or not in the plan.
+/// already scored, over the attempt limit, not in the plan, or reached
+/// through a symbolic link.
 pub fn run_cell(
     path: &Path,
     plan: &Value,
@@ -573,6 +611,10 @@ pub fn run_cell(
     if plan.get("attempt_ledger") != Some(&Value::Bool(true)) {
         return Err(value_error("plan does not ask for an attempt ledger"));
     }
+    // Refuse a ledger that is a symbolic link or that reaches its folder
+    // through one, so no external target or external lock file is ever
+    // opened, created or mutated.
+    refuse_linked_file(path)?;
     let cell: Cell = (arm.to_owned(), task.to_owned(), variant.to_owned(), repeat);
     let admit = |recorded: &Recorded| -> Result<()> {
         let past: Vec<&Value> = recorded
@@ -634,14 +676,19 @@ pub fn run_cell(
         Value::from(variant),
         Value::from(repeat),
     ]))?;
+    // The ledger path was already refused as a link, so resolving it moves
+    // nothing; the lock folder beside it must also be a real directory and
+    // the lock file inside it a real file, or nothing is created.
     let ledger = resolve_path(path)?;
     let folder = PathBuf::from(format!("{}.locks", ledger.display()));
+    refuse_linked_directory(&folder)?;
     match fs::create_dir(&folder) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
     let lock_path = folder.join(sha256(key.as_bytes()));
+    refuse_linked_file(&lock_path)?;
     let lock = OpenOptions::new()
         .append(true)
         .create(true)

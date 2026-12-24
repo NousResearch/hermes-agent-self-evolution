@@ -1908,6 +1908,27 @@ fn dispatch(transport: &dyn CliTransport, command: &str, rest: &[String]) -> Res
             stderr: outcome.stderr,
         });
     }
+    if command == "grader-controls" {
+        // The grader runner launches real grader commands, so it owns the
+        // filesystem directly instead of the injected transport.
+        let outcome = crate::grader_controls::run_with_output(rest);
+        return Ok(CliOutcome {
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        });
+    }
+    if command == "learned-selection" {
+        // The selection recorder opens ledgers and launches real commands,
+        // so it owns the filesystem directly instead of the injected
+        // transport.
+        let outcome = crate::learned_selection::run_with_output(rest);
+        return Ok(CliOutcome {
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        });
+    }
     if let Some(outcome) = dispatch_harness(transport, command, rest)? {
         return Ok(outcome);
     }

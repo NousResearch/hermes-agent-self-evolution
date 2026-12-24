@@ -29,6 +29,8 @@ pub mod error;
 pub mod evidence_stop;
 /// Futility screening over verified receipts and routes.
 pub mod futility;
+/// Grader answer controls checked before any paid run.
+pub mod grader_controls;
 /// Sealed hidden-set harness and replay.
 pub mod harness;
 /// Per-decision skill delivery evidence checks.
@@ -37,6 +39,8 @@ pub mod instruction_delivery;
 pub mod interaction_plan;
 /// Strict JSON parsing and Python-compatible JSON formatting.
 pub mod json;
+/// Learned-arm-only rival selection under a pinned contract.
+pub mod learned_selection;
 /// Whole-scenario comparison against three matched alternatives.
 pub mod matched_baselines;
 /// Order-equivalence checks across pytest reports.

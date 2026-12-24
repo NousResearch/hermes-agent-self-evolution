@@ -4,13 +4,34 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 70 | 0 | 0 | 1 | 71 |
+| 71 | 0 | 0 | 1 | 72 |
 
-Scope: PAR-01 through PAR-71.
+Scope: PAR-01 through PAR-72.
 
-Upstream reference: `d87b23c3799`.
+Upstream reference: `a808462aca12`.
 
-Current delta: `f60cf0c..d87b23c3` is **verified** with PR #563:
+Current delta: `d87b23c..a808462a` is **verified** with PR #564:
+preflight grader controls and learned-only rival screening (`PAR-72`). The
+grader-controls command validates one control per planned task and variant,
+generates row-drop and neighbour-swap edits from the first accepted answer,
+refuses an edit that is itself accepted, runs the pinned grader once per
+answer with the task and variant as its last arguments and the answer on
+standard input, and refuses a crash or timeout rather than counting it as a
+failed answer. A stage report must cover exactly the planned tasks and
+variants and pin the stage task set and grader; `rival_confirmation` accepts
+an optional `grader_controls` object in the pinned `campaign.json`, requires
+a digest-matched passing report for both stages, and lets `select` and
+`confirm` use an injected ranker. The learned-selection command pins
+`learned-selection.json`, rebinds each rival's selection ledger to the
+contract digest, requires every rival to share the three control artifacts,
+ranks rivals by the learned arm's exact pass rate over the declared origin
+units, keeps the first listed rival on a tie, shows no scores while any
+learned row is unscored, and confirms the winner with all four arms on fresh
+families. Contract tests port every upstream case for both commands and the
+graded campaign, including blind graders, crashes, foreign reports, digests,
+unscored and retried rows, reused runs and origins.
+
+Previous delta: `f60cf0c..d87b23c3` is **verified** with PR #563:
 declared origin grouping of related skill families (`PAR-71`). The placebo
 comparison can score the gain and its sign-flip test over equally weighted
 units of one or more families instead of single families, applying the same
@@ -217,3 +238,4 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-69 | verification | pre-launch attempt recording and retry reconciliation for placebo panels | verified | PR #561 (`56eeb76`); `verification::attempt_ledger` and `evolve verify attempt-ledger new|run|results` keep an append-only newline-acknowledged JSONL ledger with an exclusive-create header, per-cell advisory locks through std `File::lock`/`try_lock`, crash-safe truncation of half-written lines, a start line on disk before launch, scored-run and attempt-limit refusals before launch, and unfinished `{"run", "passed": null}` attempts that consume the limit; `content-placebo --attempts` requires the ledger exactly when the plan sets `attempt_ledger`, refuses results that omit, add, move or change recorded runs, and reports `unfinished_attempts` with lower-bound request totals; `attempt_ledger_contracts` covers live overlap refusal, nonzero-exit failures, complete panels, lost runs, start-line durability, refusals leaving no line, half-written lines, and all four results-vs-ledger faults |
 | PAR-70 | verification | learned-rival selection and fresh-family confirmation | verified | PR #562 (`f60cf0c3ed1a`); `verification::content_placebo::compare_gains` carries the exact unrounded rational gain over each control out of the report while display values round to two decimals; `verification::rival_confirmation` and `evolve verify rival-confirmation check, select and confirm DIR --campaign-sha256 DIGEST` pin `campaign.json` by digest, validate strict lowercase rival folder names, refuse symlinked rival folders and oversized or symlinked files, replay every outcome-free check on an all-unfinished panel before anything is spent, require pinned stage plans that set `attempt_ledger` and whose matched report cleared, enforce shared stage panels, settings and limits, require distinct learned skills and disjoint stage families, tasks and task-set digests, refuse run IDs recorded in two ledgers, write `selection.json` atomically with exclusive creation, open only the winner's confirmation ledger, and require the selection record to follow from the selection ledgers on confirmation; `rival_confirmation_contracts` covers the confirmed leader, the lucky-leader hold, first-listed ties, close gains that display alike but rank exactly, smallest-gain ranking, unscored and retried selections and confirmations, unfinished stages, all unsound-plan refusals, campaign pinning, duplicate skills, failed matched reports, changed matched plans, and path-traversal, symlink-escape, oversized-file and exact tie-break hardening; `docs/content-placebo.md` records the campaign rules |
 | PAR-71 | verification | declared origin grouping of related skill families | verified | PR #563 (`d87b23c3799`); `verification::content_placebo::compare_gains` scores the gain and the paired sign-flip test over equally weighted units of one or more families, applies the same grouping to the retry worst-case check, and reports `independent_units`; `verification::rival_confirmation` reads an optional `origins` object from the pinned `campaign.json`, requires it to label exactly every family of both stage panels, every family any rival learned from and every matched task with distinct lowercase origin names, refuses an origin shared between learning or matched baselines, selection and confirmation, groups families that share an origin directly or through another family into one unit, refuses a stage with fewer than five units, notes on standard error when no origins are recorded, and reports the per-stage unit counts from `check`; `rival_confirmation_contracts` covers unchanged scores under unrelated origins, the stderr note, both sibling-grouping shapes counting once in the gain, the retry check and the leader choice, per-stage sharing refusals, too few groups, every incomplete-origins fault, null origins, and repinned campaigns; `docs/content-placebo.md` records the declaration rules |
+| PAR-72 | verification | preflight grader controls and learned-only rival screening | verified | PR #564 (`a808462a`); `verification::grader_controls` and `evolve verify grader-controls` validate exactly one good/bad control per planned task and variant, generate row-drop and neighbour-swap edits from the first accepted answer while skipping header, blank and already-accepted lines, run the digest-pinned grader once per answer with the task and variant as its last arguments and the answer on standard input, refuse a crash or timeout rather than counting it as a failed answer, and refuse a stage report that is held, incomplete, or about another task set or grader; `verification::learned_selection` and `evolve verify learned-selection check, new, run, select and confirm` pin `learned-selection.json` by digest, rebind each rival's selection ledger to the contract digest, require every rival to share the unrelated, reminder and absent control artifacts, rank rivals by the learned arm's exact pass rate over the declared origin units with first-listed ties, hide every score while any learned row is unscored, and confirm the winner with all four arms on fresh families; `verification::rival_confirmation` accepts an optional `grader_controls` object in the pinned `campaign.json`, requires a digest-matched passing report for both stages, and lets `select` and `confirm` use an injected ranker so learned-only screening reuses the ordinary campaign checks; `grader_controls_contracts` and `learned_selection_contracts` cover every upstream case plus the graded campaign, blind and watchful graders, crashes, foreign or incomplete reports, digest binding, unscored and retried rows, reused runs, contract repinning, control mismatches and origin grouping; `docs/content-placebo.md` records both checks and their limits |

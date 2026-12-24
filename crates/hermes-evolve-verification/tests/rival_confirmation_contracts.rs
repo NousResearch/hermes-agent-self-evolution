@@ -722,7 +722,7 @@ fn apply_origin_change(label: &str, origins: &mut Value) -> TestResult<()> {
                 .ok_or_else(|| failure("missing matched_tasks"))?;
             let last = tasks
                 .keys()
-                .last()
+                .next_back()
                 .cloned()
                 .ok_or_else(|| failure("missing matched task"))?;
             tasks.remove(&last);
@@ -1483,8 +1483,8 @@ fn origin_used_in_two_stages_is_refused_before_any_run() -> TestResult {
 
 #[test]
 fn siblings_count_once() -> TestResult {
-    // Seven families, five sources: the big source loses, and siblings
-    // cannot vote it up or down.
+    // Seven families, five sources: the three siblings contribute one source
+    // mean, not three votes.
     let cases = [
         (&["a"][..], &["a", "b"][..], &["b"][..]),
         (&["a"][..], &["b"][..], &["a", "b"][..]),

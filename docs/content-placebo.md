@@ -99,14 +99,50 @@ Two families drawn from one repository, issue or template are not independent, w
              "matched_tasks": {"prior-task": ["template-3"]}}}
 ```
 
-- **Coverage:** label every family in `select`, `confirm` and any rival's `learned_from`, and every matched task. A missing or unknown name is refused. List every source a family draws on, in lowercase. If a source is unknown, give all such families one shared label; never invent a distinct one.
+- **Coverage:** label every family in `select`, `confirm` and any rival's `learned_from`, and every matched task. A missing or unknown name is refused. List every source a family draws on, in lowercase. Do not select or confirm on a family whose source is unknown: a shared `unknown` label links such families to each other, but not to a known family from the same source. If a learned-from family or matched task has an unknown source, still list it; separation from later stages is then unproven.
 - **Across stages:** `check` refuses an origin used in more than one of: learning or matched baselines, selection, confirmation.
 - **Within a stage:** families that share an origin, directly or through another family, form one unit. Each unit has equal weight in the gain and is flipped as a whole in the test. Each stage needs at least five units. With no shared origins the scores do not change.
 - **Without `origins`:** nothing above is checked. Every command says so on standard error, and reports have no `independent_units`.
 
+Each unit gets one weight, but adding copies of one sibling can still change its unit mean and the decision. Freeze the panel before running. Independent units alone do not justify a sign-flip test: under the null the differences must also be symmetric.
+
 The labels are taken as declared: a wrong label is not detected. The standalone `content-placebo` command does not read them, so use the `confirm` result.
 
+### Check the grader before paying for runs
+
+A grader that compares rows as a set passes an answer in the wrong order; one that only looks for the expected first rows passes a cut-off answer. Such a campaign can confirm a skill whose answers are wrong. The grader digest does not show this. To check it first, write one `controls.json` per stage, covering every planned task and variant:
+
+```json
+{"rename-file": {"short": {"good": ["name,size\na,3\nb,2\n"], "header": 1, "notice": ["rows", "order"],
+                           "bad": {"wrong size": "name,size\na,3\nb,9\n"}}}}
+```
+
+```bash
+evolve verify grader-controls controls.json --plan select.json --grader grade.py -- python grade.py > DIR/select-controls.json
+```
+
+- **Grader:** `grader_sha256` in the plan must be the digest of the `--grader` file. The command gets `TASK VARIANT` as its last arguments and the answer on standard input, and prints `true` or `false`. A crash is refused, not counted as a failed answer.
+- **`notice`:** `rows` drops each row in turn; `order` swaps each pair of neighbouring rows. Edits start from the first good answer and skip the first `header` lines. Leave `order` out where any order is right. For a filter with no matches, use `"good": [""]`, `"notice": []` and an explicit `bad` example with an extra row. List every accepted answer in `good`, such as both orders of a tie: an edit equal to one of them is not tested.
+- **`bad`:** your own wrong answers. Changed values, extra rows and wrong formats are tested only if listed here.
+- **Result:** exit 0 if every bad answer failed and every good one passed; exit 1 lists what was `missed` or `rejected`; exit 2 is refused.
+
+Do the same for `confirm.json`, then add `"grader_controls": {"select": "<64 hex>", "confirm": "<64 hex>"}` (digests of `DIR/select-controls.json` and `DIR/confirm-controls.json`) to `campaign.json` before recording its digest. Every command then refuses the campaign if a report is held, incomplete or about another grader or task set. Without this field nothing is checked. Only the one pinned file is bound, not modules it imports or how your runner calls it.
+
 The selection stage runs all four arms for every rival, so its cost grows with the number of rivals; confirmation costs one panel. A deleted ledger, a renamed or related family that `origins` does not reveal, runs made outside the recorder, and a second campaign on the same confirmation families are not detected. A `hold` uses up those families for this purpose.
+
+### Selecting without control runs
+
+If every rival uses the same unrelated text and the same reminder, you can rank on learned runs alone. One shared control result would subtract the same amount from each rival; separate noisy runs need not. Write `learned-selection.json` next to `campaign.json`, then record its SHA-256 before the first run:
+
+```json
+{"campaign_sha256": "<64 hex>", "estimator": "learned_mean"}
+```
+
+Use `evolve verify learned-selection` with `DIR --contract-sha256 DIGEST` for `check`, `new --rival NAME`, `run --rival NAME --task T --variant V --repeat N -- CMD`, `select` and `confirm`. Fill the winner's `confirm.jsonl` with `attempt-ledger run`, all four arms, as above.
+
+- **Another estimator:** it ranks rivals by the learned arm's pass rate, not by the smallest gain over separately run controls. On a noisy model the two can name different leaders. `learned_points` is not a gain and supports no claim.
+- **Refused:** rivals with different control texts, and ledgers started under the ordinary campaign or another contract. Panels, settings, origins and retries follow the rules above.
+- **Not seen in selection:** whether any rival beats the controls. A leader that does not is found only in confirmation, which then uses up those families.
 
 ## Limits
 

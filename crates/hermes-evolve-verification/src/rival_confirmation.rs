@@ -22,6 +22,7 @@ use crate::content_placebo::{
     ARMS, Comparison, PlaceboPlan, check_placebo_plan, compare_gains, is_name_list, round_two,
 };
 use crate::error::{Result, VerificationError};
+use crate::grader_controls::check_report;
 use crate::harness::sha256;
 use crate::json::{dumps_default, is_sha256, is_sha256_str, parse_unique};
 use crate::util::{
@@ -120,6 +121,35 @@ impl Rival {
         } else {
             &self.confirm_sha256
         }
+    }
+
+    /// One arm's planned digest entry of the selection-stage plan.
+    pub(crate) fn select_arm(&self, arm: &str) -> Option<&Value> {
+        self.select
+            .get("arms")
+            .and_then(Value::as_object)
+            .and_then(|arms| arms.get(arm))
+    }
+
+    /// The selection panel's independent origin groups, when the campaign
+    /// declares origins.
+    pub(crate) fn select_units(&self) -> Option<&[Vec<String>]> {
+        self.units.as_ref().map(|units| units.select.as_slice())
+    }
+
+    /// The number of independent origin groups of each stage, when the
+    /// campaign declares origins.
+    pub(crate) fn unit_counts(&self) -> Result<Option<Value>> {
+        match &self.units {
+            Some(units) => Ok(Some(units.counts()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Rebind the selection plan digest to a learned-selection contract, so
+    /// runs recorded under another selection rule cannot be reused.
+    pub(crate) fn rebind_select_digest(&mut self, pin: &str) {
+        self.select_sha256 = sha256(format!("{pin} {}", self.select_sha256).as_bytes());
     }
 }
 
@@ -225,7 +255,9 @@ fn check_origins(given: &Value, rivals: &[Rival]) -> Result<StageUnits> {
         })
         .ok_or_else(|| value_error("origins must label families and matched_tasks"))?;
     let first = rivals.first().ok_or_else(|| {
-        value_error("campaign must list at least two rivals and, optionally, origins")
+        value_error(
+            "campaign must list at least two rivals and, optionally, origins and grader_controls",
+        )
     })?;
     let select_panel = panel_names(first.plan("select"))?;
     let confirm_panel = panel_names(first.plan("confirm"))?;
@@ -357,7 +389,7 @@ fn check_origins(given: &Value, rivals: &[Rival]) -> Result<StageUnits> {
 }
 
 /// Parse a strict JSON document from raw bytes.
-fn parse_document(raw: &[u8]) -> Result<Value> {
+pub(crate) fn parse_document(raw: &[u8]) -> Result<Value> {
     let text =
         std::str::from_utf8(raw).map_err(|error| value_error(format!("invalid utf-8: {error}")))?;
     parse_unique(text)
@@ -481,7 +513,7 @@ fn per_arm_total(report: &Value, field: &str) -> Result<u64> {
 
 /// Read one stage's ledger and refuse any run ID already recorded in another
 /// ledger.
-fn read_ledger(
+pub(crate) fn read_ledger(
     folder: &Path,
     rival: &Rival,
     stage: &str,
@@ -519,7 +551,7 @@ fn no_confirmation(folder: &Path, names: &[&str]) -> Result<()> {
 }
 
 /// Convert a name-to-digest map into a JSON object.
-fn digest_values(digests: BTreeMap<String, String>) -> Value {
+pub(crate) fn digest_values(digests: BTreeMap<String, String>) -> Value {
     Value::Object(
         digests
             .into_iter()
@@ -529,7 +561,7 @@ fn digest_values(digests: BTreeMap<String, String>) -> Value {
 }
 
 /// Convert a name-to-count map into a JSON object.
-fn count_values(counts: BTreeMap<String, u64>) -> Value {
+pub(crate) fn count_values(counts: BTreeMap<String, u64>) -> Value {
     Value::Object(
         counts
             .into_iter()
@@ -558,26 +590,30 @@ pub fn load(folder: &Path, pin: &str) -> Result<Vec<Rival>> {
     }
     let campaign = parse_document(&raw)?;
     let campaign_object = campaign.as_object().ok_or_else(|| {
-        value_error("campaign must list at least two rivals and, optionally, origins")
+        value_error(
+            "campaign must list at least two rivals and, optionally, origins and grader_controls",
+        )
     })?;
     if !campaign_object.contains_key("rivals")
         || campaign_object
             .keys()
-            .any(|key| key != "rivals" && key != "origins")
+            .any(|key| key != "rivals" && key != "origins" && key != "grader_controls")
     {
         return Err(value_error(
-            "campaign must list at least two rivals and, optionally, origins",
+            "campaign must list at least two rivals and, optionally, origins and grader_controls",
         ));
     }
     let entries = campaign_object
         .get("rivals")
         .and_then(Value::as_array)
         .ok_or_else(|| {
-            value_error("campaign must list at least two rivals and, optionally, origins")
+            value_error(
+                "campaign must list at least two rivals and, optionally, origins and grader_controls",
+            )
         })?;
     if entries.len() < 2 {
         return Err(value_error(
-            "campaign must list at least two rivals and, optionally, origins",
+            "campaign must list at least two rivals and, optionally, origins and grader_controls",
         ));
     }
     let mut rivals: Vec<Rival> = Vec::new();
@@ -679,7 +715,9 @@ pub fn load(folder: &Path, pin: &str) -> Result<Vec<Rival>> {
         rivals.push(rival);
     }
     let first = rivals.first().ok_or_else(|| {
-        value_error("campaign must list at least two rivals and, optionally, origins")
+        value_error(
+            "campaign must list at least two rivals and, optionally, origins and grader_controls",
+        )
     })?;
     for rival in &rivals {
         for stage in STAGES {
@@ -738,6 +776,30 @@ pub fn load(folder: &Path, pin: &str) -> Result<Vec<Rival>> {
     }
     if !task_names(select_plan)?.is_disjoint(&task_names(confirm_plan)?) {
         return Err(value_error("a selection task is used for confirmation"));
+    }
+    if let Some(given) = campaign_object.get("grader_controls") {
+        let given = given
+            .as_object()
+            .filter(|given| {
+                given.len() == STAGES.len() && STAGES.iter().all(|stage| given.contains_key(*stage))
+            })
+            .ok_or_else(|| value_error("grader_controls must pin a report for each stage"))?;
+        for stage in STAGES {
+            let raw = read_bounded(
+                &folder.join(format!("{stage}-controls.json")),
+                MAX_DOCUMENT_BYTES,
+            )?;
+            let pinned = given
+                .get(stage)
+                .ok_or_else(|| value_error("grader_controls must pin a report for each stage"))?;
+            if !is_sha256(pinned) || pinned.as_str() != Some(sha256(&raw).as_str()) {
+                return Err(value_error(format!(
+                    "{stage}: grader control report digest mismatch"
+                )));
+            }
+            // All rivals share the stage's tasks and grader.
+            check_report(&parse_document(&raw)?, first.plan(stage))?;
+        }
     }
     if let Some(origins) = campaign_object.get("origins") {
         let units = check_origins(origins, &rivals)?;
@@ -843,6 +905,12 @@ pub fn choose(folder: &Path, rivals: &[Rival], pin: &str) -> Result<Value> {
     choose_with_runs(folder, rivals, pin).map(|(report, _)| report)
 }
 
+/// The chooser of a selection or confirmation run: it reads the selection
+/// ledgers, ranks the rivals, and returns its report with the run IDs it
+/// saw, so the caller can refuse a run recorded in two ledgers.
+pub(crate) type Choose<'a> =
+    dyn Fn(&Path, &[Rival], &str) -> Result<(Value, BTreeSet<String>)> + 'a;
+
 /// Name the leader, record the selection, and open its confirmation ledger.
 ///
 /// Refuses when a leader was already selected or any rival already started
@@ -854,13 +922,29 @@ pub fn choose(folder: &Path, rivals: &[Rival], pin: &str) -> Result<Value> {
 /// Returns [`VerificationError::Value`] when the selection cannot be made
 /// from the ledgers and [`VerificationError::Io`] on filesystem failures.
 pub fn select(folder: &Path, rivals: &[Rival], pin: &str) -> Result<Value> {
+    select_with(folder, rivals, pin, &choose_with_runs)
+}
+
+/// Name the leader with the given chooser, record the selection, and open
+/// its confirmation ledger.
+///
+/// # Errors
+///
+/// Returns [`VerificationError::Value`] when the selection cannot be made
+/// from the ledgers and [`VerificationError::Io`] on filesystem failures.
+pub(crate) fn select_with(
+    folder: &Path,
+    rivals: &[Rival],
+    pin: &str,
+    choose: &Choose<'_>,
+) -> Result<Value> {
     ensure_no_symlink_components(folder)?;
     if fs::symlink_metadata(folder.join("selection.json")).is_ok() {
         return Err(value_error("a leader was already selected"));
     }
     let names: Vec<&str> = rivals.iter().map(Rival::name).collect();
     no_confirmation(folder, &names)?;
-    let (report, _) = choose_with_runs(folder, rivals, pin)?;
+    let (report, _) = choose(folder, rivals, pin)?;
     let winner = report
         .get("winner")
         .and_then(Value::as_str)
@@ -892,9 +976,24 @@ pub fn select(folder: &Path, rivals: &[Rival], pin: &str) -> Result<Value> {
 /// Returns [`VerificationError::Value`] for unsound evidence and
 /// [`VerificationError::Io`] on filesystem failures.
 pub fn confirm(folder: &Path, rivals: &[Rival], pin: &str) -> Result<Value> {
+    confirm_with(folder, rivals, pin, &choose_with_runs)
+}
+
+/// Score the selected leader's confirmation ledger with the given chooser.
+///
+/// # Errors
+///
+/// Returns [`VerificationError::Value`] for unsound evidence and
+/// [`VerificationError::Io`] on filesystem failures.
+pub(crate) fn confirm_with(
+    folder: &Path,
+    rivals: &[Rival],
+    pin: &str,
+    choose: &Choose<'_>,
+) -> Result<Value> {
     ensure_no_symlink_components(folder)?;
     let raw = read_bounded(&folder.join("selection.json"), MAX_DOCUMENT_BYTES)?;
-    let (chosen, mut runs) = choose_with_runs(folder, rivals, pin)?;
+    let (chosen, mut runs) = choose(folder, rivals, pin)?;
     if parse_document(&raw)? != chosen {
         return Err(value_error(
             "selection record does not follow from the selection ledgers",

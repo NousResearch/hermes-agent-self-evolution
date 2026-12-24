@@ -479,7 +479,7 @@ pub(crate) fn check_placebo_plan(plan: &Value) -> Result<PlaceboPlan<'_>> {
 }
 
 /// Score one row's attempts. Only an attempt without a score may be retried.
-fn cell_score(
+pub(crate) fn cell_score(
     plan: &PlaceboPlan<'_>,
     arm: &str,
     attempts: &Value,

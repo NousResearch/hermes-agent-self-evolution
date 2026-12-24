@@ -1,11 +1,36 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`d87b23c` (2026-12-23). The previous recorded snapshot was
-`f60cf0c3ed1a`.
+`a808462aca12` (2026-12-23). The previous recorded snapshot was
+`d87b23c37990`.
 
 ## Recorded delta
 
+- `d87b23c..a808462a` is **verified** as PR #564 (`a808462aca12`,
+  `a808462aca12b6d7af75af762cdd56d77e9df43f`; 1 commit, 2 upstream Python
+  modules ported in Rust):
+  - PR #564 (`a808462a`): checking skill graders before paid runs and
+    opt-in learned-only screening with matched controls
+    (`docs/content-placebo.md` gained the "Check the grader before paying
+    for runs" and "Selecting without control runs" sections;
+    `hermes-evolve-verification::grader_controls` validates per-task
+    good/bad answer controls, generates row-drop and neighbour-swap edits,
+    runs a pinned grader once per answer with the task and variant as its
+    last arguments and the answer on standard input, refuses a crash or
+    timeout instead of counting it as a failed answer, and refuses a stage
+    report that is held, incomplete, or about another task set or grader;
+    `hermes-evolve-verification::learned_selection` pins
+    `learned-selection.json` by SHA-256, rebinds each rival's selection
+    ledger to the contract digest, requires every rival to share the three
+    control artifacts, ranks rivals by the learned arm's exact pass rate
+    over the declared origin units, and shows no scores while any learned
+    row is unscored; `hermes-evolve-verification::rival_confirmation`
+    accepts an optional `grader_controls` object in the pinned
+    `campaign.json`, requires a digest-matched passing report for both
+    stages, and lets `select` and `confirm` use an injected ranker so
+    learned-only screening reuses the ordinary campaign checks;
+    `evolve verify grader-controls` and `evolve verify learned-selection`
+    expose both checks).
 - `f60cf0c..d87b23c3` is **verified** as PR #563 (`d87b23c3799`,
   `d87b23c379900d0d43ee1198bb75c860544e1ad3`; 1 commit, 2 upstream Python
   modules ported in Rust):
