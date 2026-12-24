@@ -104,6 +104,31 @@ Each unit gets one weight, but adding copies of one sibling can still change its
 
 The labels are taken as declared: a wrong label is not detected. The standalone `content-placebo` command does not read them, so use the `confirm` result.
 
+### Check the number of origins before paying for runs
+
+`check` accepts five independent origins, the fewest that can reach p < 0.05 in the sign-flip test. For a different question, take a fixed candidate and a valid deterministic 5% test of the mean. With a maximum loss of 100 points and five origins, that test cannot reject on a constant gain below 83 whole points. This cutoff is for identical gains, not uneven outcomes. To see the limit for a campaign with `origins`, before any run:
+
+`python -m evolution.verification.power_ceiling DIR --campaign-sha256 DIGEST --gain-points 10`
+
+`--gain-points` sets a hypothetical upper bound on each origin’s expected gain over the strongest control. A pooled average alone is not that bound. The command counts confirmation origins as `confirm` does, so siblings count once. It reports two different questions:
+
+| | `mean_null` | `flip_null` |
+|---|---|---|
+| Assumes no effect means | no origin gains on average | in each origin, a gain and an equal loss are equally likely |
+| Used by `confirm` | no | yes |
+
+Many small gains with rare large losses can pass the sign-flip rule without any average gain. If each of six origins gains 10 points with probability 10/11 and otherwise loses 100, the average gain is zero, yet the sign-flip rule passes 56% of the time.
+
+- **`max_power`:** no valid 5% test of the mean can pass more often than this, unless some origin's average gain is above the one you gave. It is `0.05 x (1 + gain/loss)^origins`, at most 1. It is a limit, not a forecast: real power can be much lower.
+- **`steady_gain_can_pass`:** if every origin gains exactly this much, a valid yes/no test can pass only once the limit reaches 1. Below that, it never passes. With uneven gains it may sometimes pass, but no more often than `max_power`.
+- **`--max-loss-points`:** 100 by default, because the learned text could fail every task a control passes. Lower it only if the design rules out a larger loss, never because none was seen.
+
+| Steady gain (points) | 10 | 20 | 30 | 50 |
+|---|---|---|---|---|
+| Origins needed | 32 | 17 | 12 | 8 |
+
+Exit 0 means not ruled out, 1 too few origins, 2 refused, including a campaign without `origins`. No other command reads this result, and `confirm` still uses the sign-flip rule: exit 1 here does not stop a campaign, and a later `content_supported` is not a claim about the average gain. Origins must be independent draws from the kind of task you want to claim about; wrong labels are not detected.
+
 ### Check the grader before paying for runs
 
 A grader that compares rows as a set passes an answer in the wrong order; one that only looks for the expected first rows passes a cut-off answer. Such a campaign can confirm a skill whose answers are wrong. The grader digest does not show this. To check it first, write one `controls.json` per stage, covering every planned task and variant:
