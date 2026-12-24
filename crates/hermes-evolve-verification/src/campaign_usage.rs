@@ -664,7 +664,7 @@ pub fn main(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::normalized_folder;
 
@@ -676,7 +676,10 @@ mod tests {
             assert_eq!(normalized_folder(Path::new("///campaign//./")), "/campaign");
             assert_eq!(normalized_folder(Path::new("//")), "//");
         }
-        assert_eq!(normalized_folder(Path::new("dir//sub/./")), "dir/sub");
+        assert_eq!(
+            normalized_folder(Path::new("dir//sub/./")),
+            PathBuf::from("dir").join("sub").display().to_string()
+        );
         assert_eq!(normalized_folder(Path::new("./.")), ".");
     }
 }
