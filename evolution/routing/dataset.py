@@ -46,6 +46,19 @@ class RoutingExample:
 
     @classmethod
     def from_dict(cls, d: dict) -> "RoutingExample":
+        # Validate structure and label types before any coercion, membership test or
+        # hashing downstream, so malformed rows raise ValueError (CLI exit 2) instead
+        # of TypeError. null expected/decoy stays a valid abstain label.
+        if not isinstance(d, dict):
+            raise ValueError(f"row must be a JSON object, got {type(d).__name__}")
+        for key in ("expected", "decoy"):
+            value = d.get(key)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{key} must be a string or null, got {type(value).__name__}")
+        for key, default in (("split", "test"), ("kind", "positive")):
+            value = d.get(key, default)
+            if not isinstance(value, str):
+                raise ValueError(f"{key} must be a string, got {type(value).__name__}")
         return cls(
             id=str(d["id"]), query=str(d["query"]), expected=d.get("expected"),
             split=d.get("split", "test"), kind=d.get("kind", "positive"),

@@ -164,6 +164,17 @@ live); missing `--pin`, a non-test split, or `--predictions` are usage errors
 `--threshold`/`--margin` fix the lexical abstention settings; omit them to
 calibrate on `dev`.
 
+**Dataset input validation.** Each JSONL row is validated at load against the
+`RoutingExample` schema: the row must be a JSON object, `expected` and `decoy` must
+be strings or null (null is the abstain label), and `split` and `kind` must be
+strings. A structurally malformed row — an array used instead of an object, a list
+label, or a non-string `split`/`kind` — raises a controlled `ValueError` at load
+(CLI `dataset_load_error`, exit 2) rather than a `TypeError` traceback from a later
+integrity or metric lookup. `id`/`query` keep their historical string coercion;
+unknown skill labels and unknown `split`/`kind` *strings* remain integrity errors
+(with a report), not load errors. In `--summary-only` mode this failure reports only
+the fixed `dataset_load_error` category and creates no output file.
+
 **API behavior differs from the CLI.** `audit_transfer` raises `TransferError`
 (a `ValueError` subclass; trace binding failures are `TraceBindingError` with
 `arm`/`index`/`code`) for integrity, contract, pin, identical-catalog and binding
