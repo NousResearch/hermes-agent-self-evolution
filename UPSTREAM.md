@@ -1,12 +1,26 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`8b50bda597c4` (2026-12-24). The previous recorded snapshot was
-`0fba5599f263`.
+`dbd89ed4cfb8` (2026-12-24). The previous recorded snapshot was
+`8b50bda597c4`.
 
 ## Recorded delta
 
-- `0fba5599..8b50bda597c4` is **verified** as PR #583
+- `8b50bda5..dbd89ed4cfb8` is **verified** as PR #585
+  (`dbd89ed4cfb8`, `dbd89ed4cfb882be2d8758e06ae9341c53df2e12`; 1 first-parent
+  PR merge, 2 commits total; 1 upstream Python verification module extended,
+  fully ported in pure Rust):
+  - PR #585 (`0f2428c`): group correlated scenarios in the optional old-repeat
+    test (`evolution/verification/matched_baselines.py` ported in
+    `hermes-evolve-verification::matched_baselines::grouped` and
+    `evolve verify matched-baselines --old-repeat PATH`, accepting and
+    validating an optional `groups` object covering every planned task with
+    non-empty names, computing exact `BigInt` DP and `BigRational` group-level
+    relabelling p-values, `beyond_noise`, `informative_groups`, and
+    `smallest_p_value` on both sides without changing pass/hold decisions or
+    effect when `--old-repeat` is absent, updating `docs/matched-baselines.md`,
+    and porting all 8 grouped-repeat contracts in `matched_baselines_contracts`).
+- Previous delta `0fba5599..8b50bda597c4` is **verified** as PR #583
   (`8b50bda597c4`, `8b50bda597c456488ab297996360e6141b0366b4`; 1 first-parent
   PR merge, 2 commits total; 1 upstream Python verification module extended,
   fully ported in pure Rust):

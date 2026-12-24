@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-labelledby="title desc">
   <title id="title">Mad Hermes Self-Evolution (Rust) vs. Upstream Hermes Agent Self-Evolution - Verified Comparison</title>
-  <desc id="desc">Verified comparison of Mad Hermes Self-Evolution (Madronis Rust) against NousResearch/hermes-agent-self-evolution. Tree metrics compare HEAD against pinned upstream NousResearch/hermes-agent-self-evolution@8b50bda597c4. Execution capture compares a14c81acb3b7 against 04bb6eda8112 (Linux x86_64, 25 runs / 3 warmups). Python elimination and runtime (lower is better): tracked .py files 0 vs 370 files (-100%); runtime evolution/ .py files 0 vs 174 files (-100%); Python source lines 0 vs 50,178 lines (-100%); Python runtime dependencies 0 vs 5 packages (1 binary). Execution speed and footprint (lower is better): cold CLI startup 1.652 ms vs 60.772 ms (36.8x faster); patch-union check 1.776 ms vs 63.090 ms (35.5x faster); continuation verify 64.757 ms vs 172.649 ms (2.7x faster); peak process RSS 14824 KiB (14.5 MiB) vs 22708 KiB (22.2 MiB) (-34.7% RAM). Security and verification (higher is better): forbid(unsafe_code) crates 21/21 vs 0 crates (100% safe Rust); hardening commits added 33 commits vs 0 baseline (+33 fixes); security automated tests 523/1,585 tests vs n/m (87/88 parity); fail-closed CI security gates 6 gates vs n/m (6 gates; audit · deny · gitleaks · CodeQL · Scorecard · zizmor). Rust verification parity: 87/88 (98.9%). Release binary size: 23,139,904 bytes (22.1 MiB). n/m means not measured and is never inferred as zero.</desc>
+  <desc id="desc">Verified comparison of Mad Hermes Self-Evolution (Madronis Rust) against NousResearch/hermes-agent-self-evolution. Tree metrics compare HEAD against pinned upstream NousResearch/hermes-agent-self-evolution@dbd89ed4cfb8. Execution capture compares a14c81acb3b7 against 04bb6eda8112 (Linux x86_64, 25 runs / 3 warmups). Python elimination and runtime (lower is better): tracked .py files 0 vs 371 files (-100%); runtime evolution/ .py files 0 vs 174 files (-100%); Python source lines 0 vs 50,329 lines (-100%); Python runtime dependencies 0 vs 5 packages (1 binary). Execution speed and footprint (lower is better): cold CLI startup 1.652 ms vs 60.772 ms (36.8x faster); patch-union check 1.776 ms vs 63.090 ms (35.5x faster); continuation verify 64.757 ms vs 172.649 ms (2.7x faster); peak process RSS 14824 KiB (14.5 MiB) vs 22708 KiB (22.2 MiB) (-34.7% RAM). Security and verification (higher is better): forbid(unsafe_code) crates 21/21 vs 0 crates (100% safe Rust); hardening commits added 33 commits vs 0 baseline (+33 fixes); security automated tests 523/1,593 tests vs n/m (88/89 parity); fail-closed CI security gates 6 gates vs n/m (6 gates; audit · deny · gitleaks · CodeQL · Scorecard · zizmor). Rust verification parity: 88/89 (98.9%). Release binary size: 23,139,904 bytes (22.1 MiB). n/m means not measured and is never inferred as zero.</desc>
   <defs>
     <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#090D1A"/><stop offset="52%" stop-color="#0F172A"/><stop offset="100%" stop-color="#13162D"/></linearGradient>
     <linearGradient id="accentLine" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#7C3AED"/><stop offset="50%" stop-color="#A855F7"/><stop offset="100%" stop-color="#34D399"/></linearGradient>
@@ -14,7 +14,7 @@
   <rect x="0.5" y="0.5" width="1199" height="759" rx="20" fill="url(#bgGrad)" stroke="#2A3654"/>
   <rect x="24" y="1" width="1152" height="3" rx="1.5" fill="url(#accentLine)" fill-opacity="0.9"/>
   <text class="title" x="28" y="42">Mad Hermes Self-Evolution (Rust) vs. Upstream</text>
-  <text class="subtitle" x="28" y="64">Tree metrics vs NousResearch/hermes-agent-self-evolution@8b50bda597c4 · Execution capture a14c81acb3b7 vs 04bb6eda8112 (Linux x86_64, 25 runs)</text>
+  <text class="subtitle" x="28" y="64">Tree metrics vs NousResearch/hermes-agent-self-evolution@dbd89ed4cfb8 · Execution capture a14c81acb3b7 vs 04bb6eda8112 (Linux x86_64, 25 runs)</text>
   <rect x="882" y="24" width="290" height="28" rx="14" fill="#064E3B" fill-opacity="0.55" stroke="#10B981" stroke-opacity="0.7"/>
   <text class="badge" x="1027" y="42" text-anchor="middle">Capture a14c81acb3b7 vs 04bb6eda8112</text>
   <rect x="28" y="80" width="18" height="8" rx="4" fill="url(#rustBar)"/>
@@ -24,7 +24,7 @@
   <rect x="620" y="79" width="18" height="10" rx="5" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>
   <text class="legend-win" x="644" y="88">Verified Rust gain</text>
   <text class="legend-note" x="1172" y="88" text-anchor="end">Per-row linear scales · n/m = not measured</text>
-  <g id="kpi-strip" data-kind="kpi-strip" role="region" data-metric="executive-summary" data-direction="mixed" data-mad-hermes="1.652;1.776;14824;0;21" data-upstream="60.772;63.09;22708;370;0" data-delta="36.8× faster;35.5× faster;-34.7% RAM;-100% Python;21/21 safe" aria-label="Verified executive summary. Cold CLI startup (ms, lower-better): 36.8× faster. 1.65 ms vs 60.77 ms. Patch-union check (ms, lower-better): 35.5× faster. 1.78 ms vs 63.09 ms. Peak process RSS (kib, lower-better): -34.7% RAM. 14.5 MiB vs 22.2 MiB. Tracked .py · 0 deps (files, lower-better): -100% Python. 0 vs 370 files · 50.2K LOC. Zero unsafe Rust (crates, higher-better): 21/21 safe. +33 fixes · 6 CI gates.">
+  <g id="kpi-strip" data-kind="kpi-strip" role="region" data-metric="executive-summary" data-direction="mixed" data-mad-hermes="1.652;1.776;14824;0;21" data-upstream="60.772;63.09;22708;371;0" data-delta="36.8× faster;35.5× faster;-34.7% RAM;-100% Python;21/21 safe" aria-label="Verified executive summary. Cold CLI startup (ms, lower-better): 36.8× faster. 1.65 ms vs 60.77 ms. Patch-union check (ms, lower-better): 35.5× faster. 1.78 ms vs 63.09 ms. Peak process RSS (kib, lower-better): -34.7% RAM. 14.5 MiB vs 22.2 MiB. Tracked .py · 0 deps (files, lower-better): -100% Python. 0 vs 371 files · 50.3K LOC. Zero unsafe Rust (crates, higher-better): 21/21 safe. +33 fixes · 6 CI gates.">
     <g id="kpi-cold-cli-startup" data-kind="kpi" role="group" data-metric="kpi-cold-cli-startup" data-unit="ms" data-direction="lower-better" data-mad-hermes="1.652" data-upstream="60.772" data-delta="36.8× faster" aria-label="Cold CLI startup (ms, lower-better): 36.8× faster. 1.65 ms vs 60.77 ms.">
       <rect x="28" y="104" width="220" height="76" rx="14" fill="url(#kpiGrad)" stroke="#263350"/>
       <rect x="40" y="118" width="4" height="48" rx="2" fill="#34D399"/>
@@ -46,12 +46,12 @@
       <text class="kpi-label" x="516" y="156">Peak process RSS</text>
       <text class="kpi-evidence" x="516" y="171">14.5 MiB vs 22.2 MiB</text>
     </g>
-    <g id="kpi-python-eliminated" data-kind="kpi" role="group" data-metric="kpi-python-eliminated" data-unit="files" data-direction="lower-better" data-mad-hermes="0" data-upstream="370" data-delta="-100% Python" aria-label="Tracked .py · 0 deps (files, lower-better): -100% Python. 0 vs 370 files · 50.2K LOC.">
+    <g id="kpi-python-eliminated" data-kind="kpi" role="group" data-metric="kpi-python-eliminated" data-unit="files" data-direction="lower-better" data-mad-hermes="0" data-upstream="371" data-delta="-100% Python" aria-label="Tracked .py · 0 deps (files, lower-better): -100% Python. 0 vs 371 files · 50.3K LOC.">
       <rect x="721" y="104" width="220" height="76" rx="14" fill="url(#kpiGrad)" stroke="#263350"/>
       <rect x="733" y="118" width="4" height="48" rx="2" fill="#34D399"/>
       <text class="kpi-headline" x="747" y="138" fill="#6EE7B7">-100% Python</text>
       <text class="kpi-label" x="747" y="156">Tracked .py · 0 deps</text>
-      <text class="kpi-evidence" x="747" y="171">0 vs 370 files · 50.2K LOC</text>
+      <text class="kpi-evidence" x="747" y="171">0 vs 371 files · 50.3K LOC</text>
     </g>
     <g id="kpi-forbid-unsafe-code" data-kind="kpi" role="group" data-metric="kpi-forbid-unsafe-code" data-unit="crates" data-direction="higher-better" data-mad-hermes="21" data-upstream="0" data-delta="21/21 safe" data-rust-scale="21" aria-label="Zero unsafe Rust (crates, higher-better): 21/21 safe. +33 fixes · 6 CI gates.">
       <rect x="952" y="104" width="220" height="76" rx="14" fill="url(#kpiGrad)" stroke="#263350"/>
@@ -61,13 +61,13 @@
       <text class="kpi-evidence" x="978" y="171">+33 fixes · 6 CI gates</text>
     </g>
   </g>
-  <g id="panel-python-elimination-runtime" data-kind="panel" role="region" data-metric="python-elimination-runtime" data-direction="lower-better" data-mad-hermes="0;0;0;0" data-upstream="370;174;50178;5" data-delta="-100%;-100%;-100%;1 binary" aria-label="Python Elimination. Lower is leaner. Tracked .py files (files, lower-better). Mad Hermes Self-Evolution (Rust): 0. Upstream: 370. Verified delta: -100%. 370 tracked Python files eliminated. Runtime evolution/ .py (files, lower-better). Mad Hermes Self-Evolution (Rust): 0. Upstream: 174. Verified delta: -100%. 174 runtime Python modules eliminated. Python source lines (lines, lower-better). Mad Hermes Self-Evolution (Rust): 0. Upstream: 50.2K. Verified delta: -100%. 50.2K Python lines replaced by Rust. Python runtime deps (packages, lower-better). Mad Hermes Self-Evolution (Rust): 0. Upstream: 5. Verified delta: 1 binary. 1 native binary (22.1 MiB), 0 Python deps.">
+  <g id="panel-python-elimination-runtime" data-kind="panel" role="region" data-metric="python-elimination-runtime" data-direction="lower-better" data-mad-hermes="0;0;0;0" data-upstream="371;174;50329;5" data-delta="-100%;-100%;-100%;1 binary" aria-label="Python Elimination. Lower is leaner. Tracked .py files (files, lower-better). Mad Hermes Self-Evolution (Rust): 0. Upstream: 371. Verified delta: -100%. 371 tracked Python files eliminated. Runtime evolution/ .py (files, lower-better). Mad Hermes Self-Evolution (Rust): 0. Upstream: 174. Verified delta: -100%. 174 runtime Python modules eliminated. Python source lines (lines, lower-better). Mad Hermes Self-Evolution (Rust): 0. Upstream: 50.3K. Verified delta: -100%. 50.3K Python lines replaced by Rust. Python runtime deps (packages, lower-better). Mad Hermes Self-Evolution (Rust): 0. Upstream: 5. Verified delta: 1 binary. 1 native binary (22.1 MiB), 0 Python deps.">
     <rect x="28" y="198" width="372" height="520" rx="16" fill="url(#panelGrad)" stroke="#263350"/>
     <text class="panel-title" x="44" y="226">Python Elimination</text>
     <rect x="282" y="211" width="102" height="20" rx="10" fill="#1E293B" stroke="#3B4D70"/>
     <text class="direction" x="333" y="225" text-anchor="middle">Lower is leaner</text>
     <line x1="44" y1="244" x2="384" y2="244" stroke="#1E293B"/>
-    <g id="metric-tracked-py-files" data-kind="metric" role="group" data-metric="tracked-py-files" data-unit="files" data-direction="lower-better" data-mad-hermes="0" data-upstream="370" data-delta="-100%" aria-label="Tracked .py files (files, lower-better). Mad Hermes Self-Evolution (Rust): 0. Upstream: 370. Verified delta: -100%. 370 tracked Python files eliminated.">
+    <g id="metric-tracked-py-files" data-kind="metric" role="group" data-metric="tracked-py-files" data-unit="files" data-direction="lower-better" data-mad-hermes="0" data-upstream="371" data-delta="-100%" aria-label="Tracked .py files (files, lower-better). Mad Hermes Self-Evolution (Rust): 0. Upstream: 371. Verified delta: -100%. 371 tracked Python files eliminated.">
       <text class="metric-label" x="44" y="270">Tracked .py files</text>
       <rect class="advantage-pill" x="316" y="256" width="68" height="20" rx="10" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>
       <text class="pill" x="350" y="270" text-anchor="middle">-100%</text>
@@ -83,9 +83,9 @@
       <line x1="135" y1="310" x2="135" y2="322" stroke="#253354" stroke-width="1"/>
       <line x1="188" y1="310" x2="188" y2="322" stroke="#253354" stroke-width="1"/>
       <line x1="241" y1="310" x2="241" y2="322" stroke="#253354" stroke-width="1"/>
-      <rect class="upstream-bar" data-value="370" x="82" y="309" width="212.000" height="14" rx="7" fill="url(#upBar)"/>
-      <text class="upstream-value" x="384" y="320" text-anchor="end">370</text>
-      <text class="caption" x="44" y="340">370 tracked Python files eliminated</text>
+      <rect class="upstream-bar" data-value="371" x="82" y="309" width="212.000" height="14" rx="7" fill="url(#upBar)"/>
+      <text class="upstream-value" x="384" y="320" text-anchor="end">371</text>
+      <text class="caption" x="44" y="340">371 tracked Python files eliminated</text>
     </g>
     <line x1="44" y1="364" x2="384" y2="364" stroke="#1E293B" stroke-opacity="0.7"/>
     <g id="metric-runtime-py-files" data-kind="metric" role="group" data-metric="runtime-py-files" data-unit="files" data-direction="lower-better" data-mad-hermes="0" data-upstream="174" data-delta="-100%" aria-label="Runtime evolution/ .py (files, lower-better). Mad Hermes Self-Evolution (Rust): 0. Upstream: 174. Verified delta: -100%. 174 runtime Python modules eliminated.">
@@ -109,7 +109,7 @@
       <text class="caption" x="44" y="454">174 runtime Python modules eliminated</text>
     </g>
     <line x1="44" y1="478" x2="384" y2="478" stroke="#1E293B" stroke-opacity="0.7"/>
-    <g id="metric-python-source-lines" data-kind="metric" role="group" data-metric="python-source-lines" data-unit="lines" data-direction="lower-better" data-mad-hermes="0" data-upstream="50178" data-delta="-100%" aria-label="Python source lines (lines, lower-better). Mad Hermes Self-Evolution (Rust): 0. Upstream: 50.2K. Verified delta: -100%. 50.2K Python lines replaced by Rust.">
+    <g id="metric-python-source-lines" data-kind="metric" role="group" data-metric="python-source-lines" data-unit="lines" data-direction="lower-better" data-mad-hermes="0" data-upstream="50329" data-delta="-100%" aria-label="Python source lines (lines, lower-better). Mad Hermes Self-Evolution (Rust): 0. Upstream: 50.3K. Verified delta: -100%. 50.3K Python lines replaced by Rust.">
       <text class="metric-label" x="44" y="498">Python source lines</text>
       <rect class="advantage-pill" x="316" y="484" width="68" height="20" rx="10" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>
       <text class="pill" x="350" y="498" text-anchor="middle">-100%</text>
@@ -125,9 +125,9 @@
       <line x1="135" y1="538" x2="135" y2="550" stroke="#253354" stroke-width="1"/>
       <line x1="188" y1="538" x2="188" y2="550" stroke="#253354" stroke-width="1"/>
       <line x1="241" y1="538" x2="241" y2="550" stroke="#253354" stroke-width="1"/>
-      <rect class="upstream-bar" data-value="50178" x="82" y="537" width="212.000" height="14" rx="7" fill="url(#upBar)"/>
-      <text class="upstream-value" x="384" y="548" text-anchor="end">50.2K</text>
-      <text class="caption" x="44" y="568">50.2K Python lines replaced by Rust</text>
+      <rect class="upstream-bar" data-value="50329" x="82" y="537" width="212.000" height="14" rx="7" fill="url(#upBar)"/>
+      <text class="upstream-value" x="384" y="548" text-anchor="end">50.3K</text>
+      <text class="caption" x="44" y="568">50.3K Python lines replaced by Rust</text>
     </g>
     <line x1="44" y1="592" x2="384" y2="592" stroke="#1E293B" stroke-opacity="0.7"/>
     <g id="metric-python-runtime-deps" data-kind="metric" role="group" data-metric="python-runtime-deps" data-unit="packages" data-direction="lower-better" data-mad-hermes="0" data-upstream="5" data-delta="1 binary" aria-label="Python runtime deps (packages, lower-better). Mad Hermes Self-Evolution (Rust): 0. Upstream: 5. Verified delta: 1 binary. 1 native binary (22.1 MiB), 0 Python deps.">
@@ -241,7 +241,7 @@
       <text class="caption" x="430" y="682">Per-child isolated wait4 max RSS</text>
     </g>
   </g>
-  <g id="panel-security-verification" data-kind="panel" role="region" data-metric="security-verification" data-direction="higher-better" data-mad-hermes="21;33;523;6" data-upstream="0;baseline;n/m;n/m" data-delta="100% safe Rust;+33 fixes;87/88 parity;6 gates" aria-label="Security &amp; Verification. Higher is stronger. #![forbid(unsafe_code)] (crates, higher-better). Mad Hermes Self-Evolution (Rust): 21 / 21. Upstream: 0. Verified delta: 100% safe Rust. All 21 workspace crates. Hardening commits added (commits, higher-better). Mad Hermes Self-Evolution (Rust): 33. Upstream: 0 baseline. Verified delta: +33 fixes. Added on top of upstream baseline. Security automated tests (tests, higher-better). Mad Hermes Self-Evolution (Rust): 523 / 1,585. Upstream: n/m (not measured). Verified delta: 87/88 parity. 523 security / 1,585 Rust tests · 98.9% parity. CI security gates (gates, higher-better). Mad Hermes Self-Evolution (Rust): 6. Upstream: n/m (not measured). Verified delta: 6 gates. Fail-closed supply-chain &amp; static checks.">
+  <g id="panel-security-verification" data-kind="panel" role="region" data-metric="security-verification" data-direction="higher-better" data-mad-hermes="21;33;523;6" data-upstream="0;baseline;n/m;n/m" data-delta="100% safe Rust;+33 fixes;88/89 parity;6 gates" aria-label="Security &amp; Verification. Higher is stronger. #![forbid(unsafe_code)] (crates, higher-better). Mad Hermes Self-Evolution (Rust): 21 / 21. Upstream: 0. Verified delta: 100% safe Rust. All 21 workspace crates. Hardening commits added (commits, higher-better). Mad Hermes Self-Evolution (Rust): 33. Upstream: 0 baseline. Verified delta: +33 fixes. Added on top of upstream baseline. Security automated tests (tests, higher-better). Mad Hermes Self-Evolution (Rust): 523 / 1,593. Upstream: n/m (not measured). Verified delta: 88/89 parity. 523 security / 1,593 Rust tests · 98.9% parity. CI security gates (gates, higher-better). Mad Hermes Self-Evolution (Rust): 6. Upstream: n/m (not measured). Verified delta: 6 gates. Fail-closed supply-chain &amp; static checks.">
     <rect x="800" y="198" width="372" height="520" rx="16" fill="url(#panelGrad)" stroke="#263350"/>
     <text class="panel-title" x="816" y="226">Security &amp; Verification</text>
     <rect x="1037" y="211" width="119" height="20" rx="10" fill="#1E293B" stroke="#3B4D70"/>
@@ -289,24 +289,24 @@
       <text class="caption" x="816" y="454">Added on top of upstream baseline</text>
     </g>
     <line x1="816" y1="478" x2="1156" y2="478" stroke="#1E293B" stroke-opacity="0.7"/>
-    <g id="metric-security-automated-tests" data-kind="metric" role="group" data-metric="security-automated-tests" data-unit="tests" data-direction="higher-better" data-mad-hermes="523" data-upstream="n/m" data-delta="87/88 parity" data-rust-scale="1585" aria-label="Security automated tests (tests, higher-better). Mad Hermes Self-Evolution (Rust): 523 / 1,585. Upstream: n/m (not measured). Verified delta: 87/88 parity. 523 security / 1,585 Rust tests · 98.9% parity.">
+    <g id="metric-security-automated-tests" data-kind="metric" role="group" data-metric="security-automated-tests" data-unit="tests" data-direction="higher-better" data-mad-hermes="523" data-upstream="n/m" data-delta="88/89 parity" data-rust-scale="1593" aria-label="Security automated tests (tests, higher-better). Mad Hermes Self-Evolution (Rust): 523 / 1,593. Upstream: n/m (not measured). Verified delta: 88/89 parity. 523 security / 1,593 Rust tests · 98.9% parity.">
       <text class="metric-label" x="816" y="498">Security automated tests</text>
       <rect class="advantage-pill" x="1055" y="484" width="101" height="20" rx="10" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>
-      <text class="pill" x="1105.5" y="498" text-anchor="middle">87/88 parity</text>
+      <text class="pill" x="1105.5" y="498" text-anchor="middle">88/89 parity</text>
       <text class="rust-label" x="816" y="526">Rust</text>
       <rect class="bar-track" x="854" y="515" width="212" height="14" rx="7" fill="#1A243D"/>
       <line x1="907" y1="516" x2="907" y2="528" stroke="#253354" stroke-width="1"/>
       <line x1="960" y1="516" x2="960" y2="528" stroke="#253354" stroke-width="1"/>
       <line x1="1013" y1="516" x2="1013" y2="528" stroke="#253354" stroke-width="1"/>
-      <rect class="rust-bar" data-value="523" x="854" y="515" width="69.953" height="14" rx="7" fill="url(#rustBar)"/>
-      <text class="rust-value" x="1156" y="526" text-anchor="end">523 / 1,585</text>
+      <rect class="rust-bar" data-value="523" x="854" y="515" width="69.602" height="14" rx="7" fill="url(#rustBar)"/>
+      <text class="rust-value" x="1156" y="526" text-anchor="end">523 / 1,593</text>
       <text class="upstream-label" x="816" y="548">Upst</text>
       <rect class="bar-track" x="854" y="537" width="212" height="14" rx="7" fill="#141C31" stroke="#334155" stroke-dasharray="4 3"/>
       <line x1="907" y1="538" x2="907" y2="550" stroke="#253354" stroke-width="1"/>
       <line x1="960" y1="538" x2="960" y2="550" stroke="#253354" stroke-width="1"/>
       <line x1="1013" y1="538" x2="1013" y2="550" stroke="#253354" stroke-width="1"/>
       <text class="unknown-value" x="1156" y="548" text-anchor="end">n/m</text>
-      <text class="caption" x="816" y="568">523 security / 1,585 Rust tests · 98.9% parity</text>
+      <text class="caption" x="816" y="568">523 security / 1,593 Rust tests · 98.9% parity</text>
     </g>
     <line x1="816" y1="592" x2="1156" y2="592" stroke="#1E293B" stroke-opacity="0.7"/>
     <g id="metric-ci-security-gates" data-kind="metric" role="group" data-metric="ci-security-gates" data-unit="gates" data-direction="higher-better" data-mad-hermes="6" data-upstream="n/m" data-delta="6 gates" aria-label="CI security gates (gates, higher-better). Mad Hermes Self-Evolution (Rust): 6. Upstream: n/m (not measured). Verified delta: 6 gates. Fail-closed supply-chain &amp; static checks.">

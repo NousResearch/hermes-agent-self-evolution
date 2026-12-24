@@ -4,13 +4,15 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 87 | 0 | 0 | 1 | 88 |
+| 88 | 0 | 0 | 1 | 89 |
 
-Scope: PAR-01 through PAR-88.
+Scope: PAR-01 through PAR-89.
 
-Upstream reference: `8b50bda597c4` (`8b50bda597c456488ab297996360e6141b0366b4`).
+Upstream reference: `dbd89ed4cfb8` (`dbd89ed4cfb882be2d8758e06ae9341c53df2e12`).
 
-Current delta: `0fba5599..8b50bda597c4` is **verified** with PR #583:
+Current delta: `8b50bda5..dbd89ed4cfb8` is **verified** with PR #585:
+grouping correlated scenarios in the optional old-repeat test (`PAR-89`).
+Previous delta `0fba5599..8b50bda597c4` is **verified** with PR #583:
 reporting skill recoveries and regressions against a repeat of the current
 skill (`PAR-88`). Previous delta `aa79534d..0fba5599f263` is **verified**
 with PR #582: matched skill baseline comparison by cost per solved scenario
@@ -357,3 +359,4 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-86 | verification | paired compaction trial summary and decision coverage gate | verified | PR #580 (`a3f3323`); `verification::compaction_coverage` verifies every summary and decision in a paired compaction trial, rejects invalid rosters, incomplete grades, and unmatched receipts, and catches masked losses and danger regressions on ties; `compaction_coverage_contracts` covers all 5 contract suites |
 | PAR-87 | verification | matched skill baseline cost per solved scenario comparison | verified | PR #582 (`d649c9c`, `0fba5599f263`); `verification::matched_baselines` and `evolve verify matched-baselines` support the optional frozen `costs` contract (`model`, `provider`, `uses`, `unsolved_cost`), validate per-row `receipts` and `teaching` with unique receipt IDs and exact `BigRational` decimal arithmetic matching Python `Fraction(str(value))`, charge teaching once plus panel spend times `uses`, emit `costs`, `cost_per_solved`, and `pays_from_unsolved_cost`, preserve refusal/veto precedence and unscored `unknown` output, and cover all 28 contract tests including 31 refusal cases in `matched_baselines_contracts`; `docs/matched-baselines.md` records the cost rules |
 | PAR-88 | verification | skill recoveries and regressions against a repeat of the current skill | verified | PR #583 (`71d2b56`, `8b50bda597c4`); `verification::matched_baselines` and `evolve verify matched-baselines --old-repeat PATH` validate repeat task/grader digests, exact current-arm roster, and independent receipt IDs against both panel rows and `results["teaching"]` receipt lists, compute exact recoveries, regressions, excess counts, and exact `BigRational` binomial-tail p-values (`old_repeat` block without altering pass/hold decisions or panel costs), document the repeat rules in `docs/matched-baselines.md`, and cover all repeat contract, permutation, symmetry, and refusal cases in `matched_baselines_contracts` |
+| PAR-89 | verification | group correlated scenarios in the optional old-repeat test | verified | PR #585 (`0f2428c`, `dbd89ed4cfb8`); `verification::matched_baselines` and `evolve verify matched-baselines --old-repeat PATH` accept and validate optional plan `groups` mapping every planned task to a non-empty group name, compute exact `BigInt` DP and `BigRational` group-level relabelling tails in `grouped(...)`, emit `p_value`, `beyond_noise`, `informative_groups`, and `smallest_p_value` on both sides without altering pass/hold decisions or affecting runs without `--old-repeat`, document grouped repeats in `docs/matched-baselines.md`, and cover all 8 grouped-repeat contracts in `matched_baselines_contracts` |
