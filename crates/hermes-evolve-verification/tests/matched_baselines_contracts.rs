@@ -12,10 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use hermes_evolve_core::config::EvolutionConfig;
 use hermes_evolve_gates::{ArtifactType, ConstraintValidator};
 use hermes_evolve_pipeline::RunStatus;
-use hermes_evolve_verification::cli::{CliTransport, run_with_transport};
+use hermes_evolve_verification::cli::{CliOutcome, CliTransport, run_with_transport};
 use hermes_evolve_verification::error::{Result as VResult, VerificationError};
 use hermes_evolve_verification::harness::sha256;
-use hermes_evolve_verification::matched_baselines::ARMS;
+use hermes_evolve_verification::matched_baselines::{ARMS, beyond_noise};
 use hermes_evolve_verification::skill_gate_report::{ALPHA, CONSTRAINTS, REFUSED};
 use serde_json::{Map, Value, json};
 
@@ -1775,5 +1775,583 @@ fn incomplete_costs_are_refused() -> TestResult {
         drop_path(plan, "/costs/unsolved_cost")
     })?;
     refused_cost("costs are null", |plan, _| put(plan, "/costs", Value::Null))?;
+    Ok(())
+}
+
+// An extra run of the old skill separates recoveries and regressions from
+// luck, without touching the verdict.
+
+fn task_names(numbers: &[u64]) -> BTreeSet<String> {
+    numbers.iter().map(|number| format!("t{number}")).collect()
+}
+
+fn string_set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|item| (*item).to_owned()).collect()
+}
+
+fn first_row_mut(repeat: &mut Value) -> TestResult<&mut Value> {
+    rows_mut(repeat)?
+        .first_mut()
+        .ok_or_else(|| failure("missing row"))
+}
+
+/// Score one arm's rows: the `old` variant always passes, others only for named tasks.
+fn paint(rows: &mut [Value], arm: &str, passed: &BTreeSet<String>) {
+    for row in rows {
+        if row.get("arm").and_then(Value::as_str) != Some(arm) {
+            continue;
+        }
+        let keep = row.get("variant").and_then(Value::as_str) == Some("old")
+            || row
+                .get("task")
+                .and_then(Value::as_str)
+                .is_some_and(|task| passed.contains(task));
+        if let Some(object) = row.as_object_mut() {
+            object.insert("passed".to_owned(), json!(keep));
+        }
+    }
+}
+
+/// A second run of the current skill, with its own receipts when the panel is costed.
+fn again(results: &Value, passed: &BTreeSet<String>) -> Value {
+    let mut rows: Vec<Value> = results
+        .get("rows")
+        .and_then(Value::as_array)
+        .map_or_default(|rows| {
+            rows.iter()
+                .filter(|row| row.get("arm").and_then(Value::as_str) == Some("current"))
+                .cloned()
+                .collect()
+        });
+    let ids = Ids::new(10_000_000);
+    for row in &mut rows {
+        if row.get("receipts").is_some() {
+            let receipt = bill(&ids, &json!(2), 100, 0, "m", "p");
+            if let Some(object) = row.as_object_mut() {
+                object.insert("receipts".to_owned(), json!([receipt]));
+            }
+        }
+    }
+    paint(&mut rows, "current", passed);
+    json!({
+        "tasks_sha256": results.get("tasks_sha256").cloned().unwrap_or(Value::Null),
+        "grader_sha256": results.get("grader_sha256").cloned().unwrap_or(Value::Null),
+        "rows": rows,
+    })
+}
+
+/// The matched panel twice: plain, and with frozen costs.
+fn made() -> TestResult<Vec<(Value, Value, Value)>> {
+    Ok(vec![panel(WIN, 6)?, costed().teach(json!(0)).build()?])
+}
+
+/// Run the command over written files, optionally with a pinned old repeat.
+fn call_outcome(
+    plan: &Value,
+    results: &Value,
+    gate: &Value,
+    repeat: Option<&Value>,
+) -> TestResult<CliOutcome> {
+    let gate_raw = serde_json::to_string(gate)?;
+    let gate_sha256 = sha256(gate_raw.as_bytes());
+    let mut plan_value = plan.clone();
+    if let Some(object) = plan_value.as_object_mut()
+        && !object.contains_key("gate_sha256")
+    {
+        object.insert("gate_sha256".to_owned(), Value::String(gate_sha256));
+    }
+    let plan_raw = serde_json::to_string(&plan_value)?;
+    let results_raw = serde_json::to_string(results)?;
+    let pin = sha256(plan_raw.as_bytes());
+    let mut files = BTreeMap::from([
+        ("plan.json".to_owned(), plan_raw.into_bytes()),
+        ("results.json".to_owned(), results_raw.into_bytes()),
+        ("gate.json".to_owned(), gate_raw.into_bytes()),
+    ]);
+    let mut args = vec![
+        "matched-baselines".to_owned(),
+        "results.json".to_owned(),
+        "--plan".to_owned(),
+        "plan.json".to_owned(),
+        "--plan-sha256".to_owned(),
+        pin,
+        "--gate".to_owned(),
+        "gate.json".to_owned(),
+    ];
+    if let Some(value) = repeat {
+        let repeat_raw = serde_json::to_string(value)?;
+        files.insert("repeat.json".to_owned(), repeat_raw.into_bytes());
+        args.push("--old-repeat".to_owned());
+        args.push("repeat.json".to_owned());
+    }
+    Ok(run_with_transport(&args, &MemoryTransport::new(files)))
+}
+
+/// Run the command and parse its report unless it failed an integrity check.
+fn call(
+    plan: &Value,
+    results: &Value,
+    gate: &Value,
+    repeat: Option<&Value>,
+) -> TestResult<(i32, Option<Value>)> {
+    let outcome = call_outcome(plan, results, gate, repeat)?;
+    let parsed = if outcome.exit_code < 2 {
+        Some(serde_json::from_str(&outcome.stdout)?)
+    } else {
+        None
+    };
+    Ok((outcome.exit_code, parsed))
+}
+
+#[test]
+fn equal_net_score_hides_a_trade() -> TestResult {
+    // Three fixed and three broken: the totals tie, and both changes exceed what the old skill does by itself.
+    for (plan, mut results, gate) in made()? {
+        let current = task_names(&[0, 1, 2]);
+        let candidate = task_names(&[3, 4, 5]);
+        paint(rows_mut(&mut results)?, "current", &current);
+        paint(rows_mut(&mut results)?, "candidate", &candidate);
+        let (code, got) = output(call(
+            &plan,
+            &results,
+            &gate,
+            Some(&again(&results, &current)),
+        )?)?;
+        let part = &got["old_repeat"];
+        assert_eq!(
+            (
+                code,
+                got["decision"].clone(),
+                got["complete"]["candidate"].clone(),
+                got["complete"]["current"].clone()
+            ),
+            (1, json!("hold"), json!(3), json!(3))
+        );
+        assert_eq!(
+            part["recovered"],
+            json!({
+                "scenarios": ["t3", "t4", "t5"],
+                "noise": 0,
+                "excess": 3.0,
+                "p_value": 1.0 / 27.0,
+                "beyond_noise": true,
+            })
+        );
+        assert_eq!(
+            part["regressed"],
+            json!({
+                "scenarios": ["t0", "t1", "t2"],
+                "noise": 0,
+                "excess": 3.0,
+                "p_value": 1.0 / 27.0,
+                "beyond_noise": true,
+            })
+        );
+        assert_eq!(part["old_runs_differ"], json!([]));
+    }
+    Ok(())
+}
+
+#[test]
+fn changes_the_old_skill_makes_by_itself_are_noise() -> TestResult {
+    for (plan, mut results, gate) in made()? {
+        paint(rows_mut(&mut results)?, "current", &task_names(&[0, 1, 2]));
+        paint(
+            rows_mut(&mut results)?,
+            "candidate",
+            &task_names(&[3, 4, 5]),
+        );
+        let (_, got) = output(call(
+            &plan,
+            &results,
+            &gate,
+            Some(&again(&results, &task_names(&[3, 4, 5]))),
+        )?)?;
+        let part = &got["old_repeat"];
+        let want = json!({
+            "scenarios": [],
+            "noise": 3,
+            "excess": -1.5,
+            "p_value": 1.0,
+            "beyond_noise": false,
+        });
+        assert_eq!(part["recovered"], want);
+        assert_eq!(part["regressed"], want);
+        assert_eq!(
+            part["old_runs_differ"],
+            json!(["t0", "t1", "t2", "t3", "t4", "t5"])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_tail_and_which_run_is_odd() -> TestResult {
+    // recovered: a, b, c new only; d repeat only. P(X >= 3 of 4 at 1/3) = 9/81. regressed: x; y failed once before.
+    let got = beyond_noise(
+        &string_set(&["x", "y"]),
+        &string_set(&["d", "x"]),
+        &string_set(&["a", "b", "c", "y"]),
+    )?;
+    assert_eq!(
+        got["recovered"],
+        json!({
+            "scenarios": ["a", "b", "c"],
+            "noise": 1,
+            "excess": 2.5,
+            "p_value": 9.0 / 81.0,
+            "beyond_noise": false,
+        })
+    );
+    assert_eq!(
+        got["regressed"],
+        json!({
+            "scenarios": ["x"],
+            "noise": 1,
+            "excess": 0.5,
+            "p_value": 5.0 / 9.0,
+            "beyond_noise": false,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn old_runs_are_interchangeable_and_excess_adds_up() -> TestResult {
+    let patterns: Vec<[bool; 3]> = (0..8_u32)
+        .map(|bits| {
+            [
+                (bits & 1) == 1,
+                ((bits >> 1) & 1) == 1,
+                ((bits >> 2) & 1) == 1,
+            ]
+        })
+        .collect();
+    let count = |set: &BTreeSet<String>| -> TestResult<f64> {
+        Ok(f64::from(
+            u32::try_from(set.len()).map_err(|_| failure("count exceeds range"))?,
+        ))
+    };
+    let excess = |side: &Value| -> TestResult<f64> {
+        side["excess"]
+            .as_f64()
+            .ok_or_else(|| failure("missing excess"))
+    };
+    for first in &patterns {
+        for second in &patterns {
+            for third in &patterns {
+                let triple = [*first, *second, *third];
+                let run = |column: usize| -> BTreeSet<String> {
+                    (0..3_usize)
+                        .filter(|index| triple[*index][column])
+                        .map(|index| index.to_string())
+                        .collect()
+                };
+                let (old, rep, new) = (run(0), run(1), run(2));
+                let got = beyond_noise(&old, &rep, &new)?;
+                assert_eq!(got, beyond_noise(&rep, &old, &new)?);
+                assert_eq!(
+                    excess(&got["recovered"])? - excess(&got["regressed"])?,
+                    count(&new)? - f64::midpoint(count(&old)?, count(&rep)?)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn verdict_and_every_other_field_are_unchanged() -> TestResult {
+    for status in ["improved", "protected_veto"] {
+        for absent in [4_u64, 6] {
+            for repeat_passed in [
+                task_names(&[]),
+                task_names(&[0]),
+                task_names(&[0, 1, 2, 3, 4, 5]),
+            ] {
+                for (plan, mut results, mut gate) in made()? {
+                    put(&mut gate, "/status", json!(status))?;
+                    let done = Done { absent, ..WIN };
+                    for arm in ARMS {
+                        let complete = done.get(arm).ok_or_else(|| failure("missing arm count"))?;
+                        let passed = task_names(&(0..complete).collect::<Vec<_>>());
+                        paint(rows_mut(&mut results)?, arm, &passed);
+                    }
+                    let (code, plain) = call(&plan, &results, &gate, None)?;
+                    let plain = plain.ok_or_else(|| failure("missing plain report"))?;
+                    assert!(plain.as_object().is_some_and(|object| {
+                        !object.contains_key("old_repeat") && !object.contains_key("repeat_sha256")
+                    }));
+                    let (more, got) = output(call(
+                        &plan,
+                        &results,
+                        &gate,
+                        Some(&again(&results, &repeat_passed)),
+                    )?)?;
+                    assert_eq!(more, code);
+                    assert!(got.as_object().is_some_and(|object| {
+                        object.contains_key("old_repeat") && object.contains_key("repeat_sha256")
+                    }));
+                    let mut stripped = got;
+                    if let Some(object) = stripped.as_object_mut() {
+                        object.remove("old_repeat");
+                        object.remove("repeat_sha256");
+                    }
+                    assert_eq!(stripped, plain);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_shown_regression_still_leaves_the_verdict_alone() -> TestResult {
+    // The candidate clears on count while breaking three scenarios the old skill passed twice.
+    for (mut plan, mut results, gate) in made()? {
+        let mut scenarios = Map::new();
+        for index in 0..12 {
+            scenarios.insert(format!("t{index}"), json!(["old"]));
+        }
+        put(&mut plan, "/scenarios", Value::Object(scenarios))?;
+        let done: [(&str, BTreeSet<String>); 4] = [
+            ("candidate", task_names(&[3, 4, 5, 6, 7, 8, 9, 10, 11])),
+            ("current", task_names(&[0, 1, 2])),
+            ("absent", task_names(&[0])),
+            ("handwritten", task_names(&[0])),
+        ];
+        let mut first = BTreeMap::new();
+        for row in rows_mut(&mut results)? {
+            if let Some(arm) = row.get("arm").and_then(Value::as_str) {
+                first.insert(arm.to_owned(), row.clone());
+            }
+        }
+        let ids = Ids::new(1_000_000);
+        let mut rows = Vec::new();
+        for arm in ARMS {
+            let template = first
+                .get(arm)
+                .cloned()
+                .ok_or_else(|| failure("missing row template"))?;
+            let passed = done
+                .iter()
+                .find(|(name, _)| *name == arm)
+                .map(|(_, tasks)| tasks)
+                .ok_or_else(|| failure("missing arm tasks"))?;
+            for index in 0..12 {
+                let mut row = template.clone();
+                put(&mut row, "/task", json!(format!("t{index}")))?;
+                put(&mut row, "/variant", json!("old"))?;
+                let hit = passed.contains(&format!("t{index}"));
+                put(&mut row, "/passed", json!(hit))?;
+                if plan.get("costs").is_some() {
+                    let receipt = bill(&ids, &json!(1), 100, 0, "m", "p");
+                    put(&mut row, "/receipts", json!([receipt]))?;
+                }
+                rows.push(row);
+            }
+        }
+        put(&mut results, "/rows", Value::Array(rows))?;
+        let mut repeat = again(&results, &BTreeSet::new());
+        let repeat_rows = repeat
+            .as_object_mut()
+            .and_then(|object| object.get_mut("rows"))
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| failure("missing repeat rows"))?;
+        let current = task_names(&[0, 1, 2]);
+        for row in repeat_rows {
+            let hit = row
+                .get("task")
+                .and_then(Value::as_str)
+                .is_some_and(|task| current.contains(task));
+            put(row, "/passed", json!(hit))?;
+        }
+        let (code, got) = output(call(&plan, &results, &gate, Some(&repeat))?)?;
+        assert_eq!(got["old_repeat"]["regressed"]["beyond_noise"], json!(true));
+        assert_eq!(
+            got["old_repeat"]["regressed"]["scenarios"],
+            json!(["t0", "t1", "t2"])
+        );
+        assert_eq!(
+            (code, got["decision"].clone(), got["reasons"].clone()),
+            (0, json!("clears"), json!([]))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_scores_are_not_read_as_failures() -> TestResult {
+    for (plan, mut results, gate) in made()? {
+        let mut repeat = again(&results, &task_names(&[0]));
+        put(first_row_mut(&mut repeat)?, "/passed", Value::Null)?;
+        let (code, got) = output(call(&plan, &results, &gate, Some(&repeat))?)?;
+        assert_eq!((code, got["decision"].clone()), (0, json!("clears")));
+        assert_eq!(
+            (
+                got["old_repeat"]["unscored_rows"].clone(),
+                got["old_repeat"]["recovered"].clone(),
+                got["old_repeat"]["regressed"].clone()
+            ),
+            (json!(1), Value::Null, Value::Null)
+        );
+        // An unscored rival leaves the comparison of old and new intact.
+        put(
+            row_for_arm_mut(&mut results, "absent")?,
+            "/passed",
+            Value::Null,
+        )?;
+        let (code, got) = output(call(
+            &plan,
+            &results,
+            &gate,
+            Some(&again(&results, &task_names(&[0]))),
+        )?)?;
+        assert_eq!((code, got["decision"].clone()), (1, json!("unknown")));
+        assert_eq!(
+            got["old_repeat"]["recovered"]["scenarios"]
+                .as_array()
+                .map(Vec::len),
+            Some(4)
+        );
+        put(
+            row_for_arm_mut(&mut results, "candidate")?,
+            "/passed",
+            Value::Null,
+        )?;
+        let (_, got) = output(call(
+            &plan,
+            &results,
+            &gate,
+            Some(&again(&results, &task_names(&[0]))),
+        )?)?;
+        assert_eq!(got["old_repeat"]["recovered"], Value::Null);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_repeat_from_another_panel_is_refused() -> TestResult {
+    type RepeatEdit = (&'static str, fn(&mut Value) -> TestResult);
+    let edits: [RepeatEdit; 14] = [
+        ("dropped row", |repeat| {
+            rows_mut(repeat)?
+                .pop()
+                .ok_or_else(|| failure("missing row"))?;
+            Ok(())
+        }),
+        ("repeated row", |repeat| {
+            let rows = rows_mut(repeat)?;
+            let first = rows
+                .first()
+                .cloned()
+                .ok_or_else(|| failure("missing row"))?;
+            rows.push(first);
+            Ok(())
+        }),
+        ("rows cleared", |repeat| {
+            rows_mut(repeat)?.clear();
+            Ok(())
+        }),
+        ("another arm", |repeat| {
+            let row = first_row_mut(repeat)?;
+            put(row, "/arm", json!("candidate"))?;
+            put(row, "/artifact_sha256", json!("1".repeat(64)))
+        }),
+        ("another skill", |repeat| {
+            let row = first_row_mut(repeat)?;
+            put(row, "/artifact_sha256", json!("1".repeat(64)))
+        }),
+        ("other settings", |repeat| {
+            let row = first_row_mut(repeat)?;
+            put(row, "/settings_sha256", json!("4".repeat(64)))
+        }),
+        ("unknown task", |repeat| {
+            let row = first_row_mut(repeat)?;
+            put(row, "/task", json!("t9"))
+        }),
+        ("integer pass", |repeat| {
+            let row = first_row_mut(repeat)?;
+            put(row, "/passed", json!(1))
+        }),
+        ("extra row field", |repeat| {
+            let row = first_row_mut(repeat)?;
+            put(row, "/note", json!("x"))
+        }),
+        ("another task set", |repeat| {
+            put(repeat, "/tasks_sha256", json!("4".repeat(64)))
+        }),
+        ("another grader", |repeat| {
+            put(repeat, "/grader_sha256", json!("4".repeat(64)))
+        }),
+        ("teaching listed", |repeat| {
+            put(repeat, "/teaching", json!({}))
+        }),
+        ("rows dropped", |repeat| drop_path(repeat, "/rows")),
+        ("rows is null", |repeat| put(repeat, "/rows", Value::Null)),
+    ];
+    for (plan, results, gate) in made()? {
+        let repeat = again(&results, &task_names(&[0]));
+        assert_eq!(call(&plan, &results, &gate, Some(&repeat))?.0, 0);
+        for (label, edit) in edits {
+            let mut broken = repeat.clone();
+            edit(&mut broken)?;
+            assert_eq!(call(&plan, &results, &gate, Some(&broken))?.0, 2, "{label}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn repeat_is_billed_apart_and_cannot_be_a_copy() -> TestResult {
+    let (plan, results, gate) = costed().teach(json!(0)).build()?;
+    let (_, plain) = output(call(&plan, &results, &gate, None)?)?;
+    let repeat = again(&results, &task_names(&[0]));
+    let (_, got) = output(call(&plan, &results, &gate, Some(&repeat))?)?;
+    assert_eq!(got["old_repeat"]["cost"], json!(24.0));
+    assert_eq!(got["costs"], plain["costs"]);
+    let mut copy = repeat.clone();
+    let rows: Vec<Value> = results
+        .get("rows")
+        .and_then(Value::as_array)
+        .map_or_default(|rows| {
+            rows.iter()
+                .filter(|row| row.get("arm").and_then(Value::as_str) == Some("current"))
+                .cloned()
+                .collect()
+        });
+    put(&mut copy, "/rows", Value::Array(rows))?;
+    assert_eq!(call(&plan, &results, &gate, Some(&copy))?.0, 2);
+    let mut billed = repeat;
+    put(first_row_mut(&mut billed)?, "/receipts", json!([]))?;
+    assert_eq!(call(&plan, &results, &gate, Some(&billed))?.0, 2);
+    Ok(())
+}
+
+#[test]
+fn repeat_reusing_a_teaching_receipt_is_refused() -> TestResult {
+    let (plan, results, gate) = costed().teach(json!(0)).build()?;
+    let teaching_id = results
+        .pointer("/teaching/candidate/0/id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| failure("missing candidate teaching receipt"))?
+        .to_owned();
+    let mut repeat = again(&results, &task_names(&[0]));
+    assert_eq!(call(&plan, &results, &gate, Some(&repeat))?.0, 0);
+    put(
+        first_row_mut(&mut repeat)?,
+        "/receipts/0/id",
+        json!(teaching_id),
+    )?;
+    let outcome = call_outcome(&plan, &results, &gate, Some(&repeat))?;
+    assert_eq!(outcome.exit_code, 2);
+    assert!(
+        outcome
+            .stderr
+            .contains("receipt is unnamed or charged twice"),
+        "{}",
+        outcome.stderr
+    );
     Ok(())
 }

@@ -54,6 +54,19 @@ With `unsolved_cost: null`, a candidate that costs more per solved scenario than
 
 Costs can only add a `hold`. The four arms must still pass every check above. Wrong answers and abstentions count the same. Missing receipts cannot be detected. Unequal cache warm-up between arms shifts the bill; compare `cached` with `prompt`. Totals from one panel have sampling error, so repeat a close result.
 
+## Separate recoveries from regressions (optional)
+
+A skill can fix some scenarios and break as many others. A single old run cannot show which changes are luck. Decide before scoring to run the **current** skill once more on the same tasks, then add `--old-repeat repeat.json`. This costs one more pass. The file has the fields of `results.json` without `teaching`, and holds only `current` rows. With `costs`, its rows need their own receipts.
+
+The report gains `old_repeat`. It never changes the decision or the exit code.
+
+- `recovered`: `scenarios` failed in both old runs and passed with the edit. `noise` counts those that passed in just one old run and failed with the edit.
+- `regressed`: `scenarios` passed in both old runs and failed with the edit. `noise` counts those that failed in just one old run and passed with the edit.
+- `excess` is the scenario count minus half of `noise`. Recovered minus regressed excess is the net gain over the average old run.
+- `beyond_noise` means `p_value` is below 0.05. If the edit changes nothing, each of the three runs is equally likely to be the odd one out, so the new run should be it one time in three.
+
+`beyond_noise: false` is not evidence of safety. Fewer than three changed scenarios can never reach it, so read the `regressed` names too. The two questions are tested separately, without correction. Tasks must be independent: copies of one task count as extra evidence and cause false alarms. Without receipts, a copy of the first old run cannot be told from a real repeat; it hides all noise. Run the repeat under the same conditions as the other arms, and never pick one repeat out of several.
+
 ## What the existing gate must show
 
 A recorded refusal always stands, including one from a run that stopped before it had a candidate. A `no_change` run has no edit to compare, so its plan is refused.

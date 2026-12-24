@@ -17,7 +17,7 @@ use crate::economics::summarize;
 use crate::error::{Result, VerificationError};
 use crate::harness::sha256;
 use crate::json::{is_sha256, strict_u64, truthy};
-use crate::skill_gate_report::vetoes;
+use crate::skill_gate_report::{ALPHA, vetoes};
 use crate::util::{finite_f64_value, rational_to_f64, u64_value};
 
 /// Limit of the claim supported by this report.
@@ -250,38 +250,21 @@ struct RowEvidence<'a> {
     receipts: Option<&'a Value>,
 }
 
-/// Compare four matched arms over complete scenarios.
+/// Scores by arm, task and variant, covering exactly the planned roster for these arms.
 #[allow(clippy::type_complexity)]
-fn collect_result_cells<'a>(
+fn collect_cells<'a>(
     plan_object: &Map<String, Value>,
     arms: &Map<String, Value>,
-    results: &'a Value,
+    rows: &'a Value,
+    allowed: &[&str],
     costs: bool,
+    planned: &[(String, Vec<String>)],
 ) -> Result<(
     BTreeMap<(String, String, String), Option<bool>>,
     Vec<RowEvidence<'a>>,
 )> {
-    let results = results
-        .as_object()
-        .ok_or_else(|| value_error("results have missing or extra fields"))?;
-    let result_fields: &[&str] = if costs {
-        &RESULTS_WITH_TEACHING
-    } else {
-        &RESULTS
-    };
-    exact_fields(
-        results,
-        result_fields,
-        "results have missing or extra fields",
-    )?;
-    if results.get("tasks_sha256") != plan_object.get("tasks_sha256")
-        || results.get("grader_sha256") != plan_object.get("grader_sha256")
-    {
-        return Err(value_error("results use another task set or grader"));
-    }
-    let rows = results
-        .get("rows")
-        .and_then(Value::as_array)
+    let rows = rows
+        .as_array()
         .ok_or_else(|| value_error("results need a list of rows"))?;
     let row_fields: &[&str] = if costs { &ROW_WITH_RECEIPTS } else { &ROW };
     let mut cells: BTreeMap<(String, String, String), Option<bool>> = BTreeMap::new();
@@ -315,7 +298,7 @@ fn collect_result_cells<'a>(
             Some(Value::Bool(flag)) => Some(*flag),
             _ => return Err(value_error("passed must be true, false or null")),
         };
-        if !ARMS.contains(&arm) || row.get("artifact_sha256") != arms.get(arm) {
+        if !allowed.contains(&arm) || row.get("artifact_sha256") != arms.get(arm) {
             return Err(value_error("row used another skill"));
         }
         if row.get("settings_sha256") != plan_object.get("settings_sha256") {
@@ -328,7 +311,39 @@ fn collect_result_cells<'a>(
         });
         cells.insert(key, passed);
     }
+    let mut expected = BTreeSet::new();
+    for arm in allowed {
+        for (task, variants) in planned {
+            for variant in variants {
+                expected.insert(((*arm).to_owned(), task.clone(), variant.clone()));
+            }
+        }
+    }
+    let actual: BTreeSet<_> = cells.keys().cloned().collect();
+    if actual != expected {
+        return Err(value_error(
+            "every arm must cover exactly the planned tasks and variants",
+        ));
+    }
     Ok((cells, evidence))
+}
+
+/// Whole scenarios an arm completed: every planned variant passed.
+fn done_for_arm(
+    planned: &[(String, Vec<String>)],
+    cells: &BTreeMap<(String, String, String), Option<bool>>,
+    arm: &str,
+) -> BTreeSet<String> {
+    let mut tasks = BTreeSet::new();
+    for (task, variants) in planned {
+        let complete = variants.iter().all(|variant| {
+            cells.get(&(arm.to_owned(), task.clone(), variant.clone())) == Some(&Some(true))
+        });
+        if complete {
+            tasks.insert(task.clone());
+        }
+    }
+    tasks
 }
 
 /// Exact reported cost of one receipt row.
@@ -615,14 +630,241 @@ fn cost_verdict(
     Ok((reasons, verdict))
 }
 
+/// Binomial coefficient `n` choose `k`, exact in big integers.
+fn combinations(n: u64, k: u64) -> BigInt {
+    let mut result = BigInt::from(1);
+    for i in 1..=k {
+        result = result * BigInt::from(n - k + i) / BigInt::from(i);
+    }
+    result
+}
+
+/// Count scenarios of a set as a reportable integer.
+fn set_count(set: &BTreeSet<String>) -> Result<u64> {
+    u64::try_from(set.len())
+        .map_err(|_| value_error("scenario count exceeds the JSON integer range"))
+}
+
+/// One side of the split: signal scenarios against the noise the old skill makes by itself.
+fn noise_side(signal: &BTreeSet<String>, noise: &BTreeSet<String>) -> Result<Map<String, Value>> {
+    let signal_count = set_count(signal)?;
+    let noise_count = set_count(noise)?;
+    let total = signal_count + noise_count;
+    let exponent = u32::try_from(total)
+        .map_err(|_| value_error("scenario count exceeds the supported range"))?;
+    let mut tail = BigInt::from(0);
+    for i in signal_count..=total {
+        let missing = u32::try_from(total - i)
+            .map_err(|_| value_error("scenario count exceeds the supported range"))?;
+        tail += combinations(total, i) * BigInt::from(2).pow(missing);
+    }
+    let p_value = rational_to_f64(&BigRational::new(tail, BigInt::from(3).pow(exponent)))?;
+    let excess = BigRational::new(
+        BigInt::from(2) * BigInt::from(signal_count) - BigInt::from(noise_count),
+        BigInt::from(2),
+    );
+    let mut entry = Map::new();
+    let names: Vec<String> = signal.iter().cloned().collect();
+    entry.insert("scenarios".to_owned(), string_values(&names));
+    entry.insert("noise".to_owned(), u64_value(noise_count));
+    entry.insert(
+        "excess".to_owned(),
+        finite_f64_value(rational_to_f64(&excess)?)?,
+    );
+    entry.insert("p_value".to_owned(), finite_f64_value(p_value)?);
+    entry.insert("beyond_noise".to_owned(), Value::from(p_value < ALPHA));
+    Ok(entry)
+}
+
+/// Split old-to-new changes into recoveries and regressions, each against how often the old skill differs from itself.
+///
+/// If the edit changes nothing, the three runs are interchangeable: the odd one out is the new run one time in three.
+///
+/// # Errors
+///
+/// Returns [`VerificationError::Value`] when a resulting float is not finite.
+pub fn beyond_noise(
+    old: &BTreeSet<String>,
+    again: &BTreeSet<String>,
+    new: &BTreeSet<String>,
+) -> Result<Value> {
+    let differ: BTreeSet<String> = old.symmetric_difference(again).cloned().collect();
+    let both = old.intersection(again).cloned().collect::<BTreeSet<_>>();
+    let mut report = Map::new();
+    let recovered_signal = new
+        .difference(old)
+        .filter(|task| !again.contains(*task))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let recovered_noise = differ.difference(new).cloned().collect::<BTreeSet<_>>();
+    let regressed_signal = both.difference(new).cloned().collect::<BTreeSet<_>>();
+    let regressed_noise = differ.intersection(new).cloned().collect::<BTreeSet<_>>();
+    report.insert(
+        "recovered".to_owned(),
+        Value::Object(noise_side(&recovered_signal, &recovered_noise)?),
+    );
+    report.insert(
+        "regressed".to_owned(),
+        Value::Object(noise_side(&regressed_signal, &regressed_noise)?),
+    );
+    let names: Vec<String> = differ.iter().cloned().collect();
+    report.insert("old_runs_differ".to_owned(), string_values(&names));
+    Ok(Value::Object(report))
+}
+
+/// Collect receipt identifiers from one receipt list.
+///
+/// # Errors
+///
+/// Returns [`VerificationError::Value`] when the list is missing or malformed,
+/// or a receipt has no usable identifier.
+fn collect_receipt_ids(receipts: Option<&Value>, seen: &mut BTreeSet<String>) -> Result<()> {
+    let rows = receipts
+        .and_then(Value::as_array)
+        .ok_or_else(|| value_error("receipts must be a list of requests"))?;
+    for one in rows {
+        let id = one
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| named(id))
+            .ok_or_else(|| value_error("receipt is unnamed or charged twice"))?;
+        seen.insert(id.to_owned());
+    }
+    Ok(())
+}
+
+/// Report recoveries and regressions of the edit against a repeat of the current skill.
+///
+/// # Errors
+///
+/// Returns [`VerificationError::Value`] for a repeat from another panel,
+/// rows without their own receipts, or reused receipt identifiers.
+fn old_repeat(
+    plan_object: &Map<String, Value>,
+    arms: &Map<String, Value>,
+    results: &Value,
+    cells: &BTreeMap<(String, String, String), Option<bool>>,
+    repeat: &Value,
+    costs: Option<&CostConfig>,
+    planned: &[(String, Vec<String>)],
+) -> Result<Value> {
+    let repeat_object = repeat
+        .as_object()
+        .ok_or_else(|| value_error("old repeat has missing or extra fields"))?;
+    exact_fields(
+        repeat_object,
+        &RESULTS,
+        "old repeat has missing or extra fields",
+    )?;
+    if repeat_object.get("tasks_sha256") != plan_object.get("tasks_sha256")
+        || repeat_object.get("grader_sha256") != plan_object.get("grader_sha256")
+    {
+        return Err(value_error("old repeat used another task set or grader"));
+    }
+    let rows = repeat_object
+        .get("rows")
+        .ok_or_else(|| value_error("results need a list of rows"))?;
+    let (again, repeat_rows) = collect_cells(
+        plan_object,
+        arms,
+        rows,
+        &["current"],
+        costs.is_some(),
+        planned,
+    )?;
+    let mut report = Map::new();
+    if let Some(config) = costs {
+        // A relabelled copy of the old run is refused: it reuses receipts.
+        let mut seen = BTreeSet::new();
+        let teaching = results
+            .get("teaching")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                value_error(
+                    "teaching must list the requests that made each skill, and the candidate needs some",
+                )
+            })?;
+        for receipts in teaching.values() {
+            collect_receipt_ids(Some(receipts), &mut seen)?;
+        }
+        let rows = results
+            .get("rows")
+            .and_then(Value::as_array)
+            .ok_or_else(|| value_error("results need a list of rows"))?;
+        for row in rows {
+            collect_receipt_ids(row.get("receipts"), &mut seen)?;
+        }
+        for row in &repeat_rows {
+            let Some(receipts) = row.receipts else {
+                return Err(value_error("a scored row needs its receipts"));
+            };
+            if !truthy(receipts) && row.passed.is_some() {
+                return Err(value_error("a scored row needs its receipts"));
+            }
+        }
+        let mut total = BigRational::zero();
+        for row in &repeat_rows {
+            let Some(receipts) = row.receipts else {
+                return Err(value_error("a scored row needs its receipts"));
+            };
+            total += spend(receipts, &mut seen, Some(config))?;
+        }
+        report.insert(
+            "cost".to_owned(),
+            finite_f64_value(rational_to_f64(&total)?)?,
+        );
+    }
+    let mut used: Vec<Option<bool>> = again.values().copied().collect();
+    for (key, passed) in cells {
+        if key.0 == "candidate" || key.0 == "current" {
+            used.push(*passed);
+        }
+    }
+    if used.iter().any(Option::is_none) {
+        let unscored = used.iter().filter(|passed| passed.is_none()).count();
+        report.insert(
+            "unscored_rows".to_owned(),
+            Value::from(
+                u64::try_from(unscored)
+                    .map_err(|_| value_error("scenario count exceeds the JSON integer range"))?,
+            ),
+        );
+        report.insert("recovered".to_owned(), Value::Null);
+        report.insert("regressed".to_owned(), Value::Null);
+        report.insert("old_runs_differ".to_owned(), Value::Null);
+        return Ok(Value::Object(report));
+    }
+    let old = done_for_arm(planned, cells, "current");
+    let new = done_for_arm(planned, cells, "candidate");
+    let repeated = done_for_arm(planned, &again, "current");
+    report.insert("unscored_rows".to_owned(), u64_value(0));
+    let noise = beyond_noise(&old, &repeated, &new)?;
+    let Some(noise_object) = noise.as_object() else {
+        return Err(value_error("old repeat report is malformed"));
+    };
+    for (key, value) in noise_object {
+        report.insert(key.clone(), value.clone());
+    }
+    Ok(Value::Object(report))
+}
+
 /// Compare candidate, current, handwritten and absent arms against a pinned plan and gate report.
+///
+/// With `repeat`, a second run of the current skill, the report also gains
+/// `old_repeat`: recoveries and regressions beyond the noise the old skill
+/// makes by itself. It never changes the decision or the exit code.
 ///
 /// # Errors
 ///
 /// Returns [`VerificationError::Value`] for malformed, extra, missing,
 /// repeated or contradictory evidence, and propagates gate-report refusals.
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
-pub fn compare(plan: &Value, results: &Value, gate: &Value) -> Result<Value> {
+pub fn compare(
+    plan: &Value,
+    results: &Value,
+    gate: &Value,
+    repeat: Option<&Value>,
+) -> Result<Value> {
     check_plan(plan)?;
     let plan_object = plan
         .as_object()
@@ -641,37 +883,36 @@ pub fn compare(plan: &Value, results: &Value, gate: &Value) -> Result<Value> {
         .ok_or_else(|| value_error("plan must name exactly the four arms"))?;
     let mut reasons = vetoes(gate, candidate, current)?;
     let costs = plan_costs(plan_object)?;
-    let (cells, evidence) = collect_result_cells(plan_object, arms, results, costs.is_some())?;
-
+    let results_object = results
+        .as_object()
+        .ok_or_else(|| value_error("results have missing or extra fields"))?;
+    let result_fields: &[&str] = if costs.is_some() {
+        &RESULTS_WITH_TEACHING
+    } else {
+        &RESULTS
+    };
+    exact_fields(
+        results_object,
+        result_fields,
+        "results have missing or extra fields",
+    )?;
+    if results_object.get("tasks_sha256") != plan_object.get("tasks_sha256")
+        || results_object.get("grader_sha256") != plan_object.get("grader_sha256")
+    {
+        return Err(value_error("results use another task set or grader"));
+    }
     let planned = scenarios(plan_object)?;
-    let mut expected = BTreeSet::new();
-    for arm in ARMS {
-        for (task, variants) in &planned {
-            for variant in variants {
-                expected.insert((arm.to_owned(), task.clone(), variant.clone()));
-            }
-        }
-    }
-    let actual: BTreeSet<_> = cells.keys().cloned().collect();
-    if actual != expected {
-        return Err(value_error(
-            "every arm must cover exactly the planned tasks and variants",
-        ));
-    }
+    let rows = results_object
+        .get("rows")
+        .ok_or_else(|| value_error("results need a list of rows"))?;
+    let (cells, evidence) =
+        collect_cells(plan_object, arms, rows, &ARMS, costs.is_some(), &planned)?;
 
-    let mut done: BTreeMap<&str, BTreeSet<String>> =
-        ARMS.iter().map(|arm| (*arm, BTreeSet::new())).collect();
+    let done: BTreeMap<&str, BTreeSet<String>> = ARMS
+        .iter()
+        .map(|arm| (*arm, done_for_arm(&planned, &cells, arm)))
+        .collect();
     let mut unscored: BTreeMap<&str, u64> = ARMS.iter().map(|arm| (*arm, 0)).collect();
-    for arm in ARMS {
-        for (task, variants) in &planned {
-            let complete = variants.iter().all(|variant| {
-                cells.get(&(arm.to_owned(), task.clone(), variant.clone())) == Some(&Some(true))
-            });
-            if complete && let Some(tasks) = done.get_mut(arm) {
-                tasks.insert(task.clone());
-            }
-        }
-    }
     for ((arm, _, _), passed) in &cells {
         if passed.is_none()
             && let Some(count) = unscored.get_mut(arm.as_str())
@@ -702,6 +943,18 @@ pub fn compare(plan: &Value, results: &Value, gate: &Value) -> Result<Value> {
     } else {
         None
     };
+    if let Some(repeat) = repeat {
+        let reported = old_repeat(
+            plan_object,
+            arms,
+            results,
+            &cells,
+            repeat,
+            costs.as_ref(),
+            &planned,
+        )?;
+        report.insert("old_repeat".to_owned(), reported);
+    }
     if unscored.values().any(|count| *count > 0) {
         let decision = if reasons.is_empty() {
             "unknown"

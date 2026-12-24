@@ -785,12 +785,17 @@ fn run_matched_baselines(transport: &dyn CliTransport, args: &Args) -> Result<Cl
     let plan_path = required(args, "--plan")?;
     let expected = required(args, "--plan-sha256")?;
     let gate_path = required(args, "--gate")?;
+    let repeat_path = args.options.get("--old-repeat");
     let plan_raw = transport.read_bytes(plan_path)?;
     let results_raw = transport.read_bytes(results_path)?;
     let gate_raw = transport.read_bytes(gate_path)?;
+    let repeat_raw = repeat_path
+        .map(|path| transport.read_bytes(path))
+        .transpose()?;
     let plan_sha256 = sha256(&plan_raw);
     let results_sha256 = sha256(&results_raw);
     let gate_sha256 = sha256(&gate_raw);
+    let repeat_sha256 = repeat_raw.as_ref().map(|raw| sha256(raw));
     if plan_sha256 != expected {
         return Err(VerificationError::Value("plan digest mismatch".to_owned()));
     }
@@ -802,7 +807,8 @@ fn run_matched_baselines(transport: &dyn CliTransport, args: &Args) -> Result<Cl
     let plan = parse(&plan_raw)?;
     let results = parse(&results_raw)?;
     let gate = parse(&gate_raw)?;
-    let mut result = crate::matched_baselines::compare(&plan, &results, &gate)?;
+    let repeat = repeat_raw.as_deref().map(parse).transpose()?;
+    let mut result = crate::matched_baselines::compare(&plan, &results, &gate, repeat.as_ref())?;
     let plan_gate_sha256 = plan
         .get("gate_sha256")
         .and_then(Value::as_str)
@@ -818,6 +824,9 @@ fn run_matched_baselines(transport: &dyn CliTransport, args: &Args) -> Result<Cl
     object.insert("plan_sha256".to_owned(), Value::from(plan_sha256));
     object.insert("results_sha256".to_owned(), Value::from(results_sha256));
     object.insert("gate_sha256".to_owned(), Value::from(gate_sha256));
+    if let Some(repeat_sha256) = repeat_sha256 {
+        object.insert("repeat_sha256".to_owned(), Value::from(repeat_sha256));
+    }
     let clears = result.get("decision").and_then(Value::as_str) == Some("clears");
     Ok(CliOutcome {
         exit_code: exit_flag(!clears),
@@ -1583,7 +1592,11 @@ fn dispatch_analysis(
             run_paired_gain(transport, &args)?
         }
         "matched-baselines" => {
-            let args = parse_args(rest, &["--plan", "--plan-sha256", "--gate"], &[])?;
+            let args = parse_args(
+                rest,
+                &["--plan", "--plan-sha256", "--gate", "--old-repeat"],
+                &[],
+            )?;
             run_matched_baselines(transport, &args)?
         }
         "content-placebo" => {
