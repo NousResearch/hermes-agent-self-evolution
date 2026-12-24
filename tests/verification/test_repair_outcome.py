@@ -51,7 +51,17 @@ def test_positive(): assert subject.clamp(3) == 3
             return captured.err
         return json.loads(captured.out)
 
-    assert grade(fixed, 0)["decision"] == "repair_only"
+    credited = grade(fixed, 0)
+    assert credited["decision"] == "repair_only" and credited["skipped"] == 0
+    # A required test that skips on both sides stays creditable, but never silently.
+    unrun = [dict(row, report=dict(row["report"], nodes=dict(row["report"]["nodes"], **{ids[2]: [["setup", "skipped"]]}),
+                                   covered=[n for n in row["report"]["covered"] if n != ids[2]]))
+             for row in (broken, fixed)]
+    path = tmp_path / "skipped.json"
+    path.write_text(json.dumps(dict(required=ids, targets=ids[:1], baseline=unrun[0], candidate=unrun[1])))
+    assert main(["repair-outcome", str(path)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["decision"] == "repair_only" and result["missing"] == 0 and result["skipped"] == 1
     contract = tmp_path / "limits.json"
     contract.write_text(json.dumps(dict(cases=["a" * 64, "b" * 64], cpu_percent=150, rss_percent=200)))
     panel = tmp_path / "panel.json"

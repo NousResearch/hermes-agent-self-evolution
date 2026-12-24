@@ -138,6 +138,9 @@ def test_setup_skips_must_be_identical_on_both_sides(tmp_path, fixed_skip, credi
     result = grade_git_pair.grade(tmp_path, "subject.py", ["test_subject.py"], "HEAD", sys.executable, out=tmp_path / "o")
     assert result["failing_before"] == ["test_subject.py::test_neg"]
     assert result["credited"] is credited
+    # `nodes` counts tests that never ran; the report must say how many, for each run.
+    assert result["nodes"] == 3
+    assert result["skipped"] == dict(broken=1, fixed=1 if credited else 2, control=1)
     if not credited:  # the fix also made a passing test skip itself: never hidden
         assert "skipped nodes differ" in result["fix"]["decision"]
 

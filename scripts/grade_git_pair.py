@@ -128,6 +128,9 @@ def grade(checkout, source, tests, base, python, overlays=(), out=None, also=(),
         raise RuntimeError("checkout not restored")
     result = dict(nodes=len(runs["fixed"]["report"]["execution_order"]), failing_before=runs["broken"]["report"]["failed"],
                   exits={t: r["shell_exit"] for t, r in runs.items()},
+                  # Counted in nodes, but setup skipped them: they checked nothing.
+                  skipped={t: sum(events == [["setup", "skipped"]] for events in r["report"]["nodes"].values())
+                           for t, r in runs.items()},
                   fix=_grade(runs["broken"], runs["fixed"], out, "fix"),
                   control=_grade(runs["broken"], runs["control"], out, "control"), evidence=str(out))
     # A refused control is not a held one: a skip, error or lost test there can hide a target that flaked green.
