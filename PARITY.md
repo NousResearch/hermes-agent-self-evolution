@@ -4,13 +4,24 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 73 | 0 | 0 | 1 | 74 |
+| 74 | 0 | 0 | 1 | 75 |
 
-Scope: PAR-01 through PAR-74.
+Scope: PAR-01 through PAR-75.
 
-Upstream reference: `f6a2aa654a14` (`f6a2aa654a14d83ae70d91b8e9c460beb1dcd84e`).
+Upstream reference: `01f07fd70a33` (`01f07fd70a33bd85baaf9c17ab08755cf5e2250c`).
 
-Current delta: `a808462a..f6a2aa65` is **verified** with PRs #565-#566:
+Current delta: `f6a2aa65..01f07fd7` is **verified** with PR #567:
+repeated promotion attempts in power planning (`PAR-75`). The power-ceiling
+command accepts `--promotion-attempts M` from 1 to 10000, divides the 0.05
+cutoff by the declared attempts as an exact fraction, reports the tightened
+mean-null ceiling and origins needed, reports the sign-flip null the shipped
+scorer can reach at that cutoff, leaves the default report unchanged, and
+writes no file. Contract tests port every upstream case, including the
+unchanged default, exact arithmetic, documented sizes, both edges, the
+sampling limit, ties, sibling counting, shared-error behaviour, and
+same-candidate ceilings.
+
+Previous delta: `a808462a..f6a2aa65` is **verified** with PRs #565-#566:
 declared grader helper binding (`PAR-73`) and confirmation power by
 independent origin (`PAR-74`). The grader-controls command accepts repeated
 `--helper FILE` arguments, records the absolute path and SHA-256 digest of
@@ -255,3 +266,4 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-72 | verification | preflight grader controls and learned-only rival screening | verified | PR #564 (`a808462a`); `verification::grader_controls` and `evolve verify grader-controls` validate exactly one good/bad control per planned task and variant, generate row-drop and neighbour-swap edits from the first accepted answer while skipping header, blank and already-accepted lines, run the digest-pinned grader once per answer with the task and variant as its last arguments and the answer on standard input, refuse a crash or timeout rather than counting it as a failed answer, and refuse a stage report that is held, incomplete, or about another task set or grader; `verification::learned_selection` and `evolve verify learned-selection check, new, run, select and confirm` pin `learned-selection.json` by digest, rebind each rival's selection ledger to the contract digest, require every rival to share the unrelated, reminder and absent control artifacts, rank rivals by the learned arm's exact pass rate over the declared origin units with first-listed ties, hide every score while any learned row is unscored, and confirm the winner with all four arms on fresh families; `verification::rival_confirmation` accepts an optional `grader_controls` object in the pinned `campaign.json`, requires a digest-matched passing report for both stages, and lets `select` and `confirm` use an injected ranker so learned-only screening reuses the ordinary campaign checks; `grader_controls_contracts` and `learned_selection_contracts` cover every upstream case plus the graded campaign, blind and watchful graders, crashes, foreign or incomplete reports, digest binding, unscored and retried rows, reused runs, contract repinning, control mismatches and origin grouping; `docs/content-placebo.md` records both checks and their limits |
 | PAR-73 | verification | declared grader helper binding | verified | PR #565 (`5de8947`); `verification::grader_controls` accepts repeated `--helper FILE` arguments, reads the grader and every declared helper through `ensure_no_symlink_components` and a bounded regular-file read, records their absolute paths and SHA-256 digests in a `files` object only when at least one helper is named, refuses a change during the controls run, and makes `check_report` recompute every digest and refuse a report whose file changed or moved; `grader_controls_contracts` covers changed, removed and edited grader and helper files, files recorded only when helpers are named, a helper edited while the controls run, leaf and ancestor symlink refusals, and the existing edit-count, byte, and stdout bounds; `docs/content-placebo.md` records the helper rules and limits |
 | PAR-74 | verification | confirmation power by independent origin | verified | PR #566 (`a5fe0f2`); `verification::power_ceiling` computes the exact rational mean-null power limit and the origins needed for a steady gain with bounded integer arithmetic, refuses gains or losses outside whole points from 1 to 100, counts confirmation origins as `rival_confirmation` does, reports the separate sign-flip null and its smallest p value, and exposes `evolve verify power-ceiling DIR --campaign-sha256 DIGEST --gain-points N [--max-loss-points N]` with exit 0 for not ruled out, 1 for too few origins, and 2 for refusal without writing any file; `power_ceiling_contracts` covers the known origin counts, exact integer arithmetic, the too-few and sufficient boundaries, sibling counting, both nulls, the shipped flip rule, declared losses, unusable requests, and the no-write contract; `docs/content-placebo.md` records the planning limit |
+| PAR-75 | verification | repeated promotion attempts in power planning | verified | PR #567 (`6b405de`, merge `01f07fd`); `verification::power_ceiling` accepts `--promotion-attempts M` from 1 to 10000, divides the 0.05 cutoff by the declared attempts as an exact fraction, reports the tightened mean-null ceiling and origins needed with `max_power_exact`, reports the sign-flip null the shipped scorer can reach at that cutoff including the sampling floor above 24 unequal magnitudes, leaves the default report unchanged, and uses the tightened limit for the top-level decision without writing any file; `promotion_attempts_contracts` covers the unchanged default, one-attempt equivalence, exact integer arithmetic, the documented sizes, both mean and flip edges, the sampling limit, ties, sibling counting, shared-error behaviour, same-candidate ceilings, the null sharing does not repair, unusable counts, validator ordering, and the no-write contract; `docs/content-placebo.md` records the shared-cutoff rules and limits |

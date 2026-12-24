@@ -1,11 +1,31 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`f6a2aa654a14` (2026-12-23). The previous recorded snapshot was
-`a808462aca12`.
+`01f07fd70a33` (2026-12-23). The previous recorded snapshot was
+`f6a2aa654a14`.
 
 ## Recorded delta
 
+- `f6a2aa65..01f07fd7` is **verified** as PR #567 (`01f07fd7`,
+  `01f07fd70a33bd85baaf9c17ab08755cf5e2250c`; 1 commit, 1 upstream Python
+  module and its verification documentation extended, 1 Python contract
+  module added, all ported in Rust):
+  - PR #567 (`6b405de`, merge `01f07fd`): accounting for repeated promotion
+    attempts in power planning
+    (`docs/content-placebo.md` gained the "If you will confirm more than
+    once" section;
+    `hermes-evolve-verification::power_ceiling` accepts
+    `--promotion-attempts M` from 1 to 10000, divides the 0.05 cutoff by the
+    declared attempts as an exact fraction, reports the tightened mean-null
+    ceiling and origins needed, reports the sign-flip null reachable by the
+    shipped scorer at that cutoff, and leaves the default report unchanged;
+    `power_ceiling_contracts` remains the base contract suite, while
+    `promotion_attempts_contracts` covers the unchanged default, one-attempt
+    equivalence, exact integer arithmetic, the documented sizes, both mean
+    and flip edges, the sampling limit above 24 unequal magnitudes, ties,
+    sibling counting, shared-error behaviour, same-candidate ceilings, the
+    null sharing does not repair, unusable counts, validator ordering, and
+    the no-write contract).
 - `a808462a..f6a2aa65` is **verified** as PRs #565-#566 (`f6a2aa654a14`,
   `f6a2aa654a14d83ae70d91b8e9c460beb1dcd84e`; 2 commits, 1 upstream Python
   module added and 1 extended, both ported in Rust):
