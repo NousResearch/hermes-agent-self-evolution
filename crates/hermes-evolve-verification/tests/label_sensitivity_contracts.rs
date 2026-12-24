@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use hermes_evolve_verification::attempt_ledger::Cell;
 use hermes_evolve_verification::content_placebo::ARMS;
 use hermes_evolve_verification::label_sensitivity::{
-    run_with_output as sensitivity_run, sensitivity, sensitivity_with_work,
+    GRID, SensitivityOptions, run_with_output as sensitivity_run, sensitivity,
+    sensitivity_with_options,
 };
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -29,6 +30,10 @@ fn failure(message: impl Into<String>) -> Box<dyn std::error::Error> {
 }
 
 fn small(families: &Value, points: i64) -> (Value, Labels) {
+    small_with_repeats(families, points, 1)
+}
+
+fn small_with_repeats(families: &Value, points: i64, repeats: i64) -> (Value, Labels) {
     let plan = json!({
         "tasks_sha256": "a".repeat(64),
         "grader_sha256": "b".repeat(64),
@@ -44,7 +49,7 @@ fn small(families: &Value, points: i64) -> (Value, Labels) {
         "terms": ["CONTRIBUTING.md", "changelog"],
         "learned_from": ["seen"],
         "families": families,
-        "repeats": 1,
+        "repeats": repeats,
         "max_requests": 20,
         "max_attempts": 3,
         "min_gain_points": points,
@@ -55,11 +60,13 @@ fn small(families: &Value, points: i64) -> (Value, Labels) {
         for members in plan["families"].as_object().into_iter().flatten() {
             for (task, variants) in members.1.as_object().into_iter().flatten() {
                 for variant in variants.as_array().into_iter().flatten() {
-                    let variant = variant.as_str().unwrap_or_default();
-                    labels.insert(
-                        (arm.to_owned(), task.clone(), variant.to_owned(), 0),
-                        arm == "learned",
-                    );
+                    for repeat in 0..repeats {
+                        let variant = variant.as_str().unwrap_or_default();
+                        labels.insert(
+                            (arm.to_owned(), task.clone(), variant.to_owned(), repeat),
+                            arm == "learned",
+                        );
+                    }
                 }
             }
         }
@@ -183,58 +190,76 @@ fn matches_enumeration_on_uneven_panels() -> TestResult<()> {
     let (plan, labels) = small(&Value::Object(families.clone()), 10);
     let units: Vec<Vec<String>> = families.keys().map(|family| vec![family.clone()]).collect();
     let lost: &[&[&str]] = &[&[], &["f1t0"], &["f3t1"], &["f5t0", "f1t1"]];
-    for lost in lost {
-        for retried in [
-            BTreeSet::new(),
-            BTreeSet::from([("absent".to_owned(), "f3t0".to_owned(), "a".to_owned(), 0)]),
-        ] {
-            let now: Labels = labels
-                .iter()
-                .map(|(cell, passed)| {
-                    (
-                        cell.clone(),
-                        *passed && !(cell.0 == "learned" && lost.contains(&cell.1.as_str())),
-                    )
-                })
-                .collect();
-            let worst: BTreeMap<Cell, Option<bool>> = now
-                .iter()
-                .map(|(cell, passed)| {
-                    (
-                        cell.clone(),
-                        Some(if retried.contains(cell) {
-                            cell.0 != "learned"
-                        } else {
-                            *passed
-                        }),
-                    )
-                })
-                .collect();
-            if !shown(&plan, &worst, &units)? {
-                continue;
-            }
-            let candidates: Vec<Cell> = worst
-                .keys()
-                .filter(|cell| !retried.contains(*cell))
-                .cloned()
-                .collect();
-            let mut brute = None;
-            for count in 1..5 {
-                if combinations_undo(
+    for grid in [GRID, 1] {
+        for lost in lost {
+            for retried in [
+                BTreeSet::new(),
+                BTreeSet::from([("absent".to_owned(), "f3t0".to_owned(), "a".to_owned(), 0)]),
+            ] {
+                let now: Labels = labels
+                    .iter()
+                    .map(|(cell, passed)| {
+                        (
+                            cell.clone(),
+                            *passed && !(cell.0 == "learned" && lost.contains(&cell.1.as_str())),
+                        )
+                    })
+                    .collect();
+                let worst: BTreeMap<Cell, Option<bool>> = now
+                    .iter()
+                    .map(|(cell, passed)| {
+                        (
+                            cell.clone(),
+                            Some(if retried.contains(cell) {
+                                cell.0 != "learned"
+                            } else {
+                                *passed
+                            }),
+                        )
+                    })
+                    .collect();
+                if !shown(&plan, &worst, &units)? {
+                    continue;
+                }
+                let candidates: Vec<Cell> = worst
+                    .keys()
+                    .filter(|cell| !retried.contains(*cell))
+                    .cloned()
+                    .collect();
+                let mut brute = None;
+                for count in 1..5 {
+                    if combinations_undo(
+                        &plan,
+                        &worst,
+                        &candidates,
+                        0,
+                        count,
+                        &mut Vec::new(),
+                        &units,
+                    )? {
+                        brute = Some(count);
+                        break;
+                    }
+                }
+                let got = sensitivity_with_options(
                     &plan,
-                    &worst,
-                    &candidates,
-                    0,
-                    count,
-                    &mut Vec::new(),
-                    &units,
-                )? {
-                    brute = Some(count);
-                    break;
+                    &now,
+                    &retried,
+                    None,
+                    &cutoff(),
+                    SensitivityOptions {
+                        grid,
+                        ..SensitivityOptions::default()
+                    },
+                )?;
+                let brute = brute.ok_or("a brute-force witness must exist on a supported panel")?;
+                let low = got["at_least"].as_u64().ok_or("integer lower bound")?;
+                let most = got["at_most"].as_u64().ok_or("integer upper bound")?;
+                assert!(low <= brute as u64 && brute as u64 <= most, "{got}");
+                if grid == GRID {
+                    assert_eq!(got["changes"], json!(brute));
                 }
             }
-            let got = sensitivity(&plan, &now, &retried, None, &cutoff())?;
-            assert_eq!(got["changes"], json!(brute));
         }
     }
     Ok(())
@@ -243,16 +268,86 @@ fn matches_enumeration_on_uneven_panels() -> TestResult<()> {
 #[test]
 fn bounds_instead_of_a_number_when_the_search_stops_or_p_is_sampled() -> TestResult<()> {
     let (plan, labels) = small(&family_panel(12, 1), 10);
-    let got = sensitivity_with_work(&plan, &labels, &BTreeSet::new(), None, &cutoff(), 0)?;
+    let exact = sensitivity(&plan, &labels, &BTreeSet::new(), None, &cutoff())?["changes"]
+        .as_u64()
+        .ok_or("the default search must resolve this panel")?;
+    let got = sensitivity_with_options(
+        &plan,
+        &labels,
+        &BTreeSet::new(),
+        None,
+        &cutoff(),
+        SensitivityOptions {
+            width: 0,
+            ..SensitivityOptions::default()
+        },
+    )?;
     assert_eq!(got["changes"], Value::Null);
-    assert_eq!(got["at_least"], json!(1));
-    assert!(got["at_most"].as_u64().is_some_and(|most| most >= 5));
+    let low = got["at_least"].as_u64().ok_or("integer lower bound")?;
+    let most = got["at_most"].as_u64().ok_or("integer upper bound")?;
+    assert!(low <= exact && exact < most, "{got}");
 
     let (plan, labels) = small(&family_panel(25, 1), 10);
     let got = sensitivity(&plan, &labels, &BTreeSet::new(), None, &cutoff())?;
     assert_eq!(got["changes"], Value::Null);
     assert_eq!(got["at_least"], json!(1));
     assert_eq!(got["at_most"], json!(23));
+    Ok(())
+}
+
+#[test]
+fn rounding_cannot_hide_an_exact_small_panel() -> TestResult<()> {
+    let cases: &[(&[usize], &[usize])] = &[
+        (
+            &[1, 3, 4, 5, 7, 9, 11, 13, 8],
+            &[1, 3, 1, 1, 2, 6, 3, 10, 8],
+        ),
+        (
+            &[1, 3, 4, 5, 7, 9, 11, 13, 8, 6],
+            &[1, 1, 3, 4, 1, 2, 7, 10, 2, 1],
+        ),
+    ];
+    for (sizes, wins) in cases {
+        let mut families = Map::new();
+        for (origin, size) in sizes.iter().enumerate() {
+            let mut members = Map::new();
+            for task in 0..*size {
+                members.insert(format!("{origin}:{task}"), json!(["v"]));
+            }
+            families.insert(format!("f{origin}"), Value::Object(members));
+        }
+        let (plan, mut labels) = small(&Value::Object(families), 10);
+        for (cell, passed) in &mut labels {
+            let (origin, task) = cell.1.split_once(':').ok_or("origin and task")?;
+            let origin = origin.parse::<usize>()?;
+            let task = task.parse::<usize>()?;
+            *passed = cell.0 == "learned" && task < wins[origin];
+        }
+        let got = sensitivity(&plan, &labels, &BTreeSet::new(), None, &cutoff())?;
+        assert_eq!(got["changes"], json!(3));
+        assert_eq!(got["at_least"], json!(3));
+        assert_eq!(got["at_most"], json!(3));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_large_panel_that_survives_many_changes_still_gets_a_number() -> TestResult<()> {
+    let mut families = Map::new();
+    for origin in 0..16 {
+        let mut members = Map::new();
+        for task in 0..2 {
+            members.insert(format!("f{origin}t{task}"), json!(["v"]));
+        }
+        families.insert(format!("f{origin}"), Value::Object(members));
+    }
+    let (plan, labels) = small_with_repeats(&Value::Object(families), 10, 3);
+    let cutoff = BigRational::new(BigInt::from(1), BigInt::from(100));
+    let got = sensitivity(&plan, &labels, &BTreeSet::new(), None, &cutoff)?;
+    assert_eq!(got["changes"], json!(36));
+    assert_eq!(got["at_least"], json!(36));
+    assert_eq!(got["at_most"], json!(36));
+    assert_eq!(got["example"].as_array().map_or(0, Vec::len), 36);
     Ok(())
 }
 

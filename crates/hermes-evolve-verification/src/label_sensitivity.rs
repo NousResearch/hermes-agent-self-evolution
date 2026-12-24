@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{One, Signed, Zero};
+use num_traits::{One, Signed, ToPrimitive, Zero};
 use serde_json::{Map, Value};
 
 use crate::attempt_ledger::{Cell, LedgerOutcome};
@@ -27,8 +27,32 @@ pub const SCOPE: &str =
     "recorded confirmation labels only; not an error rate, and not permission to apply";
 /// Largest unit count whose contrast is always computed without sampling.
 pub const EXACT_UNITS: usize = 24;
-/// Subset-sum and count budget before settling for explicit bounds.
-pub const WORK: u64 = 1 << 24;
+/// Partial allocations kept per origin before settling for explicit bounds.
+pub const WIDTH: usize = 1000;
+/// Beam width used for a first look.
+pub const QUICK: usize = 50;
+/// Steps on each side of zero. Rounding is always against the claim.
+pub const GRID: usize = 1000;
+/// Default partial-allocation beam width.
+pub const DEFAULT_WIDTH: usize = WIDTH;
+
+/// Tuning knobs for a label-sensitivity search.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SensitivityOptions {
+    /// Beam width kept between rounds of the search.
+    pub width: usize,
+    /// Grid steps on each side of zero; rounding is always against the claim.
+    pub grid: usize,
+}
+
+impl Default for SensitivityOptions {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_WIDTH,
+            grid: GRID,
+        }
+    }
+}
 
 fn value_error(message: impl Into<String>) -> VerificationError {
     VerificationError::Value(message.into())
@@ -176,18 +200,6 @@ fn best(items: &[Item], cap: usize) -> Result<Vec<Best>> {
     Ok(best)
 }
 
-fn subset_sums(weights: &[BigInt]) -> Vec<BigInt> {
-    let mut sums = vec![BigInt::zero()];
-    for weight in weights {
-        let mut grown = Vec::with_capacity(sums.len());
-        for sum in &sums {
-            grown.push(sum + weight);
-        }
-        sums.append(&mut grown);
-    }
-    sums
-}
-
 fn greatest_common_divisor(mut left: BigInt, mut right: BigInt) -> BigInt {
     left = left.abs();
     right = right.abs();
@@ -207,191 +219,295 @@ fn least_common_multiple(left: &BigInt, right: &BigInt) -> BigInt {
     left / divisor * right
 }
 
-type ScaledUnitRow = (BigInt, Vec<BigInt>, Vec<Option<Vec<Cell>>>);
-
-struct Searcher {
-    lead: Vec<BigInt>,
-    best: Vec<Vec<BigInt>>,
-    chains: Vec<Vec<Option<Vec<Cell>>>>,
-    rest: Vec<Vec<BigInt>>,
-    enough: BigInt,
-    half: usize,
+#[derive(Clone)]
+struct UnitRow {
+    lead: BigInt,
+    best: Vec<BigInt>,
+    chains: Vec<Option<Vec<Cell>>>,
 }
 
-struct Timeout;
+fn ceil_div(value: &BigInt, divisor: &BigInt) -> BigInt {
+    (value + divisor - BigInt::one()) / divisor
+}
 
-impl Searcher {
-    #[allow(clippy::too_many_lines)]
-    fn new(
-        items: &[Vec<Item>],
-        lead: &[BigRational],
-        cap: usize,
-        cutoff: &BigRational,
-    ) -> Result<Self> {
-        let unit_best = items
-            .iter()
-            .map(|one| best(one, cap))
-            .collect::<Result<Vec<_>>>()?;
-        let mut scale = BigInt::one();
-        for value in lead {
-            scale = least_common_multiple(&scale, value.denom());
-        }
-        for one in &unit_best {
-            for entry in one {
-                scale = least_common_multiple(&scale, entry.lost.denom());
+fn floor_div(value: &BigInt, divisor: &BigInt) -> BigInt {
+    let quotient = value / divisor;
+    if (value % divisor).is_negative() {
+        quotient - BigInt::one()
+    } else {
+        quotient
+    }
+}
+
+fn reach(rows: &[UnitRow], top: usize) -> BigInt {
+    let mut most = vec![BigInt::zero(); top + 1];
+    for row in rows {
+        let previous = most;
+        let mut next = vec![BigInt::zero(); top + 1];
+        for (k, entry) in next.iter_mut().enumerate() {
+            for j in 0..=k {
+                let downward = (&row.best[j] - &row.lead).max(BigInt::zero());
+                let candidate = &previous[k - j] + downward;
+                if candidate > *entry {
+                    *entry = candidate;
+                }
             }
         }
-        let scaled = |value: &BigRational| (value * &scale).to_integer();
-        let mut rows: Vec<ScaledUnitRow> = lead
+        most = next;
+    }
+    most[top].clone()
+}
+
+#[derive(Clone)]
+struct Move {
+    spent: usize,
+    delta: BigInt,
+}
+
+struct Tail {
+    rows: Vec<UnitRow>,
+    first: usize,
+    top: usize,
+    edge: usize,
+    size: usize,
+    moves: Vec<Vec<Move>>,
+    room: Vec<Vec<Vec<f64>>>,
+    enough: f64,
+}
+
+fn grid_shift(value: &BigInt, size: usize) -> usize {
+    value.magnitude().to_usize().unwrap_or(usize::MAX).min(size)
+}
+
+impl Tail {
+    #[allow(clippy::too_many_lines)]
+    fn new(rows: &[UnitRow], top: usize, grid: usize, enough: &BigInt) -> Result<Self> {
+        if grid == 0 {
+            return Err(value_error("grid must be positive"));
+        }
+        let divisor = BigInt::from(grid);
+        let mut step = ceil_div(&reach(rows, top), &divisor);
+        if step.is_zero() {
+            step = BigInt::one();
+        }
+        let mut rows = rows.to_vec();
+        if step > BigInt::one() {
+            for row in &mut rows {
+                row.lead = floor_div(&row.lead, &step);
+                row.best = row.best.iter().map(|lost| ceil_div(lost, &step)).collect();
+            }
+        }
+        let edge = reach(&rows, top)
+            .to_usize()
+            .ok_or_else(|| value_error("sensitivity grid is too large"))?;
+        let size = edge
+            .checked_mul(2)
+            .and_then(|size| size.checked_add(1))
+            .ok_or_else(|| value_error("sensitivity grid is too large"))?;
+        let moves: Vec<Vec<Move>> = rows
             .iter()
-            .zip(unit_best)
-            .map(|(lead, one)| {
-                (
-                    scaled(lead),
-                    one.iter().map(|entry| scaled(&entry.lost)).collect(),
-                    one.into_iter().map(|entry| entry.cells).collect(),
-                )
+            .map(|row| {
+                (0..=top)
+                    .filter(|j| *j == 0 || row.best[*j] > row.best[*j - 1])
+                    .map(|j| Move {
+                        spent: j,
+                        delta: &row.lead - &row.best[j],
+                    })
+                    .collect()
             })
             .collect();
-        rows.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-        let mut lead = Vec::with_capacity(rows.len());
-        let mut best = Vec::with_capacity(rows.len());
-        let mut chains = Vec::with_capacity(rows.len());
-        for (one_lead, one_best, one_chains) in rows {
-            lead.push(one_lead);
-            best.push(one_best);
-            chains.push(one_chains);
+        let n = rows.len();
+        let mut room: Vec<Vec<Vec<f64>>> = vec![Vec::new(); n];
+        room.push(vec![vec![0.0; size]; top + 1]);
+        for entry in &mut room[n] {
+            entry[edge..].fill(1.0);
         }
-        let mut rest = vec![vec![BigInt::zero(); cap + 1]; lead.len() + 1];
-        for unit in (0..lead.len()).rev() {
-            for k in 0..=cap {
-                let mut most = BigInt::zero();
-                for j in 0..=k {
-                    let candidate = &best[unit][j] + &rest[unit + 1][k - j];
-                    if candidate > most {
-                        most = candidate;
+        for u in (0..n).rev() {
+            let mut current: Vec<Vec<f64>> = vec![vec![0.0; size]; top + 1];
+            for movement in &moves[u] {
+                let j = movement.spent;
+                let rest = &room[u + 1][..=top - j];
+                let mut both = rest.to_vec();
+                let shift = grid_shift(&movement.delta, size);
+                if movement.delta.is_negative() {
+                    for (target, source) in both.iter_mut().zip(rest.iter()) {
+                        for column in 0..size - shift {
+                            target[column] += source[column + shift];
+                        }
+                        let tail_subsets = (BigInt::one() << (n - u - 1))
+                            .to_f64()
+                            .ok_or_else(|| value_error("subset count is too large"))?;
+                        for entry in &mut target[size - shift..size] {
+                            *entry += tail_subsets;
+                        }
+                    }
+                } else {
+                    for (target, source) in both.iter_mut().zip(rest.iter()) {
+                        for column in shift..size {
+                            target[column] += source[column - shift];
+                        }
                     }
                 }
-                rest[unit][k] = most;
+                for (offset, values) in both.iter().enumerate() {
+                    for column in 0..size {
+                        current[j + offset][column] =
+                            current[j + offset][column].max(values[column]);
+                    }
+                }
             }
+            room[u] = current;
         }
-        let power = BigInt::one() << lead.len();
-        let scaled_cutoff = cutoff * BigRational::from_integer(power);
-        let numerator = scaled_cutoff.numer();
-        let denominator = scaled_cutoff.denom();
-        if numerator.is_negative() {
-            return Err(value_error("cutoff must be positive"));
-        }
-        let enough = (numerator + denominator - BigInt::one()) / denominator;
-        let half = lead.len() / 2;
+        let enough = enough
+            .to_f64()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| value_error("subset count is too large"))?;
+        let first = (0..=top)
+            .find(|k| room[0][*k][edge] >= enough)
+            .unwrap_or(top + 1);
         Ok(Self {
-            lead,
-            best,
-            chains,
-            rest,
+            rows,
+            first,
+            top,
+            edge,
+            size,
+            moves,
+            room,
             enough,
-            half,
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fails(
-        &self,
-        values: &[BigInt],
-        extra: BigInt,
-        tests: u64,
-        known: &mut BTreeMap<(Vec<BigInt>, BigInt), bool>,
-    ) -> std::result::Result<bool, Timeout> {
-        let key = (values.to_vec(), extra);
-        if let Some(answer) = known.get(&key) {
-            return Ok(*answer);
-        }
-        if !u64::try_from(known.len()).is_ok_and(|length| length < tests) {
-            return Err(Timeout);
-        }
-        let extra = &key.1;
-        let mut right = subset_sums(&values[self.half..]);
-        right.sort();
-        let mut count = BigInt::zero();
-        for partial in subset_sums(&values[..self.half]) {
-            let bound = extra - partial;
-            count += BigInt::from(right.partition_point(|value| value <= &bound));
-        }
-        let answer = count >= self.enough;
-        known.insert(key, answer);
-        Ok(answer)
-    }
-
-    fn place(
-        &self,
-        unit: usize,
-        left: usize,
-        values: &[BigInt],
-        spent: &[usize],
-        tests: u64,
-        known: &mut BTreeMap<(Vec<BigInt>, BigInt), bool>,
-    ) -> std::result::Result<Option<Vec<usize>>, Timeout> {
-        let mut unspent = values.to_vec();
-        unspent.extend_from_slice(&self.lead[unit..]);
-        if !self.fails(&unspent, self.rest[unit][left].clone(), tests, known)? {
-            return Ok(None);
-        }
-        let mut fully_spent = values.to_vec();
-        for (lead, best) in self.lead[unit..].iter().zip(&self.best[unit..]) {
-            fully_spent.push(lead - &best[left]);
-        }
-        if !self.fails(&fully_spent, BigInt::zero(), tests, known)? {
-            return Ok(None);
-        }
-        if unit == self.lead.len() {
-            return Ok(Some(spent.to_vec()));
-        }
-        let mut steps: Vec<usize> = (0..=left)
-            .rev()
-            .filter(|n| *n == 0 || self.best[unit][*n] > self.best[unit][*n - 1])
-            .collect();
-        if unit > 0
-            && self.lead[unit] == self.lead[unit - 1]
-            && self.best[unit] == self.best[unit - 1]
-        {
-            let previous = spent.last().copied().unwrap_or(0);
-            steps.retain(|n| *n <= previous);
-        }
-        for n in steps {
-            let mut next_values = values.to_vec();
-            next_values.push(&self.lead[unit] - &self.best[unit][n]);
-            let mut next_spent = spent.to_vec();
-            next_spent.push(n);
-            if let Some(got) =
-                self.place(unit + 1, left - n, &next_values, &next_spent, tests, known)?
-            {
-                return Ok(Some(got));
+    #[allow(clippy::too_many_lines)]
+    fn find(&self, k: usize, width: usize) -> (Option<Vec<Cell>>, bool) {
+        debug_assert!(k <= self.top);
+        let mut count: Vec<f64> = vec![0.0; self.size];
+        count[self.edge] = 1.0;
+        let mut spent = vec![0_usize];
+        let mut back: Vec<(Vec<usize>, Vec<usize>)> = Vec::with_capacity(self.rows.len());
+        let mut proof = true;
+        for u in 0..self.rows.len() {
+            let mut made_count = Vec::new();
+            let mut made_spent = Vec::new();
+            let mut made_old = Vec::new();
+            let mut made_took = Vec::new();
+            let mut made_limit = Vec::new();
+            for movement in &self.moves[u] {
+                let j = movement.spent;
+                if j > k {
+                    continue;
+                }
+                let old: Vec<usize> = (0..spent.len())
+                    .filter(|index| spent[*index] <= k - j)
+                    .collect();
+                if old.is_empty() {
+                    continue;
+                }
+                let mut new = Vec::new();
+                for index in &old {
+                    new.extend_from_slice(&count[index * self.size..][..self.size]);
+                }
+                let shift = grid_shift(&movement.delta, self.size);
+                for (row, index) in old.iter().enumerate() {
+                    if movement.delta.is_negative() {
+                        for column in 0..self.size - shift {
+                            new[row * self.size + column] +=
+                                count[index * self.size + column + shift];
+                        }
+                    } else {
+                        for column in shift..self.size {
+                            new[row * self.size + column] +=
+                                count[index * self.size + column - shift];
+                        }
+                    }
+                }
+                for (row, index) in old.iter().enumerate() {
+                    let used = spent[*index] + j;
+                    let remaining = &self.room[u + 1][k - used];
+                    let limit = (0..self.size)
+                        .map(|column| {
+                            new[row * self.size + column] * remaining[self.size - 1 - column]
+                        })
+                        .sum::<f64>();
+                    if limit >= self.enough {
+                        made_count.extend_from_slice(&new[row * self.size..][..self.size]);
+                        made_spent.push(used);
+                        made_old.push(*index);
+                        made_took.push(j);
+                        made_limit.push(limit);
+                    }
+                }
             }
-        }
-        Ok(None)
-    }
-
-    fn find(&self, k: usize, work: u64) -> std::result::Result<Option<Vec<Cell>>, Timeout> {
-        let subset_count = 1_usize << self.half;
-        let tests = work / u64::try_from(subset_count + 512).unwrap_or(u64::MAX);
-        let mut known = BTreeMap::new();
-        let Some(spent) = self.place(0, k, &[], &[], tests, &mut known)? else {
-            return Ok(None);
-        };
-        let mut cells = Vec::new();
-        for (one, n) in self.chains.iter().zip(spent) {
-            if let Some(chain) = &one[n] {
-                cells.extend(chain.iter().cloned());
+            count = made_count;
+            spent = made_spent;
+            let mut order: Vec<usize> = (0..spent.len()).collect();
+            order.sort_by(|left, right| made_limit[*right].total_cmp(&made_limit[*left]));
+            let quick_cap = width.saturating_mul(4);
+            if order.len() > quick_cap {
+                order.truncate(quick_cap);
+                proof = false;
             }
+            order.sort_by_key(|index| spent[*index]);
+            let below: Vec<Vec<f64>> = order
+                .iter()
+                .map(|index| {
+                    let mut cumulative = Vec::with_capacity(self.size);
+                    let mut running = 0.0;
+                    for column in 0..self.size {
+                        running += count[index * self.size + column];
+                        cumulative.push(running);
+                    }
+                    cumulative
+                })
+                .collect();
+            let peek = (self.size / 16).max(1);
+            let mut keep: Vec<usize> = Vec::new();
+            for i in 0..order.len() {
+                let dominated = keep.iter().copied().any(|m| {
+                    (0..self.size)
+                        .step_by(peek)
+                        .all(|column| below[m][column] >= below[i][column])
+                        && (0..self.size).all(|column| below[m][column] >= below[i][column])
+                });
+                if !dominated {
+                    keep.push(i);
+                }
+            }
+            order = keep.into_iter().map(|index| order[index]).collect();
+            if order.len() > width {
+                order.sort_by(|left, right| made_limit[*right].total_cmp(&made_limit[*left]));
+                order.truncate(width);
+                proof = false;
+            }
+            if order.is_empty() {
+                return (None, proof);
+            }
+            let mut selected = Vec::new();
+            for index in &order {
+                selected.extend_from_slice(&count[index * self.size..][..self.size]);
+            }
+            spent = order.iter().map(|index| spent[*index]).collect();
+            back.push((
+                order.iter().map(|index| made_old[*index]).collect(),
+                order.iter().map(|index| made_took[*index]).collect(),
+            ));
+            count = selected;
         }
-        Ok(Some(cells))
+        let mut index = 0_usize;
+        let mut out = Vec::new();
+        for u in (0..self.rows.len()).rev() {
+            let took = back[u].1[index];
+            if let Some(chain) = &self.rows[u].chains[took] {
+                out.extend(chain.iter().cloned());
+            }
+            index = back[u].0[index];
+        }
+        (Some(out), false)
     }
 }
 
 struct Search {
     cap: usize,
     cells: Vec<Cell>,
-    exact: Option<Searcher>,
+    rows: Option<Vec<UnitRow>>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -400,7 +516,6 @@ fn search(
     score: &BTreeMap<Cell, Option<bool>>,
     control: &str,
     units: &[Vec<String>],
-    cutoff: &BigRational,
 ) -> Result<Search> {
     let items = items(plan, score, control, units)?;
     let mut lead = Vec::with_capacity(items.len());
@@ -445,16 +560,165 @@ fn search(
         .position(|entry| entry.lost > spare)
         .ok_or_else(|| value_error("confirmation has no removable support margin"))?;
     let cells = whole[cap].cells.clone().unwrap_or_default();
-    let exact = if units.len() > EXACT_UNITS {
+    let rows = if units.len() > EXACT_UNITS {
         None
     } else {
-        Some(Searcher::new(&items, &lead, cap, cutoff)?)
+        let unit_best = items
+            .iter()
+            .map(|one| best(one, cap))
+            .collect::<Result<Vec<_>>>()?;
+        let mut scale = BigInt::one();
+        for value in &lead {
+            scale = least_common_multiple(&scale, value.denom());
+        }
+        for one in &unit_best {
+            for entry in one {
+                scale = least_common_multiple(&scale, entry.lost.denom());
+            }
+        }
+        let scaled = |value: &BigRational| (value * &scale).to_integer();
+        let mut rows: Vec<UnitRow> = lead
+            .iter()
+            .zip(unit_best)
+            .map(|(lead, one)| UnitRow {
+                lead: scaled(lead),
+                best: one.iter().map(|entry| scaled(&entry.lost)).collect(),
+                chains: one.into_iter().map(|entry| entry.cells).collect(),
+            })
+            .collect();
+        rows.sort_by(|left, right| {
+            left.lead
+                .cmp(&right.lead)
+                .then_with(|| left.best.cmp(&right.best))
+        });
+        Some(rows)
     };
-    Ok(Search { cap, cells, exact })
+    Ok(Search { cap, cells, rows })
 }
 
 fn below_cutoff(p_value: f64, cutoff: &BigRational) -> bool {
     BigRational::from_float(p_value).is_some_and(|value| &value < cutoff)
+}
+
+fn undone(
+    plan: &PlaceboPlan<'_>,
+    worst: &BTreeMap<Cell, Option<bool>>,
+    units: &[Vec<String>],
+    cutoff: &BigRational,
+    control: &str,
+    cells: &[Cell],
+) -> Result<bool> {
+    let mut flipped = worst.clone();
+    for cell in cells {
+        let passed = worst
+            .get(cell)
+            .copied()
+            .ok_or_else(|| value_error("changed cell has no recorded label"))?;
+        flipped.insert(cell.clone(), passed.map(|passed| !passed));
+    }
+    let after = contrast_entry(plan, &flipped, control, Some(units))?;
+    let shown = after.get("shown").and_then(Value::as_bool) == Some(true);
+    let p_value = after
+        .get("p_value")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| value_error("contrast report is malformed"))?;
+    Ok(!(shown && below_cutoff(p_value, cutoff)))
+}
+
+struct Progress<'a> {
+    control: &'a str,
+    most: usize,
+    cells: Vec<Cell>,
+    low: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn look<'a>(
+    k: usize,
+    width: usize,
+    tails: &[(&'a str, Tail)],
+    plan: &PlaceboPlan<'_>,
+    worst: &BTreeMap<Cell, Option<bool>>,
+    units: &[Vec<String>],
+    cutoff: &BigRational,
+    progress: &mut Progress<'a>,
+) -> Result<bool> {
+    let mut proofs = Vec::with_capacity(tails.len());
+    for (candidate, tail) in tails {
+        let (got, proof) = if k >= tail.first {
+            tail.find(k, width)
+        } else {
+            (None, true)
+        };
+        if let Some(got) = got
+            && !got.is_empty()
+            && undone(plan, worst, units, cutoff, candidate, &got)?
+        {
+            progress.most = got.len();
+            progress.control = *candidate;
+            progress.cells = got;
+            return Ok(true);
+        }
+        proofs.push(proof);
+    }
+    if proofs.iter().all(|proof| *proof) {
+        progress.low = progress.low.max(
+            k.checked_add(1)
+                .ok_or_else(|| value_error("label count exceeds the supported range"))?,
+        );
+    }
+    Ok(false)
+}
+
+fn allocation_work(n: usize, budget: usize) -> BigInt {
+    let mut combinations = BigInt::one();
+    for i in 1..=n {
+        let numerator = BigInt::from(budget) + BigInt::from(i) - BigInt::one();
+        combinations = combinations * numerator / BigInt::from(i);
+    }
+    combinations << n
+}
+
+fn exact_witness(rows: &[UnitRow], budget: usize, enough: &BigInt) -> Option<Vec<Cell>> {
+    let n = rows.len();
+    if n == 0 && budget > 0 {
+        return None;
+    }
+    let mut allocation = vec![0_usize; budget];
+    loop {
+        let mut spent = vec![0_usize; n];
+        for index in &allocation {
+            spent[*index] += 1;
+        }
+        let mut sums = vec![BigInt::zero()];
+        for (row, count) in rows.iter().zip(&spent) {
+            let delta = &row.lead - &row.best[*count];
+            let previous = sums.len();
+            for index in 0..previous {
+                let next = &sums[index] + &delta;
+                sums.push(next);
+            }
+        }
+        let failures = sums.iter().filter(|sum| !sum.is_positive()).count();
+        if BigInt::from(failures) >= enough.clone() {
+            let mut witness = Vec::new();
+            for (row, count) in rows.iter().zip(&spent) {
+                if let Some(chain) = &row.chains[*count] {
+                    witness.extend(chain.iter().cloned());
+                }
+            }
+            return Some(witness);
+        }
+        let Some(position) = (0..budget)
+            .rev()
+            .find(|position| allocation[*position] < n - 1)
+        else {
+            break;
+        };
+        let next = allocation[position] + 1;
+        allocation[position..].fill(next);
+    }
+    None
 }
 
 /// Find the smallest set of recorded labels that undoes confirmation support.
@@ -468,19 +732,29 @@ pub fn sensitivity(
     units: Option<&[Vec<String>]>,
     cutoff: &BigRational,
 ) -> Result<Value> {
-    sensitivity_with_work(plan, labels, retried, units, cutoff, WORK)
+    sensitivity_with_options(
+        plan,
+        labels,
+        retried,
+        units,
+        cutoff,
+        SensitivityOptions::default(),
+    )
 }
 
-/// Run sensitivity with an explicit search budget, for deterministic bounds tests.
+/// Run sensitivity with explicit beam width and integer-grid settings.
 #[allow(clippy::too_many_lines)]
-pub fn sensitivity_with_work(
+pub fn sensitivity_with_options(
     plan: &Value,
     labels: &BTreeMap<Cell, bool>,
     retried: &BTreeSet<Cell>,
     units: Option<&[Vec<String>]>,
     cutoff: &BigRational,
-    work: u64,
+    options: SensitivityOptions,
 ) -> Result<Value> {
+    if options.grid == 0 {
+        return Err(value_error("grid must be positive"));
+    }
     let placebo = check_placebo_plan(plan)?;
     let fallback: Vec<Vec<String>>;
     let units = match units {
@@ -507,7 +781,7 @@ pub fn sensitivity_with_work(
     }
     let mut found = Vec::new();
     for control in ARMS.iter().copied().skip(1) {
-        found.push((control, search(&placebo, &worst, control, units, cutoff)?));
+        found.push((control, search(&placebo, &worst, control, units)?));
     }
     let mut selected = 0_usize;
     for index in 1..found.len() {
@@ -515,60 +789,140 @@ pub fn sensitivity_with_work(
             selected = index;
         }
     }
-    let mut control = found[selected].0;
-    let mut most = found[selected].1.cap;
-    let mut cells = found[selected].1.cells.clone();
-    let exact = found[selected].1.exact.is_some();
-    let mut low = if exact { None } else { Some(1_usize) };
+    let exact = found[selected].1.rows.is_some();
+    let mut progress = Progress {
+        control: found[selected].0,
+        most: found[selected].1.cap,
+        cells: found[selected].1.cells.clone(),
+        low: 1,
+    };
+    let scaled_cutoff = cutoff * BigRational::from_integer(BigInt::one() << units.len());
+    if scaled_cutoff.numer().is_negative() {
+        return Err(value_error("cutoff must be positive"));
+    }
+    let enough = ceil_div(scaled_cutoff.numer(), scaled_cutoff.denom());
+    let mut top = 0_usize;
+    let mut tails: Vec<(&str, Tail)> = Vec::new();
     let mut k = 1_usize;
-    while exact && k < most {
-        for (candidate, found) in &found {
-            let Some(searcher) = &found.exact else {
-                continue;
-            };
-            let budget = if low.is_none() { work } else { work / 16 };
-            match searcher.find(k, budget) {
-                Err(Timeout) => {
-                    if low.is_none() {
-                        low = Some(k);
-                    }
-                }
-                Ok(Some(got)) => {
-                    control = *candidate;
-                    most = got.len();
-                    cells = got;
-                    break;
-                }
-                Ok(None) => {}
+    let mut skip = 0_usize;
+    while exact && top < progress.most.saturating_sub(1) {
+        let grown = if top == 0 {
+            8
+        } else {
+            top.checked_mul(2)
+                .ok_or_else(|| value_error("label count exceeds the supported range"))?
+        };
+        top = grown.min(progress.most - 1);
+        let mut rebuilt = Vec::with_capacity(found.len());
+        for (candidate, search) in &found {
+            let rows = search
+                .rows
+                .as_ref()
+                .ok_or_else(|| value_error("exact search is missing its unit rows"))?;
+            rebuilt.push((*candidate, Tail::new(rows, top, options.grid, &enough)?));
+        }
+        tails = rebuilt;
+        if let Some(first) = tails.iter().map(|(_, tail)| tail.first).min() {
+            progress.low = progress.low.max(first);
+        }
+        k = k.max(progress.low);
+        while k <= top && k < progress.most {
+            if look(
+                k,
+                options.width.min(QUICK),
+                &tails,
+                &placebo,
+                &worst,
+                units,
+                cutoff,
+                &mut progress,
+            )? {
+                break;
+            }
+            if progress.low <= k {
+                skip = skip
+                    .checked_add(1)
+                    .ok_or_else(|| value_error("label count exceeds the supported range"))?;
+            }
+            k = k
+                .checked_add(1 + skip / 4)
+                .ok_or_else(|| value_error("label count exceeds the supported range"))?;
+        }
+    }
+    while progress.low < progress.most && !tails.is_empty() {
+        let found_quick = look(
+            progress.most - 1,
+            options.width.min(QUICK),
+            &tails,
+            &placebo,
+            &worst,
+            units,
+            cutoff,
+            &mut progress,
+        )?;
+        if !found_quick && progress.low < progress.most {
+            let found_full = look(
+                progress.most - 1,
+                options.width,
+                &tails,
+                &placebo,
+                &worst,
+                units,
+                cutoff,
+                &mut progress,
+            )?;
+            if !found_full {
+                break;
             }
         }
-        k += if low.is_none() { 1 } else { (k / 8).max(1) };
     }
-    let mut flipped = worst.clone();
-    for cell in &cells {
-        let passed = worst
-            .get(cell)
-            .copied()
-            .ok_or_else(|| value_error("changed cell has no recorded label"))?;
-        flipped.insert(cell.clone(), passed.map(|passed| !passed));
+    let n = units.len();
+    if exact
+        && options.width > 0
+        && progress.low < progress.most
+        && allocation_work(n, progress.most) <= BigInt::from(2_000_000)
+    {
+        for budget in progress.low..progress.most {
+            for (candidate, search) in &found {
+                let rows = search
+                    .rows
+                    .as_ref()
+                    .ok_or_else(|| value_error("exact search is missing its unit rows"))?;
+                if let Some(witness) = exact_witness(rows, budget, &enough) {
+                    if !undone(&placebo, &worst, units, cutoff, candidate, &witness)? {
+                        return Err(value_error("unrounded witness disagrees with scorer"));
+                    }
+                    progress.most = witness.len();
+                    progress.control = *candidate;
+                    progress.cells = witness;
+                    break;
+                }
+            }
+            if progress.most <= budget {
+                break;
+            }
+            progress.low = budget + 1;
+        }
     }
-    let after = contrast_entry(&placebo, &flipped, control, Some(units))?;
-    let shown = after.get("shown").and_then(Value::as_bool) == Some(true);
-    let p_value = after
-        .get("p_value")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| value_error("contrast report is malformed"))?;
-    if shown && below_cutoff(p_value, cutoff) {
+    if !undone(
+        &placebo,
+        &worst,
+        units,
+        cutoff,
+        progress.control,
+        &progress.cells,
+    )? {
         return Err(value_error("changed labels do not undo the support"));
     }
-    let low = low.unwrap_or(most);
-    let changes = if low == most {
-        Value::from(u64::try_from(most).map_err(|_| value_error("label count is too large"))?)
+    let changes = if progress.low == progress.most {
+        Value::from(
+            u64::try_from(progress.most).map_err(|_| value_error("label count is too large"))?,
+        )
     } else {
         Value::Null
     };
-    let mut examples = Vec::with_capacity(cells.len());
-    for (arm, task, variant, repeat) in &cells {
+    let mut examples = Vec::with_capacity(progress.cells.len());
+    for (arm, task, variant, repeat) in &progress.cells {
         let cell = (arm.clone(), task.clone(), variant.clone(), *repeat);
         let recorded = labels
             .get(&cell)
@@ -585,13 +939,17 @@ pub fn sensitivity_with_work(
     report.insert("changes".to_owned(), changes);
     report.insert(
         "at_least".to_owned(),
-        Value::from(u64::try_from(low).map_err(|_| value_error("label count is too large"))?),
+        Value::from(
+            u64::try_from(progress.low).map_err(|_| value_error("label count is too large"))?,
+        ),
     );
     report.insert(
         "at_most".to_owned(),
-        Value::from(u64::try_from(most).map_err(|_| value_error("label count is too large"))?),
+        Value::from(
+            u64::try_from(progress.most).map_err(|_| value_error("label count is too large"))?,
+        ),
     );
-    report.insert("control".to_owned(), Value::from(control));
+    report.insert("control".to_owned(), Value::from(progress.control));
     report.insert("example".to_owned(), Value::Array(examples));
     Ok(Value::Object(report))
 }
@@ -737,13 +1095,12 @@ pub fn report(folder: &Path, pin: &str) -> Result<Value> {
         ),
     );
     report.insert("cutoff".to_owned(), Value::from(loaded.cutoff_text));
-    let sensitivity = sensitivity_with_work(
+    let sensitivity = sensitivity(
         rival.plan("confirm"),
         &labels,
         &retried,
         rival.confirm_units(),
         &loaded.cutoff,
-        WORK,
     )?;
     let sensitivity = sensitivity
         .as_object()
