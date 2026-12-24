@@ -61,12 +61,12 @@ def _run(checkout, python, source, tests, tag, out, also=(), extra_env=None):
     return dict(report=report, stages=[proc.returncode], shell_exit=proc.returncode)
 
 
-def _grade(broken, candidate, out, name):
+def _grade(broken, candidate, out, name, **policy):
     panel = out / f"{name}-panel.json"
     # Collected, not executed: a run that stops early must not shrink its own contract.
     nodes = candidate["report"]["collection_order"]
     panel.write_text(json.dumps(dict(required=nodes, targets=broken["report"]["failed"],
-                                     baseline=broken, candidate=candidate)), encoding="utf-8")
+                                     baseline=broken, candidate=candidate, **policy)), encoding="utf-8")
     proc = subprocess.run([sys.executable, "-B", "-m", "evolution.verification", "repair-outcome", str(panel)],
                           cwd=REPO, capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=str(REPO)))
     decision = json.loads(proc.stdout)["decision"] if proc.stdout.strip() else proc.stderr.strip()[-300:]
@@ -96,7 +96,8 @@ def _drop_bytecode(root, rels):
             cached.unlink(missing_ok=True)
 
 
-def grade(checkout, source, tests, base, python, overlays=(), out=None, also=(), extra_env=None):
+def grade(checkout, source, tests, base, python, overlays=(), out=None, also=(), extra_env=None,
+          require_observed=()):
     checkout = Path(checkout).resolve()
     out = Path(out or tempfile.mkdtemp(prefix="grade-pair-"))
     out.mkdir(parents=True, exist_ok=True)
@@ -119,6 +120,10 @@ def grade(checkout, source, tests, base, python, overlays=(), out=None, also=(),
                 (checkout / rel).write_bytes(data)
             _drop_bytecode(checkout, cache_sources)
             runs[tag] = _run(checkout, python, source, tests, tag, out, also, extra_env)
+            # A typo, a deselected test or a module-level skip leaves no node to report as skipped.
+            unknown = sorted(set(require_observed) - set(runs[tag]["report"]["collection_order"]))
+            if unknown:
+                raise RuntimeError(f"{tag}: --require-observed tests not collected: {unknown}")
     finally:
         for rel, data in saved.items():
             (checkout / rel).write_bytes(data)
@@ -126,13 +131,17 @@ def grade(checkout, source, tests, base, python, overlays=(), out=None, also=(),
         _drop_bytecode(checkout, cache_sources)
     if any((checkout / rel).read_bytes() != data for rel, data in saved.items()):
         raise RuntimeError("checkout not restored")
+    policy = dict(require_observed=sorted(set(require_observed))) if require_observed else {}
     result = dict(nodes=len(runs["fixed"]["report"]["execution_order"]), failing_before=runs["broken"]["report"]["failed"],
                   exits={t: r["shell_exit"] for t, r in runs.items()},
                   # Counted in nodes, but setup skipped them: they checked nothing.
                   skipped={t: sum(events == [["setup", "skipped"]] for events in r["report"]["nodes"].values())
                            for t, r in runs.items()},
-                  fix=_grade(runs["broken"], runs["fixed"], out, "fix"),
+                  fix=_grade(runs["broken"], runs["fixed"], out, "fix", **policy),
                   control=_grade(runs["broken"], runs["control"], out, "control"), evidence=str(out))
+    if policy:
+        result["unobserved"] = [n for n in policy["require_observed"] if any(
+            r["report"]["nodes"].get(n, [["setup", "skipped"]]) == [["setup", "skipped"]] for r in runs.values())]
     # A refused control is not a held one: a skip, error or lost test there can hide a target that flaked green.
     inventory = sorted(runs["broken"]["report"]["collection_order"])
     complete = all(sorted(run["report"][key]) == inventory for run in runs.values()
@@ -156,6 +165,8 @@ def main(argv=None):
     p.add_argument("--python", required=True, help="interpreter with the checkout's test dependencies")
     p.add_argument("--overlay", action="append", default=[], metavar="REL=FILE",
                    help="temporarily replace REL with FILE for all three runs")
+    p.add_argument("--require-observed", action="append", default=[], metavar="NODEID",
+                   help="exact pytest node ID that must run, not skip, for credit (repeatable); choose before grading")
     p.add_argument("--out", help="directory for evidence and panels")
     p.add_argument("tests", nargs="+")
     a = p.parse_args(argv)
@@ -166,7 +177,8 @@ def main(argv=None):
         extra_env = dict(item.split("=", 1) for item in a.env if "=" in item)
         if len(extra_env) != len(a.env):
             raise ValueError("--env expects K=V")
-        result = grade(a.checkout, a.source, a.tests, a.base, a.python, overlays, a.out, a.also, extra_env)
+        result = grade(a.checkout, a.source, a.tests, a.base, a.python, overlays, a.out, a.also, extra_env,
+                       a.require_observed)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"setup error: {exc}", file=sys.stderr)
         return 2

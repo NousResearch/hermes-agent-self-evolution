@@ -4,6 +4,8 @@ import re
 from .order_equivalence import _check_fixtures, _skipped
 from .scope_evidence import check
 
+_UNSET = object()  # an explicit null must not read as "no policy"
+
 
 def _pair(required, baseline, candidate):
     before, after = baseline["report"], candidate["report"]
@@ -44,16 +46,19 @@ def _pair(required, baseline, candidate):
     return scopes[1]
 
 
-def _targets(targets, inventory):
+def _targets(targets, inventory, kind="target"):
     if (not isinstance(targets, list) or not targets
             or not all(isinstance(n, str) and n in inventory for n in targets)
             or len(set(targets)) != len(targets)):
-        raise ValueError("expected distinct target IDs from required inventory")
+        raise ValueError(f"expected distinct {kind} IDs from required inventory")
     return set(targets)
 
 
-def compare(*, required, targets, baseline, candidate):
-    """A red control is necessary; a passing subset cannot establish a repair."""
+def compare(*, required, targets, baseline, candidate, require_observed=_UNSET):
+    """A red control is necessary; a passing subset cannot establish a repair.
+
+    `require_observed` names required tests that may not be skipped, even on both sides.
+    """
     scope = _pair(required, baseline, candidate)
     before, after = baseline["report"], candidate["report"]
     inventory = set(required) - _skipped(before)
@@ -70,7 +75,10 @@ def compare(*, required, targets, baseline, candidate):
                   skipped=len(_skipped(before)),  # required, but ran on neither side
                   lost_coverage=len(set(before["covered"]) - set(after["covered"])),
                   same_source=before["source_sha256"] == after["source_sha256"])
-    if (scope["decision"] == "scope_only" and not result["order_changed"]
+    if require_observed is not _UNSET:
+        critical = _targets(require_observed, set(required), "require_observed")
+        result["unobserved"] = len(critical - (after["nodes"].keys() - _skipped(after)))
+    if (scope["decision"] == "scope_only" and not result["order_changed"] and not result.get("unobserved")
             and not result["lost_coverage"] and not result["same_source"]):
         result["decision"] = "repair_only"
     else:

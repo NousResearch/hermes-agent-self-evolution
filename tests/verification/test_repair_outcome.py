@@ -62,6 +62,18 @@ def test_positive(): assert subject.clamp(3) == 3
     assert main(["repair-outcome", str(path)]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["decision"] == "repair_only" and result["missing"] == 0 and result["skipped"] == 1
+    # Only the tests a caller names in advance turn that skip into a hold.
+    for critical, code, unobserved in ((ids[:2], 0, 0), (ids[1:], 1, 1), ([], 2, 0), (None, 2, 0), (ids[2], 2, 0),
+                                       ([ids[2]] * 2, 2, 0), ([ids[2], "test_subject.py::test_typo"], 2, 0)):
+        path.write_text(json.dumps(dict(required=ids, targets=ids[:1], baseline=unrun[0], candidate=unrun[1],
+                                        require_observed=critical)))
+        assert main(["repair-outcome", str(path)]) == code
+        captured = capsys.readouterr()
+        if code == 2:
+            assert "require_observed" in captured.err and not captured.out
+        else:
+            assert json.loads(captured.out) == dict(result, unobserved=unobserved,
+                                                    decision="hold" if code else "repair_only")
     contract = tmp_path / "limits.json"
     contract.write_text(json.dumps(dict(cases=["a" * 64, "b" * 64], cpu_percent=150, rss_percent=200)))
     panel = tmp_path / "panel.json"

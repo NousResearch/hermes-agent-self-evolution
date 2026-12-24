@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -143,6 +144,39 @@ def test_setup_skips_must_be_identical_on_both_sides(tmp_path, fixed_skip, credi
     assert result["skipped"] == dict(broken=1, fixed=1 if credited else 2, control=1)
     if not credited:  # the fix also made a passing test skip itself: never hidden
         assert "skipped nodes differ" in result["fix"]["decision"]
+
+
+def test_named_critical_tests_must_run_for_credit(tmp_path, capsys):
+    checkout = tmp_path / "wt"
+    checkout.mkdir()
+    _repo(checkout, "def clamp(x):\n    return max(x, 0)\n")
+    (checkout / "test_guarded.py").write_text(
+        "import pytest\n"
+        "@pytest.mark.skipif(True, reason='missing service')\ndef test_critical(): pass\n"
+        "@pytest.mark.skipif(True, reason='other platform')\ndef test_platform(): pass\n")
+    (checkout / "test_module.py").write_text(
+        "import pytest\npytest.skip('missing service', allow_module_level=True)\ndef test_gone(): pass\n")
+
+    def grade(*critical):
+        args = ["--checkout", str(checkout), "--source", "subject.py", "--base", "HEAD", "--python", sys.executable,
+                "--out", str(tmp_path / "out"), *(f"--require-observed={node}" for node in critical),
+                "test_subject.py", "test_guarded.py", "test_module.py"]
+        code = grade_git_pair.main(args)
+        captured = capsys.readouterr()
+        return code, json.loads(captured.out) if captured.out else captured.err
+
+    code, default = grade()
+    assert code == 0 and default["skipped"]["fixed"] == 2 and "unobserved" not in default
+    assert grade("test_subject.py::test_pos") == (0, dict(default, unobserved=[]))
+    code, held = grade("test_subject.py::test_pos", "test_guarded.py::test_critical")
+    assert code == 1 and held["unobserved"] == ["test_guarded.py::test_critical"]
+    assert held["fix"] == dict(exit=1, decision="hold") and held["control_reproduced"] and not held["credited"]
+    # A module-level skip collects nothing, so `skipped` cannot show it.
+    for node in ("test_module.py::test_gone", "test_subject.py::test_typo", ""):
+        code, error = grade(node)
+        assert code == 2 and "not collected" in error and repr(node) in error
+    assert (checkout / "subject.py").read_text() == "def clamp(x):\n    return max(x, 0)\n"
+    assert not (checkout / ".evidence-plugin").exists()
 
 
 def test_installed_pytest_plugins_load_like_the_checkouts_own_runner(tmp_path, monkeypatch):
