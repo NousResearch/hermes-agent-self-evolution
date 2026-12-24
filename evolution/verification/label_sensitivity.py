@@ -259,19 +259,24 @@ def sensitivity(plan, labels, retried, units, cutoff, width=WIDTH):
             "example": [{**dict(zip(attempt_ledger.CELL, x)), "recorded": labels[x]} for x in cells]}
 
 
+def confirmed_rows(folder, rivals, got):
+    """Return the scored confirmation's labels and its retried cells, from the ledger that `got` was scored on."""
+    name = got["winner"]
+    rival, seen = rivals[name], set()
+    cells, digest = rival_confirmation._ledger(folder, name, rival, "confirm", set())
+    need(digest == got["attempts_sha256"], "confirmation ledger changed while it was read")
+    rows = {cell: _cell(rival["confirm"], row, seen) for cell, row in zip(cells, attempt_ledger.rows(cells))}
+    return {cell: passed for cell, (passed, _) in rows.items()}, {cell for cell, (_, again) in rows.items() if again}
+
+
 def report(folder, pin):
     rivals, got, cutoff = load(folder, pin)
     base = {"scope": SCOPE, "decision": got["decision"], "winner": got["winner"], "attempts_sha256": got["attempts_sha256"],
             "changes": None}
     if got["decision"] != "content_supported":
         return {**base, "reasons": got["reasons"]}
-    name = got["winner"]
-    rival, seen = rivals[name], set()
-    cells, digest = rival_confirmation._ledger(folder, name, rival, "confirm", set())
-    need(digest == got["attempts_sha256"], "confirmation ledger changed while it was read")
-    rows = {cell: _cell(rival["confirm"], row, seen) for cell, row in zip(cells, attempt_ledger.rows(cells))}
-    labels = {cell: passed for cell, (passed, _) in rows.items()}
-    retried = {cell for cell, (_, again) in rows.items() if again}
+    rival = rivals[got["winner"]]
+    labels, retried = confirmed_rows(folder, rivals, got)
     return {**base, "labels": len(labels), "cutoff": str(cutoff),
             **sensitivity(rival["confirm"], labels, retried, rival.get("units", {}).get("confirm"), cutoff)}
 
