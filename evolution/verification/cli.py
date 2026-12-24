@@ -109,6 +109,7 @@ def main(argv=None) -> int:
     matched.add_argument("--plan", required=True, help="arms and roster fixed before scoring")
     matched.add_argument("--plan-sha256", required=True, help="plan digest recorded before scoring")
     matched.add_argument("--gate", required=True, help="metrics.json from the evolve_skill run")
+    matched.add_argument("--old-repeat", help="second run of the current skill; reports recoveries and regressions beyond its noise")
     placebo = sub.add_parser("content-placebo", help="hold a learned skill whose gain other text could explain")
     placebo.add_argument("results", help="scored attempts for all four arms")
     placebo.add_argument("--plan", required=True, help="arms, roster and budget fixed before scoring")
@@ -234,6 +235,8 @@ def main(argv=None) -> int:
             from hashlib import sha256
             from .matched_baselines import compare
             raw = {k: Path(getattr(a, k)).read_bytes() for k in ("plan", "results", "gate")}
+            if a.old_repeat is not None:
+                raw["repeat"] = Path(a.old_repeat).read_bytes()
             digests = {f"{k}_sha256": sha256(v).hexdigest() for k, v in raw.items()}
             if digests["plan_sha256"] != a.plan_sha256:
                 raise ValueError("plan digest mismatch")
