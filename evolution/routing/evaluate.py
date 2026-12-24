@@ -197,6 +197,29 @@ class _UnboundReplay(ValueError):
     """A paired measurement cannot use single-catalog predictions."""
 
 
+def _paired_outcomes(dataset, baseline, candidate, bd, cd):
+    """Per-query win/loss/capture/victim attribution shared by paired checks.
+
+    ``bd``/``cd`` are decisions aligned to ``dataset.examples``. Returns the
+    edited skill names plus wins, losses, captured and victims keyed by id.
+    """
+    changed = sorted(e.name for e, f in zip(baseline.entries, candidate.entries) if e.description != f.description)
+    wins, losses = [], []
+    captured: dict = defaultdict(list)
+    victims: dict = defaultdict(list)
+    for ex, b, c in zip(dataset.examples, bd, cd):
+        bo, co = is_correct(ex, b), is_correct(ex, c)
+        if co and not bo:
+            wins.append(ex.id)
+        elif bo and not co:
+            losses.append(ex.id)
+            if ex.expected and ex.expected not in changed:
+                victims[ex.expected].append(ex.id)
+        if c.selected in changed and c.selected != ex.expected and b.selected != c.selected:
+            captured[c.selected].append(ex.id)
+    return changed, wins, losses, dict(captured), dict(victims)
+
+
 def compare(dataset: RoutingDataset, baseline: SkillCatalog, candidate: SkillCatalog,
             selector: Selector) -> PairedComparison:
     """Paired competitive routing: same queries, same selector, whole catalog.
@@ -212,20 +235,7 @@ def compare(dataset: RoutingDataset, baseline: SkillCatalog, candidate: SkillCat
     cd = run(dataset, candidate, selector)
     if any(d.replayed for d in cd):
         raise _UnboundReplay(_SINGLE_REPLAY_ERROR)
-    changed = sorted(e.name for e, f in zip(baseline.entries, candidate.entries) if e.description != f.description)
-    wins, losses = [], []
-    captured: dict = defaultdict(list)
-    victims: dict = defaultdict(list)
-    for ex, b, c in zip(dataset.examples, bd, cd):
-        bo, co = is_correct(ex, b), is_correct(ex, c)
-        if co and not bo:
-            wins.append(ex.id)
-        elif bo and not co:
-            losses.append(ex.id)
-            if ex.expected and ex.expected not in changed:
-                victims[ex.expected].append(ex.id)
-        if c.selected in changed and c.selected != ex.expected and b.selected != c.selected:
-            captured[c.selected].append(ex.id)
+    changed, wins, losses, captured, victims = _paired_outcomes(dataset, baseline, candidate, bd, cd)
     bm, cm = score(dataset, baseline, bd), score(dataset, candidate, cd)
     deltas = {s: round(cm.per_skill.get(s, 0) - bm.per_skill.get(s, 0), 4)
               for s in sorted(set(bm.per_skill) | set(cm.per_skill))

@@ -19,6 +19,9 @@ python -m evolution.routing eval      --skills-dir D [--split test] [--fields na
                                       [--threshold T --margin M | (dev-calibrated)] [--predictions P.jsonl]
 python -m evolution.routing compare   --skills-dir D --candidate C.json --pin DIGEST
                                       [--max-token-increase N] [--baseline-execution x --candidate-execution y]
+python -m evolution.routing transfer  --skills-dir D --candidate C.json --pin DIGEST
+                                      --model-original A.jsonl --model-candidate B.jsonl
+                                      [--threshold T --margin M] [--summary-only]
 python -m evolution.routing benchmark --skills-dir D [--broaden-skill github] [--output R.json]
 ```
 
@@ -123,6 +126,115 @@ original/modified order by pair. In one run, 23 selections switched to abstain,
 4 kept the same skill and 33 abstained both times. This intentionally changes
 meaning; it tests the importance of preserving literal inputs, **not** model
 accuracy. The public split has already been used for exploration.
+
+## Four-cell transfer audit (lexical × model, two catalogs)
+
+Issue #186: a description edit can win the lexical proxy while regressing the
+model that actually routes in Hermes. `compare` runs **one selector over two
+catalogs**; it cannot say whether a lexical gain transfers to a model. `transfer`
+aligns the **same pinned request batch** across four cells — (original, edited)
+catalog × (lexical, model) selector — and attributes every change by stable query
+ID. It is a diagnostic, **not a promotion gate**: `regression_gate` still owns
+accept/reject, and this command neither weakens nor replaces it.
+
+The lexical cells run live offline. The model cells come from **two separately
+recorded traces**, each bound to its own catalog version. A single recording can
+never stand in for both arms (the #480/#503 rule): the candidate-arm trace must
+carry the candidate catalog digest, so reusing the original recording is a
+wrong-catalog binding error, not a free second arm. Decisions reuse
+`parse_selection`/`is_correct`; evidence reuses the catalog, dataset and prompt
+digests and the `trace_model` identity rules from the `order`/`shortlist` replays.
+
+```sh
+python -m evolution.routing transfer --skills-dir D --candidate C.json --pin DIGEST \
+  --model-original A.jsonl --model-candidate B.jsonl [--threshold T --margin M] [--summary-only]
+```
+
+Exit codes: `0` complete comparable evidence aligned, `1` report emitted but
+confirmation refused (incomplete or incomparable), `2` integrity/usage/binding
+error. Like `compare`, it requires `--pin` and the `test` split and rejects
+`--predictions` (the lexical arm must be live). `--threshold`/`--margin` fix the
+lexical abstention settings; omit them to calibrate on `dev`.
+
+### Trace rows
+
+One JSONL row per request ID per arm, in any order:
+
+```json
+{"id": "pos-github-test", "catalog": "<arm SkillCatalog.digest()>",
+ "dataset": "<pinned split RoutingDataset.digest()>",
+ "prompt_sha": "<sha256 of selection_prompt(query, arm catalog)>",
+ "output": "github", "model": "qwen4:35b", "requested": "qwen4:35b"}
+```
+
+`trace_plan(dataset, catalog)` yields the bound template; fill `output`/`model`
+from your own selector call (e.g. `text_selector` over a local completion). No
+inference happens in this module. Alignment is by ID, never by row position or
+shared question text, so repeated requests with distinct IDs keep distinct
+answers (#327). Duplicate JSON keys within a row are rejected.
+
+### Evidence rules
+
+* **Binding errors refuse outright (exit 2):** wrong catalog or batch digest,
+  duplicate/conflicting ID, ID outside the split, blank output, prompt-digest
+  presence mixed within a file, mixed or partially missing model identity,
+  failed split integrity, candidate contract violation, or pin mismatch.
+* **Missing rows are missing evidence, not wrong answers.** An absent ID is
+  excluded from the model paired denominator, listed under `missing`, and labeled
+  `incomplete` per query — never scored as UNKNOWN. The model baseline/candidate
+  metrics share the same complete-row subset so they stay comparable.
+* **Incomparable material is exploratory only (exit 1, `confirmatory=false`):**
+  prompt digests absent (legacy trace) or differing from the canonical template
+  (a changed prompt, e.g. a format example that leaks the answer), model identity
+  absent on either arm, different model versions across arms, an unpinned split,
+  or a non-test split. Anonymous rows are historical inspection only, not evidence
+  of current model performance.
+* **Detectable label leakage** is refused: `check_integrity` blinding errors on
+  unblinded positives (exit 2), and a prompt that deviates from the canonical
+  `selection_prompt` is flagged as a mismatch (exit 1). This checks consistency
+  with the current template, not provider delivery or answer authenticity.
+* Explicit refusals (`NONE`) are valid abstentions; hallucinated/unparseable
+  outputs are UNKNOWN and always wrong, never counted as rejection.
+
+### Report
+
+Per arm: baseline/candidate `RoutingMetrics`, wins/losses by ID, exact McNemar p,
+and `captured`/`victims` traffic attribution (the same rules as `compare`). The
+lexical arm uses the full split denominator; the model arm uses the complete-row
+subset. `category_counts` and `categories` give the exhaustive 3×3 grid of
+(lexical delta, model delta): `both_improved`, `lexical_only_improved`,
+`model_only_improved`, `both_regressed`, `lexical_only_regressed`,
+`model_only_regressed`, `lexical_gain_model_loss`, `lexical_loss_model_gain`,
+`unchanged`, plus `incomplete`. `lexical_gain_model_loss` is the masked-regression
+case a single lexical metric hides.
+
+**Privacy:** the default report contains query IDs and catalog skill-name labels
+only — never raw request text or raw model outputs (unknowns appear as `UNKNOWN`).
+`--summary-only` drops the row-level tables and replaces ID lists with counts for
+sharing. Skill names are catalog metadata; if your catalog or IDs are sensitive,
+use `--summary-only` and review before publishing.
+
+### Synthetic counterexample
+
+[`examples/routing-transfer/`](../examples/routing-transfer/) is a public, synthetic
+demo (scripted model, demo labels). Broadening `notes` raises lexical accuracy
+0.40 → 0.80 with two wins and no losses, while the scripted model regresses
+1.00 → 0.80 on the very request the lexical proxy newly wins
+(`lexical_gain_model_loss`). Regenerate offline with `make_fixtures.py`. This
+demonstrates the mechanism only; it is not evidence about any real model, and
+`confirmatory=true` means the evidence structure is complete and comparable, not
+that the edit is validated or approved.
+
+### Limitations
+
+* Two traces are one observation per arm; this is not an independent replication
+  and cannot establish a generalization rate. Use fresh, independently pinned
+  holdouts for confirmation, and never tune descriptions against `test`.
+* A consistent model tag does not verify a provider, weights, or generation
+  settings; matching prompt hashes check template consistency, not delivery.
+* The lexical arm remains a cheap relative oracle, not a model of the Hermes
+  router. Agreement between the two selectors bounds what a lexical-only
+  optimizer can claim; it does not validate the labels or the edit.
 
 ## Benchmark: public Hermes catalog (43 skills, 785 listing tokens)
 

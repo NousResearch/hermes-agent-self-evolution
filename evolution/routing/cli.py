@@ -1,4 +1,4 @@
-"""python -m evolution.routing {catalog,check,eval,compare,benchmark}
+"""python -m evolution.routing {catalog,check,eval,compare,transfer,benchmark}
 
 Exit codes: 0 ok/accepted, 1 gate rejected, 2 integrity or usage error.
 Fully offline: the lexical router runs locally; external model outputs are
@@ -17,6 +17,7 @@ from evolution.routing.catalog import SkillCatalog
 from evolution.routing.dataset import RoutingDataset, check_integrity
 from evolution.routing.evaluate import GatePolicy, calibrate_lexical, evaluate, regression_gate
 from evolution.routing.selectors import LexicalSelector, PredictionsSelector
+from evolution.routing.transfer import audit_transfer, read_rows
 
 DEFAULT_DATASET = Path(__file__).with_name("data") / "hermes_public_v1.jsonl"
 
@@ -73,6 +74,14 @@ def main(argv=None) -> int:
     p.add_argument("--max-token-increase", type=int, default=0)
     p.add_argument("--baseline-execution", type=float, default=1.0)
     p.add_argument("--candidate-execution", type=float, default=1.0)
+    p = sub.add_parser("transfer", help="four-cell lexical+model audit over two catalog-bound traces")
+    common(p)
+    sel(p)
+    p.add_argument("--candidate", type=Path, required=True, help="JSON {skill: new description}")
+    p.add_argument("--pin", help="required held-out digest")
+    p.add_argument("--model-original", type=Path, required=True, help="trace bound to the original catalog")
+    p.add_argument("--model-candidate", type=Path, required=True, help="trace bound to the edited catalog")
+    p.add_argument("--summary-only", action="store_true", help="counts only; omit query IDs and row tables")
     p = sub.add_parser("benchmark", help="ablations + negative controls on the test split")
     common(p)
     p.add_argument("--broaden-skill", default="github")
@@ -108,8 +117,8 @@ def main(argv=None) -> int:
         _emit(run_benchmark(catalog, dataset, args.broaden_skill), args.output)
         return 0
 
-    if args.cmd == 'compare' and (args.predictions or args.split != 'test' or not args.pin):
-        print('compare requires --pin and test; a single prediction file cannot represent both arms', file=sys.stderr)
+    if args.cmd in ('compare', 'transfer') and (args.predictions or args.split != 'test' or not args.pin):
+        print(f'{args.cmd} requires --pin and test; a single prediction file cannot represent both arms', file=sys.stderr)
         return 2
     try:
         selector = _selector(args, catalog, dataset)
@@ -126,7 +135,7 @@ def main(argv=None) -> int:
                "selector": {"threshold": getattr(selector, "threshold", None), "margin": getattr(selector, "margin", None)},
                **m.as_dict()}, args.output)
         return 0
-    # compare
+    # compare / transfer
     try:
         descs = json.loads(args.candidate.read_text())
         if not isinstance(descs, dict) or not all(isinstance(v, str) for v in descs.values()):
@@ -135,6 +144,19 @@ def main(argv=None) -> int:
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if args.cmd == 'transfer':
+        try:
+            with args.model_original.open(encoding='utf-8') as fh:
+                original_rows = list(read_rows(fh))
+            with args.model_candidate.open(encoding='utf-8') as fh:
+                candidate_rows = list(read_rows(fh))
+            report = audit_transfer(split, catalog, candidate, selector, original_rows, candidate_rows,
+                                    pinned_digest=args.pin, summary_only=args.summary_only)
+        except (OSError, ValueError) as exc:
+            print(f'error: {exc}', file=sys.stderr)
+            return 2
+        _emit(report.as_dict(), args.output)
+        return 0 if report.confirmatory else 1
     policy = GatePolicy(require_split=args.split, max_token_increase=args.max_token_increase)
     res = regression_gate(dataset, catalog, candidate, selector, policy, pinned_digest=args.pin,
                           baseline_execution=args.baseline_execution,
