@@ -379,6 +379,56 @@ def test_replay_keeps_repeated_requests_separate_by_id(tmp_path, capsys):
         evaluate(ds, CAT, PredictionsSelector.load(path))
 
 
+@pytest.mark.parametrize("by", ["id", "query"])
+def test_eval_refuses_predictions_recorded_for_another_task_or_arm(tmp_path, capsys, by):
+    held = DS.split("test")
+    data, path = tmp_path / "requests.jsonl", tmp_path / "pred.jsonl"
+    skills = _skills(tmp_path)
+    cat = SkillCatalog.from_skills_dir(skills)
+
+    def run(rows, dataset=DS):
+        dataset.save(data)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        code = main(["eval", "--skills-dir", str(skills), "--dataset", str(data), "--predictions", str(path)])
+        return code, capsys.readouterr()
+
+    rows = [{by: getattr(e, by), "output": e.expected or "NONE", "arm": "a", "model": "m",
+             "dataset": held.digest(), "catalog": cat.digest()} for e in held.examples]
+    code, out = run(rows)
+    report = json.loads(out.out)
+    assert code == 0 and report["accuracy"] == 1
+    for change, why in (({"dataset": "0" * 64}, "dataset"), ({"catalog": "0" * 16}, "catalog"),
+                        ({"arm": "b"}, "arms"), ({"model": "n"}, "model"), ({"requested": "n"}, "model")):
+        code, out = run([*rows[:-1], {**rows[-1], **change}])
+        assert code == 2 and why in out.err and not out.out
+    for name in ("dataset", "catalog", "arm", "model"):  # identity on only some rows
+        assert run([*rows[:-1], {k: v for k, v in rows[-1].items() if k != name}])[0] == 2
+    assert report["replay"] == {"dataset_bound": True, "catalog_bound": True, "arm": "a", "model": "m"}
+
+    edited = RoutingDataset([ex(e.id, e.query, "maps") if e.id == "d" else e for e in DS.examples])
+    assert run(rows, edited)[0] == 2
+    # A label correction can be rescored without the dataset digest; the report says so.
+    code, out = run([{k: v for k, v in r.items() if k != "dataset"} for r in rows], edited)
+    assert code == 0 and json.loads(out.out)["accuracy"] == 0.75
+    assert json.loads(out.out)["replay"]["dataset_bound"] is False
+
+
+def test_edited_request_under_the_same_id_is_refused_or_reported(tmp_path):
+    path = tmp_path / "pred.jsonl"
+    old = DS.split("test")
+    new = RoutingDataset([ex(e.id, "bake sourdough bread", e.expected) if e.id == "c" else e for e in old.examples])
+    rows = [{"id": e.id, "output": e.expected or "NONE"} for e in old.examples]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    legacy = PredictionsSelector.load(path, new.examples)
+    assert evaluate(new, CAT, legacy).accuracy == 1  # older files still score
+    path.write_text("".join(json.dumps({**r, "dataset": old.digest()}) + "\n" for r in rows))
+    with pytest.raises(ValueError, match="dataset"):
+        evaluate(new, CAT, PredictionsSelector.load(path, new.examples))
+    assert evaluate(old, CAT, PredictionsSelector.load(path, old.examples)).accuracy == 1
+    assert legacy.provenance(new.examples, CAT) == {
+        "dataset_bound": False, "catalog_bound": False, "arm": None, "model": None}
+
+
 def test_replay_rejects_conflicting_keys_and_preserves_query_lookup(tmp_path):
     path = tmp_path / "pred.jsonl"
     row = json.dumps({"query": DS.examples[0].query, "output": "github"})

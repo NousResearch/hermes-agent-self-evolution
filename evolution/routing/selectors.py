@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Callable, Optional, Protocol
 
 from evolution.routing.catalog import SkillCatalog
+from evolution.routing.dataset import RoutingDataset
 
 ABSTAIN_TOKENS = {"none", "no skill", "no_skill", "null", "abstain", "n/a", "no"}
 _WORD = re.compile(r"[a-z0-9]+")
@@ -205,11 +206,15 @@ class PredictionsSelector:
     Lets any external router (an LLM run elsewhere) be scored here with the
     strict parser and no network access. A query with no recorded output is
     UNKNOWN, not an abstention.
+
+    Rows may also say what they answered, in the fields ``routing.order`` records:
+    ``dataset``, ``catalog``, ``arm``, ``model`` and ``requested``. ``replay`` checks them.
     """
 
     def __init__(self, rows: dict[str, str]):
         self.rows = rows
         self._id_outputs: dict[str, dict[str, str]] = {}
+        self._saved: dict[tuple[str, str], dict] = {}  # ("id" or "query", value) -> loaded row
 
     @classmethod
     def load(cls, path: Path, examples=()) -> "PredictionsSelector":
@@ -226,6 +231,7 @@ class PredictionsSelector:
                 if d.get("query", query) != query or d["id"] in outputs:
                     raise ValueError("duplicate or inconsistent prediction")
                 outputs[d["id"]] = d["output"]
+                replay._saved["id", d["id"]] = d
                 if counts[query] > 1:
                     continue
             else:
@@ -236,10 +242,29 @@ class PredictionsSelector:
             if query in replay.rows:
                 raise ValueError("duplicate or inconsistent prediction")
             replay.rows[query] = d["output"]
+            if "id" not in d:
+                replay._saved["query", query] = d
         return replay
+
+    def provenance(self, examples, catalog: SkillCatalog) -> dict:
+        """Refuse scored rows recorded for other requests, another listing, or mixed arms or models."""
+        from evolution.routing.shortlist import trace_model
+
+        keys = [("id", e.id) if e.query in self._id_outputs else ("query", e.query) for e in examples]
+        rows = [self._saved[k] for k in keys if k in self._saved]
+        report = {}
+        for name, now in (("dataset", RoutingDataset(list(examples)).digest()), ("catalog", catalog.digest())):
+            report[f"{name}_bound"] = bound = any(name in row for row in rows)
+            if bound and any(row.get(name) != now for row in rows):
+                raise ValueError(f"predictions were not all recorded for this {name} ({now})")
+        arms = [row.get("arm") for row in rows]
+        if any(arm != arms[0] for arm in arms):
+            raise ValueError("predictions mix experimental arms")
+        return dict(report, arm=arms[0] if arms else None, model=trace_model(rows))
 
     def replay(self, examples, catalog: SkillCatalog) -> list[Decision]:
         """Match saved outputs to requests even when the same text occurs twice."""
+        self.provenance(examples, catalog)
         # load(path) can receive query-only predictions before seeing the dataset.
         seen = set()
         decisions = []
