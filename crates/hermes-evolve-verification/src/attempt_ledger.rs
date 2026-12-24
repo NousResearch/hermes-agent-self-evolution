@@ -20,7 +20,7 @@ use crate::content_placebo::check_placebo_plan;
 use crate::error::{Result, VerificationError};
 use crate::harness::sha256;
 use crate::json::{dumps_default, is_sha256, parse_unique};
-use crate::util::{MAX_DOCUMENT_BYTES, ensure_no_symlink_components, resolve_path};
+use crate::util::{FileLock, MAX_DOCUMENT_BYTES, ensure_no_symlink_components, resolve_path};
 
 /// One planned run cell: arm, task, variant, and repeat index.
 pub type Cell = (String, String, String, i64);
@@ -419,15 +419,17 @@ where
     F: FnOnce(&Recorded) -> Result<()>,
 {
     refuse_linked_file(path)?;
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    file.lock()?;
-    if file.metadata()?.len() > MAX_DOCUMENT_BYTES {
+    let mut file = FileLock::new(OpenOptions::new().read(true).write(true).open(path)?);
+    file.file().lock()?;
+    if file.file().metadata()?.len() > MAX_DOCUMENT_BYTES {
         return Err(value_error(format!(
             "ledger exceeds {MAX_DOCUMENT_BYTES} bytes"
         )));
     }
     let mut raw = Vec::new();
-    (&file).take(MAX_DOCUMENT_BYTES + 1).read_to_end(&mut raw)?;
+    file.file()
+        .take(MAX_DOCUMENT_BYTES + 1)
+        .read_to_end(&mut raw)?;
     if !u64::try_from(raw.len()).is_ok_and(|length| length <= MAX_DOCUMENT_BYTES) {
         return Err(value_error(format!(
             "ledger exceeds {MAX_DOCUMENT_BYTES} bytes"
@@ -442,8 +444,8 @@ where
         .map_or(0, |at| at + 1);
     let position =
         u64::try_from(position).map_err(|_| value_error("ledger line is missing or moved"))?;
-    file.set_len(position)?;
-    file.seek(SeekFrom::Start(position))?;
+    file.file_mut().set_len(position)?;
+    file.file_mut().seek(SeekFrom::Start(position))?;
     #[allow(clippy::naive_bytecount)]
     let count = raw.iter().filter(|byte| **byte == b'\n').count();
     let mut numbered = Map::new();
@@ -459,10 +461,10 @@ where
         }
     }
     let text = dumps_default(&Value::Object(numbered))?;
-    file.write_all(text.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.flush()?;
-    file.sync_all()?;
+    file.file_mut().write_all(text.as_bytes())?;
+    file.file_mut().write_all(b"\n")?;
+    file.file_mut().flush()?;
+    file.file().sync_all()?;
     Ok(())
 }
 
@@ -686,11 +688,13 @@ pub fn run_cell(
     }
     let lock_path = folder.join(sha256(key.as_bytes()));
     refuse_linked_file(&lock_path)?;
-    let lock = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&lock_path)?;
-    match lock.try_lock() {
+    let lock = FileLock::new(
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&lock_path)?,
+    );
+    match lock.file().try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             return Err(value_error("this cell is already running"));

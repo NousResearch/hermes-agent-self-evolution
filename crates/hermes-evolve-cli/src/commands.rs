@@ -520,7 +520,7 @@ fn render_validation_report(report: &ValidationReport) -> String {
 ///
 /// Commands that own the filesystem directly, including `attempt-ledger`,
 /// `rival-confirmation`, `shared-confirmation`, `campaign-usage`,
-/// `grader-controls`, `power-ceiling`, and `learned-selection`, dispatch
+/// `label-sensitivity`, `grader-controls`, `power-ceiling`, and `learned-selection`, dispatch
 /// inside the verification crate and do not use this transport.
 fn run_verify(args: &VerifyArgs) -> CommandOutput {
     let mut full_args = Vec::with_capacity(args.args.len() + 1);

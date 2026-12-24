@@ -29,6 +29,32 @@ pub const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 /// Counter used to build unique temporary names for atomic writes.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// A file lock released explicitly before its descriptor is closed.
+pub(crate) struct FileLock(File);
+
+impl FileLock {
+    /// Take ownership of a file handle whose lock will be released on drop; the caller acquires the lock.
+    pub(crate) fn new(file: File) -> Self {
+        Self(file)
+    }
+
+    /// Borrow the locked file.
+    pub(crate) fn file(&self) -> &File {
+        &self.0
+    }
+
+    /// Borrow the locked file mutably.
+    pub(crate) fn file_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Read a regular file without following symlinks and with a hard byte bound.
 pub fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
@@ -806,14 +832,39 @@ impl<const N: usize> StringList for [&str; N] {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::fs;
+    use std::fs::{self, OpenOptions};
     use std::path::Path;
 
     use crate::error::{Result, VerificationError};
 
     use super::{
-        create_dir_all_checked, ensure_no_symlink_components, same_file_identity, write_bytes,
+        FileLock, create_dir_all_checked, ensure_no_symlink_components, same_file_identity,
+        write_bytes,
     };
+
+    #[test]
+    fn dropping_file_lock_unlocks_a_cloned_open_file_description() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("locked");
+        fs::write(&path, b"")?;
+        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let lock = FileLock::new(file);
+        lock.file().lock()?;
+        let clone = lock.file().try_clone()?;
+
+        drop(lock);
+
+        let fresh = OpenOptions::new().read(true).write(true).open(&path)?;
+        fresh.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => {
+                VerificationError::Value("cloned handle retained the lock".to_owned())
+            }
+            std::fs::TryLockError::Error(error) => VerificationError::Io(error),
+        })?;
+        assert_eq!(clone.metadata()?.len(), 0);
+        fresh.unlock()?;
+        Ok(())
+    }
 
     #[test]
     fn file_identity_compares_device_and_inode() -> Result<()> {

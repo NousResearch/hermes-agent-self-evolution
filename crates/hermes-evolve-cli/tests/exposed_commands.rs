@@ -1386,3 +1386,49 @@ fn verify_refuses_bad_campaign_usage_arguments() {
     ]);
     assert_eq!(ready.code, 0, "{}", ready.stderr);
 }
+
+#[test]
+fn verify_forwards_label_sensitivity_refusal() -> TestResult<()> {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let campaign = root.join("sensitivity-campaign");
+    let contract = shared_campaign(&campaign)?;
+    let campaign_text = path_text(&campaign);
+    let outcome = invoke(&[
+        "verify",
+        "label-sensitivity",
+        campaign_text.as_str(),
+        contract.as_str(),
+    ]);
+    assert_eq!(outcome.code, 2);
+    assert_eq!(outcome.stdout, "");
+    assert!(
+        outcome.stderr.starts_with("integrity failure:"),
+        "{}",
+        outcome.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn verify_refuses_bad_label_sensitivity_arguments() {
+    let odd = invoke(&["verify", "label-sensitivity", "campaign"]);
+    assert_eq!(odd.code, 2);
+    assert_eq!(odd.stdout, "");
+    assert!(odd.stderr.contains("expected DIR DIGEST"), "{}", odd.stderr);
+
+    let unknown = invoke(&[
+        "verify",
+        "label-sensitivity",
+        "campaign",
+        "digest",
+        "--unknown",
+    ]);
+    assert_eq!(unknown.code, 2);
+    assert_eq!(unknown.stdout, "");
+    assert!(
+        unknown.stderr.contains("unrecognized option: --unknown"),
+        "{}",
+        unknown.stderr
+    );
+}

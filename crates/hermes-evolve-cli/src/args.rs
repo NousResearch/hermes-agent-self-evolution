@@ -300,7 +300,7 @@ pub struct ValidateArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct VerifyArgs {
     /// Verification subcommand to run, for example `rival-confirmation`,
-    /// `shared-confirmation` or `campaign-usage`.
+    /// `shared-confirmation`, `campaign-usage` or `label-sensitivity`.
     #[arg(value_name = "COMMAND")]
     pub command: String,
     /// Arguments forwarded to the verification subcommand.

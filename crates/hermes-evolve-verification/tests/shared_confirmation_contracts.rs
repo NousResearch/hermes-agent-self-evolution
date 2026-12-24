@@ -1176,6 +1176,9 @@ fn concurrent_starters_under_different_contracts_serialize() -> TestResult {
             create_rival_ledger(&root, &rivals_one, "beta")
         });
         ready.wait();
+        if let Err(error) = held.unlock() {
+            panic!("folder lock must unlock: {error}");
+        }
         drop(held);
         (alpha.join(), beta.join())
     });

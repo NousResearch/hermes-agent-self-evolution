@@ -26,7 +26,7 @@ use crate::error::{Result, VerificationError};
 use crate::harness::sha256;
 use crate::json::{dumps_default, is_sha256_str};
 use crate::rival_confirmation::{self, Rival, SCOPE, STAGES};
-use crate::util::{MAX_DOCUMENT_BYTES, ensure_no_symlink_components, read_bounded};
+use crate::util::{FileLock, MAX_DOCUMENT_BYTES, ensure_no_symlink_components, read_bounded};
 
 /// The contract file read next to `campaign.json`.
 const CONTRACT_FILE: &str = "shared-confirmation.json";
@@ -175,7 +175,7 @@ fn check_headers(folder: &Path, rivals: &[Rival]) -> Result<()> {
 
 /// Lock a campaign folder without creating any file inside it.
 #[cfg(unix)]
-fn lock_folder(folder: &Path) -> Result<File> {
+fn lock_folder(folder: &Path) -> Result<FileLock> {
     ensure_no_symlink_components(folder)?;
     let before = fs::symlink_metadata(folder)?;
     if before.file_type().is_symlink() || !before.is_dir() {
@@ -184,12 +184,12 @@ fn lock_folder(folder: &Path) -> Result<File> {
             folder.display()
         )));
     }
-    let directory = File::open(folder)?;
-    directory.lock()?;
+    let directory = FileLock::new(File::open(folder)?);
+    directory.file().lock()?;
     // Hold the lock while proving the opened folder is still the one that was
     // checked and no ancestor became a symbolic link.
     ensure_no_symlink_components(folder)?;
-    let opened = directory.metadata()?;
+    let opened = directory.file().metadata()?;
     let after = fs::symlink_metadata(folder)?;
     if !opened.is_dir()
         || after.file_type().is_symlink()
@@ -236,36 +236,40 @@ fn check_locked_file(path: &Path, file: &File) -> Result<()> {
 
 /// Lock a campaign folder through a symlink-refusing lock file.
 #[cfg(windows)]
-fn lock_folder(folder: &Path) -> Result<File> {
+fn lock_folder(folder: &Path) -> Result<FileLock> {
     let path = folder.join(LOCK_FILE);
     ensure_no_symlink_components(&path)?;
     check_lock_path(&path)?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&path)?;
-    file.lock()?;
+    let file = FileLock::new(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?,
+    );
+    file.file().lock()?;
     // Hold the lock while proving the opened handle is a regular file.
-    check_locked_file(&path, &file)?;
+    check_locked_file(&path, file.file())?;
     Ok(file)
 }
 
 /// Lock a campaign folder through a symlink-refusing lock file.
 #[cfg(all(not(unix), not(windows)))]
-fn lock_folder(folder: &Path) -> Result<File> {
+fn lock_folder(folder: &Path) -> Result<FileLock> {
     let path = folder.join(LOCK_FILE);
     ensure_no_symlink_components(&path)?;
     check_lock_path(&path)?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .open(&path)?;
-    file.lock()?;
+    let file = FileLock::new(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&path)?,
+    );
+    file.file().lock()?;
     // Hold the lock while proving the opened handle is a regular file.
-    check_locked_file(&path, &file)?;
+    check_locked_file(&path, file.file())?;
     Ok(file)
 }
 

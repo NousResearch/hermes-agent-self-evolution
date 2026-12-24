@@ -1930,6 +1930,16 @@ fn dispatch(transport: &dyn CliTransport, command: &str, rest: &[String]) -> Res
             stderr: outcome.stderr,
         });
     }
+    if command == "label-sensitivity" {
+        // The read-only sensitivity check validates campaign folders and
+        // ledgers itself, so it owns the filesystem directly.
+        let outcome = crate::label_sensitivity::run_with_output(rest);
+        return Ok(CliOutcome {
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        });
+    }
     if command == "grader-controls" {
         // The grader runner launches real grader commands, so it owns the
         // filesystem directly instead of the injected transport.

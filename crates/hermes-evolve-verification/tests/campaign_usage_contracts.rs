@@ -566,9 +566,9 @@ impl Site {
         }
     }
 
-    /// Launch one run of one cell and return the recorder's exit code.
+    /// Launch one run of one cell and capture the recorder's output.
     #[allow(clippy::too_many_arguments)]
-    fn run_campaign(
+    fn run_campaign_outcome(
         &self,
         campaign: &Campaign,
         name: &str,
@@ -578,7 +578,7 @@ impl Site {
         mode: &str,
         won: bool,
         requests: u64,
-    ) -> i32 {
+    ) -> LedgerOutcome {
         let artifact = campaign
             .ids
             .get(name)
@@ -625,7 +625,7 @@ impl Site {
                     "-c".to_owned(),
                     script,
                 ];
-                learned_selection::run_with_output(&args).exit_code
+                learned_selection::run_with_output(&args)
             }
             Kind::Shared => {
                 let mut args = vec![
@@ -639,14 +639,31 @@ impl Site {
                     stage.to_owned(),
                 ];
                 args.extend(tail);
-                shared_confirmation::run_with_output(&args).exit_code
+                shared_confirmation::run_with_output(&args)
             }
             _ => {
                 let mut args = vec!["run".to_owned(), ledger, "--plan".to_owned(), plan];
                 args.extend(tail);
-                attempt_ledger::run_with_output(&args).exit_code
+                attempt_ledger::run_with_output(&args)
             }
         }
+    }
+
+    /// Launch one run of one cell and return the recorder's exit code.
+    #[allow(clippy::too_many_arguments)]
+    fn run_campaign(
+        &self,
+        campaign: &Campaign,
+        name: &str,
+        stage: &str,
+        arm: &str,
+        index: u64,
+        mode: &str,
+        won: bool,
+        requests: u64,
+    ) -> i32 {
+        self.run_campaign_outcome(campaign, name, stage, arm, index, mode, won, requests)
+            .exit_code
     }
 
     /// The learned arm passes its first `wins` selection families; the
@@ -679,13 +696,18 @@ impl Site {
                         mode = "ok";
                     }
                     let requests = random.count();
-                    let code =
-                        self.run_campaign(campaign, name, stage, arm, *index, mode, won, requests);
+                    let outcome = self.run_campaign_outcome(
+                        campaign, name, stage, arm, *index, mode, won, requests,
+                    );
                     let expected = match mode {
                         "crash" | "junk" | "kill" => 1,
                         _ => 0,
                     };
-                    assert_eq!(code, expected, "{name} {stage} {arm} t{index} {mode}");
+                    assert_eq!(
+                        outcome.exit_code, expected,
+                        "{name} {stage} {arm} t{index} {mode}: {}",
+                        outcome.stderr
+                    );
                     if mode == "ok" {
                         break;
                     }

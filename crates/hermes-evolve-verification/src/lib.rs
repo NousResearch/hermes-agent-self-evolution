@@ -41,6 +41,8 @@ pub mod instruction_delivery;
 pub mod interaction_plan;
 /// Strict JSON parsing and Python-compatible JSON formatting.
 pub mod json;
+/// Recorded-label sensitivity of supported campaign confirmations.
+pub mod label_sensitivity;
 /// Learned-arm-only rival selection under a pinned contract.
 pub mod learned_selection;
 /// Whole-scenario comparison against three matched alternatives.
