@@ -144,8 +144,9 @@ pub(crate) fn check_plan(plan: &Value) -> Result<()> {
         .as_object()
         .ok_or_else(|| value_error("plan has missing or extra fields"))?;
     let fields_ok = PLAN.iter().all(|field| plan.contains_key(*field))
-        && (plan.len() == PLAN.len()
-            || (plan.len() == PLAN.len() + 1 && plan.contains_key("costs")));
+        && plan
+            .keys()
+            .all(|field| PLAN.contains(&field.as_str()) || field == "costs" || field == "groups");
     if !fields_ok {
         return Err(value_error("plan has missing or extra fields"));
     }
@@ -210,6 +211,21 @@ pub(crate) fn check_plan(plan: &Value) -> Result<()> {
             if !unique.insert(variant) {
                 return Err(value_error("each task needs distinct named variants"));
             }
+        }
+    }
+    if let Some(value) = plan.get("groups") {
+        let groups = value
+            .as_object()
+            .ok_or_else(|| value_error("groups must give every planned task one named group"))?;
+        let covers = groups.len() == scenarios.len()
+            && scenarios.keys().all(|task| groups.contains_key(task));
+        let named_groups = groups
+            .values()
+            .all(|group| group.as_str().is_some_and(named));
+        if !covers || !named_groups {
+            return Err(value_error(
+                "groups must give every planned task one named group",
+            ));
         }
     }
     Ok(())
@@ -712,6 +728,108 @@ pub fn beyond_noise(
     Ok(Value::Object(report))
 }
 
+/// Read the optional named task groups after a plan has been validated.
+fn plan_groups(plan: &Map<String, Value>) -> Result<Option<BTreeMap<String, String>>> {
+    let Some(value) = plan.get("groups") else {
+        return Ok(None);
+    };
+    let groups = value
+        .as_object()
+        .ok_or_else(|| value_error("groups must give every planned task one named group"))?;
+    let mut named_groups = BTreeMap::new();
+    for (task, group) in groups {
+        let group = group
+            .as_str()
+            .filter(|group| named(group))
+            .ok_or_else(|| value_error("groups must give every planned task one named group"))?;
+        named_groups.insert(task.clone(), group.to_owned());
+    }
+    Ok(Some(named_groups))
+}
+
+/// Swap the three runs of a whole group at once, so tasks that share luck within a run count as one draw.
+///
+/// If the edit changes nothing, each run of a group is the new one a time in three. Its lone passes (or lone failures)
+/// are then one of three observed counts, equally likely; the sum over independent groups is enumerated exactly.
+///
+/// # Errors
+///
+/// Returns [`VerificationError::Value`] when a count exceeds the supported range, a
+/// result is not finite, or the report has no object for either side.
+pub fn grouped(
+    old: &BTreeSet<String>,
+    again: &BTreeSet<String>,
+    new: &BTreeSet<String>,
+    groups: &BTreeMap<String, String>,
+    report: &mut Value,
+) -> Result<()> {
+    let everything: BTreeSet<String> = groups.keys().cloned().collect();
+    let recovered = [old.clone(), again.clone(), new.clone()];
+    let failed: [BTreeSet<String>; 3] = [
+        everything.difference(old).cloned().collect(),
+        everything.difference(again).cloned().collect(),
+        everything.difference(new).cloned().collect(),
+    ];
+    let group_names: BTreeSet<String> = groups.values().cloned().collect();
+    for (side, runs) in [("recovered", &recovered), ("regressed", &failed)] {
+        let mut ways: BTreeMap<usize, BigInt> = BTreeMap::from([(0, BigInt::from(1))]);
+        let mut observed = 0;
+        let mut best = BigInt::from(1);
+        let mut informative: usize = 0;
+        for name in &group_names {
+            let lone: [usize; 3] = std::array::from_fn(|index| {
+                everything
+                    .iter()
+                    .filter(|task| {
+                        groups.get(task.as_str()) == Some(name)
+                            && runs[index].contains(task.as_str())
+                            && !runs[(index + 1) % 3].contains(task.as_str())
+                            && !runs[(index + 2) % 3].contains(task.as_str())
+                    })
+                    .count()
+            });
+            if lone[0] == lone[1] && lone[1] == lone[2] {
+                continue;
+            }
+            informative += 1;
+            observed += lone[2];
+            let high = lone.iter().copied().max().unwrap_or_default();
+            best *= BigInt::from(lone.iter().filter(|count| **count == high).count());
+            let mut step: BTreeMap<usize, BigInt> = BTreeMap::new();
+            for (total, count) in &ways {
+                for increment in lone {
+                    *step.entry(*total + increment).or_insert_with(BigInt::zero) += count;
+                }
+            }
+            ways = step;
+        }
+        let informative = u32::try_from(informative)
+            .map_err(|_| value_error("group count exceeds the supported range"))?;
+        let denominator = BigInt::from(3).pow(informative);
+        let mut tail = BigInt::zero();
+        for (total, count) in &ways {
+            if *total >= observed {
+                tail += count;
+            }
+        }
+        let p_value = rational_to_f64(&BigRational::new(tail, denominator.clone()))?;
+        let smallest = rational_to_f64(&BigRational::new(best, denominator))?;
+        let entry = report
+            .as_object_mut()
+            .and_then(|object| object.get_mut(side))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| value_error("old repeat report is malformed"))?;
+        entry.insert("p_value".to_owned(), finite_f64_value(p_value)?);
+        entry.insert("beyond_noise".to_owned(), Value::from(p_value < ALPHA));
+        entry.insert(
+            "informative_groups".to_owned(),
+            u64_value(u64::from(informative)),
+        );
+        entry.insert("smallest_p_value".to_owned(), finite_f64_value(smallest)?);
+    }
+    Ok(())
+}
+
 /// Collect receipt identifiers from one receipt list.
 ///
 /// # Errors
@@ -838,7 +956,10 @@ fn old_repeat(
     let new = done_for_arm(planned, cells, "candidate");
     let repeated = done_for_arm(planned, &again, "current");
     report.insert("unscored_rows".to_owned(), u64_value(0));
-    let noise = beyond_noise(&old, &repeated, &new)?;
+    let mut noise = beyond_noise(&old, &repeated, &new)?;
+    if let Some(groups) = plan_groups(plan_object)? {
+        grouped(&old, &repeated, &new, &groups, &mut noise)?;
+    }
     let Some(noise_object) = noise.as_object() else {
         return Err(value_error("old repeat report is malformed"));
     };

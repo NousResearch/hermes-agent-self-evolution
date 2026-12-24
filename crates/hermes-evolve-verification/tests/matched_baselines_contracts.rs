@@ -15,8 +15,11 @@ use hermes_evolve_pipeline::RunStatus;
 use hermes_evolve_verification::cli::{CliOutcome, CliTransport, run_with_transport};
 use hermes_evolve_verification::error::{Result as VResult, VerificationError};
 use hermes_evolve_verification::harness::sha256;
-use hermes_evolve_verification::matched_baselines::{ARMS, beyond_noise};
+use hermes_evolve_verification::matched_baselines::{ARMS, beyond_noise, grouped};
 use hermes_evolve_verification::skill_gate_report::{ALPHA, CONSTRAINTS, REFUSED};
+use hermes_evolve_verification::util::rational_to_f64;
+use num_bigint::BigInt;
+use num_rational::BigRational;
 use serde_json::{Map, Value, json};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -2353,5 +2356,419 @@ fn repeat_reusing_a_teaching_receipt_is_refused() -> TestResult {
         "{}",
         outcome.stderr
     );
+    Ok(())
+}
+
+// Tasks that share luck within a run count as one draw when the plan groups them.
+
+/// Deterministic SplitMix64 generator for the relabelling checks.
+struct Rng(u64);
+
+impl Rng {
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut value = self.0;
+        value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        value ^ (value >> 31)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+
+    fn flip(&mut self) -> bool {
+        self.next() & 1 == 1
+    }
+}
+
+/// Draw three runs where every task passes independently with probability one half.
+fn random_runs(rng: &mut Rng, groups: &BTreeMap<String, String>) -> [BTreeSet<String>; 3] {
+    let mut runs: [BTreeSet<String>; 3] = std::array::from_fn(|_| BTreeSet::new());
+    for task in groups.keys() {
+        for run in &mut runs {
+            if rng.flip() {
+                run.insert(task.clone());
+            }
+        }
+    }
+    runs
+}
+
+/// The ungrouped report with each side widened by the exact grouped tests.
+fn grouped_report(
+    runs: &[BTreeSet<String>; 3],
+    groups: &BTreeMap<String, String>,
+) -> TestResult<Value> {
+    let mut report = beyond_noise(&runs[0], &runs[1], &runs[2])?;
+    grouped(&runs[0], &runs[1], &runs[2], groups, &mut report)?;
+    Ok(report)
+}
+
+fn remove_fields(value: &mut Value, fields: &[&str]) -> TestResult {
+    let object = object_mut(value)?;
+    for field in fields {
+        let _ = object.remove(*field);
+    }
+    Ok(())
+}
+
+/// List every way to swap whole runs inside each group and its exact tails.
+fn by_hand(
+    runs: &[BTreeSet<String>; 3],
+    groups: &BTreeMap<String, String>,
+    side: &str,
+) -> TestResult<(Vec<BigRational>, BigRational)> {
+    let everything: BTreeSet<String> = groups.keys().cloned().collect();
+    let failed: [BTreeSet<String>; 3] =
+        std::array::from_fn(|index| everything.difference(&runs[index]).cloned().collect());
+    let active = if side == "regressed" { &failed } else { runs };
+    let names: BTreeSet<String> = groups.values().cloned().collect();
+    let mut lone_rows: Vec<[usize; 3]> = Vec::with_capacity(names.len());
+    for name in &names {
+        lone_rows.push(std::array::from_fn(|index| {
+            everything
+                .iter()
+                .filter(|task| {
+                    groups.get(task.as_str()) == Some(name)
+                        && active[index].contains(task.as_str())
+                        && !active[(index + 1) % 3].contains(task.as_str())
+                        && !active[(index + 2) % 3].contains(task.as_str())
+                })
+                .count()
+        }));
+    }
+    let observed: usize = lone_rows.iter().map(|row| row[2]).sum();
+    let mut sums = vec![0_usize];
+    for lone in &lone_rows {
+        let mut step = Vec::with_capacity(sums.len() * 3);
+        for total in &sums {
+            for increment in lone {
+                step.push(*total + *increment);
+            }
+        }
+        sums = step;
+    }
+    let denominator = BigInt::from(sums.len());
+    let tails: Vec<BigRational> = sums
+        .iter()
+        .map(|value| {
+            let count = sums.iter().filter(|other| **other >= *value).count();
+            BigRational::new(BigInt::from(count), denominator.clone())
+        })
+        .collect();
+    let position = sums
+        .iter()
+        .position(|value| *value == observed)
+        .ok_or_else(|| failure("observed count absent"))?;
+    let expected = tails
+        .get(position)
+        .cloned()
+        .ok_or_else(|| failure("missing tail"))?;
+    Ok((tails, expected))
+}
+
+#[test]
+fn copied_scores_are_one_draw() -> TestResult {
+    for (mut plan, mut results, gate) in made()? {
+        paint(rows_mut(&mut results)?, "current", &BTreeSet::new());
+        paint(
+            rows_mut(&mut results)?,
+            "candidate",
+            &task_names(&[0, 1, 2, 3]),
+        );
+        let repeat = again(&results, &BTreeSet::new());
+        let (_, first) = output(call(&plan, &results, &gate, Some(&repeat))?)?;
+        let alone = first["old_repeat"]["recovered"].clone();
+        assert_eq!(alone["p_value"], json!(1.0 / 81.0));
+        assert_eq!(alone["beyond_noise"], json!(true));
+        let together = task_names(&[0, 1, 2, 3]);
+        let mut groups = Map::new();
+        for task in plan
+            .get("scenarios")
+            .and_then(Value::as_object)
+            .ok_or_else(|| failure("missing scenarios"))?
+            .keys()
+        {
+            let group = if together.contains(task) {
+                "one".to_owned()
+            } else {
+                task.clone()
+            };
+            groups.insert(task.clone(), Value::from(group));
+        }
+        put(&mut plan, "/groups", Value::Object(groups))?;
+        let (_, second) = output(call(&plan, &results, &gate, Some(&repeat))?)?;
+        let mut expected = alone;
+        {
+            let object = object_mut(&mut expected)?;
+            object.insert("p_value".to_owned(), json!(1.0 / 3.0));
+            object.insert("beyond_noise".to_owned(), json!(false));
+            object.insert("informative_groups".to_owned(), json!(1));
+            object.insert("smallest_p_value".to_owned(), json!(1.0 / 3.0));
+        }
+        assert_eq!(second["old_repeat"]["recovered"], expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn grouped_matches_every_relabelling() -> TestResult {
+    let mut rng = Rng::new(213);
+    for _ in 0..150 {
+        let mut groups = BTreeMap::new();
+        for group in 0..=rng.below(5) {
+            for index in 0..=rng.below(5) {
+                groups.insert(format!("g{group}-{index}"), format!("g{group}"));
+            }
+        }
+        let runs = random_runs(&mut rng, &groups);
+        let got = grouped_report(&runs, &groups)?;
+        for side in ["recovered", "regressed"] {
+            let (tails, expected) = by_hand(&runs, &groups, side)?;
+            assert_eq!(
+                got[side]["p_value"],
+                json!(rational_to_f64(&expected)?),
+                "{side}"
+            );
+            let smallest = tails.iter().min().ok_or_else(|| failure("missing tails"))?;
+            assert_eq!(
+                got[side]["smallest_p_value"],
+                json!(rational_to_f64(smallest)?),
+                "{side}"
+            );
+            for tail in &tails {
+                let at_most = tails.iter().filter(|other| *other <= tail).count();
+                assert!(
+                    BigRational::from_integer(BigInt::from(at_most))
+                        <= tail * BigRational::from_integer(BigInt::from(tails.len())),
+                    "{side}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn groups_of_one_match_the_ungrouped_test() -> TestResult {
+    let mut rng = Rng::new(214);
+    for _ in 0..100 {
+        let groups: BTreeMap<String, String> = (0..=rng.below(30))
+            .map(|index| (index.to_string(), index.to_string()))
+            .collect();
+        let runs = random_runs(&mut rng, &groups);
+        let got = grouped_report(&runs, &groups)?;
+        let plain = beyond_noise(&runs[0], &runs[1], &runs[2])?;
+        let mut stripped = got;
+        {
+            let object = object_mut(&mut stripped)?;
+            for side in ["recovered", "regressed"] {
+                let side_object = object
+                    .get_mut(side)
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| failure("missing side"))?;
+                let _ = side_object.remove("informative_groups");
+                let _ = side_object.remove("smallest_p_value");
+            }
+        }
+        assert_eq!(stripped, plain);
+    }
+    Ok(())
+}
+
+#[test]
+fn three_groups_are_the_least_that_can_show_a_change() -> TestResult {
+    for (count, p) in [
+        (0_u64, 1.0),
+        (1, 1.0 / 3.0),
+        (2, 1.0 / 9.0),
+        (3, 1.0 / 27.0),
+    ] {
+        let group_count = if count == 0 { 1 } else { count };
+        let mut groups = BTreeMap::new();
+        for group in 0..group_count {
+            for index in 0..5 {
+                groups.insert(format!("g{group}-{index}"), format!("g{group}"));
+            }
+        }
+        let new = if count == 0 {
+            BTreeSet::new()
+        } else {
+            groups.keys().cloned().collect()
+        };
+        let runs = [BTreeSet::new(), BTreeSet::new(), new];
+        let got = grouped_report(&runs, &groups)?;
+        assert_eq!(got["recovered"]["p_value"], json!(p));
+        assert_eq!(got["recovered"]["smallest_p_value"], json!(p));
+        assert_eq!(got["recovered"]["beyond_noise"], json!(count == 3));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_group_counts_by_its_changed_tasks() -> TestResult {
+    let mut groups = BTreeMap::new();
+    for index in 0..4 {
+        groups.insert(index.to_string(), "big".to_owned());
+    }
+    groups.insert("4".to_owned(), "x".to_owned());
+    groups.insert("5".to_owned(), "y".to_owned());
+    let split = grouped_report(
+        &[
+            BTreeSet::new(),
+            string_set(&["4", "5"]),
+            string_set(&["0", "1", "2", "3"]),
+        ],
+        &groups,
+    )?;
+    assert_eq!(split["recovered"]["p_value"], json!(1.0 / 3.0));
+    let groups: BTreeMap<String, String> = (0..5)
+        .map(|index| (index.to_string(), index.to_string()))
+        .collect();
+    let noise = grouped_report(
+        &[
+            string_set(&["3"]),
+            string_set(&["4"]),
+            string_set(&["0", "1", "2"]),
+        ],
+        &groups,
+    )?;
+    assert_eq!(noise["recovered"]["p_value"], json!(51.0 / 243.0));
+    Ok(())
+}
+
+#[test]
+fn groups_change_only_the_two_tests() -> TestResult {
+    let more = ["informative_groups", "smallest_p_value"];
+    let touched = [
+        "p_value",
+        "beyond_noise",
+        "informative_groups",
+        "smallest_p_value",
+    ];
+    for passed in [
+        BTreeSet::new(),
+        task_names(&[0]),
+        task_names(&[0, 1, 2, 3, 4, 5]),
+    ] {
+        for (plan, results, gate) in made()? {
+            let repeat = again(&results, &passed);
+            let mut split = plan.clone();
+            let mut groups = Map::new();
+            for task in plan
+                .get("scenarios")
+                .and_then(Value::as_object)
+                .ok_or_else(|| failure("missing scenarios"))?
+                .keys()
+            {
+                let index = task
+                    .strip_prefix('t')
+                    .ok_or_else(|| failure("unexpected task name"))?
+                    .parse::<usize>()?;
+                let name = if index % 2 == 0 { "a" } else { "b" };
+                groups.insert(task.clone(), Value::from(name));
+            }
+            put(&mut split, "/groups", Value::Object(groups))?;
+            let (code, plain) = call(&plan, &results, &gate, None)?;
+            let (split_code, split_plain) = call(&split, &results, &gate, None)?;
+            let mut plain = plain.ok_or_else(|| failure("missing plain report"))?;
+            let mut split_plain = split_plain.ok_or_else(|| failure("missing grouped report"))?;
+            assert_ne!(plain["plan_sha256"], split_plain["plan_sha256"]);
+            remove_fields(&mut plain, &["plan_sha256"])?;
+            remove_fields(&mut split_plain, &["plan_sha256"])?;
+            assert_eq!((split_code, split_plain), (code, plain));
+
+            let (code, mut plain) = output(call(&plan, &results, &gate, Some(&repeat))?)?;
+            let (split_code, mut split) = output(call(&split, &results, &gate, Some(&repeat))?)?;
+            assert_ne!(plain["plan_sha256"], split["plan_sha256"]);
+            for side in ["recovered", "regressed"] {
+                for field in more {
+                    assert!(
+                        split["old_repeat"][side].get(field).is_some(),
+                        "{side} {field}"
+                    );
+                    assert!(
+                        plain["old_repeat"][side].get(field).is_none(),
+                        "{side} {field}"
+                    );
+                }
+                remove_fields(&mut split["old_repeat"][side], &touched)?;
+                remove_fields(&mut plain["old_repeat"][side], &["p_value", "beyond_noise"])?;
+            }
+            remove_fields(&mut plain, &["plan_sha256"])?;
+            remove_fields(&mut split, &["plan_sha256"])?;
+            assert_eq!((split_code, split), (code, plain));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_scores_stay_unknown_with_groups() -> TestResult {
+    for (mut plan, results, gate) in made()? {
+        let mut groups = Map::new();
+        for task in plan
+            .get("scenarios")
+            .and_then(Value::as_object)
+            .ok_or_else(|| failure("missing scenarios"))?
+            .keys()
+        {
+            groups.insert(task.clone(), Value::from("one"));
+        }
+        put(&mut plan, "/groups", Value::Object(groups))?;
+        let mut repeat = again(&results, &task_names(&[0]));
+        put(first_row_mut(&mut repeat)?, "/passed", Value::Null)?;
+        let (_, got) = output(call(&plan, &results, &gate, Some(&repeat))?)?;
+        assert_eq!(got["old_repeat"]["recovered"], Value::Null);
+    }
+    Ok(())
+}
+
+type GroupEdit = (&'static str, fn(&mut Value) -> TestResult);
+
+#[test]
+fn groups_must_cover_the_roster() -> TestResult {
+    let edits: [GroupEdit; 6] = [
+        ("dropped task", |groups| {
+            object_mut(groups)?
+                .remove("t0")
+                .ok_or_else(|| failure("missing t0"))?;
+            Ok(())
+        }),
+        ("extra task", |groups| {
+            object_mut(groups)?.insert("t9".to_owned(), json!("a"));
+            Ok(())
+        }),
+        ("empty group", |groups| put(groups, "/t0", json!(""))),
+        ("null group", |groups| put(groups, "/t0", Value::Null)),
+        ("group is a list", |groups| put(groups, "/t0", json!(["a"]))),
+        ("groups cleared", |groups| {
+            object_mut(groups)?.clear();
+            Ok(())
+        }),
+    ];
+    for (label, edit) in edits {
+        for (plan, results, gate) in made()? {
+            let mut plan = plan;
+            let mut groups = Map::new();
+            for task in plan
+                .get("scenarios")
+                .and_then(Value::as_object)
+                .ok_or_else(|| failure("missing scenarios"))?
+                .keys()
+            {
+                groups.insert(task.clone(), Value::from("a"));
+            }
+            put(&mut plan, "/groups", Value::Object(groups))?;
+            assert_eq!(call(&plan, &results, &gate, None)?.0, 0, "{label}");
+            edit(field_mut(&mut plan, "groups")?)?;
+            assert_eq!(call(&plan, &results, &gate, None)?.0, 2, "{label}");
+        }
+    }
     Ok(())
 }

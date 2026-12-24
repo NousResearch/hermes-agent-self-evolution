@@ -65,7 +65,22 @@ The report gains `old_repeat`. It never changes the decision or the exit code.
 - `excess` is the scenario count minus half of `noise`. Recovered minus regressed excess is the net gain over the average old run.
 - `beyond_noise` means `p_value` is below 0.05. If the edit changes nothing, each of the three runs is equally likely to be the odd one out, so the new run should be it one time in three.
 
-`beyond_noise: false` is not evidence of safety. Fewer than three changed scenarios can never reach it, so read the `regressed` names too. The two questions are tested separately, without correction. Tasks must be independent: copies of one task count as extra evidence and cause false alarms. Without receipts, a copy of the first old run cannot be told from a real repeat; it hides all noise. Run the repeat under the same conditions as the other arms, and never pick one repeat out of several.
+`beyond_noise: false` is not evidence of safety. Fewer than three changed scenarios can never reach it, so read the `regressed` names too. The two questions are tested separately, without correction. Tasks must not share luck within a run: copied scores, or tasks run in one session, count as extra evidence and cause false alarms. Group them as below. Without receipts, a copy of the first old run cannot be told from a real repeat; it hides all noise. Run the repeat under the same conditions as the other arms, and never pick one repeat out of several.
+
+### Tasks that share luck
+
+If some tasks can pass or fail together in one run, name their group in the plan before scoring. Give every task one group; a task on its own gets its own name:
+
+```json
+"groups": {"rename-file": "files", "move-file": "files", "undo": "undo"}
+```
+
+`p_value` and `beyond_noise` then swap the three runs of a whole group at once instead of task by task. A group counts by its changed tasks, so a large one weighs more. Everything else in the report stays the same, and without `--old-repeat` groups have no effect. Two fields are added:
+
+- `informative_groups`: groups where swapping the runs would change the count.
+- `smallest_p_value`: the lowest `p_value` these scores could give. If it is 0.05 or more, the panel cannot show a change. At least three informative groups are needed.
+
+Groups must be independent of each other. Splitting tasks that share luck, or an outage that hits one whole run, still causes false alarms. When unsure, use larger groups: that is safe but finds less. The test asks whether the edit changed anything on this roster, not whether the gain carries over to new tasks.
 
 ## What the existing gate must show
 
