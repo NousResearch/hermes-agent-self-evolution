@@ -156,37 +156,40 @@ def _grade_case(case, store, by_row, calls):
         if number == 0:
             _need(target is None and anchor is None, "first call names a session or row")
         _need(target is None or (isinstance(target, str) and target in sessions), "follow-up session was never delivered")
-        _need(anchor is None or (target, anchor) in delivered, "follow-up row was never delivered")
+        _need(anchor is None or (isinstance(target, str) and type(anchor) is int and (target, anchor) in delivered),
+              "follow-up row was never delivered")
         sizes.append(len(raw.encode("utf-8")))
         try:
             reply = json.loads(raw)
-            rows, snippets, text = [], [], []
-            _walk(reply, None, rows, snippets, text)
+            _need(isinstance(reply, dict), "expected a JSON object reply")
+            if reply.get("success") is not True:
+                failed += 1
+            else:
+                rows, snippets, text = [], [], []
+                _walk(reply, None, rows, snippets, text)
+                if reply.get("mode") == "browse":
+                    # Listing a session permits a later read, but supplies no message anchor.
+                    results = reply.get("results", [])
+                    _need(isinstance(results, list), "expected browse results")
+                    sessions.update(item["session_id"] for item in results
+                                    if isinstance(item, dict) and isinstance(item.get("session_id"), str))
+                loose += text
+                for kind, found in (("row", rows), ("snippet", snippets)):
+                    for session, row, shown in found:
+                        if isinstance(session, str):
+                            sessions.add(session)
+                            delivered.add((session, row))
+                        source, pieces = by_row.get(row), None
+                        if source is not None and store[source][0] == session:
+                            pieces = _pieces(shown, store[source][1])
+                        if pieces is not None:
+                            bound.setdefault(source, []).extend(pieces)
+                        elif kind == "snippet":
+                            loose.append(_norm(shown))  # e.g. a title match, which quotes no row
+                        else:
+                            conflicts += 1
         except RecursionError as exc:
             raise ValueError("reply is nested too deeply") from exc
-        _need(isinstance(reply, dict), "expected a JSON object reply")
-        if reply.get("success") is not True:
-            failed += 1
-        elif reply.get("mode") == "browse":
-            # Listing a session permits a later read, but supplies no message anchor.
-            results = reply.get("results", [])
-            _need(isinstance(results, list), "expected browse results")
-            sessions.update(item["session_id"] for item in results
-                            if isinstance(item, dict) and isinstance(item.get("session_id"), str))
-        loose += text
-        for kind, found in (("row", rows), ("snippet", snippets)):
-            for session, row, shown in found:
-                sessions.add(session)
-                delivered.add((session, row))
-                source, pieces = by_row.get(row), None
-                if source is not None and store[source][0] == session:
-                    pieces = _pieces(shown, store[source][1])
-                if pieces is not None:
-                    bound.setdefault(source, []).extend(pieces)
-                elif kind == "snippet":
-                    loose.append(_norm(shown))  # e.g. a title match, which quotes no row
-                else:
-                    conflicts += 1
         stages.append(_outcome(case, bound, loose, conflicts))
     done = next((i for i, stage in enumerate(stages) if stage == "right"), None)
     how = None if done is None else "first" if done == 0 else (

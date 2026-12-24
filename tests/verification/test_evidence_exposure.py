@@ -163,3 +163,68 @@ def test_unmapped_row_invalidates_its_case_not_the_run():
     result = compare(plan, dict(control=good, candidate=bad))
     assert result["decision"] == "hold"
     assert result["candidate"]["cases"]["c1"]["final"] == "invalid"
+
+
+@pytest.mark.parametrize("bad_reply", [
+    dict(success=False, session_id="s1", id=2, content=NEW),
+    dict(success=False, session_id="s1", match_message_id=2, snippet=NEW),
+    dict(success=False, error=NEW),
+    dict(success=False, session_id="s1", id=999, content="wrong"),
+    dict(success=None, session_id="s1", id=2, content=NEW),
+    dict(session_id="s1", id=2, content=NEW),
+])
+def test_failed_reply_never_credits_evidence(bad_reply):
+    plan, arm = setup()
+    good = arm([call(found(row(2, NEW)))])
+    result = compare(plan, dict(control=good, candidate=arm([call(bad_reply)])))
+    cand = result["candidate"]
+    case = cand["cases"]["c1"]
+    assert result["decision"] == "hold"
+    assert (case["first"], case["final"], case["completed_by"], case["conflicts"]) == ("missing", "missing", None, 0)
+    assert (cand["first_groups_right"], cand["final_groups_right"], cand["failed_calls"]) == (0, 0, 1)
+    assert result["paired"] == dict(first=dict(gained=[], lost=["c1"]), final=dict(gained=[], lost=["c1"]))
+
+
+def test_failed_reply_preserves_call_ordering():
+    plan, arm = setup()
+    good = arm([call(found(row(2, NEW)))])
+    leaked = dict(success=False, session_id="s1", id=2, content=NEW)
+    recovered = compare(plan, dict(control=good, candidate=arm([call(leaked), call(found(row(2, NEW)), query="second")])))
+    case = recovered["candidate"]["cases"]["c1"]
+    assert recovered["decision"] == "hold"
+    assert (case["first"], case["final"], case["completed_by"], case["failed_calls"]) == ("missing", "right", "other", 1)
+    assert recovered["paired"] == dict(first=dict(gained=[], lost=["c1"]), final=dict(gained=[], lost=[]))
+    late_fail = dict(success=False, session_id="s1", id=999, content="wrong")
+    after_ok = compare(plan, dict(control=good, candidate=arm([call(found(row(2, NEW))), call(late_fail)])))
+    case = after_ok["candidate"]["cases"]["c1"]
+    assert after_ok["decision"] == "hold"
+    assert (case["first"], case["final"], case["completed_by"], case["conflicts"], case["failed_calls"]) == (
+        "right", "right", "first", 0, 1)
+
+
+@pytest.mark.parametrize("follow_args", [dict(session_id="s1"), FOLLOW])
+def test_failed_reply_does_not_unlock_followup(follow_args):
+    leaked = call(dict(success=False, session_id="s1", id=1, content=OLD))
+    with pytest.raises(ValueError, match="session was never delivered"):
+        grade([leaked, call(scroll(row(2, NEW)), **follow_args)])
+
+
+def test_followup_anchor_rejects_bool_sessionless_and_unhashable_values():
+    first = call(found(row(1, OLD)))
+    with pytest.raises(ValueError, match="row was never delivered"):
+        grade([first, call(scroll(row(2, NEW)), session_id="s1", around_message_id=True)])
+    with pytest.raises(ValueError, match="row was never delivered"):
+        grade([first, call(scroll(row(2, NEW)), session_id="s1", around_message_id=[1])])
+    sessionless = call(dict(success=True, id=1, content=OLD))
+    with pytest.raises(ValueError, match="row was never delivered"):
+        grade([sessionless, call(scroll(row(2, NEW)), around_message_id=1)])
+
+
+def test_unhashable_reply_session_is_invalid_not_type_error():
+    plan, arm = setup()
+    good = arm([call(found(row(2, NEW)))])
+    bad = arm([call(dict(success=True, session_id=["s1"], id=2, content=NEW))])
+    result = compare(plan, dict(control=good, candidate=bad))
+    case = result["candidate"]["cases"]["c1"]
+    assert result["decision"] == "hold"
+    assert (case["first"], case["final"], case["conflicts"]) == ("invalid", "invalid", 1)
