@@ -238,10 +238,18 @@ It is **not** pure counts: the summary still carries metadata — catalog/datase
 digests, the recorded model identity, skill names in per-skill metrics, and
 aggregate metric values. Review those fields before publishing if your catalog,
 model tag or IDs are sensitive. On **failure paths** `--summary-only` emits only a
-redacted error category (binding errors keep the arm, row number and reason code;
-integrity failures keep the category and counts) — never raw IDs, request text,
-outputs or untrusted catalog content — on stdout, stderr and any `--output` file.
-Normal (non-summary) mode keeps the full diagnostic detail.
+fixed, explainable error category — never raw IDs, request text, outputs, untrusted
+catalog content, or raw exception/parse-position detail — on stdout, stderr and any
+`--output` file. This covers every input stage from the first read after argument
+parsing: catalog load (`catalog_load_error`, e.g. a duplicate or invalid skill
+name), empty catalog (`catalog_empty`), dataset load (`dataset_load_error`),
+selector construction (`selector_error`), empty split (`empty_split`), and
+candidate parse/rejection (`candidate_error`, e.g. unknown keys or an ID/query→answer
+map misused as a candidate). Binding errors keep the arm, row number and reason
+code; integrity failures keep the category and counts; transfer refusals keep their
+reason code. These early input errors emit no stdout report and create no `--output`
+file. Normal (non-summary) mode keeps the full diagnostic detail, including JSON
+parse positions.
 
 ### Synthetic counterexample
 

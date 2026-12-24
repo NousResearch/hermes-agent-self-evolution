@@ -1,6 +1,7 @@
 """python -m evolution.routing {catalog,check,eval,compare,transfer,benchmark}
 
-Exit codes: 0 ok/accepted, 1 gate rejected, 2 integrity or usage error.
+Exit codes: 0 ok/accepted, 1 gate rejected (compare) or confirmation refused
+(transfer), 2 integrity or usage error.
 Fully offline: the lexical router runs locally; external model outputs are
 scored via --predictions (JSONL of {"query"|"id", "output"}).
 """
@@ -28,6 +29,18 @@ def _emit(obj, out: Path | None) -> None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(text + "\n")
     print(text)
+
+
+def _input_error(summary: bool, category: str, exc: Exception) -> int:
+    """Report an input-stage failure (exit 2).
+
+    In transfer summary mode emit a fixed, explainable category only — never the
+    raw exception text, which can echo untrusted IDs, queries or skill names from
+    catalog/dataset/candidate/selector loading. Normal mode (and every other
+    command) keeps the full diagnostic detail.
+    """
+    print(f"error: {category if summary else exc}", file=sys.stderr)
+    return 2
 
 
 def _selector(args, catalog, dataset):
@@ -86,14 +99,17 @@ def main(argv=None) -> int:
     common(p)
     p.add_argument("--broaden-skill", default="github")
     args = ap.parse_args(argv)
+    # Redact every transfer input-stage failure in summary mode, from the first
+    # user-input read (catalog) onward; other commands always keep full detail.
+    summary = args.cmd == "transfer" and getattr(args, "summary_only", False)
 
     try:
         catalog = SkillCatalog.from_skills_dir(args.skills_dir)
     except (OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _input_error(summary, "catalog_load_error", exc)
     if not catalog.entries:
-        print(f"error: no SKILL.md with a name under {args.skills_dir}", file=sys.stderr)
+        msg = "catalog_empty" if summary else f"no SKILL.md with a name under {args.skills_dir}"
+        print(f"error: {msg}", file=sys.stderr)
         return 2
     if args.cmd == "catalog":
         _emit({"skills": len(catalog.entries), "tokens": catalog.token_cost, "digest": catalog.digest(),
@@ -102,8 +118,7 @@ def main(argv=None) -> int:
     try:
         dataset = RoutingDataset.load(args.dataset)
     except (OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _input_error(summary, "dataset_load_error", exc)
 
     if args.cmd == "check":
         rep = check_integrity(dataset, catalog, blind=not args.no_blind)
@@ -111,7 +126,7 @@ def main(argv=None) -> int:
         return 0 if rep.ok else 2
     rep = check_integrity(dataset, catalog)
     if not rep.ok:
-        if args.cmd == "transfer" and args.summary_only:
+        if summary:
             # Summary mode: category and counts only, never raw error strings (IDs).
             _emit({"error": "dataset integrity failed", "ok": False,
                    "error_count": len(rep.errors), "warning_count": len(rep.warnings)}, args.output)
@@ -128,11 +143,11 @@ def main(argv=None) -> int:
     try:
         selector = _selector(args, catalog, dataset)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        print(f'error: {exc}', file=sys.stderr)
-        return 2
+        return _input_error(summary, "selector_error", exc)
     split = dataset.split(args.split)
     if not split.examples:
-        print(f"error: split {args.split!r} is empty", file=sys.stderr)
+        msg = "empty_split" if summary else f"split {args.split!r} is empty"
+        print(f"error: {msg}", file=sys.stderr)
         return 2
     if args.cmd == "eval":
         m = evaluate(split, catalog, selector)
@@ -147,10 +162,8 @@ def main(argv=None) -> int:
             raise ValueError("candidate must be a JSON object of {skill: description}")
         candidate = catalog.with_descriptions(descs)
     except (OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _input_error(summary, "candidate_error", exc)
     if args.cmd == 'transfer':
-        summary = args.summary_only
         try:
             with args.model_original.open(encoding='utf-8') as fh:
                 original_rows = list(read_rows(fh))
