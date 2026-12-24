@@ -2064,6 +2064,14 @@ setup only when exactly the same nodes skip on both sides; they are neither targ
 passes. Its `skipped` field counts required tests that ran on neither side: `missing: 0` does not
 cover them, and `repair_only` says nothing about them. Other gates still refuse skips. Check
 compatibility separately.
+
+If some tests must run for the verdict to mean anything, add `require_observed` to the
+`repair-outcome` panel: a nonempty list of distinct node IDs from `required`, chosen before
+collecting either run. The result gains `unobserved`, the number of those tests skipped or absent
+in the candidate, and any such test holds the repair (exit 1). Other matching skips stay
+acceptable. An empty list, null, duplicate or unknown ID is an error (exit 2). Without the key
+nothing changes. A test counts as observed when its body ran; this does not check that it
+asserted anything or reached the changed source.
 Never count missing reports or empty `failed` alone as success.
 
 This narrows the search for reproductions, not proof of causation or a trust boundary. Use
@@ -2578,7 +2586,11 @@ repeats the broken run's per-test outcomes exactly (`control_reproduced`): a con
 with a new skip, xfail, fixture error, failure or missing test shows an unstable
 baseline, not a held control. Every collected test must run or skip in setup, so a session that
 stops early is refused. `nodes` includes skipped tests; `skipped` counts them for each
-run. Read both before treating a credited fix as full-suite evidence. SOURCE, `--also` files and any `--overlay REL=FILE` are restored byte for byte.
+run. Read both before treating a credited fix as full-suite evidence. To make that a
+condition for critical tests, repeat `--require-observed NODEID` with exact pytest node IDs: the
+report lists skipped ones in `unobserved` and does not credit the fix. An ID missing from any run's
+collection (a typo, or a whole module that skipped itself, which `skipped` cannot count) exits 2.
+SOURCE, `--also` files and any `--overlay REL=FILE` are restored byte for byte.
 For these files and their tracked symlink aliases, local cached
 bytecode (`__pycache__/<name>.*.pyc`) is deleted before each run and at the end,
 so a subprocess cannot run another version of the file; Python rebuilds it on the
