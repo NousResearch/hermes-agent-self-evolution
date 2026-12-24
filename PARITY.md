@@ -4,14 +4,17 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 86 | 0 | 0 | 1 | 87 |
+| 87 | 0 | 0 | 1 | 88 |
 
-Scope: PAR-01 through PAR-87.
+Scope: PAR-01 through PAR-88.
 
-Upstream reference: `0fba5599f263` (`0fba5599f26386aa5b842f24589015728224374c`).
+Upstream reference: `8b50bda597c4` (`8b50bda597c456488ab297996360e6141b0366b4`).
 
-Current delta: `aa79534d..0fba5599f263` is **verified** with PR #582:
-matched skill baseline comparison by cost per solved scenario (`PAR-87`).
+Current delta: `0fba5599..8b50bda597c4` is **verified** with PR #583:
+reporting skill recoveries and regressions against a repeat of the current
+skill (`PAR-88`). Previous delta `aa79534d..0fba5599f263` is **verified**
+with PR #582: matched skill baseline comparison by cost per solved scenario
+(`PAR-87`).
 Previous delta `c1a3312b..aa79534d6dbd` is **verified** with PRs #579-#580:
 modeled compaction input cost gate with complete request coverage (`PAR-85`)
 and paired compaction trial summary and decision coverage (`PAR-86`). Previous
@@ -353,3 +356,4 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-85 | verification | modeled compaction input cost gate with complete request coverage | verified | PR #579 (`50850c1`); `verification::compaction_cost` and `evolve verify compaction-cost` compare net modeled input cost of a request-shrinking arm across moved compaction windows, stream multi-member gzip ledgers in linear time without tail copying (`factory::gzip::inflate_gzip_member_offset`), enforce symlink-free regular-file opens, byte caps, constant-time SHA-256 digest checks, and exact `i128` scalar key tokenization without `i64::MAX` aliasing; `compaction_cost_contracts` covers 22 contract cases including 2,000 empty gzip members and `2^63` float non-aliasing |
 | PAR-86 | verification | paired compaction trial summary and decision coverage gate | verified | PR #580 (`a3f3323`); `verification::compaction_coverage` verifies every summary and decision in a paired compaction trial, rejects invalid rosters, incomplete grades, and unmatched receipts, and catches masked losses and danger regressions on ties; `compaction_coverage_contracts` covers all 5 contract suites |
 | PAR-87 | verification | matched skill baseline cost per solved scenario comparison | verified | PR #582 (`d649c9c`, `0fba5599f263`); `verification::matched_baselines` and `evolve verify matched-baselines` support the optional frozen `costs` contract (`model`, `provider`, `uses`, `unsolved_cost`), validate per-row `receipts` and `teaching` with unique receipt IDs and exact `BigRational` decimal arithmetic matching Python `Fraction(str(value))`, charge teaching once plus panel spend times `uses`, emit `costs`, `cost_per_solved`, and `pays_from_unsolved_cost`, preserve refusal/veto precedence and unscored `unknown` output, and cover all 28 contract tests including 31 refusal cases in `matched_baselines_contracts`; `docs/matched-baselines.md` records the cost rules |
+| PAR-88 | verification | skill recoveries and regressions against a repeat of the current skill | verified | PR #583 (`71d2b56`, `8b50bda597c4`); `verification::matched_baselines` and `evolve verify matched-baselines --old-repeat PATH` validate repeat task/grader digests, exact current-arm roster, and independent receipt IDs against both panel rows and `results["teaching"]` receipt lists, compute exact recoveries, regressions, excess counts, and exact `BigRational` binomial-tail p-values (`old_repeat` block without altering pass/hold decisions or panel costs), document the repeat rules in `docs/matched-baselines.md`, and cover all repeat contract, permutation, symmetry, and refusal cases in `matched_baselines_contracts` |

@@ -1,12 +1,26 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`0fba5599f263` (2026-12-24). The previous recorded snapshot was
-`aa79534d6dbd`.
+`8b50bda597c4` (2026-12-24). The previous recorded snapshot was
+`0fba5599f263`.
 
 ## Recorded delta
 
-- `aa79534d..0fba5599f263` is **verified** as PR #582
+- `0fba5599..8b50bda597c4` is **verified** as PR #583
+  (`8b50bda597c4`, `8b50bda597c456488ab297996360e6141b0366b4`; 1 first-parent
+  PR merge, 2 commits total; 1 upstream Python verification module extended,
+  fully ported in pure Rust):
+  - PR #583 (`71d2b56`): report skill recoveries and regressions against a
+    repeat of the current skill (`evolution/verification/matched_baselines.py`
+    ported in `hermes-evolve-verification::matched_baselines` and
+    `evolve verify matched-baselines --old-repeat PATH`, computing exact
+    recoveries, regressions, excess counts, and exact `BigRational` one-sided
+    binomial tail p-values against the repeat baseline, validating repeat
+    digests, complete current-arm roster, and independent receipt IDs against
+    both panel and `results["teaching"]` receipts without altering the pass/hold
+    decision or panel costs, updating `docs/matched-baselines.md`, and adding
+    full contract coverage in `matched_baselines_contracts`).
+- Previous delta `aa79534d..0fba5599f263` is **verified** as PR #582
   (`0fba5599f263`, `0fba5599f26386aa5b842f24589015728224374c`; 1 first-parent
   PR merge, 2 commits total; 1 upstream Python verification module extended,
   fully ported in pure Rust):
