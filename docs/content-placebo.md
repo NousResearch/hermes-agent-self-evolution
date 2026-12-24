@@ -129,6 +129,25 @@ Many small gains with rare large losses can pass the sign-flip rule without any 
 
 Exit 0 means not ruled out, 1 too few origins, 2 refused, including a campaign without `origins`. No other command reads this result, and `confirm` still uses the sign-flip rule: exit 1 here does not stop a campaign, and a later `content_supported` is not a claim about the average gain. Origins must be independent draws from the kind of task you want to claim about; wrong labels are not detected.
 
+#### If you will confirm more than once
+
+Each `confirm` uses its own 5% cutoff. With 20 useless candidates on five origins each, at least one passes up to 47% of the time under the sign-flip null. Trying the same useless candidate 20 times on fresh origins carries the same risk. To share the 5% across all of them, decide the total before the first run and add `--promotion-attempts 20`.
+
+- **Count:** every planned confirmation that could promote a skill, whether of another candidate or the same one again, including holds.
+- **Do not count:** rivals dropped in selection, or the three controls. One candidate must beat all three, which is a single claim.
+- **`cutoff`:** 0.05 divided by the attempts, as an exact fraction. `confirm` does not apply it (`used_by_campaign` is false). Promote only if `confirm` says `content_supported` and all three `p_value`s are below the cutoff. If `retried_rows` is not all zero, do not promote: `confirm` checks retries at 5% only and does not print those p-values.
+- **`mean_null`:** the ceiling and origins needed at that cutoff. `max_power_exact` is the unrounded fraction. The top-level `decision` and exit code use this limit.
+- **`flip_null`:** what the shipped scorer can reach. `no_ties_example_p_value` uses one loss and all other gains twice its magnitude. It checks the strict p-value cutoff only, not the minimum gain. With more than 24 **nonzero** differences of mixed sign and unequal magnitude, the scorer samples and cannot go below 1/20001. From 1,001 attempts that sampled branch cannot pass. Ties are removed first: even a larger panel can use the exact branch.
+
+| Attempts | 1 | 5 | 20 | 100 |
+|---|---|---|---|---|
+| Origins needed, sign-flip rule, every origin gains | 5 | 7 | 9 | 11 |
+| Origins needed, average gain, steady 10 points | 32 | 49 | 63 | 80 |
+
+Sharing the 5% does not turn the sign-flip rule into a test of the average gain. In the 10-point example above, nine origins at the cutoff for 20 attempts still pass 42% of the time with no average gain. For one candidate, splitting the runs into several attempts does not raise the chance limit: together they stay under the ceiling of a single attempt of the same size at 5%.
+
+The count is taken as declared, and earlier campaigns are not looked up. Confirm each attempt on origins not used to choose or change its candidate. Without the option the output is unchanged.
+
 ### Check the grader before paying for runs
 
 A grader that compares rows as a set passes an answer in the wrong order; one that only looks for the expected first rows passes a cut-off answer. Such a campaign can confirm a skill whose answers are wrong. The grader digest does not show this. To check it first, write one `controls.json` per stage, covering every planned task and variant:
