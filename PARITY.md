@@ -4,13 +4,29 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 74 | 0 | 0 | 1 | 75 |
+| 75 | 0 | 0 | 1 | 76 |
 
-Scope: PAR-01 through PAR-75.
+Scope: PAR-01 through PAR-76.
 
-Upstream reference: `01f07fd70a33` (`01f07fd70a33bd85baaf9c17ab08755cf5e2250c`).
+Upstream reference: `56a9b2a6ff89` (`56a9b2a6ff8920c082319e3366a8b304a5ec6a22`).
 
-Current delta: `f6a2aa65..01f07fd7` is **verified** with PR #567:
+Current delta: `01f07fd7..56a9b2a6` is **verified** with PR #568:
+a predeclared shared promotion cutoff across a campaign's ledgers
+(`PAR-76`). The shared-confirmation command pins `shared-confirmation.json`,
+validates its exact keys and attempt count, rebinds every rival ledger to the
+contract digest before any ledger is opened, refuses a campaign without
+origins or one whose exact `1 / 2^n` minimum p value cannot reach the
+`1 / (20 * attempts)` cutoff, serializes concurrent ledger creation under a
+folder lock while rechecking headers, and reports the campaign rules plus
+both cutoff tests in `against` and `against_if_retries_count_against`.
+Contract tests port every upstream case, including nine steady gains, a tied
+origin, a weak control, retried rows in both directions, a retry that cannot
+matter, unscored rows, contract changes after the first run, selection or a
+miss, ordinary ledgers moved under a contract, panels that can never pass,
+sibling grouping, unusable counts, extra fields, missing origins, and the
+minimum gain, plus symlink and stray-lock regressions.
+
+Previous delta: `f6a2aa65..01f07fd7` is **verified** with PR #567:
 repeated promotion attempts in power planning (`PAR-75`). The power-ceiling
 command accepts `--promotion-attempts M` from 1 to 10000, divides the 0.05
 cutoff by the declared attempts as an exact fraction, reports the tightened
@@ -267,3 +283,4 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-73 | verification | declared grader helper binding | verified | PR #565 (`5de8947`); `verification::grader_controls` accepts repeated `--helper FILE` arguments, reads the grader and every declared helper through `ensure_no_symlink_components` and a bounded regular-file read, records their absolute paths and SHA-256 digests in a `files` object only when at least one helper is named, refuses a change during the controls run, and makes `check_report` recompute every digest and refuse a report whose file changed or moved; `grader_controls_contracts` covers changed, removed and edited grader and helper files, files recorded only when helpers are named, a helper edited while the controls run, leaf and ancestor symlink refusals, and the existing edit-count, byte, and stdout bounds; `docs/content-placebo.md` records the helper rules and limits |
 | PAR-74 | verification | confirmation power by independent origin | verified | PR #566 (`a5fe0f2`); `verification::power_ceiling` computes the exact rational mean-null power limit and the origins needed for a steady gain with bounded integer arithmetic, refuses gains or losses outside whole points from 1 to 100, counts confirmation origins as `rival_confirmation` does, reports the separate sign-flip null and its smallest p value, and exposes `evolve verify power-ceiling DIR --campaign-sha256 DIGEST --gain-points N [--max-loss-points N]` with exit 0 for not ruled out, 1 for too few origins, and 2 for refusal without writing any file; `power_ceiling_contracts` covers the known origin counts, exact integer arithmetic, the too-few and sufficient boundaries, sibling counting, both nulls, the shipped flip rule, declared losses, unusable requests, and the no-write contract; `docs/content-placebo.md` records the planning limit |
 | PAR-75 | verification | repeated promotion attempts in power planning | verified | PR #567 (`6b405de`, merge `01f07fd`); `verification::power_ceiling` accepts `--promotion-attempts M` from 1 to 10000, divides the 0.05 cutoff by the declared attempts as an exact fraction, reports the tightened mean-null ceiling and origins needed with `max_power_exact`, reports the sign-flip null the shipped scorer can reach at that cutoff including the sampling floor above 24 unequal magnitudes, leaves the default report unchanged, and uses the tightened limit for the top-level decision without writing any file; `promotion_attempts_contracts` covers the unchanged default, one-attempt equivalence, exact integer arithmetic, the documented sizes, both mean and flip edges, the sampling limit, ties, sibling counting, shared-error behaviour, same-candidate ceilings, the null sharing does not repair, unusable counts, validator ordering, and the no-write contract; `docs/content-placebo.md` records the shared-cutoff rules and limits |
+| PAR-76 | verification | predeclared shared promotion cutoff across campaign ledgers | verified | PR #568 (`73e9aa36`, merge `56a9b2a`); `verification::shared_confirmation` and `evolve verify shared-confirmation check, new, run, select and confirm DIR --contract-sha256 DIGEST` pin `shared-confirmation.json`, validate exactly `campaign_sha256` and an integer `promotion_attempts` from 1 to 10000, form the exact `1 / (20 * attempts)` cutoff, rebind both stage plan digests to `sha256("<contract> <plan>")` before any ledger is opened, refuse a campaign without origins or whose exact `1 / 2^n` minimum p value cannot reach the cutoff, lock the campaign folder with `File::open` plus `File::lock` on Unix and a symlink-refusing lock file elsewhere while rechecking every ledger header before creating a new ledger, run either stage through the shared `run`, open the confirmation ledger from `select`, and in `confirm` recheck the confirmation ledger digest, recompute both `against` and `against_if_retries_count_against` at the cutoff with the minimum gain still required, and emit `decision`, `reasons`, `cutoff` and `contract_sha256` with exit 0, 1 or 2; `shared_confirmation_contracts` ports every upstream case plus symlinked contract and campaign-folder refusals and a no-stray-lock contract; `exposed_commands` verifies the CLI forwarding; `docs/content-placebo.md` records the application rules and limits |

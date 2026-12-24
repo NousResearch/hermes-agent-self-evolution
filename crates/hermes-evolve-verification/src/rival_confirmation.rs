@@ -157,6 +157,13 @@ impl Rival {
     pub(crate) fn rebind_select_digest(&mut self, pin: &str) {
         self.select_sha256 = sha256(format!("{pin} {}", self.select_sha256).as_bytes());
     }
+
+    /// Rebind both stage plan digests to a shared-confirmation contract, so
+    /// ledgers recorded under another contract cannot be reused.
+    pub(crate) fn rebind_digests(&mut self, pin: &str) {
+        self.select_sha256 = sha256(format!("{pin} {}", self.select_sha256).as_bytes());
+        self.confirm_sha256 = sha256(format!("{pin} {}", self.confirm_sha256).as_bytes());
+    }
 }
 
 /// Rival names are strict lowercase folder names, so no name can carry a

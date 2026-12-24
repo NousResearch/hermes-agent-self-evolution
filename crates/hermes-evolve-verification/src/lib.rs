@@ -93,6 +93,8 @@ pub mod scope_evidence;
 pub mod selection_bounds;
 /// Selector ceiling screening with cost and time feasibility.
 pub mod selector_ceiling;
+/// Shared promotion cutoff applied across a rival campaign's ledgers.
+pub mod shared_confirmation;
 /// Promotion-verdict verification over `metrics.json`.
 pub mod skill_gate_report;
 /// Three-arm execution-order checks under pair-specific carryover.

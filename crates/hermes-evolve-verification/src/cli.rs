@@ -1908,6 +1908,17 @@ fn dispatch(transport: &dyn CliTransport, command: &str, rest: &[String]) -> Res
             stderr: outcome.stderr,
         });
     }
+    if command == "shared-confirmation" {
+        // The contract reader locks the campaign folder, opens ledgers and
+        // records runs, so it owns the filesystem directly instead of the
+        // injected transport.
+        let outcome = crate::shared_confirmation::run_with_output(rest);
+        return Ok(CliOutcome {
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        });
+    }
     if command == "grader-controls" {
         // The grader runner launches real grader commands, so it owns the
         // filesystem directly instead of the injected transport.

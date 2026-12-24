@@ -690,6 +690,16 @@ fn contrast(
     Ok((Value::Object(entry), points))
 }
 
+/// One control contrast as the report prints it, without the exact gain.
+pub(crate) fn contrast_entry(
+    plan: &PlaceboPlan<'_>,
+    score: &BTreeMap<Cell, Option<bool>>,
+    control: &str,
+    units: Option<&[Vec<String>]>,
+) -> Result<Value> {
+    contrast(plan, score, control, units).map(|(entry, _)| entry)
+}
+
 /// Scores, retried cells, and request totals collected from the results rows.
 struct PanelScores {
     /// Final score of every planned cell.

@@ -139,7 +139,7 @@ Exit 0 means not ruled out, 1 too few origins, 2 refused, including a campaign w
 
 Each `confirm` uses its own 5% cutoff. With 20 useless candidates on five origins each, at least one passes up to 47% of the time under the sign-flip null. Trying the same useless candidate 20 times on fresh origins carries the same risk. To share the 5% across all of them, decide the total before the first run and add `--promotion-attempts 20`.
 
-- **Count:** every planned confirmation that could promote a skill, whether of another candidate or the same one again, including holds.
+- **Count:** every planned confirmation that could promote a skill, whether of another candidate or the same one again, including holds, `unknown` results and confirmations started but never finished. Replacing an interrupted one is another attempt.
 - **Do not count:** rivals dropped in selection, or the three controls. One candidate must beat all three, which is a single claim.
 - **`cutoff`:** 0.05 divided by the attempts, as an exact fraction. `confirm` does not apply it (`used_by_campaign` is false). Promote only if `confirm` says `content_supported` and all three `p_value`s are below the cutoff. If `retried_rows` is not all zero, do not promote: `confirm` checks retries at 5% only and does not print those p-values.
 - **`mean_null`:** the ceiling and origins needed at that cutoff. `max_power_exact` is the unrounded fraction. The top-level `decision` and exit code use this limit.
@@ -153,6 +153,21 @@ Each `confirm` uses its own 5% cutoff. With 20 useless candidates on five origin
 Sharing the 5% does not turn the sign-flip rule into a test of the average gain. In the 10-point example above, nine origins at the cutoff for 20 attempts still pass 42% of the time with no average gain. For one candidate, splitting the runs into several attempts does not raise the chance limit: together they stay under the ceiling of a single attempt of the same size at 5%.
 
 The count is taken as declared, and earlier campaigns are not looked up. Confirm each attempt on origins not used to choose or change its candidate. Without the option the output is unchanged.
+
+#### Applying the shared cutoff
+
+`power-ceiling` only plans. To have the cutoff applied, write `shared-confirmation.json` next to `campaign.json` and record its SHA-256 before the first selection run:
+
+```json
+{"campaign_sha256": "<64 hex>", "promotion_attempts": 20}
+```
+
+Use `evolve verify shared-confirmation` with `DIR --contract-sha256 DIGEST` for `check`, `new --rival NAME`, `run --rival NAME --stage STAGE --arm A --task T --variant V --repeat N -- CMD`, `select` and `confirm`. Record both stages with this `run`, not `attempt_ledger run`. `select` opens the confirmation ledger.
+
+- **Test:** all three gains must reach the minimum with p strictly below 0.05 / attempts. If rows were retried, the check that counts them against the learned text uses the same cutoff; its p-values are in `against_if_retries_count_against`.
+- **Fixed early:** every ledger starts with a digest made from the contract. After the first ledger is opened, another count is refused, and `rival-confirmation confirm` refuses these ledgers, so a miss cannot be read again at 5%.
+- **Refused before any run:** a campaign without `origins`, or with too few to reach the cutoff even if every origin gains. Tied origins add no evidence, so plan spare ones.
+- **Not checked:** how many campaigns you run. Give each one the same count, never run more than that, and count every hold. A deleted ledger or a rewritten first line is not detected. The test is still the sign-flip rule, not a test of the average gain.
 
 ### Check the grader before paying for runs
 

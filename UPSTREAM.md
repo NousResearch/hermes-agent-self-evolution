@@ -1,11 +1,31 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`01f07fd70a33` (2026-12-23). The previous recorded snapshot was
-`f6a2aa654a14`.
+`56a9b2a6ff89` (2026-12-23). The previous recorded snapshot was
+`01f07fd70a33`.
 
 ## Recorded delta
 
+- `01f07fd7..56a9b2a6` is **verified** as PR #568 (`56a9b2a6`,
+  `56a9b2a6ff8920c082319e3366a8b304a5ec6a22`; 1 commit, 1 upstream Python
+  module and its verification documentation extended, 1 Python contract
+  module added, all ported in Rust):
+  - PR #568 (`73e9aa36`): applying a predeclared shared promotion cutoff
+    across a campaign's ledgers (`docs/content-placebo.md` gained the
+    "Applying the shared cutoff" section;
+    `evolution/verification/shared_confirmation.py` binds every campaign
+    ledger to a pinned `shared-confirmation.json` contract, validates its
+    exact keys and `promotion_attempts`, checks the exact `1 / 2^n` minimum
+    p value against the exact `1 / (20 * attempts)` cutoff, locks a campaign
+    folder while re-checking existing ledger headers, exposes `check`, `new`,
+    `run`, `select` and `confirm`, and reports `decision`, `reasons`,
+    `against`, `against_if_retries_count_against`, `cutoff` and
+    `contract_sha256`; the Rust port mirrors it in
+    `hermes-evolve-verification::shared_confirmation` and
+    `evolve verify shared-confirmation check, new, run, select and confirm`;
+    `shared_confirmation_contracts` ports every upstream case plus symlink
+    refusals for the contract and campaign folder, and a no-stray-lock
+    contract; `exposed_commands` forwards the command through the CLI).
 - `f6a2aa65..01f07fd7` is **verified** as PR #567 (`01f07fd7`,
   `01f07fd70a33bd85baaf9c17ab08755cf5e2250c`; 1 commit, 1 upstream Python
   module and its verification documentation extended, 1 Python contract

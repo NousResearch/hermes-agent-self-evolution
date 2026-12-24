@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use hermes_evolve_cli::{ExitCode, parse_args, run};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 const TARGET_SUITE: &str = r#"{
   "target": {
@@ -83,6 +83,8 @@ struct Outcome {
     stdout: String,
     stderr: String,
 }
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn invoke(args: &[&str]) -> Outcome {
     let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
@@ -1115,5 +1117,195 @@ fn continuation_refuses_symlinked_report_and_run_components() {
         refused.stderr.contains("refusing symlink"),
         "{}",
         refused.stderr
+    );
+}
+
+const SHARED_LEARNED: &str = "Read CONTRIBUTING.md before any commit. Give the commit subject a type and a scope, keep it under seventy characters, and add one changelog line under Unreleased for every change a user can see.";
+const SHARED_UNRELATED: &str = "Water the ferns on Monday and Friday mornings. Turn each clay container a quarter turn, keep the soil damp without soaking anything, and wipe dust from the broad leaves using soft cloth monthly.";
+const SHARED_REMINDER: &str = "Read CONTRIBUTING.md before you commit.";
+
+fn shared_digest(text: &str) -> String {
+    hermes_evolve_verification::harness::sha256(text.as_bytes())
+}
+
+fn shared_write(path: &Path, value: &Value) -> TestResult<String> {
+    let text = serde_json::to_string(value)?;
+    write_fixture(path, &text);
+    Ok(shared_digest(&text))
+}
+
+fn shared_families(start: u64, count: u64) -> Value {
+    let mut families = Map::new();
+    for offset in 0..count {
+        let index = start + offset;
+        let mut members = Map::new();
+        members.insert(format!("t{index}"), json!(["new"]));
+        families.insert(format!("f{index}"), Value::Object(members));
+    }
+    Value::Object(families)
+}
+
+fn shared_plan(
+    learned: &str,
+    unrelated: &str,
+    reminder: &str,
+    tasks: &str,
+    matched: &str,
+    families: &Value,
+) -> Value {
+    json!({
+        "tasks_sha256": tasks,
+        "grader_sha256": "b".repeat(64),
+        "settings_sha256": "c".repeat(64),
+        "matched_sha256": matched,
+        "base_sha256": "e".repeat(64),
+        "arms": {
+            "learned": learned,
+            "unrelated": unrelated,
+            "reminder": reminder,
+            "absent": null,
+        },
+        "terms": ["CONTRIBUTING.md", "changelog"],
+        "learned_from": ["seen"],
+        "families": families,
+        "repeats": 1,
+        "max_requests": 20,
+        "max_attempts": 2,
+        "min_gain_points": 10,
+        "attempt_ledger": true,
+    })
+}
+
+/// Build a campaign whose confirmation panel has nine independent origins,
+/// the fewest that can reach 1/400, and return its contract digest.
+fn shared_campaign(root: &Path) -> TestResult<String> {
+    let mut family_origins = Map::new();
+    family_origins.insert("seen".to_owned(), json!(["repo-seen"]));
+    for index in 0..15_u64 {
+        family_origins.insert(format!("f{index}"), json!([format!("repo-f{index}")]));
+    }
+    let mut matched_origins = Map::new();
+    for index in 0..6_u64 {
+        matched_origins.insert(format!("prior-t{index}"), json!(["repo-prior"]));
+    }
+    let mut rivals = Vec::new();
+    for (name, word) in [("alpha", "seventy"), ("beta", "sixty")] {
+        let here = root.join(name);
+        std::fs::create_dir_all(&here)?;
+        let learned = SHARED_LEARNED.replace("seventy", word);
+        let learned_sha = shared_digest(&learned);
+        let unrelated_sha = shared_digest(SHARED_UNRELATED);
+        let reminder_sha = shared_digest(SHARED_REMINDER);
+        let texts = json!({
+            "learned": learned,
+            "unrelated": SHARED_UNRELATED,
+            "reminder": SHARED_REMINDER,
+        });
+        let mut scenarios = Map::new();
+        for index in 0..6_u64 {
+            scenarios.insert(format!("prior-t{index}"), json!(["old", "new"]));
+        }
+        let matched_plan = json!({
+            "tasks_sha256": "8".repeat(64),
+            "grader_sha256": "b".repeat(64),
+            "settings_sha256": "c".repeat(64),
+            "gate_sha256": "d".repeat(64),
+            "arms": {
+                "candidate": learned_sha.clone(),
+                "current": "2".repeat(64),
+                "absent": null,
+                "handwritten": "3".repeat(64),
+            },
+            "scenarios": Value::Object(scenarios),
+        });
+        let matched_plan_sha = shared_write(&here.join("matched-plan.json"), &matched_plan)?;
+        let matched = json!({
+            "decision": "clears",
+            "plan_sha256": matched_plan_sha,
+        });
+        let matched_sha = shared_write(&here.join("matched.json"), &matched)?;
+        let select = shared_plan(
+            &learned_sha,
+            &unrelated_sha,
+            &reminder_sha,
+            &shared_digest("select"),
+            &matched_sha,
+            &shared_families(0, 6),
+        );
+        let confirm = shared_plan(
+            &learned_sha,
+            &unrelated_sha,
+            &reminder_sha,
+            &shared_digest("confirm"),
+            &matched_sha,
+            &shared_families(6, 9),
+        );
+        let select_sha = shared_write(&here.join("select.json"), &select)?;
+        let confirm_sha = shared_write(&here.join("confirm.json"), &confirm)?;
+        shared_write(&here.join("texts.json"), &texts)?;
+        rivals.push(json!({
+            "name": name,
+            "select_sha256": select_sha,
+            "confirm_sha256": confirm_sha,
+        }));
+    }
+    let campaign = json!({
+        "rivals": Value::Array(rivals),
+        "origins": {
+            "families": Value::Object(family_origins),
+            "matched_tasks": Value::Object(matched_origins),
+        },
+    });
+    let campaign_sha = shared_write(&root.join("campaign.json"), &campaign)?;
+    let contract = json!({
+        "campaign_sha256": campaign_sha,
+        "promotion_attempts": 20,
+    });
+    shared_write(&root.join("shared-confirmation.json"), &contract)
+}
+
+#[test]
+fn verify_forwards_a_ready_shared_confirmation_contract() -> TestResult {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let campaign = root.join("ready-campaign");
+    let contract = shared_campaign(&campaign)?;
+    let campaign_text = path_text(&campaign);
+    let outcome = invoke(&[
+        "verify",
+        "shared-confirmation",
+        "check",
+        campaign_text.as_str(),
+        "--contract-sha256",
+        contract.as_str(),
+    ]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let report = parse_json(&outcome.stdout);
+    assert_eq!(report["decision"], json!("ready"));
+    assert_eq!(report["cutoff"], json!("1/400"));
+    Ok(())
+}
+
+#[test]
+fn verify_forwards_shared_confirmation_contracts() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let campaign = root.join("campaign");
+    write_fixture(&campaign.join("shared-confirmation.json"), "{}");
+    let contract = "0".repeat(64);
+    let campaign_text = path_text(&campaign);
+    let outcome = invoke(&[
+        "verify",
+        "shared-confirmation",
+        "check",
+        campaign_text.as_str(),
+        "--contract-sha256",
+        contract.as_str(),
+    ]);
+    assert_eq!(outcome.code, 2);
+    assert!(
+        outcome.stderr.contains("contract digest mismatch"),
+        "{}",
+        outcome.stderr
     );
 }
