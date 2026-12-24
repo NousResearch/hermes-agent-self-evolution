@@ -15,9 +15,9 @@ from pathlib import Path
 from evolution.routing.benchmark import run_benchmark
 from evolution.routing.catalog import SkillCatalog
 from evolution.routing.dataset import RoutingDataset, check_integrity
-from evolution.routing.evaluate import GatePolicy, calibrate_lexical, evaluate, regression_gate
+from evolution.routing.evaluate import GatePolicy, _UnboundReplay, calibrate_lexical, evaluate, regression_gate
 from evolution.routing.selectors import LexicalSelector, PredictionsSelector
-from evolution.routing.transfer import audit_transfer, read_rows
+from evolution.routing.transfer import TraceBindingError, TransferError, audit_transfer, read_rows
 
 DEFAULT_DATASET = Path(__file__).with_name("data") / "hermes_public_v1.jsonl"
 
@@ -111,7 +111,12 @@ def main(argv=None) -> int:
         return 0 if rep.ok else 2
     rep = check_integrity(dataset, catalog)
     if not rep.ok:
-        _emit({"error": "dataset integrity failed", **rep.as_dict()}, args.output)
+        if args.cmd == "transfer" and args.summary_only:
+            # Summary mode: category and counts only, never raw error strings (IDs).
+            _emit({"error": "dataset integrity failed", "ok": False,
+                   "error_count": len(rep.errors), "warning_count": len(rep.warnings)}, args.output)
+        else:
+            _emit({"error": "dataset integrity failed", **rep.as_dict()}, args.output)
         return 2
     if args.cmd == "benchmark":
         _emit(run_benchmark(catalog, dataset, args.broaden_skill), args.output)
@@ -145,15 +150,26 @@ def main(argv=None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     if args.cmd == 'transfer':
+        summary = args.summary_only
         try:
             with args.model_original.open(encoding='utf-8') as fh:
                 original_rows = list(read_rows(fh))
             with args.model_candidate.open(encoding='utf-8') as fh:
                 candidate_rows = list(read_rows(fh))
             report = audit_transfer(split, catalog, candidate, selector, original_rows, candidate_rows,
-                                    pinned_digest=args.pin, summary_only=args.summary_only)
+                                    pinned_digest=args.pin, summary_only=summary)
+        except TraceBindingError as exc:
+            located = f"{exc.arm} row {exc.index}: {exc.code}" if exc.index else f"{exc.arm}: {exc.code}"
+            print(f"error: {located if summary else exc.detail}", file=sys.stderr)
+            return 2
+        except _UnboundReplay as exc:
+            print(f"error: {'single replay rejected for the lexical arm' if summary else exc}", file=sys.stderr)
+            return 2
+        except TransferError as exc:
+            print(f"error: {exc.code if summary else exc.detail}", file=sys.stderr)
+            return 2
         except (OSError, ValueError) as exc:
-            print(f'error: {exc}', file=sys.stderr)
+            print(f"error: {'transfer input error' if summary else exc}", file=sys.stderr)
             return 2
         _emit(report.as_dict(), args.output)
         return 0 if report.confirmatory else 1

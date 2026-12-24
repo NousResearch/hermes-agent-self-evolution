@@ -17,7 +17,7 @@ from evolution.routing.evaluate import (
 from evolution.routing.selectors import (
     Decision, LexicalSelector, PredictionsSelector, RandomSelector, parse_selection, text_selector,
 )
-from evolution.routing.transfer import TransferReport, audit_transfer, trace_plan
+from evolution.routing.transfer import TraceBindingError, TransferError, TransferReport, audit_transfer, trace_plan
 
 __all__ = [
     "SkillCatalog", "SkillEntry", "validate_candidate",
@@ -25,5 +25,5 @@ __all__ = [
     "GatePolicy", "GateResult", "PairedComparison", "RoutingMetrics", "calibrate_lexical", "compare",
     "evaluate", "is_correct", "mcnemar_p", "regression_gate",
     "Decision", "LexicalSelector", "PredictionsSelector", "RandomSelector", "parse_selection", "text_selector",
-    "TransferReport", "audit_transfer", "trace_plan",
+    "TransferReport", "audit_transfer", "trace_plan", "TransferError", "TraceBindingError",
 ]

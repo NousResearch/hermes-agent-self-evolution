@@ -48,6 +48,33 @@ CATEGORIES = {
 }
 
 
+class TransferError(ValueError):
+    """A refusal carrying a stable privacy-safe ``code`` and a detailed message.
+
+    ``code`` is a fixed category suitable for redacted (summary) output; the
+    inherited message (``detail``) keeps the full diagnostic for normal mode.
+    """
+
+    def __init__(self, code: str, detail: str):
+        self.code = code
+        self.detail = detail
+        super().__init__(detail)
+
+
+class TraceBindingError(TransferError):
+    """Structural trace binding failure located by arm and 1-based row number.
+
+    ``index`` is 0 for arm-level failures (mixed prompt digests or model
+    identity). The ``code`` never embeds raw IDs, catalog content or outputs, so
+    summary mode can report ``arm``/``index``/``code`` without leaking sentinels.
+    """
+
+    def __init__(self, arm: str, index: int, code: str, detail: str):
+        self.arm = arm
+        self.index = index
+        super().__init__(code, detail)
+
+
 def read_rows(stream: Iterable[str]):
     """Parse JSONL, rejecting duplicate keys within a row (as order replay does)."""
     def unique(pairs):
@@ -98,28 +125,38 @@ def _bind_trace(rows, dataset: RoutingDataset, catalog: SkillCatalog, arm: str) 
     cat_digest, pin = catalog.digest(), dataset.digest()
     by_id: dict = {}
     prompt_flags = set()
-    for row in rows:
+    for index, row in enumerate(rows, 1):
         if not isinstance(row, dict):
-            raise ValueError(f"{arm}: trace row must be a JSON object")
+            raise TraceBindingError(arm, index, "row_not_object", f"{arm}: trace row must be a JSON object")
         for key in ("id", "catalog", "dataset", "output"):
             if key not in row:
-                raise ValueError(f"{arm}: trace row missing {key!r}")
+                raise TraceBindingError(arm, index, "missing_key", f"{arm}: trace row missing {key!r}")
         rid = row["id"]
+        # Validate the ID contract before any set membership or dict dedup lookup,
+        # so unhashable types (list/dict) are binding errors, not TypeErrors.
+        if not isinstance(rid, str) or not rid:
+            raise TraceBindingError(arm, index, "bad_id",
+                                    f"{arm}: trace id must be a non-empty string (got {type(rid).__name__})")
         if row["catalog"] != cat_digest:
-            raise ValueError(f"{arm}: trace bound to catalog {row['catalog']} != {cat_digest}")
+            raise TraceBindingError(arm, index, "wrong_catalog",
+                                    f"{arm}: trace bound to catalog {row['catalog']} != {cat_digest}")
         if row["dataset"] != pin:
-            raise ValueError(f"{arm}: trace bound to a different request batch")
+            raise TraceBindingError(arm, index, "wrong_batch", f"{arm}: trace bound to a different request batch")
         if rid not in ids:
-            raise ValueError(f"{arm}: trace id {rid!r} is not in the evaluated split")
+            raise TraceBindingError(arm, index, "unknown_id", f"{arm}: trace id {rid!r} is not in the evaluated split")
         if rid in by_id:
-            raise ValueError(f"{arm}: duplicate or conflicting prediction for id {rid!r}")
+            raise TraceBindingError(arm, index, "duplicate_id",
+                                    f"{arm}: duplicate or conflicting prediction for id {rid!r}")
         if not isinstance(row["output"], str) or not row["output"].strip():
-            raise ValueError(f"{arm}: incomplete prediction for id {rid!r}")
+            raise TraceBindingError(arm, index, "blank_output", f"{arm}: incomplete prediction for id {rid!r}")
         prompt_flags.add("prompt_sha" in row)
         by_id[rid] = row
     if len(prompt_flags) > 1:
-        raise ValueError(f"{arm}: missing or inconsistent prompt digests")
-    model = trace_model(rows)
+        raise TraceBindingError(arm, 0, "mixed_prompt", f"{arm}: missing or inconsistent prompt digests")
+    try:
+        model = trace_model(rows)
+    except ValueError as exc:
+        raise TraceBindingError(arm, 0, "model_identity", f"{arm}: {exc}") from exc
     return _TraceArm(by_id, model, prompt_flags == {True})
 
 
@@ -182,20 +219,30 @@ def audit_transfer(dataset: RoutingDataset, baseline: SkillCatalog, candidate: S
 
     ``dataset`` is the evaluated split. ``original_rows``/``candidate_rows`` are
     JSONL rows bound to the baseline/candidate catalog respectively (see
-    ``trace_plan``). Raises ``ValueError`` on integrity, contract, pin or trace
-    binding failures; returns a report whose ``confirmatory`` flag is False for
-    incomplete or incomparable evidence.
+    ``trace_plan``). Raises ``TransferError`` (a ``ValueError``) on integrity,
+    contract, pin, identical-catalog or trace binding failures; trace binding
+    failures are ``TraceBindingError`` carrying ``arm``/``index``/``code``. A
+    no-op edit whose candidate digest equals the baseline is refused, so a single
+    recording copied to both arms cannot reach confirmation. Returns a report
+    whose ``confirmatory`` flag is False for incomplete or incomparable evidence.
     """
     if not dataset.examples:
-        raise ValueError("empty split")
+        raise TransferError("empty_split", "empty split")
     integrity = check_integrity(dataset, baseline)
     if not integrity.ok:
-        raise ValueError("split integrity failed: " + "; ".join(integrity.errors[:5]))
+        raise TransferError("integrity", "split integrity failed: " + "; ".join(integrity.errors[:5]))
     contract = validate_candidate(baseline, candidate)
     if contract:
-        raise ValueError("; ".join(contract))
+        raise TransferError("contract", "; ".join(contract))
+    # A no-op edit (empty rewrite, self-overwrite, or one recording copied to both
+    # arms) has identical content digests and must never reach confirmation. Compare
+    # content digests, not file paths or selection answers: distinct catalogs that
+    # happen to select identically are still a valid audit.
+    if baseline.digest() == candidate.digest():
+        raise TransferError("identical_catalog",
+                            "candidate catalog is identical to the original; no description edit to audit")
     if pinned_digest is not None and dataset.digest() != pinned_digest:
-        raise ValueError(f"held-out digest {dataset.digest()} != pinned {pinned_digest}")
+        raise TransferError("pin_mismatch", f"held-out digest {dataset.digest()} != pinned {pinned_digest}")
 
     # The lexical arm must be live: a single recording cannot represent both catalogs.
     if isinstance(selector, PredictionsSelector):

@@ -140,8 +140,13 @@ accept/reject, and this command neither weakens nor replaces it.
 The lexical cells run live offline. The model cells come from **two separately
 recorded traces**, each bound to its own catalog version. A single recording can
 never stand in for both arms (the #480/#503 rule): the candidate-arm trace must
-carry the candidate catalog digest, so reusing the original recording is a
-wrong-catalog binding error, not a free second arm. Decisions reuse
+carry the candidate catalog digest, so reusing the original recording for a real
+edit is a wrong-catalog binding error. A **no-op edit** (empty rewrite, a
+description overwritten with its original value, or one recording copied to both
+files) is also refused: `audit_transfer` rejects identical baseline/candidate
+content digests before any confirmation path. The check compares content digests,
+not file paths or selection answers, so two genuinely different catalogs that
+happen to select identically are still a valid audit. Decisions reuse
 `parse_selection`/`is_correct`; evidence reuses the catalog, dataset and prompt
 digests and the `trace_model` identity rules from the `order`/`shortlist` replays.
 
@@ -150,11 +155,22 @@ python -m evolution.routing transfer --skills-dir D --candidate C.json --pin DIG
   --model-original A.jsonl --model-candidate B.jsonl [--threshold T --margin M] [--summary-only]
 ```
 
-Exit codes: `0` complete comparable evidence aligned, `1` report emitted but
-confirmation refused (incomplete or incomparable), `2` integrity/usage/binding
-error. Like `compare`, it requires `--pin` and the `test` split and rejects
-`--predictions` (the lexical arm must be live). `--threshold`/`--margin` fix the
-lexical abstention settings; omit them to calibrate on `dev`.
+**CLI exit codes:** `0` complete comparable evidence aligned; `1` a report was
+emitted but confirmation is refused (incomplete or incomparable); `2` an
+integrity, usage or binding error (no report). Like `compare`, the CLI requires
+`--pin` and the `test` split and rejects `--predictions` (the lexical arm must be
+live); missing `--pin`, a non-test split, or `--predictions` are usage errors
+(exit 2), as are identical catalogs and malformed trace IDs.
+`--threshold`/`--margin` fix the lexical abstention settings; omit them to
+calibrate on `dev`.
+
+**API behavior differs from the CLI.** `audit_transfer` raises `TransferError`
+(a `ValueError` subclass; trace binding failures are `TraceBindingError` with
+`arm`/`index`/`code`) for integrity, contract, pin, identical-catalog and binding
+failures. An unpinned or non-test split is *not* an API exception: the API returns
+a report with `confirmatory=false` (exploratory), whereas the CLI refuses such
+invocations up front with exit 2. Incomplete/incomparable evidence likewise yields
+`confirmatory=false` from the API and exit 1 from the CLI.
 
 ### Trace rows
 
@@ -175,20 +191,23 @@ answers (#327). Duplicate JSON keys within a row are rejected.
 
 ### Evidence rules
 
-* **Binding errors refuse outright (exit 2):** wrong catalog or batch digest,
-  duplicate/conflicting ID, ID outside the split, blank output, prompt-digest
-  presence mixed within a file, mixed or partially missing model identity,
-  failed split integrity, candidate contract violation, or pin mismatch.
+* **Binding errors refuse outright (CLI exit 2; API `ValueError`):** wrong catalog
+  or batch digest, duplicate/conflicting ID, ID outside the split, a malformed ID
+  (non-string or empty — list, object, null, number, boolean are rejected before
+  any lookup), blank output, prompt-digest presence mixed within a file, mixed or
+  partially missing model identity, failed split integrity, candidate contract
+  violation, pin mismatch, or an identical baseline/candidate catalog digest.
 * **Missing rows are missing evidence, not wrong answers.** An absent ID is
   excluded from the model paired denominator, listed under `missing`, and labeled
   `incomplete` per query — never scored as UNKNOWN. The model baseline/candidate
   metrics share the same complete-row subset so they stay comparable.
-* **Incomparable material is exploratory only (exit 1, `confirmatory=false`):**
+* **Incomparable material is exploratory only (CLI exit 1, API `confirmatory=false`):**
   prompt digests absent (legacy trace) or differing from the canonical template
   (a changed prompt, e.g. a format example that leaks the answer), model identity
-  absent on either arm, different model versions across arms, an unpinned split,
-  or a non-test split. Anonymous rows are historical inspection only, not evidence
-  of current model performance.
+  absent on either arm, or different model versions across arms. Anonymous rows are
+  historical inspection only, not evidence of current model performance. An
+  unpinned or non-test split is exploratory via the API (`confirmatory=false`) but
+  a CLI usage error (exit 2), since the CLI requires `--pin` and `test`.
 * **Detectable label leakage** is refused: `check_integrity` blinding errors on
   unblinded positives (exit 2), and a prompt that deviates from the canonical
   `selection_prompt` is flagged as a mismatch (exit 1). This checks consistency
@@ -206,13 +225,23 @@ subset. `category_counts` and `categories` give the exhaustive 3×3 grid of
 `model_only_improved`, `both_regressed`, `lexical_only_regressed`,
 `model_only_regressed`, `lexical_gain_model_loss`, `lexical_loss_model_gain`,
 `unchanged`, plus `incomplete`. `lexical_gain_model_loss` is the masked-regression
-case a single lexical metric hides.
+case a single lexical metric hides. When no request has both model rows present,
+the model arm reports `n=0`, accuracy `0.0` and `mcnemar_p=1`; these are
+placeholders with no statistical interpretation, the status is `incomplete`, and
+confirmation is refused. The lexical arm still uses the full split denominator.
 
 **Privacy:** the default report contains query IDs and catalog skill-name labels
 only — never raw request text or raw model outputs (unknowns appear as `UNKNOWN`).
-`--summary-only` drops the row-level tables and replaces ID lists with counts for
-sharing. Skill names are catalog metadata; if your catalog or IDs are sensitive,
-use `--summary-only` and review before publishing.
+`--summary-only` drops the row-level tables (`per_query`, `categories`) and replaces
+ID lists (wins/losses, missing, prompt mismatches, captured/victims) with counts.
+It is **not** pure counts: the summary still carries metadata — catalog/dataset
+digests, the recorded model identity, skill names in per-skill metrics, and
+aggregate metric values. Review those fields before publishing if your catalog,
+model tag or IDs are sensitive. On **failure paths** `--summary-only` emits only a
+redacted error category (binding errors keep the arm, row number and reason code;
+integrity failures keep the category and counts) — never raw IDs, request text,
+outputs or untrusted catalog content — on stdout, stderr and any `--output` file.
+Normal (non-summary) mode keeps the full diagnostic detail.
 
 ### Synthetic counterexample
 
