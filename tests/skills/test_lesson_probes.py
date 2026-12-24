@@ -313,6 +313,28 @@ def test_cli_exit_codes(tmp_path, capsys):
     assert "invalid probe sidecar" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("typo", [False, True])
+def test_cli_without_probes_does_not_pass_off_an_earlier_report(tmp_path, capsys, typo):
+    base = _skill(tmp_path)
+    sidecar = base.parent / lp.SIDECAR_NAME
+    write_sidecar(sidecar, probe_dicts())
+    bad, report = tmp_path / "bad.md", tmp_path / "r.json"
+    bad.write_text(variant(drop={"retry"}), encoding="utf-8")
+    assert lp.main(["--baseline", str(base), "--candidate", str(base), "--report", str(report)]) == 0
+    earlier = report.read_bytes()
+    args = ["--baseline", str(base), "--candidate", str(bad)]
+    if typo:
+        args += ["--probes", str(tmp_path / "typo.jsonl")]
+    else:
+        sidecar.unlink()
+    assert lp.main([*args, "--report", str(report)]) == 2
+    assert "REFUSED" in capsys.readouterr().out and report.read_bytes() == earlier
+    # Without an earlier report there is nothing to mistake for this run: still no gate, exit 0.
+    fresh = tmp_path / "fresh.json"
+    assert lp.main([*args, "--report", str(fresh)]) == 0 and not fresh.exists()
+    assert lp.main(args) == 0
+
+
 def test_evolve_rejects_invalid_sidecar_before_any_calls(tmp_path):
     from evolution.skills.evolve_skill import EvolutionError, evolve
 
