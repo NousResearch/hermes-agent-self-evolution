@@ -4,13 +4,15 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 85 | 0 | 0 | 1 | 86 |
+| 86 | 0 | 0 | 1 | 87 |
 
-Scope: PAR-01 through PAR-86.
+Scope: PAR-01 through PAR-87.
 
-Upstream reference: `aa79534d6dbd` (`aa79534d6dbd5da538096be53edbf29ce5bdfd25`).
+Upstream reference: `0fba5599f263` (`0fba5599f26386aa5b842f24589015728224374c`).
 
-Current delta: `c1a3312b..aa79534d6dbd` is **verified** with PRs #579-#580:
+Current delta: `aa79534d..0fba5599f263` is **verified** with PR #582:
+matched skill baseline comparison by cost per solved scenario (`PAR-87`).
+Previous delta `c1a3312b..aa79534d6dbd` is **verified** with PRs #579-#580:
 modeled compaction input cost gate with complete request coverage (`PAR-85`)
 and paired compaction trial summary and decision coverage (`PAR-86`). Previous
 delta `aad05158..04bb6eda8112` is **verified** with PRs #570-#574 and #576-#577:
@@ -350,3 +352,4 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-84 | verification | source-row evidence exposure across first replies and follow-up calls | verified | PR #578; `instruments::evidence_exposure` and `evolve verify evidence-exposure` compare paired control and candidate receipts, enforce unique Python-compatible word and number boundaries, score required and stale evidence at first and final calls, and report gains and losses without exporting source text; `evidence_exposure_contracts` covers first exposure, scrolling, plan digest binding, duplicate keys and leakage refusals, while `combining_marks_do_not_extend_python_words`, `spans_detect_overlapping_matches_and_unicode_digit_boundaries` and `browse_results_must_be_arrays_when_present` cover Hebrew, Arabic and Devanagari boundaries, multibyte overlap detection, rejected non-array browse results and missing results defaulting to an empty list |
 | PAR-85 | verification | modeled compaction input cost gate with complete request coverage | verified | PR #579 (`50850c1`); `verification::compaction_cost` and `evolve verify compaction-cost` compare net modeled input cost of a request-shrinking arm across moved compaction windows, stream multi-member gzip ledgers in linear time without tail copying (`factory::gzip::inflate_gzip_member_offset`), enforce symlink-free regular-file opens, byte caps, constant-time SHA-256 digest checks, and exact `i128` scalar key tokenization without `i64::MAX` aliasing; `compaction_cost_contracts` covers 22 contract cases including 2,000 empty gzip members and `2^63` float non-aliasing |
 | PAR-86 | verification | paired compaction trial summary and decision coverage gate | verified | PR #580 (`a3f3323`); `verification::compaction_coverage` verifies every summary and decision in a paired compaction trial, rejects invalid rosters, incomplete grades, and unmatched receipts, and catches masked losses and danger regressions on ties; `compaction_coverage_contracts` covers all 5 contract suites |
+| PAR-87 | verification | matched skill baseline cost per solved scenario comparison | verified | PR #582 (`d649c9c`, `0fba5599f263`); `verification::matched_baselines` and `evolve verify matched-baselines` support the optional frozen `costs` contract (`model`, `provider`, `uses`, `unsolved_cost`), validate per-row `receipts` and `teaching` with unique receipt IDs and exact `BigRational` decimal arithmetic matching Python `Fraction(str(value))`, charge teaching once plus panel spend times `uses`, emit `costs`, `cost_per_solved`, and `pays_from_unsolved_cost`, preserve refusal/veto precedence and unscored `unknown` output, and cover all 28 contract tests including 31 refusal cases in `matched_baselines_contracts`; `docs/matched-baselines.md` records the cost rules |

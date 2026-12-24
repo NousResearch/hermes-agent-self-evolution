@@ -1,12 +1,26 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`aa79534d6dbd` (2026-12-24). The previous recorded snapshot was
-`c1a3312b6d15`.
+`0fba5599f263` (2026-12-24). The previous recorded snapshot was
+`aa79534d6dbd`.
 
 ## Recorded delta
 
-- `c1a3312b..aa79534d6dbd` is **verified** as PRs #579-#580
+- `aa79534d..0fba5599f263` is **verified** as PR #582
+  (`0fba5599f263`, `0fba5599f26386aa5b842f24589015728224374c`; 1 first-parent
+  PR merge, 2 commits total; 1 upstream Python verification module extended,
+  fully ported in pure Rust):
+  - PR #582 (`d649c9c`): compare matched skill baselines by cost per solved
+    scenario (`evolution/verification/matched_baselines.py` ported in
+    `hermes-evolve-verification::matched_baselines`, with optional frozen
+    `costs` contract in plans, per-row `receipts` and `teaching` validation
+    with unique receipt IDs, exact `BigRational` decimal arithmetic matching
+    Python `Fraction(str(value))` for teaching amortization over `uses`,
+    per-solved ratios, break-even `pays_from_unsolved_cost`, nullable cache
+    totals, refusal/veto precedence, unscored-row `unknown` handling,
+    `docs/matched-baselines.md` updated, and all 28 contract tests including
+    31 malformed-cost refusal cases in `matched_baselines_contracts`).
+- Previous delta `c1a3312b..aa79534d6dbd` is **verified** as PRs #579-#580
   (`aa79534d6dbd`, `aa79534d6dbd5da538096be53edbf29ce5bdfd25`; 2 first-parent
   PR merges, 4 commits total; 2 upstream Python verification modules added,
   both ported in pure Rust):

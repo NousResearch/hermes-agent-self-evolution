@@ -6,7 +6,7 @@
     clippy::too_many_lines
 )]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use hermes_evolve_core::config::EvolutionConfig;
@@ -1139,5 +1139,641 @@ fn producer_reports_hold_or_clear() -> TestResult {
         2,
         "no_change has no distinct candidate"
     );
+    Ok(())
+}
+
+/// Monotonic receipt IDs for one costed panel.
+struct Ids(Cell<u64>);
+
+impl Ids {
+    fn new(start: u64) -> Self {
+        Self(Cell::new(start))
+    }
+
+    fn next(&self) -> u64 {
+        let value = self.0.get();
+        self.0.set(value + 1);
+        value
+    }
+}
+
+/// Prompt and cache shape of one arm's panel receipts.
+#[derive(Clone, Copy, Debug)]
+struct BillShape {
+    prompt: u64,
+    cached: u64,
+}
+
+impl BillShape {
+    fn new(prompt: u64, cached: u64) -> Self {
+        Self { prompt, cached }
+    }
+}
+
+impl Default for BillShape {
+    fn default() -> Self {
+        Self {
+            prompt: 100,
+            cached: 0,
+        }
+    }
+}
+
+/// One metered request receipt.
+fn bill(ids: &Ids, cost: &Value, prompt: u64, cached: u64, model: &str, provider: &str) -> Value {
+    json!({
+        "id": format!("r{}", ids.next()),
+        "models": [model],
+        "provider": provider,
+        "prompt": prompt,
+        "output": 5,
+        "cost": cost,
+        "cache": {"cached_tokens": cached},
+    })
+}
+
+type CostedPrice = Box<dyn Fn(&Value) -> Value>;
+
+/// Builder for a six-task panel with frozen costs and one receipt per row.
+struct Costed {
+    teach: Value,
+    uses: u64,
+    unsolved: Value,
+    price: CostedPrice,
+    done: Done,
+    shapes: BTreeMap<String, BillShape>,
+}
+
+impl Default for Costed {
+    fn default() -> Self {
+        Self {
+            teach: json!(3),
+            uses: 1,
+            unsolved: Value::Null,
+            price: Box::new(|_: &Value| json!(1)),
+            done: WIN,
+            shapes: BTreeMap::new(),
+        }
+    }
+}
+
+impl Costed {
+    fn teach(mut self, teach: Value) -> Self {
+        self.teach = teach;
+        self
+    }
+
+    fn uses(mut self, uses: u64) -> Self {
+        self.uses = uses;
+        self
+    }
+
+    fn unsolved(mut self, unsolved: Value) -> Self {
+        self.unsolved = unsolved;
+        self
+    }
+
+    fn price(mut self, price: impl Fn(&Value) -> Value + 'static) -> Self {
+        self.price = Box::new(price);
+        self
+    }
+
+    fn done(mut self, done: Done) -> Self {
+        self.done = done;
+        self
+    }
+
+    fn shape(mut self, arm: &str, shape: BillShape) -> Self {
+        self.shapes.insert(arm.to_owned(), shape);
+        self
+    }
+
+    fn build(self) -> TestResult<(Value, Value, Value)> {
+        let Self {
+            teach,
+            uses,
+            unsolved,
+            price,
+            done,
+            shapes,
+        } = self;
+        let (mut plan, mut results, gate) = panel(done, 6)?;
+        put(
+            &mut plan,
+            "/costs",
+            json!({
+                "model": "m",
+                "provider": "p",
+                "uses": uses,
+                "unsolved_cost": unsolved,
+            }),
+        )?;
+        let ids = Ids::new(1_000_000);
+        for row in rows_mut(&mut results)? {
+            let arm = row
+                .get("arm")
+                .and_then(Value::as_str)
+                .ok_or_else(|| failure("missing arm"))?
+                .to_owned();
+            let shape = shapes.get(&arm).copied().unwrap_or_default();
+            let cost = price(row);
+            let receipt = bill(&ids, &cost, shape.prompt, shape.cached, "m", "p");
+            put(row, "/receipts", json!([receipt]))?;
+        }
+        put(
+            &mut results,
+            "/teaching",
+            json!({
+                "candidate": [bill(&ids, &teach, 100, 0, "teacher", "q")],
+                "current": [],
+                "handwritten": [],
+            }),
+        )?;
+        Ok((plan, results, gate))
+    }
+}
+
+fn costed() -> Costed {
+    Costed::default()
+}
+
+/// Decision and reasons from one command outcome, with the exit-code invariant.
+fn verdict(outcome: (i32, Option<Value>)) -> TestResult<(String, Vec<Value>)> {
+    let (code, got) = output(outcome)?;
+    let decision = got
+        .get("decision")
+        .and_then(Value::as_str)
+        .ok_or_else(|| failure("missing decision"))?
+        .to_owned();
+    assert_eq!(code, i32::from(decision != "clears"));
+    let reasons = got
+        .get("reasons")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| failure("missing reasons"))?;
+    Ok((decision, reasons))
+}
+
+fn dearer(arms: &[&str]) -> (String, Vec<Value>) {
+    (
+        "hold".to_owned(),
+        arms.iter()
+            .map(|arm| json!(format!("costs more per solved scenario than {arm}")))
+            .collect(),
+    )
+}
+
+fn finish_reasons(arms: &[&str]) -> (String, Vec<Value>) {
+    (
+        "hold".to_owned(),
+        arms.iter()
+            .map(|arm| {
+                json!(format!(
+                    "costs more than {arm} once unsolved scenarios are finished"
+                ))
+            })
+            .collect(),
+    )
+}
+
+fn drop_last_row_field(results: &mut Value, field: &str) -> TestResult {
+    let index = rows_mut(results)?
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| failure("missing last row"))?;
+    drop_path(results, &format!("/rows/{index}/{field}"))
+}
+
+/// Update one field of the first receipt on the last row.
+fn receipt_field(
+    field: &'static str,
+    value: Value,
+) -> impl FnOnce(&mut Value, &mut Value) -> TestResult {
+    move |_, results| {
+        let row = last_row_mut(results)?;
+        let receipts = field_mut(row, "receipts")?;
+        let receipt = array_mut(receipts)?
+            .first_mut()
+            .ok_or_else(|| failure("missing receipt"))?;
+        object_mut(receipt)?.insert(field.to_owned(), value);
+        Ok(())
+    }
+}
+
+#[test]
+fn most_solved_but_dearest_per_solved_holds() -> TestResult {
+    let (plan, results, gate) = costed().build()?;
+    let (code, got) = output(run(&plan, &results, &gate)?)?;
+    assert_eq!((code, got["decision"].clone()), (0, json!("clears")));
+    assert_eq!(
+        got["cost_per_solved"],
+        json!({"candidate": 3.0, "current": 12.0, "absent": 3.0, "handwritten": 3.0})
+    );
+    assert_eq!(
+        got["pays_from_unsolved_cost"],
+        json!({"current": 0.75, "absent": 3.0, "handwritten": 3.0})
+    );
+    let (plan, results, gate) = costed().teach(json!(3.01)).build()?;
+    assert_eq!(
+        verdict(run(&plan, &results, &gate)?)?,
+        dearer(&["absent", "handwritten"])
+    );
+    Ok(())
+}
+
+#[test]
+fn each_rival_is_compared() -> TestResult {
+    for arm in ["absent", "handwritten"] {
+        let (plan, results, gate) = costed()
+            .price(move |row| {
+                if row.get("arm").and_then(Value::as_str) == Some(arm) {
+                    json!(0.9)
+                } else {
+                    json!(1)
+                }
+            })
+            .build()?;
+        assert_eq!(verdict(run(&plan, &results, &gate)?)?, dearer(&[arm]));
+    }
+    let (plan, results, gate) = costed()
+        .price(|row| {
+            if row.get("arm").and_then(Value::as_str) == Some("current") {
+                json!(0.1)
+            } else {
+                json!(1)
+            }
+        })
+        .build()?;
+    assert_eq!(verdict(run(&plan, &results, &gate)?)?, dearer(&["current"]));
+    Ok(())
+}
+
+#[test]
+fn failed_and_partial_scenarios_are_charged() -> TestResult {
+    let lost = |row: &Value| match (
+        row.get("arm").and_then(Value::as_str),
+        row.get("task").and_then(Value::as_str),
+    ) {
+        (Some("candidate"), Some("t5")) => json!(10),
+        (Some("candidate"), _) => json!(0.5),
+        _ => json!(1),
+    };
+    let (plan, results, gate) = costed().teach(json!(1)).price(lost).build()?;
+    assert_eq!(
+        verdict(run(&plan, &results, &gate)?)?,
+        dearer(&["absent", "handwritten"])
+    );
+    let (plan, results, gate) = costed()
+        .teach(json!(1))
+        .price(|row| {
+            if row.get("arm").and_then(Value::as_str) == Some("candidate") {
+                json!(0.5)
+            } else {
+                json!(1)
+            }
+        })
+        .build()?;
+    let (decision, _) = verdict(run(&plan, &results, &gate)?)?;
+    assert_eq!(decision, "clears");
+    Ok(())
+}
+
+#[test]
+fn retries_are_charged() -> TestResult {
+    let (plan, mut results, gate) = costed().build()?;
+    let row = row_for_arm_mut(&mut results, "candidate")?;
+    let receipts = field_mut(row, "receipts")?;
+    let mut retry = receipts
+        .as_array()
+        .and_then(|rows| rows.first())
+        .cloned()
+        .ok_or_else(|| failure("missing receipt"))?;
+    put(&mut retry, "/id", json!("retry"))?;
+    array_mut(receipts)?.push(retry);
+    assert_eq!(
+        verdict(run(&plan, &results, &gate)?)?,
+        dearer(&["absent", "handwritten"])
+    );
+    Ok(())
+}
+
+#[test]
+fn teaching_is_paid_once_and_spread_over_planned_uses() -> TestResult {
+    let (plan, results, gate) = costed().teach(json!(30)).uses(9).build()?;
+    assert_eq!(
+        verdict(run(&plan, &results, &gate)?)?,
+        dearer(&["absent", "handwritten"])
+    );
+    let (plan, results, gate) = costed().teach(json!(30)).uses(10).build()?;
+    let (decision, _) = verdict(run(&plan, &results, &gate)?)?;
+    assert_eq!(decision, "clears");
+    let (plan, results, gate) = costed()
+        .teach(json!(0))
+        .price(|row| {
+            if row.get("arm").and_then(Value::as_str) == Some("candidate") {
+                json!(1.26)
+            } else {
+                json!(1)
+            }
+        })
+        .uses(1_000_000)
+        .build()?;
+    let (decision, _) = verdict(run(&plan, &results, &gate)?)?;
+    assert_eq!(decision, "hold");
+    Ok(())
+}
+
+#[test]
+fn a_broken_cache_loses_despite_fewer_tokens() -> TestResult {
+    fn costed_broken(
+        shapes: [(&str, BillShape); 2],
+        teach: Value,
+        price: impl Fn(&Value) -> Value + 'static,
+    ) -> Costed {
+        let mut spec = costed().teach(teach);
+        for (arm, shape) in shapes {
+            spec = spec.shape(arm, shape);
+        }
+        spec.price(price)
+    }
+    let shapes = [
+        ("candidate", BillShape::new(60, 0)),
+        ("absent", BillShape::new(100, 90)),
+    ];
+    let (plan, mut results, gate) = costed_broken(shapes, json!(1), |row: &Value| {
+        if row.get("arm").and_then(Value::as_str) == Some("candidate") {
+            json!(1.5)
+        } else {
+            json!(1)
+        }
+    })
+    .build()?;
+    let (code, got) = output(run(&plan, &results, &gate)?)?;
+    assert_eq!(
+        (
+            got["costs"]["candidate"]["prompt"].clone(),
+            got["costs"]["absent"]["prompt"].clone()
+        ),
+        (json!(720), json!(1200))
+    );
+    assert_eq!(
+        (
+            got["costs"]["candidate"]["cached"].clone(),
+            got["costs"]["absent"]["cached"].clone()
+        ),
+        (json!(0), json!(1080))
+    );
+    assert_eq!((code, got["decision"].clone()), (1, json!("hold")));
+    let (clear_plan, clear_results, clear_gate) =
+        costed_broken(shapes, json!(1), |_: &Value| json!(1)).build()?;
+    let (decision, _) = verdict(run(&clear_plan, &clear_results, &clear_gate)?)?;
+    assert_eq!(decision, "clears");
+    let arm = results["rows"][0]["arm"]
+        .as_str()
+        .ok_or_else(|| failure("missing arm"))?
+        .to_owned();
+    let row = rows_mut(&mut results)?
+        .first_mut()
+        .ok_or_else(|| failure("missing row"))?;
+    let receipts = field_mut(row, "receipts")?;
+    let receipt = array_mut(receipts)?
+        .first_mut()
+        .ok_or_else(|| failure("missing receipt"))?;
+    object_mut(receipt)?.remove("cache");
+    let (_, got) = output(run(&plan, &results, &gate)?)?;
+    assert_eq!(got["costs"][arm.as_str()]["cached"], Value::Null);
+    Ok(())
+}
+
+#[test]
+fn a_price_for_unsolved_work_reverses_both_ways() -> TestResult {
+    let (plan, results, gate) = costed().teach(json!(8)).build()?;
+    assert_eq!(
+        verdict(run(&plan, &results, &gate)?)?,
+        dearer(&["absent", "handwritten"])
+    );
+    let (plan, results, gate) = costed().teach(json!(8)).unsolved(json!(8)).build()?;
+    let (decision, _) = verdict(run(&plan, &results, &gate)?)?;
+    assert_eq!(decision, "clears");
+    let (plan, results, gate) = costed().teach(json!(8)).unsolved(json!(7.99)).build()?;
+    assert_eq!(
+        verdict(run(&plan, &results, &gate)?)?,
+        finish_reasons(&["absent", "handwritten"])
+    );
+    let (plan, results, gate) = costed().teach(json!(3)).build()?;
+    let (decision, _) = verdict(run(&plan, &results, &gate)?)?;
+    assert_eq!(decision, "clears");
+    let (plan, results, gate) = costed().teach(json!(3)).unsolved(json!(2)).build()?;
+    assert_eq!(
+        verdict(run(&plan, &results, &gate)?)?,
+        finish_reasons(&["absent", "handwritten"])
+    );
+    let (plan, results, gate) = costed()
+        .teach(json!(16))
+        .uses(2)
+        .unsolved(json!(8))
+        .build()?;
+    let (decision, _) = verdict(run(&plan, &results, &gate)?)?;
+    assert_eq!(decision, "clears");
+    let (plan, results, gate) = costed()
+        .teach(json!(16.1))
+        .uses(2)
+        .unsolved(json!(8))
+        .build()?;
+    let (decision, _) = verdict(run(&plan, &results, &gate)?)?;
+    assert_eq!(decision, "hold");
+    Ok(())
+}
+
+#[test]
+fn decimal_ties_are_exact() -> TestResult {
+    let (plan, results, gate) = costed().teach(json!(0.3)).price(|_| json!(0.1)).build()?;
+    let (decision, _) = verdict(run(&plan, &results, &gate)?)?;
+    assert_eq!(decision, "clears");
+    let (plan, results, gate) = costed().teach(json!(0.9)).price(|_| json!(0.3)).build()?;
+    let (decision, _) = verdict(run(&plan, &results, &gate)?)?;
+    assert_eq!(decision, "clears");
+    let (plan, results, gate) = costed()
+        .teach(json!(0.300_000_000_000_000_1))
+        .price(|_| json!(0.1))
+        .build()?;
+    let (decision, _) = verdict(run(&plan, &results, &gate)?)?;
+    assert_eq!(decision, "hold");
+    Ok(())
+}
+
+#[test]
+fn costs_never_rescue_a_refusal() -> TestResult {
+    fn cheap(row: &Value) -> Value {
+        if row.get("arm").and_then(Value::as_str) == Some("candidate") {
+            json!(0.01)
+        } else {
+            json!(9)
+        }
+    }
+    let (plan, results, gate) = costed()
+        .teach(json!(0))
+        .price(cheap)
+        .done(Done { absent: 5, ..WIN })
+        .build()?;
+    assert_eq!(
+        verdict(run(&plan, &results, &gate)?)?,
+        (
+            "hold".to_owned(),
+            vec![json!("does not complete more scenarios than absent")]
+        )
+    );
+    let (plan, mut results, gate) = costed().teach(json!(0)).price(cheap).build()?;
+    let mut vetoed = gate.clone();
+    put(&mut vetoed, "/status", json!("protected_veto"))?;
+    let (decision, _) = verdict(run(&plan, &results, &vetoed)?)?;
+    assert_eq!(decision, "hold");
+    let row = rows_mut(&mut results)?
+        .first_mut()
+        .ok_or_else(|| failure("missing row"))?;
+    put(row, "/passed", Value::Null)?;
+    put(row, "/receipts", json!([]))?;
+    let (code, got) = output(run(&plan, &results, &gate)?)?;
+    assert_eq!(
+        (
+            code,
+            got["decision"].clone(),
+            got.get("cost_per_solved").is_none()
+        ),
+        (1, json!("unknown"), true)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_arm_that_solves_nothing_has_no_ratio() -> TestResult {
+    let (plan, results, gate) = costed()
+        .teach(json!(99))
+        .done(Done {
+            candidate: 1,
+            current: 0,
+            absent: 0,
+            handwritten: 0,
+        })
+        .build()?;
+    let (code, got) = output(run(&plan, &results, &gate)?)?;
+    assert_eq!(code, 0);
+    assert_eq!(got["cost_per_solved"]["absent"], Value::Null);
+    assert_eq!(got["pays_from_unsolved_cost"]["absent"], json!(99.0));
+    Ok(())
+}
+
+fn refused_cost(
+    label: &str,
+    edit: impl FnOnce(&mut Value, &mut Value) -> TestResult,
+) -> TestResult {
+    let (mut plan, mut results, gate) = costed().build()?;
+    edit(&mut plan, &mut results)?;
+    let (code, _) = run(&plan, &results, &gate)?;
+    assert_eq!(code, 2, "{label}");
+    Ok(())
+}
+
+#[test]
+fn incomplete_costs_are_refused() -> TestResult {
+    refused_cost("scored row without receipts", |_, results| {
+        put(last_row_mut(results)?, "/receipts", json!([]))
+    })?;
+    refused_cost("receipts dropped", |_, results| {
+        drop_last_row_field(results, "receipts")
+    })?;
+    refused_cost("null receipts", |_, results| {
+        put(last_row_mut(results)?, "/receipts", Value::Null)
+    })?;
+    refused_cost("receipt is not an object", |_, results| {
+        array_mut(field_mut(last_row_mut(results)?, "receipts")?)?.push(json!(3));
+        Ok(())
+    })?;
+    refused_cost("receipt charged twice", |_, results| {
+        let first = rows_mut(results)?
+            .first()
+            .and_then(|row| row.get("receipts"))
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first())
+            .cloned()
+            .ok_or_else(|| failure("missing receipt"))?;
+        array_mut(field_mut(last_row_mut(results)?, "receipts")?)?.push(first);
+        Ok(())
+    })?;
+    refused_cost("teaching charged twice", |_, results| {
+        let teaching = field_mut(results, "teaching")?;
+        let candidate = teaching
+            .get("candidate")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| failure("missing candidate teaching"))?;
+        array_mut(field_mut(teaching, "current")?)?.extend(candidate);
+        Ok(())
+    })?;
+    refused_cost("empty candidate teaching", |_, results| {
+        put(results, "/teaching/candidate", json!([]))
+    })?;
+    refused_cost("handwritten teaching dropped", |_, results| {
+        drop_path(results, "/teaching/handwritten")
+    })?;
+    refused_cost("absent teaching listed", |_, results| {
+        put(results, "/teaching/absent", json!([]))
+    })?;
+    refused_cost("teaching dropped", |_, results| {
+        drop_path(results, "/teaching")
+    })?;
+    refused_cost("costs dropped", |plan, _| drop_path(plan, "/costs"))?;
+    refused_cost("cost is null", receipt_field("cost", Value::Null))?;
+    refused_cost("cost is negative", receipt_field("cost", json!(-1)))?;
+    refused_cost("cost is a flag", receipt_field("cost", json!(true)))?;
+    refused_cost(
+        "receipt model differs",
+        receipt_field("models", json!(["n"])),
+    )?;
+    refused_cost("receipt has no model", receipt_field("models", json!([])))?;
+    refused_cost(
+        "receipt provider differs",
+        receipt_field("provider", json!("q")),
+    )?;
+    refused_cost("receipt id is empty", receipt_field("id", json!("")))?;
+    refused_cost("prompt is negative", receipt_field("prompt", json!(-1)))?;
+    refused_cost(
+        "cached prompt exceeds prompt",
+        receipt_field("cache", json!({"cached_tokens": 101})),
+    )?;
+    refused_cost("teaching provider dropped", |_, results| {
+        drop_path(results, "/teaching/candidate/0/provider")
+    })?;
+    refused_cost("teaching cost is text", |_, results| {
+        put(results, "/teaching/candidate/0/cost", json!("1"))
+    })?;
+    refused_cost("an arm reports no cost", |_, results| {
+        for row in rows_mut(results)? {
+            if row.get("arm").and_then(Value::as_str) == Some("absent") {
+                put(row, "/receipts/0/cost", json!(0))?;
+            }
+        }
+        Ok(())
+    })?;
+    refused_cost("uses is zero", |plan, _| put(plan, "/costs/uses", json!(0)))?;
+    refused_cost("uses is a flag", |plan, _| {
+        put(plan, "/costs/uses", json!(true))
+    })?;
+    refused_cost("unsolved price is negative", |plan, _| {
+        put(plan, "/costs/unsolved_cost", json!(-1))
+    })?;
+    refused_cost("unsolved price is a flag", |plan, _| {
+        put(plan, "/costs/unsolved_cost", json!(false))
+    })?;
+    refused_cost("costs model is empty", |plan, _| {
+        put(plan, "/costs/model", json!(""))
+    })?;
+    refused_cost("costs has an extra field", |plan, _| {
+        put(plan, "/costs/extra", json!(1))
+    })?;
+    refused_cost("unsolved price dropped", |plan, _| {
+        drop_path(plan, "/costs/unsolved_cost")
+    })?;
+    refused_cost("costs are null", |plan, _| put(plan, "/costs", Value::Null))?;
     Ok(())
 }
