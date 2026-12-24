@@ -161,7 +161,27 @@ Use `python -m evolution.verification.shared_confirmation` with `DIR --contract-
 - **Test:** all three gains must reach the minimum with p strictly below 0.05 / attempts. If rows were retried, the check that counts them against the learned text uses the same cutoff; its p-values are in `against_if_retries_count_against`.
 - **Fixed early:** every ledger starts with a digest made from the contract. After the first ledger is opened, another count is refused, and `rival_confirmation confirm` refuses these ledgers, so a miss cannot be read again at 5%.
 - **Refused before any run:** a campaign without `origins`, or with too few to reach the cutoff even if every origin gains. Tied origins add no evidence, so plan spare ones.
-- **Not checked:** how many campaigns you run. Give each one the same count, never run more than that, and count every hold. A deleted ledger or a rewritten first line is not detected. The test is still the sign-flip rule, not a test of the average gain.
+- **Not checked:** how many campaigns you run; `campaign_usage` below counts those you list. Give each one the same count, never run more than that, and count every hold. A deleted ledger or a rewritten first line is not detected. The test is still the sign-flip rule, not a test of the average gain.
+
+### Count what the campaigns used
+
+To total the runs and requests of one or more campaigns, ordinary, learned-only or with a shared cutoff:
+
+`python -m evolution.verification.campaign_usage DIR DIGEST [DIR DIGEST ...]`
+
+`DIGEST` is the one the campaign ran under: of `campaign.json`, `learned-selection.json` or `shared-confirmation.json`. The command only reads files and works before, during and after a campaign.
+
+| Field in `total` | Meaning |
+|---|---|
+| `runs` | Every recorded start, whatever became of it |
+| `relaunches` | Those that were a second or later attempt at the same row |
+| `unfinished_runs` | No saved outcome: crashed, interrupted, unusable output or still running. Their requests are unknown |
+| `requests_known` | Requests reported by all other runs, a lower limit |
+| `requests_at_most` | The same plus `max_requests` for each unfinished run. True only if your runner enforces that limit; `null` if a run went over it while another is unfinished |
+
+- **Copies:** a run ID is added once, so a reused `select.jsonl` or an older copy of a folder adds nothing; `copied_runs_not_added` counts them. `campaigns` lists each folder as recorded, so its numbers can add up to more than `total`. Copies that disagree are refused, except that a saved outcome replaces a missing one.
+- **`confirmations_started`:** confirmations with at least one run, finished or not. An exact prefix of another confirmation log counts as an earlier snapshot. If the logs diverge (for example, a restored copy retries a run that finished in the original), both count. Exit 1 if there are more than the smallest `promotion_attempts` among the folders given.
+- **Not included:** money, `matched-baselines` runs, grader controls, runs outside the recorder and folders you did not list. A missing ledger is refused only if its `.locks` folder is still there.
 
 ### Check the grader before paying for runs
 
