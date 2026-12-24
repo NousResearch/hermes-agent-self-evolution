@@ -183,6 +183,21 @@ To total the runs and requests of one or more campaigns, ordinary, learned-only 
 - **`confirmations_started`:** confirmations with at least one run, finished or not. An exact prefix of another confirmation log counts as an earlier snapshot. If the logs diverge (for example, a restored copy retries a run that finished in the original), both count. Exit 1 if there are more than the smallest `promotion_attempts` among the folders given.
 - **Not included:** money, `matched-baselines` runs, grader controls, runs outside the recorder and folders you did not list. A missing ledger is refused only if its `.locks` folder is still there.
 
+### Check how many wrong labels a result can survive
+
+After a confirmation reports `content_supported`, this shows how few wrong pass/fail labels would undo it:
+
+`python -m evolution.verification.label_sensitivity DIR DIGEST`
+
+`DIGEST` is the one the campaign ran under, as for `campaign_usage`. The command only reads files, and uses the campaign's own origins, retry rule and cutoff.
+
+- **`changes`:** the smallest number of confirmation labels, in any arm, that would undo the support. `1` means a single grading mistake could decide the result.
+- **`example`:** one such set, with the recorded labels. Other sets of the same size can exist.
+- **`at_least`, `at_most`:** when the search stops early, `changes` is `null` and the number lies between these. This is common for large panels that survive many changes. Above 24 origins the scorer may sample its p-values, so `at_least` is 1.
+- **Exit codes:** 0 an exact number, 1 no exact number (held, `unknown` or bounds only), 2 refused. A result that is not supported gets no number.
+
+Rechecking the example can show that a result is wrong, but not that it is right: other sets may hold the mistake. Do not edit the ledger after a recheck; correct the grader and start a new campaign on fresh origins. The number says nothing about how likely mistakes are, and one grader bug can change many labels at once. Labels from the selection stage are not covered.
+
 ### Check the grader before paying for runs
 
 A grader that compares rows as a set passes an answer in the wrong order; one that only looks for the expected first rows passes a cut-off answer. Such a campaign can confirm a skill whose answers are wrong. The grader digest does not show this. To check it first, write one `controls.json` per stage, covering every planned task and variant:
