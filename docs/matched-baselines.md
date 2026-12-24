@@ -30,6 +30,24 @@ A scenario counts only when all its variants pass. The candidate must complete s
 | 1 | `unknown` | Some row has no score, and the existing gate said `improved` |
 | 2 | none | Dropped, repeated or extra rows; another skill, settings, grader or gate report; malformed, non-finite or contradictory input |
 
+## Charge what each solved scenario costs (optional)
+
+One more solved scenario can cost many times more. Freeze this in the plan before scoring:
+
+```json
+"costs": {"model": "m", "provider": "p", "uses": 20, "unsolved_cost": null}
+```
+
+- `uses`: how often this panel's amount of work will be done with the skill. Teaching is charged once, the panel `uses` times.
+- Every row adds `receipts`, one per request, including failures and retries: `{"id": "r1", "models": ["m"], "provider": "p", "prompt": 100, "output": 5, "cost": 0.02, "cache": {"cached_tokens": 70}}`. Only an unscored row may have none.
+- `results.json` adds `"teaching": {"candidate": [...], "current": [], "handwritten": []}` with the requests that made each skill, including rejected drafts. A teacher may use another model. An empty list treats that skill as already paid for; the candidate's cannot be empty.
+
+Use one currency. `cost` is the billed amount, so cache reads, writes and misses are already in it. An arm that reports no cost is refused.
+
+With `unsolved_cost: null`, a candidate that costs more per solved scenario than any other arm holds. That rule can refuse a skill that is worth its price on hard tasks, and favours arms that skip them. If you know what finishing an unsolved scenario costs, freeze that price instead: the arms are then compared on spend plus that price per unsolved scenario. `pays_from_unsolved_cost` gives the price from which the candidate is no dearer than each arm. Choose the rule before scoring. Ties pass.
+
+Costs can only add a `hold`. The four arms must still pass every check above. Wrong answers and abstentions count the same. Missing receipts cannot be detected. Unequal cache warm-up between arms shifts the bill; compare `cached` with `prompt`. Totals from one panel have sampling error, so repeat a close result.
+
 ## What the existing gate must show
 
 A recorded refusal always stands, including one from a run that stopped before it had a candidate. A `no_change` run has no edit to compare, so its plan is refused.
