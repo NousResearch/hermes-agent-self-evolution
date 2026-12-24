@@ -2061,7 +2061,9 @@ or teardown. Compare `nodes` across broken and repaired versions with the same t
 identical node sets, every expected failure covered on both sides and passing on the repair,
 and no nonstandard outcomes, retries or fixture errors. `repair-outcome` accepts tests skipped in
 setup only when exactly the same nodes skip on both sides; they are neither targets nor required
-passes. Other gates still refuse skips. Check compatibility separately.
+passes. Its `skipped` field counts required tests that ran on neither side: `missing: 0` does not
+cover them, and `repair_only` says nothing about them. Other gates still refuse skips. Check
+compatibility separately.
 Never count missing reports or empty `failed` alone as success.
 
 This narrows the search for reproductions, not proof of causation or a trust boundary. Use
@@ -2574,8 +2576,9 @@ plus a comment as a control), then grades fix and control with
 `repair-outcome`. Exit 0 only when the fix is `repair_only` and the control
 repeats the broken run's per-test outcomes exactly (`control_reproduced`): a control
 with a new skip, xfail, fixture error, failure or missing test shows an unstable
-baseline, not a held control. Every collected test must run, so a session that
-stops early is refused. SOURCE, `--also` files and any `--overlay REL=FILE` are restored byte for byte.
+baseline, not a held control. Every collected test must run or skip in setup, so a session that
+stops early is refused. `nodes` includes skipped tests; `skipped` counts them for each
+run. Read both before treating a credited fix as full-suite evidence. SOURCE, `--also` files and any `--overlay REL=FILE` are restored byte for byte.
 For these files and their tracked symlink aliases, local cached
 bytecode (`__pycache__/<name>.*.pyc`) is deleted before each run and at the end,
 so a subprocess cannot run another version of the file; Python rebuilds it on the

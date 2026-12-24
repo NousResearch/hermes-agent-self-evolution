@@ -67,6 +67,7 @@ def compare(*, required, targets, baseline, candidate):
     result = dict(scope, order_changed=before["execution_order"] != after["execution_order"],
                   unresolved=len(red & failed), regressions=len((inventory - red) & failed),
                   extra=len(after["nodes"].keys() - set(required)),
+                  skipped=len(_skipped(before)),  # required, but ran on neither side
                   lost_coverage=len(set(before["covered"]) - set(after["covered"])),
                   same_source=before["source_sha256"] == after["source_sha256"])
     if (scope["decision"] == "scope_only" and not result["order_changed"]
