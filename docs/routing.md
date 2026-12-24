@@ -99,7 +99,19 @@ must ensure that their evidence actually belongs to the catalog being scored;
 the gate cannot establish that from answer values alone.
 For repeated query text, supply one JSONL row per observed ID, for example
 `{"id":"a","output":"NONE"}`. Missing IDs score as unknown. Query-only
-rows are ambiguous for repeated requests and raise an error. Never tune
+rows are ambiguous for repeated requests and raise an error.
+
+An ID alone does not show which request was answered: editing a query keeps its
+ID. Record what each output answered, in the fields `order --collect` writes:
+`dataset` (`RoutingDataset.digest()` of the scored split), `catalog`
+(`SkillCatalog.digest()`), `arm` and `model`. Each of these fields must agree
+across matched rows if supplied. `requested` is optional on each row; when
+present it must equal `model`. A digest for another split or listing, mixed
+arms or mixed models makes `eval` exit 2. In the `replay` report,
+`dataset_bound: true` means the matched predictions carry the scored split's
+digest. It does not verify prompt contents or coverage: missing predictions
+still score as unknown. Legacy files without that digest report `false`. To rescore old outputs after correcting only a label, supply `id`,
+`query` and `catalog` without `dataset`: the query text is still checked. Never tune
 descriptions against `test`; use `train`/`dev` and pin the test digest.
 
 ## Replay pins

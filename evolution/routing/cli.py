@@ -121,10 +121,17 @@ def main(argv=None) -> int:
         print(f"error: split {args.split!r} is empty", file=sys.stderr)
         return 2
     if args.cmd == "eval":
-        m = evaluate(split, catalog, selector)
+        replay = {}
+        try:
+            if args.predictions:
+                replay["replay"] = selector.provenance(split.examples, catalog)
+            m = evaluate(split, catalog, selector)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         _emit({"split": args.split, "split_digest": split.digest(),
                "selector": {"threshold": getattr(selector, "threshold", None), "margin": getattr(selector, "margin", None)},
-               **m.as_dict()}, args.output)
+               **replay, **m.as_dict()}, args.output)
         return 0
     # compare
     try:
