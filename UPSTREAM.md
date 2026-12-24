@@ -1,11 +1,39 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`a808462aca12` (2026-12-23). The previous recorded snapshot was
-`d87b23c37990`.
+`f6a2aa654a14` (2026-12-23). The previous recorded snapshot was
+`a808462aca12`.
 
 ## Recorded delta
 
+- `a808462a..f6a2aa65` is **verified** as PRs #565-#566 (`f6a2aa654a14`,
+  `f6a2aa654a14d83ae70d91b8e9c460beb1dcd84e`; 2 commits, 1 upstream Python
+  module added and 1 extended, both ported in Rust):
+  - PR #565 (`5de8947`, merge `2d37a61`): binding declared grader helpers to
+    campaign checks
+    (`docs/content-placebo.md` gained the helper bullet and the helper limits
+    in the grader-controls paragraph;
+    `hermes-evolve-verification::grader_controls` accepts repeated
+    `--helper FILE` arguments, records the absolute path and SHA-256 digest of
+    the grader and every declared helper in a `files` object, validates every
+    such path with `ensure_no_symlink_components` and a bounded regular-file
+    read, refuses a change during the controls run, and makes `check_report`
+    refuse a report whose recorded file changed or moved;
+    `grader_controls_contracts` covers changed, removed and edited helpers,
+    files recorded only when named, a helper edited while the controls run,
+    and symlinked helpers).
+  - PR #566 (`a5fe0f2`, merge `f6a2aa6`): estimating skill confirmation power
+    by independent origin
+    (`docs/content-placebo.md` gained the "Check the number of origins before
+    paying for runs" section;
+    `hermes-evolve-verification::power_ceiling` computes the exact mean-null
+    power limit and the origins needed for a steady gain, reports the separate
+    sign-flip null, refuses gains or losses outside whole points from 1 to
+    100, and exposes `evolve verify power-ceiling DIR --campaign-sha256
+    DIGEST --gain-points N [--max-loss-points N]`; `power_ceiling_contracts`
+    covers the known origin counts, exact integer arithmetic, the too-few and
+    sufficient origin boundaries, sibling counting, both nulls, the shipped
+    flip rule, declared losses, unusable requests, and the no-write contract).
 - `d87b23c..a808462a` is **verified** as PR #564 (`a808462aca12`,
   `a808462aca12b6d7af75af762cdd56d77e9df43f`; 1 commit, 2 upstream Python
   modules ported in Rust):

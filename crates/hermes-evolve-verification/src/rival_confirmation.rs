@@ -137,6 +137,12 @@ impl Rival {
         self.units.as_ref().map(|units| units.select.as_slice())
     }
 
+    /// The confirmation panel's independent origin groups, when the campaign
+    /// declares origins.
+    pub(crate) fn confirm_units(&self) -> Option<&[Vec<String>]> {
+        self.units.as_ref().map(|units| units.confirm.as_slice())
+    }
+
     /// The number of independent origin groups of each stage, when the
     /// campaign declares origins.
     pub(crate) fn unit_counts(&self) -> Result<Option<Value>> {

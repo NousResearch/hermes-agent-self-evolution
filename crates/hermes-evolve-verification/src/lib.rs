@@ -53,6 +53,8 @@ pub mod paired_gain;
 pub mod patch_union;
 /// Minimum diagnostic panel selection with failure-preserving splits.
 pub mod placement;
+/// Confirmation power limits by independent origin.
+pub mod power_ceiling;
 /// Pure pytest evidence digest helpers.
 pub mod pytest_evidence;
 /// Pytest freshness and snapshot comparisons.

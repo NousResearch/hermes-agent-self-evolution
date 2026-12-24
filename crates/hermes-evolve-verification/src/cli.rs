@@ -1918,6 +1918,16 @@ fn dispatch(transport: &dyn CliTransport, command: &str, rest: &[String]) -> Res
             stderr: outcome.stderr,
         });
     }
+    if command == "power-ceiling" {
+        // The planner reads a pinned campaign and writes nothing, so it owns
+        // the filesystem directly instead of the injected transport.
+        let outcome = crate::power_ceiling::run_with_output(rest);
+        return Ok(CliOutcome {
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        });
+    }
     if command == "learned-selection" {
         // The selection recorder opens ledgers and launches real commands,
         // so it owns the filesystem directly instead of the injected

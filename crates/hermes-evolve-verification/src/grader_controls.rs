@@ -5,8 +5,10 @@
 //! grader whose digest the plan pins against every declared good and bad
 //! answer of every planned task and variant. CMD must run FILE. It is called
 //! once per answer as `CMD... TASK VARIANT` with the answer on standard
-//! input, and prints true or false. Runs no model. Exit codes: 0 every bad
-//! answer failed and every good one passed; 1 hold; 2 refused.
+//! input, and prints true or false. Name every other file the verdict depends
+//! on with `--helper FILE` to have later campaign commands refuse if one
+//! changed. Runs no model. Exit codes: 0 every bad answer failed and every
+//! good one passed; 1 hold; 2 refused.
 
 use std::collections::BTreeSet;
 use std::io::{Read as _, Write as _};
@@ -22,8 +24,10 @@ use crate::attempt_ledger::LedgerOutcome;
 use crate::content_placebo::{check_placebo_plan, is_name_list};
 use crate::error::{Result, VerificationError};
 use crate::harness::sha256;
-use crate::json::{dumps_default, parse_unique};
-use crate::util::{MAX_DOCUMENT_BYTES, read_bounded};
+use crate::json::{dumps_default, is_sha256, parse_unique};
+use crate::util::{
+    MAX_DOCUMENT_BYTES, absolute_lexical, ensure_no_symlink_components, read_bounded,
+};
 
 /// Limit of the claim supported by this report.
 pub const SCOPE: &str =
@@ -453,6 +457,40 @@ pub fn run(plan: &Value, controls: &Value, command: &[String]) -> Result<Value> 
     Ok(Value::Object(report))
 }
 
+/// Read one declared grader or helper file without following a symbolic link
+/// at any component, and return its absolute path and digest.
+///
+/// The path is checked again after the bounded read, so a component swapped
+/// for a symbolic link while the bytes were read fails closed instead of
+/// escaping the declared file.
+fn file_digest(path: &Path) -> Result<(String, String)> {
+    ensure_no_symlink_components(path)?;
+    let absolute = absolute_lexical(path)?;
+    let name = absolute
+        .to_str()
+        .ok_or_else(|| value_error("a grader file path is not valid utf-8"))?
+        .to_owned();
+    let bytes = read_bounded(path, MAX_DOCUMENT_BYTES).map_err(|error| match error {
+        VerificationError::Io(io) => VerificationError::Io(std::io::Error::new(
+            io.kind(),
+            format!("{}: {io}", path.display()),
+        )),
+        other => other,
+    })?;
+    ensure_no_symlink_components(path)?;
+    Ok((name, sha256(&bytes)))
+}
+
+/// The absolute path and digest of every declared grader or helper file.
+fn file_digests(paths: &[PathBuf]) -> Result<Map<String, Value>> {
+    let mut digests = Map::new();
+    for path in paths {
+        let (name, digest) = file_digest(path)?;
+        digests.insert(name, Value::from(digest));
+    }
+    Ok(digests)
+}
+
 /// Refuse a stage whose grader was not shown to work on every planned task
 /// and variant.
 ///
@@ -496,6 +534,25 @@ pub fn check_report(report: &Value, plan: &Value) -> Result<()> {
             held.join(", ")
         )));
     }
+    if let Some(files) = object.get("files") {
+        let files = files
+            .as_object()
+            .filter(|files| files.values().all(is_sha256))
+            .ok_or_else(|| value_error("grader controls record malformed file digests"))?;
+        let mut changed: Vec<String> = Vec::new();
+        for (path, digest) in files {
+            let (_, now) = file_digest(Path::new(path))?;
+            if digest.as_str() != Some(now.as_str()) {
+                changed.push(path.clone());
+            }
+        }
+        if !changed.is_empty() {
+            return Err(value_error(format!(
+                "changed since the grader controls ran: {}",
+                changed.join(", ")
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -504,6 +561,7 @@ struct GraderArgs {
     controls: PathBuf,
     plan: PathBuf,
     grader: String,
+    helpers: Vec<PathBuf>,
     command: Vec<String>,
 }
 
@@ -511,6 +569,7 @@ fn parse_grader_args(tokens: &[String]) -> Result<GraderArgs> {
     let mut controls: Option<String> = None;
     let mut plan: Option<String> = None;
     let mut grader: Option<String> = None;
+    let mut helpers: Vec<PathBuf> = Vec::new();
     let mut command: Vec<String> = Vec::new();
     let mut index = 0_usize;
     while index < tokens.len() {
@@ -524,7 +583,7 @@ fn parse_grader_args(tokens: &[String]) -> Result<GraderArgs> {
                 Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
                 None => (rest.to_owned(), None),
             };
-            if !matches!(name.as_str(), "plan" | "grader") {
+            if !matches!(name.as_str(), "plan" | "grader" | "helper") {
                 return Err(value_error(format!("unrecognized option: --{name}")));
             }
             let value = if let Some(value) = inline {
@@ -537,13 +596,17 @@ fn parse_grader_args(tokens: &[String]) -> Result<GraderArgs> {
                 index += 2;
                 value.clone()
             };
-            let slot = if name == "plan" {
-                &mut plan
+            if name == "helper" {
+                helpers.push(PathBuf::from(value));
             } else {
-                &mut grader
-            };
-            if slot.replace(value).is_some() {
-                return Err(value_error(format!("repeated option --{name}")));
+                let slot = if name == "plan" {
+                    &mut plan
+                } else {
+                    &mut grader
+                };
+                if slot.replace(value).is_some() {
+                    return Err(value_error(format!("repeated option --{name}")));
+                }
             }
         } else {
             if controls.is_some() {
@@ -562,15 +625,27 @@ fn parse_grader_args(tokens: &[String]) -> Result<GraderArgs> {
         ),
         plan: PathBuf::from(plan.ok_or_else(|| value_error("missing required option --plan"))?),
         grader: grader.ok_or_else(|| value_error("missing required option --grader"))?,
+        helpers,
         command,
     })
 }
 
+/// Refuse when any recorded file digest no longer matches its file.
+fn verify_file_digests(files: &Map<String, Value>) -> Result<()> {
+    for (path, digest) in files {
+        let (_, now) = file_digest(Path::new(path))?;
+        if digest.as_str() != Some(now.as_str()) {
+            return Err(value_error("a grader file changed while the controls ran"));
+        }
+    }
+    Ok(())
+}
+
 /// Run the grader-controls command and capture its output.
 ///
-/// `controls.json --plan plan.json --grader FILE -- CMD...` prints one
-/// report and exits 0 when every bad answer failed and every good one
-/// passed, 1 on hold, and 2 on refusal.
+/// `controls.json --plan plan.json --grader FILE [--helper FILE]... -- CMD...`
+/// prints one report and exits 0 when every bad answer failed and every good
+/// one passed, 1 on hold, and 2 on refusal.
 pub fn run_with_output(args: &[String]) -> LedgerOutcome {
     let result = (|| -> Result<LedgerOutcome> {
         let parsed = parse_grader_args(args)?;
@@ -586,7 +661,9 @@ pub fn run_with_output(args: &[String]) -> LedgerOutcome {
         if !parsed.command.iter().any(|token| token == &parsed.grader) {
             return Err(value_error("the command does not run the grader file"));
         }
-        let grader_bytes = read_bounded(Path::new(&parsed.grader), MAX_DOCUMENT_BYTES)?;
+        let grader_path = Path::new(&parsed.grader);
+        ensure_no_symlink_components(grader_path)?;
+        let grader_bytes = read_bounded(grader_path, MAX_DOCUMENT_BYTES)?;
         let planned = plan
             .get("grader_sha256")
             .and_then(Value::as_str)
@@ -594,9 +671,25 @@ pub fn run_with_output(args: &[String]) -> LedgerOutcome {
         if sha256(&grader_bytes) != planned {
             return Err(value_error("grader is not the planned one"));
         }
+        // Record the grader and every named helper before any grader runs, so
+        // a change during the controls is refused rather than reported.
+        let files = if parsed.helpers.is_empty() {
+            None
+        } else {
+            let mut paths = Vec::with_capacity(parsed.helpers.len() + 1);
+            paths.push(grader_path.to_path_buf());
+            paths.extend(parsed.helpers.iter().cloned());
+            Some(file_digests(&paths)?)
+        };
         let mut report = run(&plan, &controls, &parsed.command)?;
+        if let Some(files) = &files {
+            verify_file_digests(files)?;
+        }
         if let Some(object) = report.as_object_mut() {
             object.insert("controls_sha256".to_owned(), Value::from(sha256(&raw)));
+            if let Some(files) = files {
+                object.insert("files".to_owned(), Value::Object(files));
+            }
         }
         let hold = report.get("decision").and_then(Value::as_str) == Some("hold");
         Ok(LedgerOutcome {

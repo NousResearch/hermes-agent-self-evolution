@@ -83,6 +83,32 @@ esac
     Ok(path)
 }
 
+/// A grader that sources `rows.sh` and compares the answer with `key.txt`.
+const HELPED_GRADER: &str = r#"#!/bin/sh
+answer=$(cat; printf x)
+answer=${answer%x}
+. "$(dirname "$0")/rows.sh"
+want=$(cat "$(dirname "$0")/key.txt"; printf x)
+want=${want%x}
+if same "$answer" "$want"; then echo true; else echo false; fi
+"#;
+/// The exact comparison helper.
+const ROWS: &str = "same() { [ \"$1\" = \"$2\" ]; }\n";
+/// A comparison that ignores line order, so a swapped answer passes.
+const BLIND: &str =
+    "same() { [ \"$(printf '%s\\n' \"$1\" | sort)\" = \"$(printf '%s\\n' \"$2\" | sort)\" ]; }\n";
+/// An answer with the same rows in another order.
+const SWAPPED: &str = "name,size\nc,1\nb,2\na,3\n";
+
+/// Write a shell grader whose verdict depends on `rows.sh` and `key.txt`.
+fn write_helped_grader(dir: &Path) -> TestResult<PathBuf> {
+    fs::write(dir.join("rows.sh"), ROWS)?;
+    fs::write(dir.join("key.txt"), GOOD)?;
+    let grader = dir.join("grade.sh");
+    fs::write(&grader, HELPED_GRADER)?;
+    Ok(grader)
+}
+
 /// A valid placebo plan whose tasks and variants the controls must cover.
 fn controls_plan() -> Value {
     let mut families = Map::new();
@@ -167,20 +193,20 @@ fn whole_controls(plan: &Value, cell: &Value) -> TestResult<Value> {
 /// Write the grader, plan and controls, run the grader-controls command,
 /// and return its exit code with the parsed report or error text.
 #[allow(clippy::too_many_arguments)]
-fn check(
+fn check_with(
     dir: &Path,
-    mode: &str,
+    grader: &Path,
     cell: &Value,
     whole: Option<Value>,
     plan: Option<Value>,
     command: Option<Vec<String>>,
     pin: Option<&str>,
+    helpers: &[PathBuf],
 ) -> TestResult<(i32, Result<Value, String>)> {
-    let grader = write_grader(dir, mode)?;
     let mut plan = plan.unwrap_or_else(controls_plan);
     let digest = match pin {
         Some(pin) => pin.to_owned(),
-        None => sha256(&fs::read(&grader)?),
+        None => sha256(&fs::read(grader)?),
     };
     if let Some(object) = plan.as_object_mut() {
         object.insert("grader_sha256".to_owned(), json!(digest));
@@ -200,8 +226,12 @@ fn check(
         plan_path.display().to_string(),
         "--grader".to_owned(),
         grader.display().to_string(),
-        "--".to_owned(),
     ];
+    for helper in helpers {
+        args.push("--helper".to_owned());
+        args.push(helper.display().to_string());
+    }
+    args.push("--".to_owned());
     args.extend(command);
     let outcome = controls_run(&args);
     let parsed = if outcome.exit_code < 2 {
@@ -210,6 +240,21 @@ fn check(
         Err(outcome.stderr.trim_end().to_owned())
     };
     Ok((outcome.exit_code, parsed))
+}
+
+/// Write the scripted grader, then run the grader-controls command.
+#[allow(clippy::too_many_arguments)]
+fn check(
+    dir: &Path,
+    mode: &str,
+    cell: &Value,
+    whole: Option<Value>,
+    plan: Option<Value>,
+    command: Option<Vec<String>>,
+    pin: Option<&str>,
+) -> TestResult<(i32, Result<Value, String>)> {
+    let grader = write_grader(dir, mode)?;
+    check_with(dir, &grader, cell, whole, plan, command, pin, &[])
 }
 
 /// Run the grader-controls command on the default plan and controls.
@@ -778,8 +823,34 @@ impl Graded {
     /// record the grader control reports of both stages.
     fn new(mode: &str) -> TestResult<Self> {
         let dir = TempDir::new()?;
-        let root = dir.path().join("campaign");
         let grader = write_grader(dir.path(), mode)?;
+        Self::with_grader(dir, grader, &[])
+    }
+
+    /// Build a sealed campaign scored by the helped grader, recording the
+    /// named helper files in both stage control reports.
+    fn helped(helpers: &[&str]) -> TestResult<Self> {
+        let dir = TempDir::new()?;
+        let grader = write_helped_grader(dir.path())?;
+        let helpers: Vec<PathBuf> = helpers.iter().map(|name| dir.path().join(*name)).collect();
+        let mut camp = Self::with_grader(dir, grader, &helpers)?;
+        let select = camp
+            .reports
+            .get("select")
+            .cloned()
+            .ok_or_else(|| failure("missing select report"))?;
+        let confirm = camp
+            .reports
+            .get("confirm")
+            .cloned()
+            .ok_or_else(|| failure("missing confirm report"))?;
+        camp.use_reports(select, confirm)?;
+        Ok(camp)
+    }
+
+    /// Build a sealed campaign around one grader file and its helpers.
+    fn with_grader(dir: TempDir, grader: PathBuf, helpers: &[PathBuf]) -> TestResult<Self> {
+        let root = dir.path().join("campaign");
         let run = write_run_script(dir.path())?;
         let grader_digest = sha256(&fs::read(&grader)?);
         let mut ids: BTreeMap<String, BTreeMap<&'static str, Option<String>>> = BTreeMap::new();
@@ -931,7 +1002,16 @@ impl Graded {
             let plan_text =
                 fs::read_to_string(camp.root.join("alpha").join(format!("{stage}.json")))?;
             let plan: Value = serde_json::from_str(&plan_text)?;
-            let (_, report) = check(camp.dir.path(), mode, &cell(), None, Some(plan), None, None)?;
+            let (_, report) = check_with(
+                camp.dir.path(),
+                &camp.grader,
+                &cell(),
+                None,
+                Some(plan),
+                None,
+                None,
+                helpers,
+            )?;
             reports.insert(stage, report.map_err(failure)?);
         }
         camp.reports = reports;
@@ -1188,5 +1268,158 @@ fn incomplete_or_foreign_control_reports_are_refused() -> TestResult {
     camp.controls = Some(controls);
     camp.seal()?;
     assert!(refused(camp.do_cmd("check").1)?.contains("each stage"));
+    Ok(())
+}
+
+#[test]
+fn changed_grader_file_stops_the_campaign() -> TestResult {
+    let cases: [(&str, Option<&str>); 4] = [
+        ("rows.sh", Some(BLIND)),
+        ("key.txt", Some(SWAPPED)),
+        ("grade.sh", Some("#!/bin/sh\necho false\n")),
+        ("rows.sh", None),
+    ];
+    for (name, replacement) in cases {
+        let camp = Graded::helped(&["rows.sh", "key.txt"])?;
+        assert_eq!(camp.do_cmd("check").0, 0, "{name}");
+        let path = camp.dir.path().join(name);
+        let old = fs::read(&path)?;
+        match replacement {
+            Some(text) => fs::write(&path, text)?,
+            None => fs::remove_file(&path)?,
+        }
+        let (code, result) = camp.do_cmd("check");
+        assert_eq!(code, 2, "{name}");
+        let error = refused(result)?;
+        assert!(error.contains(name), "{name}: {error}");
+        fs::write(&path, old)?;
+        assert_eq!(camp.do_cmd("check").0, 0, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn helper_edited_before_confirmation_cannot_confirm_wrong_answers() -> TestResult {
+    let cases: [(&[&str], i32, &str); 2] = [
+        (&[], 0, "content_supported"),
+        (&["rows.sh", "key.txt"], 2, "rows.sh"),
+    ];
+    for (helpers, want_code, want_text) in cases {
+        let camp = Graded::helped(helpers)?;
+        for (name, wins) in [("alpha", 3_u64), ("beta", 6)] {
+            assert_eq!(camp.ledger("new", name, "select", &[]).exit_code, 0);
+            camp.fill(name, "select", wins, GOOD)?;
+        }
+        assert_eq!(camp.do_cmd("select").0, 0);
+        fs::write(camp.dir.path().join("rows.sh"), BLIND)?;
+        camp.fill("beta", "confirm", 6, SWAPPED)?;
+        let (code, result) = camp.do_cmd("confirm");
+        assert_eq!(code, want_code, "{helpers:?}");
+        if want_code == 0 {
+            let got = result.map_err(failure)?;
+            assert_eq!(got["decision"], json!(want_text), "{helpers:?}");
+        } else {
+            assert!(refused(result)?.contains(want_text), "{helpers:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn helpers_are_recorded_only_when_named() -> TestResult {
+    let plain = Graded::helped(&[])?;
+    assert!(
+        plain
+            .reports
+            .values()
+            .all(|report| report.get("files").is_none())
+    );
+    drop(plain);
+
+    let camp = Graded::helped(&["rows.sh"])?;
+    let grade_path = camp.dir.path().join("grade.sh");
+    let rows_path = camp.dir.path().join("rows.sh");
+    let mut expected = Map::new();
+    expected.insert(
+        grade_path.display().to_string(),
+        json!(sha256(&fs::read(&grade_path)?)),
+    );
+    expected.insert(
+        rows_path.display().to_string(),
+        json!(sha256(&fs::read(&rows_path)?)),
+    );
+    let expected = Value::Object(expected);
+    for report in camp.reports.values() {
+        assert_eq!(report["files"], expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn helper_edited_while_the_controls_run_is_refused() -> TestResult {
+    let dir = TempDir::new()?;
+    let grader = write_grader(dir.path(), "strict")?;
+    let script = fs::read_to_string(&grader)?.replacen(
+        "#!/bin/sh\n",
+        "#!/bin/sh\nprintf '#' >> \"$(dirname \"$0\")/log.txt\"\n",
+        1,
+    );
+    fs::write(&grader, script)?;
+    let helper = dir.path().join("log.txt");
+    fs::write(&helper, "")?;
+    let (code, result) = check_with(
+        dir.path(),
+        &grader,
+        &cell(),
+        None,
+        None,
+        None,
+        None,
+        &[helper],
+    )?;
+    assert_eq!(code, 2);
+    assert!(refused(result)?.contains("while the controls ran"));
+    Ok(())
+}
+
+#[test]
+fn symlinked_declared_helper_is_refused() -> TestResult {
+    let dir = TempDir::new()?;
+    let grader = write_helped_grader(dir.path())?;
+    let target = dir.path().join("outside.txt");
+    fs::write(&target, "outside")?;
+    let leaf = dir.path().join("linked.txt");
+    std::os::unix::fs::symlink(&target, &leaf)?;
+    let (code, result) = check_with(
+        dir.path(),
+        &grader,
+        &cell(),
+        None,
+        None,
+        None,
+        None,
+        &[leaf],
+    )?;
+    assert_eq!(code, 2);
+    assert!(refused(result)?.contains("symbolic link"));
+
+    let outside = TempDir::new()?;
+    let target = outside.path().join("helper.txt");
+    fs::write(&target, "helper")?;
+    let ancestor = dir.path().join("linked-dir");
+    std::os::unix::fs::symlink(outside.path(), &ancestor)?;
+    let nested = ancestor.join("helper.txt");
+    let (code, result) = check_with(
+        dir.path(),
+        &grader,
+        &cell(),
+        None,
+        None,
+        None,
+        None,
+        &[nested],
+    )?;
+    assert_eq!(code, 2);
+    assert!(refused(result)?.contains("symbolic link"));
     Ok(())
 }
