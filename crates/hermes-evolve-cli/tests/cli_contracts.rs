@@ -295,6 +295,273 @@ fn lesson_probes_cli_second_discriminating_probe_covers_the_passage() {
 }
 
 #[test]
+fn lesson_probes_cli_refuses_stale_report_when_no_sidecar_ran() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let baseline = root.join("stale").join("SKILL.md");
+    let candidate = root.join("stale-candidate.md");
+    let sidecar = root.join("stale").join("SKILL.probes.jsonl");
+    let report_path = root.join("stale-report.json");
+    write_fixture(&baseline, PROBE_SKILL);
+    write_fixture(&candidate, PROBE_SKILL);
+    write_fixture(&sidecar, COVERED_PROBE_SIDECAR);
+    let baseline_text = path_text(&baseline);
+    let candidate_text = path_text(&candidate);
+    let report_text = path_text(&report_path);
+
+    let first = invoke(&[
+        "lesson-probes",
+        "--baseline",
+        baseline_text.as_str(),
+        "--candidate",
+        candidate_text.as_str(),
+        "--report",
+        report_text.as_str(),
+    ]);
+    assert_eq!(first.code, 0);
+    assert_eq!(first.stderr, "");
+    let Ok(written) = std::fs::read(&report_path) else {
+        panic!("missing report file at {}", report_path.display());
+    };
+    assert_ne!(written.len(), 0);
+
+    assert!(
+        std::fs::remove_file(&sidecar).is_ok(),
+        "failed to remove fixture sidecar"
+    );
+
+    let refused = invoke(&[
+        "lesson-probes",
+        "--baseline",
+        baseline_text.as_str(),
+        "--candidate",
+        candidate_text.as_str(),
+        "--report",
+        report_text.as_str(),
+    ]);
+    assert_eq!(refused.code, ExitCode::Usage.code());
+    assert_eq!(refused.stderr, "");
+    assert!(refused.stdout.contains("no probe sidecar at"));
+    assert!(
+        refused.stdout.contains("REFUSED no probes ran"),
+        "missing refusal line: {}",
+        refused.stdout
+    );
+    let Ok(unchanged) = std::fs::read(&report_path) else {
+        panic!("missing report file at {}", report_path.display());
+    };
+    assert_eq!(unchanged, written);
+
+    let json_refused = invoke(&[
+        "--json",
+        "lesson-probes",
+        "--baseline",
+        baseline_text.as_str(),
+        "--candidate",
+        candidate_text.as_str(),
+        "--report",
+        report_text.as_str(),
+    ]);
+    assert_eq!(json_refused.code, ExitCode::Usage.code());
+    assert_eq!(json_refused.stderr, "");
+    assert!(
+        json_refused.stdout.contains("REFUSED no probes ran"),
+        "missing refusal line: {}",
+        json_refused.stdout
+    );
+    let Ok(json_unchanged) = std::fs::read(&report_path) else {
+        panic!("missing report file at {}", report_path.display());
+    };
+    assert_eq!(json_unchanged, written);
+
+    let fresh = root.join("fresh-report.json");
+    let fresh_text = path_text(&fresh);
+    let absent = invoke(&[
+        "lesson-probes",
+        "--baseline",
+        baseline_text.as_str(),
+        "--candidate",
+        candidate_text.as_str(),
+        "--report",
+        fresh_text.as_str(),
+    ]);
+    assert_eq!(absent.code, 0);
+    assert_eq!(absent.stderr, "");
+    assert!(
+        !fresh.exists(),
+        "a run without a sidecar must not write a report at {}",
+        fresh.display()
+    );
+
+    let plain = invoke(&[
+        "lesson-probes",
+        "--baseline",
+        baseline_text.as_str(),
+        "--candidate",
+        candidate_text.as_str(),
+    ]);
+    assert_eq!(plain.code, 0);
+    assert_eq!(plain.stderr, "");
+    assert!(plain.stdout.contains("no probe sidecar at"));
+}
+
+#[test]
+fn lesson_probes_cli_refuses_stale_report_for_missing_probes_path() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let baseline = root.join("typo").join("SKILL.md");
+    let candidate = root.join("typo-candidate.md");
+    let sidecar = root.join("typo").join("SKILL.probes.jsonl");
+    let typo = root.join("typo").join("SKILL.probes.json");
+    let report_path = root.join("typo-report.json");
+    write_fixture(&baseline, PROBE_SKILL);
+    write_fixture(&candidate, PROBE_SKILL);
+    write_fixture(&sidecar, COVERED_PROBE_SIDECAR);
+    let baseline_text = path_text(&baseline);
+    let candidate_text = path_text(&candidate);
+    let typo_text = path_text(&typo);
+    let report_text = path_text(&report_path);
+
+    let first = invoke(&[
+        "lesson-probes",
+        "--baseline",
+        baseline_text.as_str(),
+        "--candidate",
+        candidate_text.as_str(),
+        "--report",
+        report_text.as_str(),
+    ]);
+    assert_eq!(first.code, 0);
+    assert_eq!(first.stderr, "");
+    let Ok(written) = std::fs::read(&report_path) else {
+        panic!("missing report file at {}", report_path.display());
+    };
+    assert_ne!(written.len(), 0);
+
+    let refused = invoke(&[
+        "lesson-probes",
+        "--baseline",
+        baseline_text.as_str(),
+        "--candidate",
+        candidate_text.as_str(),
+        "--probes",
+        typo_text.as_str(),
+        "--report",
+        report_text.as_str(),
+    ]);
+    assert_eq!(refused.code, ExitCode::Usage.code());
+    assert_eq!(refused.stderr, "");
+    assert!(refused.stdout.contains("no probe sidecar at"));
+    assert!(
+        refused.stdout.contains(typo_text.as_str()),
+        "stdout must name the missing probes path: {}",
+        refused.stdout
+    );
+    assert!(
+        refused.stdout.contains("REFUSED no probes ran"),
+        "missing refusal line: {}",
+        refused.stdout
+    );
+    let Ok(unchanged) = std::fs::read(&report_path) else {
+        panic!("missing report file at {}", report_path.display());
+    };
+    assert_eq!(unchanged, written);
+
+    let typo_fresh = root.join("typo-fresh-report.json");
+    let typo_fresh_text = path_text(&typo_fresh);
+    let typo_absent = invoke(&[
+        "lesson-probes",
+        "--baseline",
+        baseline_text.as_str(),
+        "--candidate",
+        candidate_text.as_str(),
+        "--probes",
+        typo_text.as_str(),
+        "--report",
+        typo_fresh_text.as_str(),
+    ]);
+    assert_eq!(typo_absent.code, 0);
+    assert_eq!(typo_absent.stderr, "");
+    assert!(
+        !typo_fresh.exists(),
+        "a typo probes path must not write a fresh report at {}",
+        typo_fresh.display()
+    );
+
+    let typo_plain = invoke(&[
+        "lesson-probes",
+        "--baseline",
+        baseline_text.as_str(),
+        "--candidate",
+        candidate_text.as_str(),
+        "--probes",
+        typo_text.as_str(),
+    ]);
+    assert_eq!(typo_plain.code, 0);
+    assert_eq!(typo_plain.stderr, "");
+    assert!(typo_plain.stdout.contains("no probe sidecar at"));
+    assert!(
+        typo_plain.stdout.contains(typo_text.as_str()),
+        "stdout must name the missing probes path: {}",
+        typo_plain.stdout
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn lesson_probes_cli_refuses_dangling_symlink_report_without_creating_target() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let baseline = root.join("dangling").join("SKILL.md");
+    let candidate = root.join("dangling-candidate.md");
+    let target = root.join("dangling-target.json");
+    let report_path = root.join("dangling-report.json");
+    write_fixture(&baseline, PROBE_SKILL);
+    write_fixture(&candidate, PROBE_SKILL);
+    make_symlink(&target, &report_path);
+    let baseline_text = path_text(&baseline);
+    let candidate_text = path_text(&candidate);
+    let report_text = path_text(&report_path);
+
+    let refused = invoke(&[
+        "lesson-probes",
+        "--baseline",
+        baseline_text.as_str(),
+        "--candidate",
+        candidate_text.as_str(),
+        "--report",
+        report_text.as_str(),
+    ]);
+    assert_eq!(refused.code, ExitCode::Usage.code());
+    assert_eq!(refused.stderr, "");
+    assert!(refused.stdout.contains("no probe sidecar at"));
+    assert!(
+        refused.stdout.contains("REFUSED no probes ran"),
+        "missing refusal line: {}",
+        refused.stdout
+    );
+
+    let Ok(metadata) = std::fs::symlink_metadata(&report_path) else {
+        panic!("missing report symlink at {}", report_path.display());
+    };
+    assert!(
+        metadata.file_type().is_symlink(),
+        "the report path must stay a symlink at {}",
+        report_path.display()
+    );
+    assert_eq!(
+        std::fs::read_link(&report_path).ok(),
+        Some(target.clone()),
+        "the report symlink must keep pointing at the dangling target"
+    );
+    assert!(
+        !target.exists(),
+        "the dangling target must not be created at {}",
+        target.display()
+    );
+}
+
+#[test]
 fn skill_dry_run_rejects_missing_and_invalid_baseline() {
     let temp = temp_dir();
     let root = fixture_root(&temp);

@@ -258,7 +258,9 @@ case. Use an independent execution check for code, not just a required spelling.
 * `evolve lesson-probes --baseline A/SKILL.md --candidate B.md [--probes F] [--report R.json]
   [--responder extractive]` runs the offline extractive check, prints one `  unguarded: <passage>`
   line per unprotected baseline passage before the `PASS`/`FAIL` summary, and exits 0 on pass and
-  2 on fail.
+  2 on fail. With no probe sidecar, nothing runs and no report is written. The command then exits
+  0, or 2 if `--report` already exists, leaving that earlier report unchanged. If `--report`
+  metadata cannot be inspected (a non-`NotFound` error), the command fails closed with exit `1`.
 
 ## Offline efficacy (deterministic, no inference)
 

@@ -669,7 +669,9 @@ impl SmokeDispatch for NousSmokeDispatch<'_> {
 /// command prints one line per outcome, one `unguarded:` line for every
 /// baseline passage without a discriminating probe, and a final `PASS`/`FAIL`
 /// summary. It mirrors the reference exit status: `0` on pass and `2` when the
-/// report does not pass.
+/// report does not pass. With no sidecar, nothing gates and no report is
+/// written; an existing `--report` file is refused with exit `2` and left
+/// unchanged.
 fn run_lesson_probes(args: &LessonProbesArgs, json: bool) -> Result<CommandOutput, CliError> {
     if args.responder.as_str() != "extractive" {
         return Err(CliError::Usage(
@@ -718,6 +720,30 @@ fn run_lesson_probes(args: &LessonProbesArgs, json: bool) -> Result<CommandOutpu
             );
             for line in unguarded_lessons(&baseline.body, &[]) {
                 let _ = writeln!(stdout, "  · {line}");
+            }
+            if let Some(path) = args.report.as_deref() {
+                match std::fs::symlink_metadata(path) {
+                    Ok(_) => {
+                        let _ = writeln!(
+                            stdout,
+                            "REFUSED no probes ran; {} is from an earlier run and was left unchanged",
+                            path.display()
+                        );
+                        return Ok(CommandOutput {
+                            code: ExitCode::Usage,
+                            stdout,
+                            stderr: String::new(),
+                        });
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Ok(CommandOutput {
+                            code: ExitCode::Error,
+                            stdout,
+                            stderr: format!("error: {}: {err}\n", path.display()),
+                        });
+                    }
+                }
             }
             return Ok(CommandOutput {
                 code: ExitCode::Success,
