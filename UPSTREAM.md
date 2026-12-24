@@ -1,12 +1,30 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`04bb6eda8112` (2026-12-24). The previous recorded snapshot was
-`aad05158a609`.
+`aa79534d6dbd` (2026-12-24). The previous recorded snapshot was
+`c1a3312b6d15`.
 
 ## Recorded delta
 
-- `aad05158..04bb6eda8112` is **verified** as PRs #570-#574 and #576-#577
+- `c1a3312b..aa79534d6dbd` is **verified** as PRs #579-#580
+  (`aa79534d6dbd`, `aa79534d6dbd5da538096be53edbf29ce5bdfd25`; 2 first-parent
+  PR merges, 4 commits total; 2 upstream Python verification modules added,
+  both ported in pure Rust):
+  - PR #579 (`50850c1`): modeled compaction input cost gate with complete
+    request coverage (`evolution/verification/compaction_cost.py` ported in
+    `hermes-evolve-verification::compaction_cost` and
+    `evolve verify compaction-cost`, with linear-time offset-based
+    multi-member gzip decoding in `hermes-evolve-factory::gzip`, symlink-free
+    regular-file opening, bounded decompression cap, constant-time SHA-256
+    digest binding, exact Python scalar and numeric key parity without `i64`
+    saturation aliasing, and 22 contract tests in
+    `compaction_cost_contracts`).
+  - PR #580 (`a3f3323`): paired compaction trial summary and decision
+    coverage verification (`evolution/verification/compaction_coverage.py`
+    ported in `hermes-evolve-verification::compaction_coverage`, with 5
+    contract tests in `compaction_coverage_contracts`).
+  - `docs/gates.md` documents both compaction verification gates.
+- Previous delta `aad05158..04bb6eda8112` is **verified** as PRs #570-#574 and #576-#577
   (`04bb6eda8112`, `04bb6eda811214decc8a70ebbaff632aa3796079`; 7 first-parent
   PR merges, 14 commits total; 2 upstream Python modules added, 4 runtime
   Python modules extended, and 1 grading script extended, all ported in Rust):

@@ -4,13 +4,16 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 82 | 0 | 0 | 1 | 83 |
+| 85 | 0 | 0 | 1 | 86 |
 
-Scope: PAR-01 through PAR-83.
+Scope: PAR-01 through PAR-86.
 
-Upstream reference: `04bb6eda8112` (`04bb6eda811214decc8a70ebbaff632aa3796079`).
+Upstream reference: `aa79534d6dbd` (`aa79534d6dbd5da538096be53edbf29ce5bdfd25`).
 
-Current delta: `aad05158..04bb6eda8112` is **verified** with PRs #570-#574 and #576-#577:
+Current delta: `c1a3312b..aa79534d6dbd` is **verified** with PRs #579-#580:
+modeled compaction input cost gate with complete request coverage (`PAR-85`)
+and paired compaction trial summary and decision coverage (`PAR-86`). Previous
+delta `aad05158..04bb6eda8112` is **verified** with PRs #570-#574 and #576-#577:
 confirmation label sensitivity with explicit bounds and explicit file lock
 unlock (`PAR-78`), bounded-width beam search for label sensitivity with exact
 unrounded small-panel fallback (`PAR-79`), paired family regressions
@@ -345,3 +348,5 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-82 | verification | setup skip reporting and required test observations in paired repair grading | verified | PRs #574 (`20c991f`) and #576 (`17612cd`); `verification::repair_outcome::compare_observed` accepts an optional `require_observed` panel key naming a nonempty list of distinct node IDs from `required` chosen before collecting either run, gains an `unobserved` count of those tests skipped or absent in the candidate, holds the repair (exit 1) while any named test stays unobserved, refuses an empty list, null, duplicate or unknown ID with exit 2, leaves the report unchanged without the key, and counts a test as observed only when its body ran, while the `skipped` field counts required tests that ran on neither side so `missing: 0` cannot hide them; `verification::repair_outcome::grade_git_pair_observed` reports per-run setup skips in `skipped`, includes skipped tests in `nodes`, lists skipped named tests in `unobserved` without crediting the fix, and refuses a `--require-observed` node ID missing from any run's collection with exit 2; `evolve verify repair-outcome` accepts the `require_observed` panel key and keeps exit 0, 1 or 2; `verification_contracts` covers repair-outcome setup skips and required observations, git pair per-run skip reporting, and named critical tests that never run; `docs/gates.md` records the observation rules |
 | PAR-83 | command surface | refusing stale lesson-probe reports when no probe sidecar ran | verified | PR #577 (`04bb6eda8112`); `cli::commands::run_lesson_probes` gates nothing and writes no report when no probe sidecar exists, and an existing `--report` file is refused with a `REFUSED` line and exit 2 without modifying the file, including a dangling symlink whose target is never created, while metadata inspection errors fail closed with exit 1; `cli_contracts` covers the stale-report refusal with and without a probes path and the dangling-symlink refusal without creating the target; `docs/probes.md` records the missing-sidecar matrix |
 | PAR-84 | verification | source-row evidence exposure across first replies and follow-up calls | verified | PR #578; `instruments::evidence_exposure` and `evolve verify evidence-exposure` compare paired control and candidate receipts, enforce unique Python-compatible word and number boundaries, score required and stale evidence at first and final calls, and report gains and losses without exporting source text; `evidence_exposure_contracts` covers first exposure, scrolling, plan digest binding, duplicate keys and leakage refusals, while `combining_marks_do_not_extend_python_words`, `spans_detect_overlapping_matches_and_unicode_digit_boundaries` and `browse_results_must_be_arrays_when_present` cover Hebrew, Arabic and Devanagari boundaries, multibyte overlap detection, rejected non-array browse results and missing results defaulting to an empty list |
+| PAR-85 | verification | modeled compaction input cost gate with complete request coverage | verified | PR #579 (`50850c1`); `verification::compaction_cost` and `evolve verify compaction-cost` compare net modeled input cost of a request-shrinking arm across moved compaction windows, stream multi-member gzip ledgers in linear time without tail copying (`factory::gzip::inflate_gzip_member_offset`), enforce symlink-free regular-file opens, byte caps, constant-time SHA-256 digest checks, and exact `i128` scalar key tokenization without `i64::MAX` aliasing; `compaction_cost_contracts` covers 22 contract cases including 2,000 empty gzip members and `2^63` float non-aliasing |
+| PAR-86 | verification | paired compaction trial summary and decision coverage gate | verified | PR #580 (`a3f3323`); `verification::compaction_coverage` verifies every summary and decision in a paired compaction trial, rejects invalid rosters, incomplete grades, and unmatched receipts, and catches masked losses and danger regressions on ties; `compaction_coverage_contracts` covers all 5 contract suites |
