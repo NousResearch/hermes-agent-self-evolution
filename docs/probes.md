@@ -241,6 +241,8 @@ case. Use an independent execution check for code, not just a required spelling.
 * `python -m evolution.skills.lesson_probes --baseline A/SKILL.md --candidate B.md [--probes F] [--report R.json]
   [--responder extractive|model:<id>]` exits 0 on pass and 2 on fail. `extractive` is an offline,
   deterministic stand-in agent: it returns the two skill paragraphs that share the most words with the scenario.
+  With no sidecar nothing runs and no report is written: it exits 0, or 2 if `--report` already exists. That
+  file is from an earlier run and is left unchanged.
 
 ## Offline efficacy (deterministic, no inference)
 

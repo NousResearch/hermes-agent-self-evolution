@@ -900,6 +900,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"no probe sidecar at {path}; nothing gates. Unguarded lesson-like passages:")
             for line in unguarded_lessons(baseline, []):
                 print(f"  · {line}")
+            if a.report and a.report.exists():
+                # Exit 0 would pass an earlier run's verdict off as this candidate's.
+                print(f"REFUSED no probes ran; {a.report} is from an earlier run and was left unchanged")
+                return 2
             return 0
         if a.responder == "extractive":
             responder = extractive_responder
