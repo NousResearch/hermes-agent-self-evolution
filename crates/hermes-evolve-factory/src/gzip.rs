@@ -51,46 +51,102 @@ pub fn inflate_gzip(payload: &[u8], max_length: Option<usize>) -> InflateOutcome
     inflate_gzip_with_hard_limit(payload, max_length, HARD_MAX_DECOMPRESSED_BYTES)
 }
 
+/// Decompress one complete gzip member and report how many input bytes it used.
+///
+/// Unlike [`inflate_gzip`], this does not copy any trailing input into
+/// `unused_data`, so concatenated-member callers can advance an offset and
+/// decode a stream in linear time.
+pub fn inflate_gzip_member_offset(input: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
+    let progress = inflate_gzip_progress(input, Some(limit), HARD_MAX_DECOMPRESSED_BYTES);
+    if let Some(message) = progress.error {
+        return Err(FactoryError::Value(message));
+    }
+    if !progress.eof {
+        let message = if progress.paused {
+            "decompressed output limit reached"
+        } else {
+            "incomplete or damaged gzip file"
+        };
+        return Err(FactoryError::Value(message.to_owned()));
+    }
+    let consumed = progress
+        .unused_start
+        .map_or(input.len(), |start| start.min(input.len()));
+    Ok((progress.output, consumed))
+}
+
+#[derive(Clone, Debug, Default)]
+struct InflateProgress {
+    output: Vec<u8>,
+    eof: bool,
+    paused: bool,
+    unused_start: Option<usize>,
+    unconsumed_start: Option<usize>,
+    error: Option<String>,
+}
+
 fn inflate_gzip_with_hard_limit(
     payload: &[u8],
     max_length: Option<usize>,
     hard_limit: usize,
 ) -> InflateOutcome {
-    let mut outcome = InflateOutcome::default();
+    let progress = inflate_gzip_progress(payload, max_length, hard_limit);
+    let mut outcome = InflateOutcome {
+        output: progress.output,
+        eof: progress.eof,
+        unconsumed_tail: Vec::new(),
+        unused_data: Vec::new(),
+        error: progress.error,
+    };
+    if let Some(start) = progress.unconsumed_start {
+        outcome.unconsumed_tail = payload[start.min(payload.len())..].to_vec();
+    }
+    if let Some(start) = progress.unused_start {
+        outcome.unused_data = payload[start.min(payload.len())..].to_vec();
+    }
+    outcome
+}
+
+fn inflate_gzip_progress(
+    payload: &[u8],
+    max_length: Option<usize>,
+    hard_limit: usize,
+) -> InflateProgress {
+    let mut progress = InflateProgress::default();
     let pause_at = max_length.filter(|cap| *cap > 0 && *cap < hard_limit);
     let bounds = InflateBounds {
         pause_at,
         hard_limit,
     };
     if payload.len() < 2 {
-        return outcome;
+        return progress;
     }
     if payload[0] != 0x1f || payload[1] != 0x8b {
-        outcome.error = Some("incorrect header check".to_owned());
-        outcome.unconsumed_tail = payload[2..].to_vec();
-        return outcome;
+        progress.error = Some("incorrect header check".to_owned());
+        progress.unconsumed_start = Some(2);
+        return progress;
     }
     if payload.len() < 4 {
-        return outcome;
+        return progress;
     }
     if payload[2] != 8 {
-        outcome.error = Some("unknown compression method".to_owned());
-        outcome.unconsumed_tail = payload[4..].to_vec();
-        return outcome;
+        progress.error = Some("unknown compression method".to_owned());
+        progress.unconsumed_start = Some(4);
+        return progress;
     }
     if payload[3] & 0xe0 != 0 {
-        outcome.error = Some("unknown header flags set".to_owned());
-        outcome.unconsumed_tail = payload[4..].to_vec();
-        return outcome;
+        progress.error = Some("unknown header flags set".to_owned());
+        progress.unconsumed_start = Some(4);
+        return progress;
     }
     if payload.len() < 10 {
-        return outcome;
+        return progress;
     }
     let flags = payload[3];
     let mut position = 10_usize;
     if flags & 0x04 != 0 {
         if position + 2 > payload.len() {
-            return outcome;
+            return progress;
         }
         let extra_len = usize::from(u16::from_le_bytes([
             payload[position],
@@ -98,35 +154,35 @@ fn inflate_gzip_with_hard_limit(
         ]));
         position += 2;
         let Some(end) = position.checked_add(extra_len) else {
-            return outcome;
+            return progress;
         };
         if end > payload.len() {
-            return outcome;
+            return progress;
         }
         position = end;
     }
     if flags & 0x08 != 0 {
         let Some(offset) = payload[position..].iter().position(|byte| *byte == 0) else {
-            return outcome;
+            return progress;
         };
         position += offset + 1;
     }
     if flags & 0x10 != 0 {
         let Some(offset) = payload[position..].iter().position(|byte| *byte == 0) else {
-            return outcome;
+            return progress;
         };
         position += offset + 1;
     }
     if flags & 0x02 != 0 {
         if position + 2 > payload.len() {
-            return outcome;
+            return progress;
         }
         let expected = u16::from_le_bytes([payload[position], payload[position + 1]]);
         let actual = (crc32(&payload[..position]) & 0xffff) as u16;
         if expected != actual {
-            outcome.error = Some("header crc mismatch".to_owned());
-            outcome.unconsumed_tail = payload[position + 2..].to_vec();
-            return outcome;
+            progress.error = Some("header crc mismatch".to_owned());
+            progress.unconsumed_start = Some(position + 2);
+            return progress;
         }
         position += 2;
     }
@@ -135,24 +191,29 @@ fn inflate_gzip_with_hard_limit(
     let mut output = Vec::new();
     match inflate_member(payload, &mut reader, &mut output, &bounds) {
         MemberOutcome::Complete { unused_start } => {
-            outcome.output = output;
-            outcome.eof = true;
-            outcome.unused_data = payload[unused_start.min(payload.len())..].to_vec();
+            progress.output = output;
+            progress.eof = true;
+            progress.unused_start = Some(unused_start);
         }
-        MemberOutcome::Paused { tail_start } | MemberOutcome::Truncated { tail_start } => {
-            outcome.output = output;
-            outcome.unconsumed_tail = payload[tail_start.min(payload.len())..].to_vec();
+        MemberOutcome::Paused { tail_start } => {
+            progress.output = output;
+            progress.paused = true;
+            progress.unconsumed_start = Some(tail_start);
+        }
+        MemberOutcome::Truncated { tail_start } => {
+            progress.output = output;
+            progress.unconsumed_start = Some(tail_start);
         }
         MemberOutcome::Corrupt {
             message,
             tail_start,
         } => {
-            outcome.output = output;
-            outcome.error = Some(message.to_owned());
-            outcome.unconsumed_tail = payload[tail_start.min(payload.len())..].to_vec();
+            progress.output = output;
+            progress.error = Some(message.to_owned());
+            progress.unconsumed_start = Some(tail_start);
         }
     }
-    outcome
+    progress
 }
 
 #[derive(Clone, Copy, Debug)]

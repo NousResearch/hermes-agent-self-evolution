@@ -136,7 +136,7 @@ fn exit_flag(flag: bool) -> i32 {
     i32::from(flag)
 }
 
-fn digests_equal(actual: &str, expected: &str) -> bool {
+pub(crate) fn digests_equal(actual: &str, expected: &str) -> bool {
     let actual = <&[u8; 64]>::try_from(actual.as_bytes());
     let expected = <&[u8; 64]>::try_from(expected.as_bytes());
     let (Ok(actual), Ok(expected)) = (actual, expected) else {
@@ -2023,6 +2023,16 @@ fn dispatch(transport: &dyn CliTransport, command: &str, rest: &[String]) -> Res
         // so it owns the filesystem directly instead of the injected
         // transport.
         let outcome = crate::learned_selection::run_with_output(rest);
+        return Ok(CliOutcome {
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        });
+    }
+    if command == "compaction-cost" {
+        // The ledger reader opens plain and gzip JSON Lines files itself, so
+        // it owns the filesystem directly instead of the injected transport.
+        let outcome = crate::compaction_cost::run_with_output(rest);
         return Ok(CliOutcome {
             exit_code: outcome.exit_code,
             stdout: outcome.stdout,

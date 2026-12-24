@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 hermes-evolve-core.workspace = true
+hermes-evolve-factory = { path = "../hermes-evolve-factory" }
 hermes-evolve-instruments = { path = "../hermes-evolve-instruments" }
 hermes-evolve-stats.workspace = true
 hex.workspace = true

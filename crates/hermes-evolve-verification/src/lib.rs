@@ -15,6 +15,10 @@ pub mod attempt_ledger;
 pub mod campaign_usage;
 /// Deterministic command-line interface.
 pub mod cli;
+/// Net modelled input cost of a request-shrinking arm once compaction moves.
+pub mod compaction_cost;
+/// Offline coverage of tool-free compaction trials, not a cost or promotion gate.
+pub mod compaction_coverage;
 /// Learned-text placebo comparison against matched controls.
 pub mod content_placebo;
 /// Exact decimal parsing and adjusted-exponent handling.

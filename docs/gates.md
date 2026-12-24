@@ -1221,6 +1221,50 @@ Freeze prices and matched work externally. Verify outcome parity separately,
 keep actual expenditure and repeat ambiguous comparisons with controlled cache
 conditions before promotion. No live requests or automatic policy changes.
 
+## Check whether smaller requests still pay once compaction moves
+
+Smaller requests reach the compaction trigger later, so a long cached history
+is resent for longer. Repricing stock's own requests misses that cost.
+
+`evolve verify compaction-cost plan.json RUNS.jsonl.gz ... --sha256 DIGEST`
+
+```json
+{"stock":"raw","candidate":"packed","minimum_saving":0.05,
+ "prices":{"base":{"read":0.1,"new":1.25,"summary":1}},
+ "sessions":[[128000,"coding",1821,0]]}
+```
+
+Freeze the plan before scoring. Prices are relative input prices; `sessions` lists
+every `[window, family, seed, rep]`. Each ledger line (plain or gzip) is one run
+with those four fields and `arm`, `trigger`, `T`, `asked`, `ok`, `failed`, `cuts`,
+`sums` and `led`. `led[arm]` lists requests in order as `k`, `q`, `inp` (inclusive
+input), `cached` and `out`; `sums` lists summary calls. The stock run must also
+carry `led[candidate]`: the same requests priced for the candidate.
+
+Record integer `requests_sent` (including retries) and `summaries_sent` separately
+at dispatch in each run. Do not derive them from exported arrays: this would
+hide missing charges. Historical exports without counters are not eligible.
+Each `q` from zero through `T` (final answer inclusive) begins with `k: main`;
+additional `main` or `re` calls within a round are charged. Summaries may run
+ahead of compaction, so the number of cuts is not a summary counter. This
+checks coverage against producer counters, not the accuracy of the producer.
+
+`change` = `matched_change` (same requests, same compactions) + `shift_change`
+(the candidate's own run, including any repeated calls). Sessions are averaged
+within a family, then families equally, separately per window. Exit 0
+(`cheaper_in_model`) needs the minimum saving and no dearer family in every window
+and price set; 1 is `hold`; 2 rejects missing, failed, repeated or incomparable runs.
+
+Compaction timing varies between identical runs. Rerun stock and score the rerun
+as the candidate on the same sessions: a change of similar size is noise, even
+with exit 0. The exit code does not test this.
+
+Requests start with a cold cache and cannot read more than the previous request
+held. This is a price model over saved ledgers, not a provider bill or a
+confidence interval. Output is not priced; compare `output_tokens` and task
+success separately. Every ledger file and the decompressed gzip total are capped
+at 64 MiB, so oversized or expanding ledgers are refused, never read.
+
 ## Screen generation cost before buying an artifact
 
 Run `python -m evolution.verification generation-budget plan.json` before
