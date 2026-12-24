@@ -35,7 +35,7 @@ def _name(x):
 
 
 def check_plan(plan):
-    need(isinstance(plan, dict) and set(plan) - {"costs"} == PLAN, "plan has missing or extra fields")
+    need(isinstance(plan, dict) and set(plan) - {"costs", "groups"} == PLAN, "plan has missing or extra fields")
     need(all(_digest(plan[k]) for k in (*SHARED, "gate_sha256")), "plan needs task, grader, settings and gate digests")
     if "costs" in plan:
         costs = plan["costs"]
@@ -55,6 +55,10 @@ def check_plan(plan):
     for variants in scenarios.values():
         need(isinstance(variants, list) and variants and all(map(_name, variants))
              and len(set(variants)) == len(variants), "each task needs distinct named variants")
+    if "groups" in plan:
+        groups = plan["groups"]
+        need(isinstance(groups, dict) and set(groups) == set(scenarios) and all(map(_name, groups.values())),
+             "groups must give every planned task one named group")
 
 
 def _spend(rows, seen, costs=None):
@@ -145,6 +149,35 @@ def _beyond_noise(old, again, new):
             "old_runs_differ": sorted(differ)}
 
 
+def _grouped(old, again, new, groups, report):
+    """Swap the three runs of a whole group at once, so tasks that share luck within a run count as one draw.
+
+    If the edit changes nothing, each run of a group is the new one a time in three. Its lone passes (or lone failures)
+    are then one of three observed counts, equally likely; the sum over independent groups is enumerated exactly.
+    """
+    everything = set(groups)
+    failed = [everything - run for run in (old, again, new)]
+    for side, runs in (("recovered", (old, again, new)), ("regressed", failed)):
+        ways, observed, best, informative = {0: 1}, 0, 1, 0
+        for name in sorted(set(groups.values())):
+            tasks = {t for t in everything if groups[t] == name}
+            lone = [len(tasks & runs[i] - runs[i - 1] - runs[i - 2]) for i in range(3)]
+            if len(set(lone)) == 1:
+                continue  # no relabelling changes this group
+            informative += 1
+            observed += lone[2]
+            best *= lone.count(max(lone))
+            step = {}
+            for total, count in ways.items():
+                for k in lone:
+                    step[total + k] = step.get(total + k, 0) + count
+            ways = step
+        p = sum(c for total, c in ways.items() if total >= observed) / 3 ** informative
+        report[side].update(p_value=p, beyond_noise=p < ALPHA, informative_groups=informative,
+                            smallest_p_value=best / 3 ** informative)
+    return report
+
+
 def _old_repeat(plan, results, cells, repeat):
     need(isinstance(repeat, dict) and set(repeat) == RESULTS, "old repeat has missing or extra fields")
     need(all(repeat[k] == plan[k] for k in RESULTS - {"rows"}), "old repeat used another task set or grader")
@@ -159,7 +192,11 @@ def _old_repeat(plan, results, cells, repeat):
     if None in used:
         return {**report, "unscored_rows": used.count(None), "recovered": None, "regressed": None, "old_runs_differ": None}
     old, new = (_done(plan, cells, a) for a in ("current", "candidate"))
-    return {**report, "unscored_rows": 0, **_beyond_noise(old, _done(plan, again, "current"), new)}
+    again = _done(plan, again, "current")
+    noise = _beyond_noise(old, again, new)
+    if "groups" in plan:
+        noise = _grouped(old, again, new, plan["groups"], noise)
+    return {**report, "unscored_rows": 0, **noise}
 
 
 def compare(plan, results, gate, repeat=None):
