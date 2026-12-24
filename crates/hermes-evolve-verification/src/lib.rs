@@ -11,6 +11,8 @@ pub mod answer;
 pub mod arxiv;
 /// Pre-launch attempt recording and reconciliation for placebo panels.
 pub mod attempt_ledger;
+/// Read-only campaign run and request totals.
+pub mod campaign_usage;
 /// Deterministic command-line interface.
 pub mod cli;
 /// Learned-text placebo comparison against matched controls.

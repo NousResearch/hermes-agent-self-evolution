@@ -1919,6 +1919,17 @@ fn dispatch(transport: &dyn CliTransport, command: &str, rest: &[String]) -> Res
             stderr: outcome.stderr,
         });
     }
+    if command == "campaign-usage" {
+        // The read-only accountant checks campaign folders and ledgers
+        // itself, so it owns the filesystem directly instead of the
+        // injected transport.
+        let outcome = crate::campaign_usage::run_with_output(rest);
+        return Ok(CliOutcome {
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        });
+    }
     if command == "grader-controls" {
         // The grader runner launches real grader commands, so it owns the
         // filesystem directly instead of the injected transport.

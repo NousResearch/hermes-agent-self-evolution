@@ -1309,3 +1309,80 @@ fn verify_forwards_shared_confirmation_contracts() {
         outcome.stderr
     );
 }
+
+#[test]
+fn verify_forwards_campaign_usage_totals() -> TestResult<()> {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let campaign = root.join("usage-campaign");
+    let contract = shared_campaign(&campaign)?;
+    let campaign_text = path_text(&campaign);
+    let outcome = invoke(&[
+        "verify",
+        "campaign-usage",
+        campaign_text.as_str(),
+        contract.as_str(),
+    ]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(outcome.stderr, "");
+    let report = parse_json(&outcome.stdout);
+    assert_eq!(
+        report["scope"],
+        json!("recorded runs and requests only; no money, and not permission to apply")
+    );
+    assert_eq!(report["total"]["runs"], json!(0));
+    assert_eq!(report["total"]["relaunches"], json!(0));
+    assert_eq!(report["total"]["unfinished_runs"], json!(0));
+    assert_eq!(report["total"]["requests_known"], json!(0));
+    assert_eq!(report["total"]["over_cap_runs"], json!(0));
+    assert_eq!(report["total"]["requests_at_most"], json!(0));
+    assert_eq!(report["confirmations_started"], json!(0));
+    assert_eq!(report["within_declared"], json!(true));
+    assert_eq!(report["copied_runs_not_added"], json!(0));
+    assert_eq!(report["campaigns"][0]["digest"], json!(contract));
+    assert_eq!(report["campaigns"][0]["declared_confirmations"], json!(20));
+    assert_eq!(report["campaigns"][0]["recorded"], json!({}));
+    Ok(())
+}
+
+#[test]
+fn verify_refuses_bad_campaign_usage_arguments() {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let campaign = root.join("usage-refusal-campaign");
+    let Ok(contract) = shared_campaign(&campaign) else {
+        panic!("failed to build the campaign-usage fixture");
+    };
+    let campaign_text = path_text(&campaign);
+
+    let odd = invoke(&["verify", "campaign-usage", campaign_text.as_str()]);
+    assert_eq!(odd.code, 2);
+    assert_eq!(odd.stdout, "");
+    assert!(
+        odd.stderr.contains("give a digest after every folder"),
+        "{}",
+        odd.stderr
+    );
+
+    let mismatch = invoke(&[
+        "verify",
+        "campaign-usage",
+        campaign_text.as_str(),
+        "0".repeat(64).as_str(),
+    ]);
+    assert_eq!(mismatch.code, 2);
+    assert_eq!(mismatch.stdout, "");
+    assert!(
+        mismatch.stderr.contains("digest mismatch"),
+        "{}",
+        mismatch.stderr
+    );
+
+    let ready = invoke(&[
+        "verify",
+        "campaign-usage",
+        campaign_text.as_str(),
+        contract.as_str(),
+    ]);
+    assert_eq!(ready.code, 0, "{}", ready.stderr);
+}

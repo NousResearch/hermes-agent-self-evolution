@@ -299,8 +299,8 @@ pub struct ValidateArgs {
 /// Arguments for `evolve verify`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct VerifyArgs {
-    /// Verification subcommand to run, for example `rival-confirmation` or
-    /// `shared-confirmation`.
+    /// Verification subcommand to run, for example `rival-confirmation`,
+    /// `shared-confirmation` or `campaign-usage`.
     #[arg(value_name = "COMMAND")]
     pub command: String,
     /// Arguments forwarded to the verification subcommand.

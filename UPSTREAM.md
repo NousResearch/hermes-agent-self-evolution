@@ -1,11 +1,33 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`56a9b2a6ff89` (2026-12-23). The previous recorded snapshot was
-`01f07fd70a33`.
+`aad05158a609` (2026-12-24). The previous recorded snapshot was
+`56a9b2a6ff89`.
 
 ## Recorded delta
 
+- `56a9b2a6..aad05158a609` is **verified** as PR #569 (`0f3c68a`,
+  `aad05158a6093c5c1dab2bfe5f6070c8664a7058`; 1 commit, 1 upstream Python
+  module and its verification documentation extended, 1 Python contract
+  module added, all ported in Rust):
+  - PR #569 (`0f3c68a`): reporting campaign runs and request bounds across
+    snapshots and retries (`docs/content-placebo.md` gained the "Count what
+    the campaigns used" section;
+    `evolution/verification/campaign_usage.py` loads campaigns pinned by
+    `campaign.json`, `learned-selection.json` or
+    `shared-confirmation.json`, reads every existing ledger through the
+    rival-confirmation reader, counts every recorded start once by run ID,
+    ignores copied runs while refusing copies that disagree unless one copy
+    lacks a saved outcome, totals known requests and bounds unfinished runs
+    by `max_requests`, counts distinct confirmation histories by exact
+    event prefix, and reports `campaigns`, `total`,
+    `copied_runs_not_added`, `confirmations_started` and `within_declared`
+    with exit 0, 1 or 2; the Rust port mirrors it in
+    `hermes-evolve-verification::campaign_usage` and
+    `evolve verify campaign-usage DIR DIGEST [DIR DIGEST ...]`;
+    `campaign_usage_contracts` ports every upstream case plus symlink
+    refusals for the contract, ledger and campaign folder; `exposed_commands`
+    forwards the command through the CLI).
 - `01f07fd7..56a9b2a6` is **verified** as PR #568 (`56a9b2a6`,
   `56a9b2a6ff8920c082319e3366a8b304a5ec6a22`; 1 commit, 1 upstream Python
   module and its verification documentation extended, 1 Python contract

@@ -113,13 +113,10 @@ fn check_outcome(object: &Map<String, Value>) -> Result<()> {
     if !digests_ok {
         return Err(value_error("outcome needs its digests"));
     }
-    let requests = object
+    object
         .get("requests")
-        .and_then(Value::as_i64)
+        .and_then(Value::as_u64)
         .ok_or_else(|| value_error("requests must be a count"))?;
-    if requests < 0 {
-        return Err(value_error("requests must be a count"));
-    }
     if !matches!(object.get("passed"), Some(Value::Null | Value::Bool(_))) {
         return Err(value_error("passed must be true, false or null"));
     }

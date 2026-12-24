@@ -524,6 +524,29 @@ fn per_arm_total(report: &Value, field: &str) -> Result<u64> {
     Ok(total)
 }
 
+/// Parse one stage ledger from bytes already read and refuse any run ID
+/// already recorded in another ledger.
+pub(crate) fn read_ledger_bytes(
+    raw: &[u8],
+    rival: &Rival,
+    stage: &str,
+    runs: &mut BTreeSet<String>,
+) -> Result<Recorded> {
+    let cells = attempt_ledger::read(raw, rival.plan(stage), rival.plan_sha256(stage))?;
+    for (_, group) in cells.cells() {
+        for one in group {
+            let run = one
+                .get("run")
+                .and_then(Value::as_str)
+                .ok_or_else(|| value_error("run is unnamed or reused"))?;
+            if !runs.insert(run.to_owned()) {
+                return Err(value_error("one run is recorded in two ledgers"));
+            }
+        }
+    }
+    Ok(cells)
+}
+
 /// Read one stage's ledger and refuse any run ID already recorded in another
 /// ledger.
 pub(crate) fn read_ledger(
@@ -536,18 +559,7 @@ pub(crate) fn read_ledger(
         &folder.join(rival.name()).join(format!("{stage}.jsonl")),
         MAX_DOCUMENT_BYTES,
     )?;
-    let cells = attempt_ledger::read(raw.as_slice(), rival.plan(stage), rival.plan_sha256(stage))?;
-    for (_, group) in cells.cells() {
-        for one in group {
-            let run = one
-                .get("run")
-                .and_then(Value::as_str)
-                .ok_or_else(|| value_error("run is unnamed or reused"))?;
-            if !runs.insert(run.to_owned()) {
-                return Err(value_error("one run is recorded in two ledgers"));
-            }
-        }
-    }
+    let cells = read_ledger_bytes(&raw, rival, stage, runs)?;
     Ok((cells, sha256(&raw)))
 }
 
@@ -593,15 +605,20 @@ pub(crate) fn count_values(counts: BTreeMap<String, u64>) -> Value {
 ///
 /// Returns [`VerificationError::Value`] for an unpinned or unsound campaign
 /// and [`VerificationError::Io`] when a pinned file cannot be read.
-#[allow(clippy::cognitive_complexity)]
-#[allow(clippy::too_many_lines)]
 pub fn load(folder: &Path, pin: &str) -> Result<Vec<Rival>> {
     ensure_no_symlink_components(folder)?;
     let raw = read_bounded(&folder.join("campaign.json"), MAX_DOCUMENT_BYTES)?;
-    if !is_sha256_str(pin) || sha256(&raw) != pin {
+    load_document(folder, &raw, pin)
+}
+
+/// Validate a pinned campaign document and return its rivals.
+#[allow(clippy::cognitive_complexity)]
+#[allow(clippy::too_many_lines)]
+pub(crate) fn load_document(folder: &Path, raw: &[u8], pin: &str) -> Result<Vec<Rival>> {
+    if !is_sha256_str(pin) || sha256(raw) != pin {
         return Err(value_error("campaign digest mismatch"));
     }
-    let campaign = parse_document(&raw)?;
+    let campaign = parse_document(raw)?;
     let campaign_object = campaign.as_object().ok_or_else(|| {
         value_error(
             "campaign must list at least two rivals and, optionally, origins and grader_controls",
