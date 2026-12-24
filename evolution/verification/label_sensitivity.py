@@ -10,14 +10,14 @@ import argparse
 import json
 import math
 import sys
-from bisect import bisect_right
 from collections import Counter
 from fractions import Fraction
 from functools import partial
 from hashlib import sha256
+from itertools import combinations_with_replacement
 from pathlib import Path
 
-from evolution.core.stats import _subset_sums
+import numpy as np
 
 from . import attempt_ledger, learned_selection, rival_confirmation, shared_confirmation
 from .content_placebo import ALPHA, ARMS, _cell, _contrast
@@ -25,7 +25,9 @@ from .matched_baselines import need
 
 SCOPE = "recorded confirmation labels only; not an error rate, and not permission to apply"
 EXACT_UNITS = 24  # above this _contrast may sample, and a sampled p-value need not rise as a lead shrinks
-WORK = 2 ** 24  # subset sums per control and count before settling for bounds
+WIDTH = 1000  # partial allocations kept per origin before settling for bounds
+QUICK = 50  # the same for a first look
+GRID = 1000  # steps on each side of zero; finer leads are rounded against the claim, never for it
 
 
 def load(folder, pin):
@@ -84,10 +86,10 @@ def _cells(chain):
     return out
 
 
-def _search(plan, score, control, units, cutoff):
-    """Return (cap, cells, find). Changing `cells`, `cap` labels, misses the minimum gain and no fewer do.
+def _search(plan, score, control, units):
+    """Return (cap, cells, rows). Changing `cells`, `cap` labels, misses the minimum gain and no fewer do.
 
-    find(k, work) returns k or fewer labels that undo this comparison, or None if there are none."""
+    rows: per unit (lead, most lead that k labels can remove for k = 0..cap, the items used), in whole steps."""
     items = _items(plan, score, control, units)
     lead = []
     for one in items:
@@ -107,70 +109,152 @@ def _search(plan, score, control, units, cutoff):
     scale = math.lcm(*(Fraction(x).denominator for x in (*lead, *(lost for one in best for lost, _ in one))))
     rows = sorted(((int(x * scale), [int(lost * scale) for lost, _ in one], [chain for _, chain in one])
                    for x, one in zip(lead, best)), key=lambda x: x[:2])
-    lead, best, chains = zip(*rows)
-    rest = [[0] * (cap + 1)]  # rest[u][k]: most lead k labels can take from units u onward
-    for one in reversed(best):
-        rest.insert(0, [max(one[j] + rest[0][k - j] for j in range(k + 1)) for k in range(cap + 1)])
-    enough, half = math.ceil(Fraction(cutoff) * 2 ** len(lead)), len(lead) // 2
-
-    def find(k, work):
-        known, tests = {}, work // (2 ** half + 512)
-
-        def fails(values, extra=0):
-            """Is p at the cutoff or above? p is the share of unit subsets whose leads sum to zero or less."""
-            key = tuple(values), extra
-            if key not in known:
-                if len(known) >= tests:
-                    raise TimeoutError
-                right = sorted(_subset_sums(values[half:]))
-                known[key] = sum(bisect_right(right, extra - x) for x in _subset_sums(values[:half])) >= enough
-            return known[key]
-
-        def place(u, left, values, spent):
-            """Try every split of `left` labels over units u onward, unless a limit shows that none can work."""
-            # A subset loses at most rest[u][left]; a unit loses at most what every label left would take.
-            if not fails([*values, *lead[u:]], rest[u][left]) or \
-                    not fails(values + [x - b[left] for x, b in zip(lead[u:], best[u:])]):
-                return None
-            if u == len(lead):
-                return spent
-            steps = [n for n in range(left, -1, -1) if not n or best[u][n] > best[u][n - 1]]
-            if u and lead[u] == lead[u - 1] and best[u] == best[u - 1]:
-                steps = [n for n in steps if n <= spent[-1]]  # equal units: one order is enough
-            for n in steps:
-                got = place(u + 1, left - n, [*values, lead[u] - best[u][n]], [*spent, n])
-                if got:
-                    return got
-            return None
-
-        got = place(0, k, [], [])
-        return got and [x for one, n in zip(chains, got) for x in _cells(one[n])]
-    return cap, cells, find
+    return cap, cells, rows
 
 
-def sensitivity(plan, labels, retried, units, cutoff, work=WORK):
+def _tail(rows, top, enough):
+    """Return (low, find) for allocations of up to `top` labels over the units.
+
+    p is the share of unit subsets whose leads sum to zero or less, so support is lost once `enough` subsets do.
+    No allocation of fewer than `low` labels gets there. find(k, width) returns (labels or None, whether that
+    proves there are none)."""
+    n, ks = len(rows), range(top + 1)
+
+    def reach(rows):  # furthest below zero any subset can go
+        most = [0] * (top + 1)
+        for x, best, _ in rows:
+            most = [max(most[k - j] + max(0, best[j] - x) for j in range(k + 1)) for k in ks]
+        return most[top]
+    step = -(-reach(rows) // GRID) or 1
+    if step > 1:  # leads down, losses up: no allocation looks worse than it is
+        rows = [(x // step, [-(-b // step) for b in best], chain) for x, best, chain in rows]
+    edge = reach(rows)
+    size = 2 * edge + 1
+    moves = [[(j, x - best[j]) for j in ks if not j or best[j] > best[j - 1]] for x, best, _ in rows]
+
+    # room[u][k][edge + y]: no k labels on units u onward make more of their subsets sum to y or less. The labels
+    # may be split anew for each choice of the units before, which can only help, so this is a limit, not a count.
+    room = [None] * n + [np.tile(np.arange(-edge, edge + 1) >= 0, (top + 1, 1)).astype(float)]
+    for u in reversed(range(n)):
+        room[u] = np.zeros((top + 1, size))
+        for j, x in moves[u]:
+            rest = room[u + 1][:top + 1 - j]
+            both = rest.copy()
+            if x >= 0:
+                both[:, x:] += rest[:, :max(0, size - x)]
+            else:
+                both[:, :x] += rest[:, -x:]
+                both[:, x:] += 2 ** (n - u - 1)
+            np.maximum(room[u][j:], both, out=room[u][j:])
+
+    def find(k, width):
+        """Split k labels unit by unit. State: how many subsets of the units so far have each sum, and labels spent."""
+        count, spent, back, proof = np.zeros((1, size)), np.zeros(1, int), [], True
+        count[0, edge] = 1
+        for u in range(n):
+            made = []
+            for j, x in moves[u]:
+                old = np.nonzero(spent + j <= k)[0]
+                new, used = count[old], spent[old] + j
+                if x >= 0:
+                    new[:, x:] += count[old][:, :max(0, size - x)]
+                else:
+                    new[:, :x] += count[old][:, -x:]
+                limit = np.einsum("ij,ij->i", new, room[u + 1][k - used][:, ::-1])
+                on = limit >= enough
+                made.append((new[on], used[on], old[on], np.full(on.sum(), j), limit[on]))
+            count, spent, old, took, limit = map(np.concatenate, zip(*made))
+            order = np.argsort(-limit, kind="stable")
+            if len(order) > 4 * width:
+                order, proof = order[:4 * width], False
+            # Drop a state if another spent no more and has at least as many subsets at or below every sum.
+            order = order[np.argsort(spent[order], kind="stable")]
+            below, keep = np.cumsum(count[order], axis=1), []
+            peek = below[:, ::max(1, size // 16)]
+            for i in range(len(order)):
+                near = np.array(keep, int)
+                near = near[(peek[near] >= peek[i]).all(axis=1)]
+                if not any((below[m] >= below[i]).all() for m in near):
+                    keep.append(i)
+            order = order[keep]
+            if len(order) > width:
+                order, proof = order[np.argsort(-limit[order], kind="stable")[:width]], False
+            if not len(order):
+                return None, proof
+            count, spent = count[order], spent[order]
+            back.append((old[order], took[order]))
+        i, out = 0, []
+        for (old, took), (_, _, chains) in zip(reversed(back), reversed(rows)):
+            out += _cells(chains[took[i]])
+            i = old[i]
+        return out, False
+
+    return next((k for k in ks if room[0][k][edge] >= enough), top + 1), find
+
+
+def sensitivity(plan, labels, retried, units, cutoff, width=WIDTH):
     """Smallest set of labels that undoes the support. Losing any one of the three comparisons does."""
     units = units or [[family] for family in plan["families"]]
     # As the scorer does: a retried row counts against the learned text, whatever its label says.
     worst = {cell: cell[0] != "learned" if cell in retried else passed for cell, passed in labels.items()}
-    found = {c: _search(plan, worst, c, units, cutoff) for c in ARMS[1:]}
+    found = {c: _search(plan, worst, c, units) for c in ARMS[1:]}
     control = min(found, key=lambda c: found[c][0])
     most, cells, exact = found[control]
-    low, k = None if exact else 1, 1
-    while exact and k < most:
-        for c, (_, _, find) in found.items():
-            try:
-                got = find(k, work if low is None else work // 16)
-            except TimeoutError:
-                low = low or k
-                continue
-            if got:
-                control, most, cells = c, len(got), got
+    low, top, tails = 1, 0, {}
+
+    def undone(c, cells):
+        after = _contrast(plan, {**worst, **{x: not worst[x] for x in cells}}, c, units=units)
+        return not (after["shown"] and after["p_value"] < cutoff)
+
+    def look(k, width):
+        """Try k labels on every control. Raises `low` if none can work, lowers `most` if some do."""
+        nonlocal low, most, control, cells
+        proofs = []
+        for c, (first, find) in tails.items():
+            got, proof = find(k, width) if k >= first else (None, True)
+            if got and undone(c, got):  # rounding can suggest a set that is not enough
+                most, control, cells = len(got), c, got
+                return True
+            proofs.append(proof)
+        if all(proofs):
+            low = max(low, k + 1)
+        return False
+    k, skip, enough = 1, 0, math.ceil(Fraction(cutoff) * 2 ** len(units))
+    while exact and top < most - 1:  # the answer is usually far below the first `most`, so start with small tables
+        top = min(most - 1, 2 * top or 8)
+        tails = {c: _tail(rows, top, enough) for c, (_, _, rows) in found.items()}
+        low = max(low, min(first for first, _ in tails.values()))
+        k = max(k, low)
+        while k <= top and k < most and not look(k, min(width, QUICK)):
+            skip += low <= k  # undecided: take longer steps, the loop below comes back down
+            k += 1 + skip // 4
+    while low < most and tails and (look(most - 1, min(width, QUICK)) or low < most and look(most - 1, width)):
+        pass
+    # A rounded witness can fail the actual cutoff. For small unresolved panels
+    # enumerate unrounded allocations; cap the total number of subset sums.
+    # Spending at most j on an origin never beats its best[j] reduction, and
+    # decreasing any lead can only increase the number of nonpositive sums.
+    n = len(units)
+    if exact and width and low < most and math.comb(n + most - 1, n) * (1 << n) <= 2_000_000:
+        for budget in range(low, most):
+            for c, (_, _, rows) in found.items():
+                for allocation in combinations_with_replacement(range(n), budget):
+                    spent = Counter(allocation)
+                    sums = [0]
+                    for i, (lead, best, _) in enumerate(rows):
+                        delta = lead - best[spent[i]]
+                        sums += [s + delta for s in sums]
+                    if sum(s <= 0 for s in sums) >= enough:
+                        witness = [x for i, (_, _, chain) in enumerate(rows) for x in _cells(chain[spent[i]])]
+                        need(undone(c, witness), "unrounded witness disagrees with scorer")
+                        most, control, cells = len(witness), c, witness
+                        break
+                if most <= budget:
+                    break
+            if most <= budget:
                 break
-        k += 1 if low is None else max(1, k // 8)  # once only bounds are left, look for any smaller set
-    after = _contrast(plan, {**worst, **{x: not worst[x] for x in cells}}, control, units=units)
-    need(not (after["shown"] and after["p_value"] < cutoff), "changed labels do not undo the support")
-    low = low or most
+            low = budget + 1
+    need(undone(control, cells), "changed labels do not undo the support")
     return {"changes": most if low == most else None, "at_least": low, "at_most": most, "control": control,
             "example": [{**dict(zip(attempt_ledger.CELL, x)), "recorded": labels[x]} for x in cells]}
 

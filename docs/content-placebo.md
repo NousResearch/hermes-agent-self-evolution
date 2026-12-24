@@ -193,7 +193,7 @@ After a confirmation reports `content_supported`, this shows how few wrong pass/
 
 - **`changes`:** the smallest number of confirmation labels, in any arm, that would undo the support. `1` means a single grading mistake could decide the result.
 - **`example`:** one such set, with the recorded labels. Other sets of the same size can exist.
-- **`at_least`, `at_most`:** when the search stops early, `changes` is `null` and the number lies between these. This is common for large panels that survive many changes. Above 24 origins the scorer may sample its p-values, so `at_least` is 1.
+- **`at_least`, `at_most`:** when the search stops early, `changes` is `null` and the number lies between these. This is rare, and happens mostly with large panels that survive dozens of changes. Above 24 origins the scorer may sample its p-values, so `at_least` is 1.
 - **Exit codes:** 0 an exact number, 1 no exact number (held, `unknown` or bounds only), 2 refused. A result that is not supported gets no number.
 
 Rechecking the example can show that a result is wrong, but not that it is right: other sets may hold the mistake. Do not edit the ledger after a recheck; correct the grader and start a new campaign on fresh origins. The number says nothing about how likely mistakes are, and one grader bug can change many labels at once. Labels from the selection stage are not covered.

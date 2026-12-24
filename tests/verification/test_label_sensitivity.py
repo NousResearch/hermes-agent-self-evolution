@@ -4,6 +4,7 @@ from itertools import combinations
 
 import pytest
 
+from evolution.verification import label_sensitivity
 from evolution.verification.label_sensitivity import main as sensitivity_main, sensitivity
 from evolution.verification.shared_confirmation import _against
 from tests.verification.test_content_placebo import ARMS
@@ -117,7 +118,11 @@ def test_minimum_gain_can_be_what_breaks_first():
     assert sensitivity(plan, labels, set(), None, F(1, 20))["changes"] == 2
 
 
-def test_matches_enumeration_on_uneven_panels():
+@pytest.mark.parametrize("grid", [None, 1])
+def test_matches_enumeration_on_uneven_panels(monkeypatch, grid):
+    """With a grid of one step nearly every lead is rounded. That may cost the number, never make it wrong."""
+    if grid:
+        monkeypatch.setattr(label_sensitivity, "GRID", grid)
     families = {f"f{i}": {f"f{i}t{j}": ["a", "b"][:1 + (i == 1)] for j in range(1 + i % 2)} for i in range(6)}
     plan, labels = small(families)
     shown = lambda s: all(x["shown"] for x in _against(plan, s, [[f] for f in families], F(1, 20)).values())
@@ -129,13 +134,37 @@ def test_matches_enumeration_on_uneven_panels():
                 continue
             brute = next(n for n in range(1, 5) for some in combinations(worst.keys() - retried, n)
                          if not shown({**worst, **{k: not worst[k] for k in some}}))
-            assert sensitivity(plan, now, retried, None, F(1, 20))["changes"] == brute
+            got = sensitivity(plan, now, retried, None, F(1, 20))
+            assert got["at_least"] <= brute <= got["at_most"]
+            assert grid or got["changes"] == brute
 
 
 def test_bounds_instead_of_a_number_when_the_search_stops_or_p_is_sampled():
     plan, labels = small({f"f{i}": {f"t{i}": ["v"]} for i in range(12)})
-    got = sensitivity(plan, labels, set(), None, F(1, 20), work=0)
-    assert (got["changes"], got["at_least"]) == (None, 1) and got["at_most"] >= 5
+    true = sensitivity(plan, labels, set(), None, F(1, 20))["changes"]
+    got = sensitivity(plan, labels, set(), None, F(1, 20), width=0)
+    assert got["changes"] is None and got["at_least"] <= true < got["at_most"]
     plan, labels = small({f"f{i}": {f"t{i}": ["v"]} for i in range(25)})
     got = sensitivity(plan, labels, set(), None, F(1, 20))
     assert (got["changes"], got["at_least"], got["at_most"]) == (None, 1, 23)
+
+
+@pytest.mark.parametrize("sizes,wins", [
+    ([1,3,4,5,7,9,11,13,8], [1,3,1,1,2,6,3,10,8]),
+    ([1,3,4,5,7,9,11,13,8,6], [1,1,3,4,1,2,7,10,2,1]),
+])
+def test_rounding_cannot_hide_an_exact_small_panel(sizes, wins):
+    # On the nine-origin panel two changes reach 25 of 512 subsets, not the required 26.
+    plan, labels = small({f"f{i}": {f"{i}:{j}": ["v"] for j in range(s)} for i, s in enumerate(sizes)})
+    for key in labels:
+        i, j = map(int, key[1].split(":"))
+        labels[key] = key[0] == "learned" and j < wins[i]
+    got = sensitivity(plan, labels, set(), None, F(1, 20))
+    assert got["changes"] == got["at_least"] == got["at_most"] == 3
+
+
+def test_a_large_panel_that_survives_many_changes_still_gets_a_number():
+    """Sixteen origins, two tasks each, three repeats."""
+    plan, labels = small({f"f{i}": {f"f{i}t{j}": ["v"] for j in range(2)} for i in range(16)}, repeats=3)
+    got = sensitivity(plan, labels, set(), None, F(1, 100))
+    assert got["changes"] == got["at_least"] == got["at_most"] == len(got["example"]) == 36
