@@ -2159,3 +2159,211 @@ fn prediction_and_order_loaders_enforce_file_limits() {
     fs::write(&valid, "{\"a\":1}\n{\"b\":2}\n").unwrap();
     assert_eq!(read_rows_from_path(&valid).unwrap().len(), 2);
 }
+
+/// Writes JSONL prediction rows to a file.
+fn write_prediction_rows(path: &Path, rows: &[Value]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut text = String::new();
+    for row in rows {
+        text.push_str(&serde_json::to_string(row)?);
+        text.push('\n');
+    }
+    Ok(fs::write(path, text)?)
+}
+
+/// Merges one field change into the last row.
+fn edit_last_row(rows: &mut [Value], change: &Value) {
+    let Some(last) = rows.last_mut() else {
+        return;
+    };
+    let Some(object) = last.as_object_mut() else {
+        return;
+    };
+    if let Some(change_object) = change.as_object() {
+        for (key, value) in change_object {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+/// Removes one identity field from the last row.
+fn drop_last_row_field(rows: &mut [Value], field: &str) {
+    let Some(last) = rows.last_mut() else {
+        return;
+    };
+    if let Some(object) = last.as_object_mut() {
+        object.remove(field);
+    }
+}
+
+#[test]
+fn eval_refuses_predictions_recorded_for_another_task_or_arm()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let cat = catalog();
+    let path = temp.path().join("pred.jsonl");
+    for by in ["id", "query"] {
+        let held = dataset().split("test");
+        let rows: Vec<Value> = held
+            .examples
+            .iter()
+            .map(|example| {
+                let mut row = json!({
+                    "output": example.expected.clone().unwrap_or_else(|| "NONE".to_owned()),
+                    "arm": "a",
+                    "model": "m",
+                    "dataset": held.digest(),
+                    "catalog": cat.digest(),
+                });
+                let key = if by == "id" {
+                    json!(example.id)
+                } else {
+                    json!(example.query)
+                };
+                row[by] = key;
+                row
+            })
+            .collect();
+        write_prediction_rows(&path, &rows)?;
+        let selector = PredictionsSelector::load(&path, &dataset().examples)?;
+        let replay = selector.provenance(&held.examples, &cat)?;
+        assert_eq!(evaluate(&held, &cat, &selector)?.accuracy, 1.0);
+        assert_eq!(
+            replay,
+            json!({"dataset_bound": true, "catalog_bound": true, "arm": "a", "model": "m"})
+        );
+        for (change, why) in [
+            (json!({"dataset": "0".repeat(64)}), "dataset"),
+            (json!({"catalog": "0".repeat(16)}), "catalog"),
+            (json!({"arm": "b"}), "arms"),
+            (json!({"model": "n"}), "model"),
+            (json!({"requested": "n"}), "model"),
+        ] {
+            let mut edited = rows.clone();
+            edit_last_row(&mut edited, &change);
+            write_prediction_rows(&path, &edited)?;
+            match PredictionsSelector::load(&path, &dataset().examples)
+                .and_then(|selector| selector.provenance(&held.examples, &cat))
+            {
+                Ok(value) => return Err(format!("identity mismatch was accepted: {value}").into()),
+                Err(error) => assert!(error.to_string().contains(why), "{error}"),
+            }
+        }
+        for field in ["dataset", "catalog", "arm", "model"] {
+            let mut edited = rows.clone();
+            drop_last_row_field(&mut edited, field);
+            write_prediction_rows(&path, &edited)?;
+            match PredictionsSelector::load(&path, &dataset().examples)
+                .and_then(|selector| selector.provenance(&held.examples, &cat))
+            {
+                Ok(value) => {
+                    return Err(format!("identity on some rows was accepted: {value}").into());
+                }
+                Err(error) => assert!(error.to_string().contains(field), "{error}"),
+            }
+        }
+        let edited = RoutingDataset::new(
+            dataset()
+                .examples
+                .iter()
+                .map(|row| {
+                    if row.id == "d" {
+                        example("d", &row.query, Some("maps"), "test", "positive", None)
+                    } else {
+                        row.clone()
+                    }
+                })
+                .collect(),
+        );
+        write_prediction_rows(&path, &rows)?;
+        let selector = PredictionsSelector::load(&path, &edited.examples)?;
+        match selector.provenance(&edited.split("test").examples, &cat) {
+            Ok(value) => return Err(format!("another dataset was accepted: {value}").into()),
+            Err(error) => assert!(error.to_string().contains("dataset"), "{error}"),
+        }
+        let mut trimmed = rows.clone();
+        for row in &mut trimmed {
+            if let Some(object) = row.as_object_mut() {
+                object.remove("dataset");
+            }
+        }
+        write_prediction_rows(&path, &trimmed)?;
+        let selector = PredictionsSelector::load(&path, &edited.examples)?;
+        let replay = selector.provenance(&edited.split("test").examples, &cat)?;
+        assert_eq!(
+            evaluate(&edited.split("test"), &cat, &selector)?.accuracy,
+            0.75
+        );
+        assert_eq!(replay["dataset_bound"], json!(false));
+    }
+    Ok(())
+}
+
+#[test]
+fn edited_request_under_the_same_id_is_refused_or_reported()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let cat = catalog();
+    let path = temp.path().join("pred.jsonl");
+    let old = dataset().split("test");
+    let new = RoutingDataset::new(
+        old.examples
+            .iter()
+            .map(|row| {
+                if row.id == "c" {
+                    example(
+                        "c",
+                        "bake sourdough bread",
+                        row.expected.as_deref(),
+                        "test",
+                        "positive",
+                        None,
+                    )
+                } else {
+                    row.clone()
+                }
+            })
+            .collect(),
+    );
+    let rows: Vec<Value> = old
+        .examples
+        .iter()
+        .map(|example| {
+            json!({
+                "id": example.id,
+                "output": example.expected.clone().unwrap_or_else(|| "NONE".to_owned()),
+            })
+        })
+        .collect();
+    write_prediction_rows(&path, &rows)?;
+    let legacy = PredictionsSelector::load(&path, &new.examples)?;
+    assert_eq!(evaluate(&new, &cat, &legacy)?.accuracy, 1.0);
+    let bound: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let mut bound = row.clone();
+            bound["dataset"] = json!(old.digest());
+            bound
+        })
+        .collect();
+    write_prediction_rows(&path, &bound)?;
+    match PredictionsSelector::load(&path, &new.examples)
+        .and_then(|selector| selector.provenance(&new.examples, &cat))
+    {
+        Ok(value) => return Err(format!("edited request was accepted: {value}").into()),
+        Err(error) => assert!(error.to_string().contains("dataset"), "{error}"),
+    }
+    assert_eq!(
+        evaluate(
+            &old,
+            &cat,
+            &PredictionsSelector::load(&path, &old.examples)?
+        )?
+        .accuracy,
+        1.0
+    );
+    assert_eq!(
+        legacy.provenance(&new.examples, &cat)?,
+        json!({"dataset_bound": false, "catalog_bound": false, "arm": null, "model": null})
+    );
+    Ok(())
+}

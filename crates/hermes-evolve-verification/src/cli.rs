@@ -453,16 +453,23 @@ fn run_scope_evidence(transport: &dyn CliTransport, args: &Args) -> Result<CliOu
 fn run_repair_outcome(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
     let panel = read_doc(transport, positional(args, 0, 1)?, false)?;
     let object = doc_object(&panel, "expected a panel object")?;
-    require_fields(
+    allow_fields(
         object,
         &["baseline", "candidate", "required", "targets"],
-        "expected baseline, candidate, required and targets",
+        &["require_observed"],
     )?;
     let baseline = value_field(object, "baseline")?;
     let candidate = value_field(object, "candidate")?;
     let required = value_field(object, "required")?;
     let targets = value_field(object, "targets")?;
-    let mut result = crate::repair_outcome::compare(&required, &targets, &baseline, &candidate)?;
+    let require_observed = object.get("require_observed");
+    let mut result = crate::repair_outcome::compare_observed(
+        &required,
+        &targets,
+        &baseline,
+        &candidate,
+        require_observed,
+    )?;
     if let Some(contract_path) = args.options.get("--resource-contract") {
         let contract = read_doc(transport, contract_path, false)?;
         let contract_object = doc_object(&contract, "expected a resource contract")?;
@@ -1934,6 +1941,16 @@ fn dispatch(transport: &dyn CliTransport, command: &str, rest: &[String]) -> Res
         // The read-only sensitivity check validates campaign folders and
         // ledgers itself, so it owns the filesystem directly.
         let outcome = crate::label_sensitivity::run_with_output(rest);
+        return Ok(CliOutcome {
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        });
+    }
+    if command == "group-regressions" {
+        // The read-only family check validates campaign folders and ledgers
+        // itself, so it owns the filesystem directly.
+        let outcome = crate::group_regressions::run_with_output(rest);
         return Ok(CliOutcome {
             exit_code: outcome.exit_code,
             stdout: outcome.stdout,

@@ -190,7 +190,7 @@ call:
 | Command | Inputs | Result |
 | --- | --- | --- |
 | `evolve routing catalog` | `--skills DIR` | Skill names, digest, and listing token cost |
-| `evolve routing evaluate` | `--skills DIR --dataset PATH` | Metrics for the default lexical selector |
+| `evolve routing evaluate` | `--skills DIR --dataset PATH [--predictions PATH] [--split NAME]` | Metrics for the default lexical selector, or provenance-checked scoring of recorded external predictions |
 | `evolve routing order` | `--skills DIR --dataset PATH [--trace PATH] [--require-prompt]` | Collection-plan size, or a replayed order report |
 | `evolve routing shortlist` | `--skills DIR --dataset PATH [--k N]` | Body-fill reachability audit |
 | `evolve routing benchmark` | `--skills DIR --dataset PATH [--broaden SKILL]` | Offline ablations, negative controls, and integrity status |

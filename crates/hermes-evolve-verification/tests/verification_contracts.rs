@@ -1590,6 +1590,295 @@ fn git_pair_credits_repair_with_reproduced_control() -> TestResult {
     Ok(())
 }
 
+/// Builds one `test_subject.py` receipt: the negative test fails unless
+/// `negative_passed`, the positive test skips in setup when `positive_skipped`.
+fn subject_run(source: char, negative_passed: bool, positive_skipped: bool) -> Value {
+    let ids = [
+        "test_subject.py::test_negative",
+        "test_subject.py::test_zero",
+        "test_subject.py::test_positive",
+    ];
+    let mut nodes = serde_json::Map::new();
+    nodes.insert(
+        ids[0].to_owned(),
+        json!([["call", if negative_passed { "passed" } else { "failed" }]]),
+    );
+    nodes.insert(ids[1].to_owned(), json!([["call", "passed"]]));
+    nodes.insert(
+        ids[2].to_owned(),
+        if positive_skipped {
+            json!([["setup", "skipped"]])
+        } else {
+            json!([["call", "passed"]])
+        },
+    );
+    let mut test_files = serde_json::Map::new();
+    for id in ids {
+        test_files.insert(id.to_owned(), Value::String(digest('d')));
+    }
+    let mut covered = vec![json!(ids[0]), json!(ids[1])];
+    if !positive_skipped {
+        covered.push(json!(ids[2]));
+    }
+    let failed: Vec<&str> = if negative_passed {
+        Vec::new()
+    } else {
+        vec![ids[0]]
+    };
+    let exit = i64::from(!failed.is_empty());
+    let report = json!({
+        "source_unchanged": true,
+        "source_sha256": digest(source),
+        "exit": exit,
+        "nodes": Value::Object(nodes),
+        "covered": covered,
+        "failed": failed,
+        "collection_order": ids,
+        "execution_order": ids,
+        "test_files": Value::Object(test_files),
+        "runtime": {
+            "implementation": "cpython", "python": "3.14", "platform": "linux",
+            "machine": "x", "pytest": "9"
+        }
+    });
+    json!({"report": report, "stages": [exit], "shell_exit": exit})
+}
+
+#[test]
+fn repair_outcome_reports_setup_skips_and_required_observations() -> TestResult {
+    let ids = [
+        "test_subject.py::test_negative",
+        "test_subject.py::test_zero",
+        "test_subject.py::test_positive",
+    ];
+    let run_panel = |panel: &Value| -> Result<
+        hermes_evolve_verification::cli::CliOutcome,
+        Box<dyn std::error::Error>,
+    > {
+        let text = panel.to_string();
+        let transport = MemoryTransport::new(&[("panel.json", &text)]);
+        Ok(run_with_transport(
+            &arguments(&["repair-outcome", "panel.json"]),
+            &transport,
+        ))
+    };
+
+    let broken = subject_run('1', false, false);
+    let fixed = subject_run('2', true, false);
+    let credited = run_panel(&json!({
+        "required": ids,
+        "targets": [ids[0]],
+        "baseline": broken,
+        "candidate": fixed,
+    }))?;
+    assert_eq!(credited.exit_code, 0);
+    assert_eq!(credited.stderr, "");
+    let credited: Value = serde_json::from_str(&credited.stdout)?;
+    assert_eq!(credited["decision"], json!("repair_only"));
+    assert_eq!(credited["skipped"], json!(0));
+
+    // A required test that skips on both sides stays creditable, but never
+    // silently.
+    let unrun = [subject_run('1', false, true), subject_run('2', true, true)];
+    let outcome = run_panel(&json!({
+        "required": ids,
+        "targets": [ids[0]],
+        "baseline": unrun[0],
+        "candidate": unrun[1],
+    }))?;
+    assert_eq!(outcome.exit_code, 0);
+    let result: Value = serde_json::from_str(&outcome.stdout)?;
+    assert_eq!(result["decision"], json!("repair_only"));
+    assert_eq!(result["missing"], json!(0));
+    assert_eq!(result["skipped"], json!(1));
+
+    // Only the tests a caller names in advance turn that skip into a hold.
+    for (critical, code, unobserved) in [
+        (json!([ids[0], ids[1]]), 0, 0),
+        (json!([ids[1], ids[2]]), 1, 1),
+        (json!([]), 2, 0),
+        (Value::Null, 2, 0),
+        (json!(ids[2]), 2, 0),
+        (json!([ids[2], ids[2]]), 2, 0),
+        (json!([ids[2], "test_subject.py::test_typo"]), 2, 0),
+    ] {
+        let outcome = run_panel(&json!({
+            "required": ids,
+            "targets": [ids[0]],
+            "baseline": unrun[0],
+            "candidate": unrun[1],
+            "require_observed": critical,
+        }))?;
+        assert_eq!(outcome.exit_code, code);
+        if code == 2 {
+            assert!(
+                outcome.stderr.contains("require_observed"),
+                "{}",
+                outcome.stderr
+            );
+            assert_eq!(outcome.stdout, "");
+        } else {
+            let mut expected = result.clone();
+            expected["unobserved"] = json!(unobserved);
+            expected["decision"] = json!(if code == 0 { "repair_only" } else { "hold" });
+            let got: Value = serde_json::from_str(&outcome.stdout)?;
+            assert_eq!(got, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn git_pair_reports_setup_skips_per_run() -> TestResult {
+    let inventory = [
+        "test_subject.py::test_platform",
+        "test_subject.py::test_neg",
+        "test_subject.py::test_limit",
+    ];
+    let broken = git_pair_run(
+        '1',
+        &inventory,
+        &inventory,
+        &[
+            ("test_subject.py::test_platform", "setup", "skipped"),
+            ("test_subject.py::test_neg", "call", "failed"),
+            ("test_subject.py::test_limit", "call", "passed"),
+        ],
+    );
+    let control = git_pair_run(
+        '3',
+        &inventory,
+        &inventory,
+        &[
+            ("test_subject.py::test_platform", "setup", "skipped"),
+            ("test_subject.py::test_neg", "call", "failed"),
+            ("test_subject.py::test_limit", "call", "passed"),
+        ],
+    );
+    for limit_skipped in [false, true] {
+        let limit = if limit_skipped {
+            ("test_subject.py::test_limit", "setup", "skipped")
+        } else {
+            ("test_subject.py::test_limit", "call", "passed")
+        };
+        let fixed = git_pair_run(
+            '2',
+            &inventory,
+            &inventory,
+            &[
+                ("test_subject.py::test_platform", "setup", "skipped"),
+                ("test_subject.py::test_neg", "call", "passed"),
+                limit,
+            ],
+        );
+        let result = repair_outcome::grade_git_pair(&broken, &fixed, &control)?;
+        let credited = !limit_skipped;
+        assert_eq!(
+            result["failing_before"],
+            json!(["test_subject.py::test_neg"])
+        );
+        assert_eq!(result["credited"], json!(credited));
+        // `nodes` counts tests that never ran; the report must say how many,
+        // for each run.
+        assert_eq!(result["nodes"], json!(3));
+        assert_eq!(
+            result["skipped"],
+            json!({"broken": 1, "fixed": if credited { 1 } else { 2 }, "control": 1})
+        );
+        if !credited {
+            // The fix also made a passing test skip itself: never hidden.
+            let decision = result["fix"]["decision"].as_str().ok_or("fix decision")?;
+            assert!(decision.contains("skipped nodes differ"), "{decision}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn git_pair_holds_named_critical_tests_that_never_run() -> TestResult {
+    let inventory = [
+        "test_subject.py::test_neg",
+        "test_subject.py::test_pos",
+        "test_guarded.py::test_critical",
+        "test_guarded.py::test_platform",
+    ];
+    let broken = git_pair_run(
+        '1',
+        &inventory,
+        &inventory,
+        &[
+            ("test_subject.py::test_neg", "call", "failed"),
+            ("test_subject.py::test_pos", "call", "passed"),
+            ("test_guarded.py::test_critical", "setup", "skipped"),
+            ("test_guarded.py::test_platform", "setup", "skipped"),
+        ],
+    );
+    let control = git_pair_run(
+        '3',
+        &inventory,
+        &inventory,
+        &[
+            ("test_subject.py::test_neg", "call", "failed"),
+            ("test_subject.py::test_pos", "call", "passed"),
+            ("test_guarded.py::test_critical", "setup", "skipped"),
+            ("test_guarded.py::test_platform", "setup", "skipped"),
+        ],
+    );
+    let fixed = git_pair_run(
+        '2',
+        &inventory,
+        &inventory,
+        &[
+            ("test_subject.py::test_neg", "call", "passed"),
+            ("test_subject.py::test_pos", "call", "passed"),
+            ("test_guarded.py::test_critical", "setup", "skipped"),
+            ("test_guarded.py::test_platform", "setup", "skipped"),
+        ],
+    );
+
+    let result = repair_outcome::grade_git_pair_observed(&broken, &fixed, &control, &[])?;
+    assert_eq!(result["credited"], json!(true));
+    assert_eq!(result["skipped"]["fixed"], json!(2));
+    assert!(result.get("unobserved").is_none());
+
+    let named = vec!["test_subject.py::test_pos".to_owned()];
+    let result = repair_outcome::grade_git_pair_observed(&broken, &fixed, &control, &named)?;
+    assert_eq!(result["credited"], json!(true));
+    assert_eq!(result["unobserved"], json!([]));
+
+    let critical = vec![
+        "test_subject.py::test_pos".to_owned(),
+        "test_guarded.py::test_critical".to_owned(),
+    ];
+    let result = repair_outcome::grade_git_pair_observed(&broken, &fixed, &control, &critical)?;
+    assert_eq!(result["credited"], json!(false));
+    assert_eq!(
+        result["unobserved"],
+        json!(["test_guarded.py::test_critical"])
+    );
+    assert_eq!(result["fix"], json!({"exit": 1, "decision": "hold"}));
+    assert_eq!(result["control_reproduced"], json!(true));
+
+    // A module-level skip collects nothing, so `skipped` cannot show it; a
+    // typo names nothing at all.
+    for node in [
+        "test_module.py::test_gone",
+        "test_subject.py::test_typo",
+        "",
+    ] {
+        match repair_outcome::grade_git_pair_observed(&broken, &fixed, &control, &[node.to_owned()])
+        {
+            Ok(value) => return Err(format!("unknown node was accepted: {value}").into()),
+            Err(error) => {
+                let text = error.to_string();
+                assert!(text.contains("not collected"), "{text}");
+                assert!(text.contains(&format!("'{node}'")), "{text}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn repair_edits_checkpoint_controller_and_resources_contracts() -> TestResult {
     let temp = tempdir()?;

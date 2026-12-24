@@ -700,6 +700,39 @@ pub(crate) fn contrast_entry(
     contrast(plan, score, control, units).map(|(entry, _)| entry)
 }
 
+/// The exact unrounded gain in points of the learned arm over one control,
+/// with families grouped into equally weighted units.
+///
+/// A report entry rounds `gain_points` for display; this returns the exact
+/// rational behind it, so two gains that display alike still rank correctly.
+pub fn contrast_exact_gain(
+    plan: &Value,
+    score: &BTreeMap<Cell, Option<bool>>,
+    control: &str,
+    units: Option<&[Vec<String>]>,
+) -> Result<BigRational> {
+    let placebo = check_placebo_plan(plan)?;
+    contrast(&placebo, score, control, units).map(|(_, exact)| exact)
+}
+
+/// One family's exact gain in points over each control arm, as the scorer
+/// computes it with that family as its only unit.
+pub(crate) fn family_gain_points(
+    plan: &PlaceboPlan<'_>,
+    score: &BTreeMap<Cell, Option<bool>>,
+    members: &[(&str, Vec<&str>)],
+) -> Vec<BigRational> {
+    let learned = family_mean(plan, score, "learned", members);
+    ARMS.iter()
+        .copied()
+        .skip(1)
+        .map(|control| {
+            let mean = family_mean(plan, score, control, members);
+            (&learned - &mean) * BigInt::from(100)
+        })
+        .collect()
+}
+
 /// Scores, retried cells, and request totals collected from the results rows.
 struct PanelScores {
     /// Final score of every planned cell.

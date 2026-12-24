@@ -41,7 +41,7 @@ use hermes_evolve_routing::catalog::SkillCatalog;
 use hermes_evolve_routing::dataset::RoutingDataset;
 use hermes_evolve_routing::evaluate::evaluate as evaluate_routing;
 use hermes_evolve_routing::order;
-use hermes_evolve_routing::selectors::LexicalSelector;
+use hermes_evolve_routing::selectors::{LexicalSelector, PredictionsSelector};
 use hermes_evolve_routing::shortlist;
 use hermes_evolve_stats::pair_gate::{self, PriorRun};
 use hermes_evolve_targets::cli as targets_cli;
@@ -520,8 +520,9 @@ fn render_validation_report(report: &ValidationReport) -> String {
 ///
 /// Commands that own the filesystem directly, including `attempt-ledger`,
 /// `rival-confirmation`, `shared-confirmation`, `campaign-usage`,
-/// `label-sensitivity`, `grader-controls`, `power-ceiling`, and `learned-selection`, dispatch
-/// inside the verification crate and do not use this transport.
+/// `label-sensitivity`, `group-regressions`, `grader-controls`, `power-ceiling`,
+/// and `learned-selection`, dispatch inside the verification crate and do not
+/// use this transport.
 fn run_verify(args: &VerifyArgs) -> CommandOutput {
     let mut full_args = Vec::with_capacity(args.args.len() + 1);
     full_args.push(args.command.clone());
@@ -1377,16 +1378,49 @@ fn run_routing_catalog(args: &RoutingCatalogArgs, json: bool) -> Result<CommandO
     Ok(success_output(stdout))
 }
 
-/// Evaluate the default lexical selector and render routing metrics.
+/// Evaluate the default lexical selector, or score recorded external
+/// predictions on one split, and render routing metrics.
 fn run_routing_evaluate(args: &RoutingDatasetArgs, json: bool) -> Result<CommandOutput, CliError> {
     let dataset = load_routing_dataset(&args.dataset)?;
     let catalog = load_catalog(&args.skills)?;
-    let selector = LexicalSelector::default();
-    let metrics = evaluate_routing(&dataset, &catalog, &selector)?;
-    let stdout = if json {
-        json_output(&metrics)?
+    let (metrics, replay) = if let Some(predictions) = &args.predictions {
+        validate_file(predictions, "predictions")?;
+        let split = dataset.split(&args.split);
+        if split.examples.is_empty() {
+            return Err(CliError::Usage(format!("split '{}' is empty", args.split)));
+        }
+        let refusal =
+            |error: hermes_evolve_routing::RoutingError| CliError::Usage(format!("error: {error}"));
+        let selector =
+            PredictionsSelector::load(predictions, &dataset.examples).map_err(refusal)?;
+        let report = selector
+            .provenance(&split.examples, &catalog)
+            .map_err(refusal)?;
+        let metrics = evaluate_routing(&split, &catalog, &selector)?;
+        (metrics, Some(report))
     } else {
+        let selector = LexicalSelector::default();
+        let metrics = evaluate_routing(&dataset, &catalog, &selector)?;
+        (metrics, None)
+    };
+    let replay_line = |report: &serde_json::Value| {
+        let arm = report["arm"].as_str().unwrap_or("null");
+        let model = report["model"].as_str().unwrap_or("null");
         format!(
+            "replay: dataset_bound={} catalog_bound={} arm={} model={}\n",
+            report["dataset_bound"], report["catalog_bound"], arm, model
+        )
+    };
+    let stdout = if json {
+        let mut value = serde_json::to_value(&metrics)?;
+        if let Some(report) = &replay
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("replay".to_owned(), report.clone());
+        }
+        json_output(&value)?
+    } else {
+        let mut text = format!(
             "n: {}\naccuracy: {}\naccuracy_ci95: [{}, {}]\npositive_accuracy: {}\nabstention_recall: {}\nfalse_load_rate: {}\nunknown_rate: {}\ncatalog_tokens: {}\n",
             metrics.n,
             metrics.accuracy,
@@ -1397,7 +1431,11 @@ fn run_routing_evaluate(args: &RoutingDatasetArgs, json: bool) -> Result<Command
             metrics.false_load_rate,
             metrics.unknown_rate,
             metrics.catalog_tokens
-        )
+        );
+        if let Some(report) = &replay {
+            text.push_str(&replay_line(report));
+        }
+        text
     };
     Ok(success_output(stdout))
 }

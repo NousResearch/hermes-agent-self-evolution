@@ -954,11 +954,17 @@ pub fn sensitivity_with_options(
     Ok(Value::Object(report))
 }
 
-struct Loaded {
-    rivals: Vec<Rival>,
-    confirmation: Value,
-    cutoff: BigRational,
-    cutoff_text: String,
+/// The rivals, confirmation report and p-value cutoff of whichever pinned
+/// contract the campaign ran under.
+pub(crate) struct Loaded {
+    /// Every rival of the campaign.
+    pub(crate) rivals: Vec<Rival>,
+    /// The scored confirmation report.
+    pub(crate) confirmation: Value,
+    /// The cutoff the campaign's own rule applied.
+    pub(crate) cutoff: BigRational,
+    /// The cutoff as the report prints it.
+    pub(crate) cutoff_text: String,
 }
 
 fn read_optional(folder: &Path, name: &str) -> Result<Option<Vec<u8>>> {
@@ -978,7 +984,7 @@ fn alpha() -> BigRational {
 }
 
 /// Load whichever pinned contract the campaign ran under, in upstream order.
-fn load(folder: &Path, pin: &str) -> Result<Loaded> {
+pub(crate) fn load(folder: &Path, pin: &str) -> Result<Loaded> {
     ensure_no_symlink_components(folder)?;
     if let Some(raw) = read_optional(folder, "shared-confirmation.json")?
         && sha256(&raw) == pin
@@ -1020,6 +1026,50 @@ fn load(folder: &Path, pin: &str) -> Result<Loaded> {
     })
 }
 
+/// Return the scored confirmation's labels and its retried cells, from the
+/// ledger that `confirmation` was scored on.
+pub(crate) fn confirmed_rows(
+    folder: &Path,
+    rivals: &[Rival],
+    confirmation: &Value,
+) -> Result<(BTreeMap<Cell, bool>, BTreeSet<Cell>)> {
+    let name = confirmation
+        .get("winner")
+        .and_then(Value::as_str)
+        .ok_or_else(|| value_error("selection record has no winner"))?;
+    let rival = rivals
+        .iter()
+        .find(|rival| rival.name() == name)
+        .ok_or_else(|| value_error("rival is not in the campaign"))?;
+    let mut runs = BTreeSet::new();
+    let (cells, digest) = rival_confirmation::read_ledger(folder, rival, "confirm", &mut runs)?;
+    let expected = confirmation
+        .get("attempts_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| value_error("confirmation ledger changed while it was read"))?;
+    if digest != expected {
+        return Err(value_error("confirmation ledger changed while it was read"));
+    }
+    let placebo = check_placebo_plan(rival.plan("confirm"))?;
+    let mut seen = BTreeSet::new();
+    let mut labels = BTreeMap::new();
+    let mut retried = BTreeSet::new();
+    for (cell, attempts) in cells.cells() {
+        let (passed, again) = cell_score(
+            &placebo,
+            &cell.0,
+            &Value::Array(attempts.clone()),
+            &mut seen,
+        )?;
+        let passed = passed.ok_or_else(|| value_error("confirmation has an unscored label"))?;
+        labels.insert(cell.clone(), passed);
+        if again {
+            retried.insert(cell.clone());
+        }
+    }
+    Ok((labels, retried))
+}
+
 /// Report how many wrong recorded labels a pinned confirmation can survive.
 pub fn report(folder: &Path, pin: &str) -> Result<Value> {
     let loaded = load(folder, pin)?;
@@ -1053,41 +1103,12 @@ pub fn report(folder: &Path, pin: &str) -> Result<Value> {
         report.insert("reasons".to_owned(), reasons);
         return Ok(Value::Object(report));
     }
-    let name = winner
-        .as_str()
-        .ok_or_else(|| value_error("selection record has no winner"))?;
     let rival = loaded
         .rivals
         .iter()
-        .find(|rival| rival.name() == name)
+        .find(|rival| rival.name() == winner.as_str().unwrap_or_default())
         .ok_or_else(|| value_error("rival is not in the campaign"))?;
-    let mut runs = BTreeSet::new();
-    let (cells, digest) = rival_confirmation::read_ledger(folder, rival, "confirm", &mut runs)?;
-    let expected = loaded
-        .confirmation
-        .get("attempts_sha256")
-        .and_then(Value::as_str)
-        .ok_or_else(|| value_error("confirmation ledger changed while it was read"))?;
-    if digest != expected {
-        return Err(value_error("confirmation ledger changed while it was read"));
-    }
-    let placebo = check_placebo_plan(rival.plan("confirm"))?;
-    let mut seen = BTreeSet::new();
-    let mut labels = BTreeMap::new();
-    let mut retried = BTreeSet::new();
-    for (cell, attempts) in cells.cells() {
-        let (passed, again) = cell_score(
-            &placebo,
-            &cell.0,
-            &Value::Array(attempts.clone()),
-            &mut seen,
-        )?;
-        let passed = passed.ok_or_else(|| value_error("confirmation has an unscored label"))?;
-        labels.insert(cell.clone(), passed);
-        if again {
-            retried.insert(cell.clone());
-        }
-    }
+    let (labels, retried) = confirmed_rows(folder, &loaded.rivals, &loaded.confirmation)?;
     report.insert(
         "labels".to_owned(),
         Value::from(

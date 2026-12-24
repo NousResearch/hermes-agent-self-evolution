@@ -413,7 +413,8 @@ pub struct RoutingArgs {
 pub enum RoutingCommand {
     /// Summarize a skill directory as a routing catalog.
     Catalog(RoutingCatalogArgs),
-    /// Evaluate the default lexical selector on a labelled dataset.
+    /// Evaluate the default lexical selector on a labelled dataset, or
+    /// score recorded external predictions on one split.
     Evaluate(RoutingDatasetArgs),
     /// Replay a trace, or summarize the counterbalanced collection plan.
     Order(RoutingOrderArgs),
@@ -452,6 +453,12 @@ pub struct RoutingDatasetArgs {
         aliases = ["dataset-path", "data", "file"]
     )]
     pub dataset: PathBuf,
+    /// JSONL file of recorded external selector outputs to replay.
+    #[arg(long = "predictions", value_name = "PATH", aliases = ["predictions-path"])]
+    pub predictions: Option<PathBuf>,
+    /// Dataset split scored with `--predictions`, named before collection.
+    #[arg(long = "split", value_name = "NAME", default_value = "test")]
+    pub split: String,
 }
 
 /// Order-stress inputs.

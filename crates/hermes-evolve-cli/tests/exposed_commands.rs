@@ -364,6 +364,127 @@ fn routing_exposes_catalog_evaluate_order_shortlist_and_benchmark() {
 }
 
 #[test]
+fn routing_evaluate_scores_and_screens_recorded_predictions() -> TestResult<()> {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let skills = root.join("skills");
+    let data = root.join("routing.jsonl");
+    write_routing_skills(&skills);
+    write_fixture(&data, ROUTING_DATASET);
+
+    let catalog = hermes_evolve_routing::catalog::SkillCatalog::from_skills_dir(&skills)?;
+    let dataset = hermes_evolve_routing::dataset::RoutingDataset::load(&data)?;
+    let held = dataset.split("test");
+    let rows: Vec<Value> = held
+        .examples
+        .iter()
+        .map(|example| {
+            json!({
+                "id": example.id,
+                "output": example.expected.clone().unwrap_or("NONE".to_owned()),
+                "arm": "a",
+                "model": "m",
+                "dataset": held.digest(),
+                "catalog": catalog.digest(),
+            })
+        })
+        .collect();
+    let predictions = root.join("pred.jsonl");
+    let write_rows = |rows: &[Value]| -> TestResult<()> {
+        let text = rows
+            .iter()
+            .map(|row| Ok(format!("{}\n", serde_json::to_string(row)?)))
+            .collect::<Result<Vec<String>, Box<dyn std::error::Error>>>()?
+            .join("");
+        write_fixture(&predictions, &text);
+        Ok(())
+    };
+
+    let skills_text = path_text(&skills);
+    let dataset_text = path_text(&data);
+    let predictions_text = path_text(&predictions);
+    write_rows(&rows)?;
+    let outcome = invoke(&[
+        "--json",
+        "routing",
+        "evaluate",
+        "--skills",
+        skills_text.as_str(),
+        "--dataset",
+        dataset_text.as_str(),
+        "--predictions",
+        predictions_text.as_str(),
+    ]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let report = parse_json(&outcome.stdout);
+    assert_eq!(report["n"].as_u64(), Some(3));
+    assert_eq!(report["accuracy"].as_f64(), Some(1.0));
+    assert_eq!(
+        report["replay"],
+        json!({"dataset_bound": true, "catalog_bound": true, "arm": "a", "model": "m"})
+    );
+
+    let edit_last = |change: &Value| -> Vec<Value> {
+        let mut edited = rows.clone();
+        if let (Some(row), Some(object)) = (edited.last_mut(), change.as_object()) {
+            for (key, value) in object {
+                if let Some(entry) = row.as_object_mut() {
+                    entry.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        edited
+    };
+    for (change, why) in [
+        (json!({"dataset": "0".repeat(64)}), "dataset"),
+        (json!({"catalog": "0".repeat(16)}), "catalog"),
+        (json!({"arm": "b"}), "arms"),
+        (json!({"model": "n"}), "model"),
+        (json!({"requested": "n"}), "model"),
+    ] {
+        write_rows(&edit_last(&change))?;
+        let outcome = invoke(&[
+            "--json",
+            "routing",
+            "evaluate",
+            "--skills",
+            skills_text.as_str(),
+            "--dataset",
+            dataset_text.as_str(),
+            "--predictions",
+            predictions_text.as_str(),
+        ]);
+        assert_eq!(outcome.code, 2);
+        assert_eq!(outcome.stdout, "");
+        assert!(outcome.stderr.contains(why), "{}", outcome.stderr);
+    }
+    for field in ["dataset", "catalog", "arm", "model"] {
+        let mut edited = rows.clone();
+        if let Some(row) = edited.last_mut()
+            && let Some(object) = row.as_object_mut()
+        {
+            object.remove(field);
+        }
+        write_rows(&edited)?;
+        let outcome = invoke(&[
+            "--json",
+            "routing",
+            "evaluate",
+            "--skills",
+            skills_text.as_str(),
+            "--dataset",
+            dataset_text.as_str(),
+            "--predictions",
+            predictions_text.as_str(),
+        ]);
+        assert_eq!(outcome.code, 2);
+        assert_eq!(outcome.stdout, "");
+        assert!(outcome.stderr.contains(field), "{}", outcome.stderr);
+    }
+    Ok(())
+}
+
+#[test]
 fn monitor_exposes_inventory_duplicates_inspect_snapshots_and_portable() {
     let temp = temp_dir();
     let root = fixture_root(&temp);
@@ -1420,6 +1541,52 @@ fn verify_refuses_bad_label_sensitivity_arguments() {
     let unknown = invoke(&[
         "verify",
         "label-sensitivity",
+        "campaign",
+        "digest",
+        "--unknown",
+    ]);
+    assert_eq!(unknown.code, 2);
+    assert_eq!(unknown.stdout, "");
+    assert!(
+        unknown.stderr.contains("unrecognized option: --unknown"),
+        "{}",
+        unknown.stderr
+    );
+}
+
+#[test]
+fn verify_forwards_group_regressions_refusal() -> TestResult<()> {
+    let temp = temp_dir();
+    let root = fixture_root(&temp);
+    let campaign = root.join("sensitivity-campaign");
+    let contract = shared_campaign(&campaign)?;
+    let campaign_text = path_text(&campaign);
+    let outcome = invoke(&[
+        "verify",
+        "group-regressions",
+        campaign_text.as_str(),
+        contract.as_str(),
+    ]);
+    assert_eq!(outcome.code, 2);
+    assert_eq!(outcome.stdout, "");
+    assert!(
+        outcome.stderr.starts_with("integrity failure:"),
+        "{}",
+        outcome.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn verify_refuses_bad_group_regressions_arguments() {
+    let odd = invoke(&["verify", "group-regressions", "campaign"]);
+    assert_eq!(odd.code, 2);
+    assert_eq!(odd.stdout, "");
+    assert!(odd.stderr.contains("expected DIR DIGEST"), "{}", odd.stderr);
+
+    let unknown = invoke(&[
+        "verify",
+        "group-regressions",
         "campaign",
         "digest",
         "--unknown",

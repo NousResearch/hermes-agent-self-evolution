@@ -12,11 +12,12 @@ use std::path::Path;
 use std::rc::Rc;
 
 use hermes_evolve_core::PyRandom;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::catalog::{SkillCatalog, SkillEntry};
-use crate::dataset::RoutingExample;
+use crate::dataset::{RoutingDataset, RoutingExample};
 use crate::error::{Result, RoutingError};
+use crate::shortlist::trace_model;
 use crate::util::{ascii_words, read_bounded_lines, round_places, usize_to_f64};
 
 /// Maximum prediction file size accepted when loading predictions.
@@ -589,16 +590,30 @@ fn sort_ranked(mut ranked: Vec<(String, f64)>) -> Vec<(String, f64)> {
     ranked
 }
 
+/// Where one loaded prediction row was keyed.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum RowKey {
+    /// An identifier-keyed row.
+    Id(String),
+    /// A query-keyed row recorded without an identifier.
+    Query(String),
+}
+
 /// Replays recorded raw outputs offline.
 ///
 /// A query or identifier with no recorded output is unknown, not an
 /// abstention. `rows` stores direct query lookups while `id_outputs` keeps
 /// per-example outputs so repeated query text stays distinguishable.
+///
+/// Rows may also say what request they answered, in the fields `routing
+/// order` records: `dataset`, `catalog`, `arm`, `model` and `requested`.
+/// [`PredictionsSelector::provenance`] checks them.
 #[derive(Clone, Debug, Default)]
 pub struct PredictionsSelector {
     /// Recorded raw outputs keyed by query text.
     pub rows: BTreeMap<String, String>,
     id_outputs: BTreeMap<String, BTreeMap<String, String>>,
+    saved: BTreeMap<RowKey, Value>,
 }
 
 impl PredictionsSelector {
@@ -616,6 +631,7 @@ impl PredictionsSelector {
         Self {
             rows: mapped,
             id_outputs: BTreeMap::new(),
+            saved: BTreeMap::new(),
         }
     }
 
@@ -688,6 +704,8 @@ impl PredictionsSelector {
         }
         let output = prediction_output(object)?;
         outputs.insert(id.to_owned(), output.clone());
+        self.saved
+            .insert(RowKey::Id(id.to_owned()), Value::Object(object.clone()));
         if counts.get(query).copied().unwrap_or(0) > 1 {
             return Ok(());
         }
@@ -710,7 +728,12 @@ impl PredictionsSelector {
             ));
         }
         let output = prediction_output(object)?;
-        self.insert_query_row(query, output)
+        self.insert_query_row(query, output)?;
+        self.saved.insert(
+            RowKey::Query(query.to_owned()),
+            Value::Object(object.clone()),
+        );
+        Ok(())
     }
 
     /// Stores a direct query lookup, rejecting duplicates.
@@ -724,12 +747,75 @@ impl PredictionsSelector {
         Ok(())
     }
 
+    /// Refuse scored rows recorded for other requests, another listing, or
+    /// mixed arms or models.
+    ///
+    /// Each matched row may carry the fields `routing order` records —
+    /// `dataset`, `catalog`, `arm`, `model` and `requested`. Every supplied
+    /// `dataset` or `catalog` digest must equal the scored one, `arm` must
+    /// agree across rows, and `requested`, when present, must equal `model`.
+    /// The report says which of the digests were recorded; missing
+    /// predictions still score as unknown.
+    pub fn provenance(&self, examples: &[RoutingExample], catalog: &SkillCatalog) -> Result<Value> {
+        let rows: Vec<Value> = examples
+            .iter()
+            .filter_map(|example| {
+                let key = if self.id_outputs.contains_key(&example.query) {
+                    RowKey::Id(example.id.clone())
+                } else {
+                    RowKey::Query(example.query.clone())
+                };
+                self.saved.get(&key).cloned()
+            })
+            .collect();
+        let identities = [
+            ("dataset", RoutingDataset::new(examples.to_vec()).digest()),
+            ("catalog", catalog.digest()),
+        ];
+        let mut report = Map::new();
+        for (name, now) in identities {
+            let bound = rows.iter().any(|row| row.get(name).is_some());
+            report.insert(format!("{name}_bound"), Value::Bool(bound));
+            let expected = Value::String(now.clone());
+            if bound && rows.iter().any(|row| row.get(name) != Some(&expected)) {
+                return Err(RoutingError::Value(format!(
+                    "predictions were not all recorded for this {name} ({now})"
+                )));
+            }
+        }
+        let arms: Vec<Option<&Value>> = rows
+            .iter()
+            .map(|row| row.get("arm").filter(|value| !value.is_null()))
+            .collect();
+        if let Some(first) = arms.first().copied()
+            && arms.iter().any(|arm| *arm != first)
+        {
+            return Err(RoutingError::Value(
+                "predictions mix experimental arms".to_owned(),
+            ));
+        }
+        report.insert(
+            "arm".to_owned(),
+            arms.first()
+                .copied()
+                .flatten()
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        report.insert(
+            "model".to_owned(),
+            trace_model(&rows)?.map_or(Value::Null, Value::String),
+        );
+        Ok(Value::Object(report))
+    }
+
     /// Replays predictions for a sequence of examples.
     pub fn replay(
         &self,
         examples: &[RoutingExample],
         catalog: &SkillCatalog,
     ) -> Result<Vec<Decision>> {
+        self.provenance(examples, catalog)?;
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut decisions = Vec::with_capacity(examples.len());
         for example in examples {

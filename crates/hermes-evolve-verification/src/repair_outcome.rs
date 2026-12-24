@@ -192,21 +192,67 @@ fn pair_scope(required: &[String], baseline: &Value, candidate: &Value) -> Resul
         .ok_or_else(|| VerificationError::Value("missing candidate scope".to_owned()))
 }
 
-fn targets_set(targets: &[String], inventory: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+fn targets_set(
+    targets: &[String],
+    inventory: &BTreeSet<String>,
+    kind: &str,
+) -> Result<BTreeSet<String>> {
+    let error = || {
+        VerificationError::Value(format!(
+            "expected distinct {kind} IDs from required inventory"
+        ))
+    };
     if targets.is_empty() {
-        return Err(VerificationError::Value(
-            "expected distinct target IDs from required inventory".to_owned(),
-        ));
+        return Err(error());
     }
     let mut output = BTreeSet::new();
     for target in targets {
         if !inventory.contains(target) || !output.insert(target.clone()) {
-            return Err(VerificationError::Value(
-                "expected distinct target IDs from required inventory".to_owned(),
-            ));
+            return Err(error());
         }
     }
     Ok(output)
+}
+
+/// The recorded events of a test that skipped in setup, so it ran nothing.
+fn setup_skipped_event() -> Value {
+    Value::Array(vec![Value::Array(vec![
+        Value::String("setup".to_owned()),
+        Value::String("skipped".to_owned()),
+    ])])
+}
+
+/// Validate a declared `require_observed` panel value against the required
+/// inventory: a nonempty list of distinct known IDs.
+fn observed_set(require_observed: &Value, required: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+    let error = || {
+        VerificationError::Value(
+            "expected distinct require_observed IDs from required inventory".to_owned(),
+        )
+    };
+    let Some(items) = require_observed.as_array() else {
+        return Err(error());
+    };
+    let mut names = Vec::with_capacity(items.len());
+    for item in items {
+        names.push(item.as_str().ok_or_else(error)?.to_owned());
+    }
+    targets_set(&names, required, "require_observed")
+}
+
+/// Count the setup-skipped nodes within the one supplied run, whichever of
+/// the broken, fixed, or control runs it is.
+fn setup_skipped_count(run: &Value) -> Result<usize> {
+    let nodes = run
+        .get("report")
+        .and_then(|report| report.get("nodes"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| VerificationError::Value("missing node results".to_owned()))?;
+    let skipped_event = setup_skipped_event();
+    Ok(nodes
+        .values()
+        .filter(|events| *events == &skipped_event)
+        .count())
 }
 
 fn string_set(value: Option<&Value>) -> BTreeSet<String> {
@@ -230,6 +276,27 @@ where
     S1: StringList + ?Sized,
     S2: StringList + ?Sized,
 {
+    compare_observed(required, targets, baseline, candidate, None)
+}
+
+/// Compare a red baseline and proposed repair against a predeclared contract
+/// that may name required tests which must run, not skip, in the candidate.
+///
+/// `require_observed` is the raw panel value: `None` names no policy, while a
+/// present value must be a nonempty list of distinct IDs from the required
+/// inventory. Any named test that the candidate skipped or never collected
+/// holds the repair and is counted in `unobserved`.
+pub fn compare_observed<S1, S2>(
+    required: &S1,
+    targets: &S2,
+    baseline: &Value,
+    candidate: &Value,
+    require_observed: Option<&Value>,
+) -> Result<Value>
+where
+    S1: StringList + ?Sized,
+    S2: StringList + ?Sized,
+{
     let required_list = required.strings()?;
     let target_list = targets.strings()?;
     let scope = pair_scope(&required_list, baseline, candidate)?;
@@ -238,7 +305,7 @@ where
     let required_set: BTreeSet<String> = required_list.iter().cloned().collect();
     let skipped = skipped_nodes(before);
     let inventory: BTreeSet<String> = required_set.difference(&skipped).cloned().collect();
-    let red = targets_set(&target_list, &inventory)?;
+    let red = targets_set(&target_list, &inventory, "target")?;
     let Some(before_nodes) = before.get("nodes").and_then(Value::as_object) else {
         return Err(VerificationError::Value(
             "baseline must reproduce only the covered targets with clean downstream stages"
@@ -301,14 +368,27 @@ where
     result.insert("unresolved".to_owned(), json!(unresolved));
     result.insert("regressions".to_owned(), json!(regressions));
     result.insert("extra".to_owned(), json!(extra));
+    // Required, but ran on neither side.
+    result.insert("skipped".to_owned(), json!(skipped.len()));
     result.insert("lost_coverage".to_owned(), json!(lost_coverage));
     result.insert("same_source".to_owned(), Value::Bool(same_source));
+    let mut unobserved = 0_usize;
+    if let Some(value) = require_observed {
+        let critical = observed_set(value, &required_set)?;
+        let after_skipped = skipped_nodes(after);
+        unobserved = critical
+            .iter()
+            .filter(|node| !after_nodes.contains_key(*node) || after_skipped.contains(*node))
+            .count();
+        result.insert("unobserved".to_owned(), json!(unobserved));
+    }
     let scope_only = result.get("decision").and_then(Value::as_str) == Some("scope_only");
-    let decision = if scope_only && !order_changed && lost_coverage == 0 && !same_source {
-        "repair_only"
-    } else {
-        "hold"
-    };
+    let decision =
+        if scope_only && !order_changed && unobserved == 0 && lost_coverage == 0 && !same_source {
+            "repair_only"
+        } else {
+            "hold"
+        };
     result.insert("decision".to_owned(), Value::String(decision.to_owned()));
     Ok(Value::Object(result))
 }
@@ -320,10 +400,10 @@ fn report_list(run: &Value, field: &str) -> Result<Vec<String>> {
         .strings()
 }
 
-fn pair_grade(broken: &Value, candidate: &Value) -> Result<Value> {
+fn pair_grade(broken: &Value, candidate: &Value, policy: Option<&Value>) -> Result<Value> {
     let required = report_list(candidate, "collection_order")?;
     let targets = report_list(broken, "failed")?;
-    let outcome = match compare(&required, &targets, broken, candidate) {
+    let outcome = match compare_observed(&required, &targets, broken, candidate, policy) {
         Ok(result) => {
             let decision = result
                 .get("decision")
@@ -363,6 +443,51 @@ fn shell_exit(run: &Value) -> Result<i64> {
 /// The caller owns checkout execution and evidence artifacts. Grading uses each
 /// candidate's collected tests, never an execution shortened by fail-fast.
 pub fn grade_git_pair(broken: &Value, fixed: &Value, control: &Value) -> Result<Value> {
+    grade_git_pair_observed(broken, fixed, control, &[])
+}
+
+/// Grade a Git repair pair whose contract names required tests that must
+/// run, not skip, for credit.
+///
+/// A named ID missing from any run's collection (a typo, or a whole module
+/// that skipped itself) is refused, because `skipped` cannot count it. The
+/// report lists the named tests that some run skipped in `unobserved` and
+/// does not credit the fix.
+pub fn grade_git_pair_observed(
+    broken: &Value,
+    fixed: &Value,
+    control: &Value,
+    require_observed: &[String],
+) -> Result<Value> {
+    let runs = [("broken", broken), ("fixed", fixed), ("control", control)];
+    for (tag, run) in runs {
+        // A typo, a deselected test or a module-level skip leaves no node to
+        // report as skipped.
+        let collected: BTreeSet<String> =
+            report_list(run, "collection_order")?.into_iter().collect();
+        let unknown: Vec<&String> = require_observed
+            .iter()
+            .filter(|node| !collected.contains(*node))
+            .collect();
+        if !unknown.is_empty() {
+            let listed = unknown
+                .iter()
+                .map(|node| format!("'{node}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(VerificationError::Value(format!(
+                "{tag}: --require-observed tests not collected: [{listed}]"
+            )));
+        }
+    }
+    let policy = if require_observed.is_empty() {
+        None
+    } else {
+        let mut names = require_observed.to_vec();
+        names.sort();
+        names.dedup();
+        Some(Value::Array(names.into_iter().map(Value::String).collect()))
+    };
     let failing_before = report_list(broken, "failed")?;
     let fixed_nodes = report_list(fixed, "execution_order")?.len();
     let exits = json!({
@@ -370,7 +495,13 @@ pub fn grade_git_pair(broken: &Value, fixed: &Value, control: &Value) -> Result<
         "fixed": shell_exit(fixed)?,
         "control": shell_exit(control)?,
     });
-    let fix_result = pair_grade(broken, fixed)?;
+    // Counted in nodes, but setup skipped them: they checked nothing.
+    let skipped = json!({
+        "broken": setup_skipped_count(broken)?,
+        "fixed": setup_skipped_count(fixed)?,
+        "control": setup_skipped_count(control)?,
+    });
+    let fix_result = pair_grade(broken, fixed, policy.as_ref())?;
     let control_stages = control.get("stages").and_then(Value::as_array);
     let control_stages_clean = control_stages.is_some_and(|stages| {
         stages
@@ -383,7 +514,7 @@ pub fn grade_git_pair(broken: &Value, fixed: &Value, control: &Value) -> Result<
         .and_then(strict_i64)
         .is_some_and(|code| matches!(code, 0 | 1));
     let control_result = if control_stages_clean && control_pytest_exit_valid {
-        pair_grade(broken, control)?
+        pair_grade(broken, control, None)?
     } else {
         json!({
             "exit": 2,
@@ -399,15 +530,37 @@ pub fn grade_git_pair(broken: &Value, fixed: &Value, control: &Value) -> Result<
     let credited = complete
         && control_reproduced
         && fix_result == json!({"exit": 0, "decision": "repair_only"});
-    Ok(json!({
+    let mut result = json!({
         "nodes": fixed_nodes,
         "failing_before": failing_before,
         "exits": exits,
+        "skipped": skipped,
         "fix": fix_result,
         "control": control_result,
         "control_reproduced": control_reproduced,
         "credited": credited,
-    }))
+    });
+    if let Some(names) = policy.as_ref().and_then(Value::as_array) {
+        let skipped_event = setup_skipped_event();
+        let unobserved: Vec<Value> = names
+            .iter()
+            .filter(|node| {
+                runs.iter().any(|(_, run)| {
+                    let events = run
+                        .get("report")
+                        .and_then(|report| report.get("nodes"))
+                        .and_then(Value::as_object)
+                        .and_then(|nodes| nodes.get(node.as_str().unwrap_or_default()));
+                    events.is_none_or(|events| events == &skipped_event)
+                })
+            })
+            .cloned()
+            .collect();
+        if let Some(object) = result.as_object_mut() {
+            object.insert("unobserved".to_owned(), Value::Array(unobserved));
+        }
+    }
+    Ok(result)
 }
 
 /// Screen a proposed suite, not a proposed repair, against frozen faults.
@@ -488,7 +641,7 @@ where
             ));
         };
         let expected_targets = target_value.strings()?;
-        let expected = targets_set(&expected_targets, &required_set)?;
+        let expected = targets_set(&expected_targets, &required_set, "target")?;
         let failed: BTreeSet<String> = report
             .get("nodes")
             .and_then(Value::as_object)

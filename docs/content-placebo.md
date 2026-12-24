@@ -204,6 +204,29 @@ After a confirmation reports `content_supported`, this shows how few wrong pass/
 
 Rechecking the example can show that a result is wrong, but not that it is right: other sets may hold the mistake. Do not edit the ledger after a recheck; correct the grader and start a new campaign on fresh origins. The number says nothing about how likely mistakes are, and one grader bug can change many labels at once. Labels from the selection stage are not covered.
 
+### Check whether the gain hides a family that got worse
+
+`confirm` pools all families. Seven that improve can outvote one that does worse than with no skill. After `content_supported`:
+
+`evolve verify group-regressions DIR DIGEST`
+
+`DIGEST` is the one the campaign ran under, as for `campaign-usage`. The command only reads files.
+
+- **`worse_than_no_skill`:** families whose own gain over `absent` is below zero. The gain is computed as in `confirm`, one family at a time, even where `origins` joins families into one unit.
+- **`fewer_passes_than_no_skill`:** task variants that passed less often with the learned text. These are listed even if other tasks in the family make up for them; only a family below zero changes the exit code.
+- **`worse_if_retries_count_against`:** families that fall below zero only when retried rows count against the learned text. The decision is then `unknown`.
+- **Exit codes:** 0 no family below zero; 1 a family below zero, `unknown`, or a confirmation that is not supported; 2 refused. A confirmation that is held or has unscored rows gets no family figures, so they cannot be used to pick the families that did well.
+
+**A flag is a reason to look, not a veto.** Few runs per family make chance losses common. In a simulation with eight families of four tasks, where the learned text neither helped nor hurt one family, that family fell below zero in this share of supported confirmations:
+
+| Repeats | 1 | 3 | 10 |
+|---|---|---|---|
+| Harmless, both pass 90% | 23% | 36% | 42% |
+| Harmless, both pass 50% | 32% | 42% | 46% |
+| Real loss, 90% down to 60% | 68% | 93% | 100% |
+
+More repeats find real losses more often but do not remove false flags. Retest a flagged family on fresh tasks before drawing a conclusion. Exit 0 does not show that every family is safe. Families are as declared: a loss spread over several families, or inside one that gains overall, does not change the exit code.
+
 ### Check the grader before paying for runs
 
 A grader that compares rows as a set passes an answer in the wrong order; one that only looks for the expected first rows passes a cut-off answer. Such a campaign can confirm a skill whose answers are wrong. The grader digest does not show this. To check it first, write one `controls.json` per stage, covering every planned task and variant:

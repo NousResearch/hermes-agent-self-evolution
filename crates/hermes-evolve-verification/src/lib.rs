@@ -33,6 +33,8 @@ pub mod evidence_stop;
 pub mod futility;
 /// Grader answer controls checked before any paid run.
 pub mod grader_controls;
+/// Per-family loss reporting for supported campaign confirmations.
+pub mod group_regressions;
 /// Sealed hidden-set harness and replay.
 pub mod harness;
 /// Per-decision skill delivery evidence checks.
