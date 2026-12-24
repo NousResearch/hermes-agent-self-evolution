@@ -10,7 +10,7 @@ from fractions import Fraction
 from hashlib import sha256
 
 from .economics import summarize
-from .skill_gate_report import vetoes
+from .skill_gate_report import ALPHA, vetoes
 
 SCOPE = "recorded matched panel only; not a significance test or permission to apply"
 ARMS = ("candidate", "current", "absent", "handwritten")
@@ -107,34 +107,79 @@ def _cost_verdict(plan, charged, done):
     return reasons, {"cost_per_solved": per, "pays_from_unsolved_cost": pays}
 
 
-def compare(plan, results, gate):
+def _cells(plan, rows, arms):
+    """Scores by arm, task and variant, covering exactly the planned roster for these arms."""
+    need(isinstance(rows, list), "results need a list of rows")
+    cells = {}
+    for row in rows:
+        need(isinstance(row, dict) and set(row) == ROW | ({"receipts"} if "costs" in plan else set()),
+             "row has missing or extra fields")
+        key = row["arm"], row["task"], row["variant"]
+        need(all(map(_name, key)) and key not in cells, "row is unnamed or repeated")
+        need(row["passed"] is None or type(row["passed"]) is bool, "passed must be true, false or null")
+        need(row["arm"] in arms and row["artifact_sha256"] == plan["arms"][row["arm"]], "row used another skill")
+        need(row["settings_sha256"] == plan["settings_sha256"], "row used other model settings")
+        cells[key] = row["passed"]
+    need(set(cells) == {(a, t, v) for a in arms for t, vs in plan["scenarios"].items() for v in vs},
+         "every arm must cover exactly the planned tasks and variants")
+    return cells
+
+
+def _done(plan, cells, arm):
+    return {t for t, vs in plan["scenarios"].items() if all(cells[arm, t, v] for v in vs)}
+
+
+def _beyond_noise(old, again, new):
+    """Split old-to-new changes into recoveries and regressions, each against how often the old skill differs from itself.
+
+    If the edit changes nothing, the three runs are interchangeable: the odd one out is the new run one time in three.
+    """
+    differ = old ^ again
+
+    def side(signal, noise):
+        n, k = len(signal) + len(noise), len(signal)
+        p = sum(math.comb(n, i) * 2 ** (n - i) for i in range(k, n + 1)) / 3 ** n
+        return {"scenarios": sorted(signal), "noise": len(noise), "excess": k - len(noise) / 2,
+                "p_value": p, "beyond_noise": p < ALPHA}
+    return {"recovered": side(new - old - again, differ - new), "regressed": side((old & again) - new, differ & new),
+            "old_runs_differ": sorted(differ)}
+
+
+def _old_repeat(plan, results, cells, repeat):
+    need(isinstance(repeat, dict) and set(repeat) == RESULTS, "old repeat has missing or extra fields")
+    need(all(repeat[k] == plan[k] for k in RESULTS - {"rows"}), "old repeat used another task set or grader")
+    again = _cells(plan, repeat["rows"], ("current",))
+    report = {}
+    if "costs" in plan:
+        lists = [*results["teaching"].values(), *(r["receipts"] for r in results["rows"])]
+        seen = {one["id"] for receipts in lists for one in receipts}  # a relabelled copy of the old run is refused
+        need(all(r["receipts"] or r["passed"] is None for r in repeat["rows"]), "a scored row needs its receipts")
+        report["cost"] = float(sum(_spend(r["receipts"], seen, plan["costs"]) for r in repeat["rows"]))
+    used = [*again.values(), *(passed for key, passed in cells.items() if key[0] in ("candidate", "current"))]
+    if None in used:
+        return {**report, "unscored_rows": used.count(None), "recovered": None, "regressed": None, "old_runs_differ": None}
+    old, new = (_done(plan, cells, a) for a in ("current", "candidate"))
+    return {**report, "unscored_rows": 0, **_beyond_noise(old, _done(plan, again, "current"), new)}
+
+
+def compare(plan, results, gate, repeat=None):
     check_plan(plan)
     reasons = vetoes(gate, plan["arms"]["candidate"], plan["arms"]["current"])
     costs = "costs" in plan
     need(isinstance(results, dict) and set(results) == RESULTS | ({"teaching"} if costs else set()),
          "results have missing or extra fields")
     need(all(results[k] == plan[k] for k in RESULTS - {"rows"}), "results use another task set or grader")
-    need(isinstance(results["rows"], list), "results need a list of rows")
-    cells = {}
-    for row in results["rows"]:
-        need(isinstance(row, dict) and set(row) == ROW | ({"receipts"} if costs else set()),
-             "row has missing or extra fields")
-        key = row["arm"], row["task"], row["variant"]
-        need(all(map(_name, key)) and key not in cells, "row is unnamed or repeated")
-        need(row["passed"] is None or type(row["passed"]) is bool, "passed must be true, false or null")
-        need(row["arm"] in ARMS and row["artifact_sha256"] == plan["arms"][row["arm"]], "row used another skill")
-        need(row["settings_sha256"] == plan["settings_sha256"], "row used other model settings")
-        cells[key] = row["passed"]
-    need(set(cells) == {(a, t, v) for a in ARMS for t, vs in plan["scenarios"].items() for v in vs},
-         "every arm must cover exactly the planned tasks and variants")
+    cells = _cells(plan, results["rows"], ARMS)
 
-    done = {a: {t for t, vs in plan["scenarios"].items() if all(cells[a, t, v] for v in vs)} for a in ARMS}
+    done = {a: _done(plan, cells, a) for a in ARMS}
     unscored = {a: sum(k[0] == a and passed is None for k, passed in cells.items()) for a in ARMS}
     report = {"scope": SCOPE, "scenarios": len(plan["scenarios"]), "unscored_rows": unscored}
     if costs:
         charged = _charge(plan, results)
         report["costs"] = {a: {k: float(v) if isinstance(v, Fraction) else v for k, v in row.items()}
                            for a, row in charged.items()}
+    if repeat is not None:
+        report["old_repeat"] = _old_repeat(plan, results, cells, repeat)
     if any(unscored.values()):
         # A missing score is not a failure: it could hide a rival's win.
         return {**report, "decision": "hold" if reasons else "unknown",
