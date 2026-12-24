@@ -1,6 +1,6 @@
 //! Offline coverage of tool-free compaction trials, not a cost or promotion gate.
 //!
-//! [`check`] replays one frozen roster of paired compaction trials from
+//! `check` replays one frozen roster of paired compaction trials from
 //! trusted, dispatch-ordered, single-route receipts: every summary and final
 //! answer is matched against controller-provided rendering and grading, and
 //! the report compares each compacted arm with the `full` arm per case.

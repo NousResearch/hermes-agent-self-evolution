@@ -4,7 +4,7 @@
 //! request ledgers, plain or gzip JSON Lines, and reprices them under a plan
 //! frozen before scoring. Prices are scenario inputs, not a provider bill.
 //! Reads are bounded: every ledger file and the decompressed gzip total stay
-//! within [`MAX_DOCUMENT_BYTES`], so decompression bombs and oversized files
+//! within `MAX_DOCUMENT_BYTES`, so decompression bombs and oversized files
 //! are refused instead of read.
 
 use std::collections::{BTreeMap, BTreeSet};
