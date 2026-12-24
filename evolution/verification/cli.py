@@ -123,6 +123,10 @@ def main(argv=None) -> int:
     queue.add_argument("--plan", required=True, help="queues, budget and thresholds fixed before the run")
     queue.add_argument("--plan-sha256", required=True, help="plan digest recorded before the run")
     queue.add_argument("--order-weights", help="named proposal weights; adds exact results for other arrival orders")
+    moved = sub.add_parser("compaction-cost", help="net modelled input cost when smaller requests move compaction")
+    moved.add_argument("plan", help="arms, prices and sessions fixed before scoring")
+    moved.add_argument("ledgers", nargs="+", help="JSON Lines run ledgers, plain or gzip")
+    moved.add_argument("--sha256", required=True, help="plan digest recorded before scoring")
     cache = sub.add_parser("cache-sensitivity", help="stress-test a cost comparison for cache carryover")
     cache.add_argument("panel")
     paired = sub.add_parser("paired-requests", help="check matched tool-result prompt measurements")
@@ -323,6 +327,15 @@ def main(argv=None) -> int:
                 raise ValueError("evidence plan digest mismatch")
             result = compare(json.loads(raw, object_pairs_hook=_unique), _read(a.receipts))
             print(json.dumps(result, sort_keys=True))
+            return int(result["decision"] == "hold")
+        if a.cmd == "compaction-cost":
+            from hashlib import sha256
+            from .compaction_cost import compare, read_ledger
+            raw = Path(a.plan).read_bytes()
+            if sha256(raw).hexdigest() != a.sha256:
+                raise ValueError("compaction plan digest mismatch")
+            result = compare(json.loads(raw, object_pairs_hook=_unique), read_ledger(a.ledgers))
+            print(json.dumps(result, sort_keys=True, allow_nan=False))
             return int(result["decision"] == "hold")
         if a.cmd == "intent-invariance":
             from .intent_invariance import check
