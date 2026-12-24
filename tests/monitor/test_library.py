@@ -91,6 +91,21 @@ def test_duplicates_exact_name_and_near(tmp_path):
     assert any("near" in a + b for a, b in near_paths)
 
 
+def test_resolution_ignores_archived_copies_like_find_skill(tmp_path):
+    root = tmp_path / "skills"
+    _skill(root, ".archive/demo", "demo", "old")
+    _skill(root, "a/demo", "demo", "one")
+    _skill(root, "b/demo", "demo", "two")
+    _skill(root, ".archive/solo", "solo", "old")
+    _skill(root, "a/solo", "solo", "new")
+    skills = lib.inventory([root])["skills"]
+    assert len(skills) == 5  # archived files are still inventoried
+    report = {r["key"]: r for r in lib.resolution_report(skills)}
+    assert set(report) == {"demo"}
+    assert report["demo"]["resolves_to"] == str(find_skill("demo", search_dirs=[root]))
+    assert report["demo"]["shadowed"] == [str(root / "b/demo/SKILL.md")]
+
+
 def test_boilerplate_shingles_do_not_make_pairs_quadratic(tmp_path):
     root = tmp_path / "s"
     for i in range(40):

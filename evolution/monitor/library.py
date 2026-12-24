@@ -33,7 +33,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Optional
 
-from evolution.skills.skill_module import parse_frontmatter, skill_search_dirs, split_frontmatter
+from evolution.skills.skill_module import (
+    EXCLUDED_SKILL_DIRS, parse_frontmatter, skill_search_dirs, split_frontmatter)
 
 SNAPSHOT_SCHEMA = "skill-library-snapshot-v1"
 MAX_SKILL_BYTES = 1_000_000
@@ -202,12 +203,15 @@ def resolution_report(skills: list[dict]) -> list[dict]:
     find_skill tries every root (in order, sorted paths) for a directory-name
     match first, then for a frontmatter-name match. So a frontmatter name can be
     hijacked by an unrelated skill whose *directory* has that name.
+    Files in ``EXCLUDED_SKILL_DIRS`` stay in the inventory but answer no lookup.
     """
     # Compare paths like find_skill does: as strings, "a-b/x" sorts before "a/x".
     ordered = sorted(skills, key=lambda s: (s["root_order"], Path(s["path"])))
     by_dir: dict[str, list[dict]] = defaultdict(list)
     by_name: dict[str, list[dict]] = defaultdict(list)
     for s in ordered:
+        if not EXCLUDED_SKILL_DIRS.isdisjoint(Path(s["rel_path"]).parts):
+            continue
         by_dir[s["dir_name"]].append(s)
         if s["name"]:
             by_name[s["name"]].append(s)
