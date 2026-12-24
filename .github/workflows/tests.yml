@@ -57,6 +57,17 @@ jobs:
       - name: Run workspace test suite
         run: cargo test --workspace --locked
 
+      - name: Check shell script syntax
+        if: matrix.os == 'ubuntu-latest'
+        run: bash -n scripts/*.sh benchmarks/*.sh
+
+      - name: Verify stats, comparison histogram, and architecture
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          scripts/gen-stats.sh --check
+          scripts/gen-architecture.sh --check
+          benchmarks/bench_evolve.sh --self-test
+
       - name: Check documentation
         if: matrix.os == 'ubuntu-latest'
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked

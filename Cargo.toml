@@ -28,8 +28,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
-repository = "https://github.com/NousResearch/hermes-agent-self-evolution"
-authors = ["Hermes Agent contributors"]
+repository = "https://github.com/madronis/mad-hermes-agent-self-evolution"
+authors = ["Madronis"]
 publish = false
 
 [workspace.lints.rust]
@@ -99,7 +99,7 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish.workspace = true
-description = "Pure-Rust port of the hermes-agent-self-evolution toolkit"
+description = "Independent pure-Rust port of Hermes Agent Self-Evolution"
 
 [[bin]]
 name = "evolve"

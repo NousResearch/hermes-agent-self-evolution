@@ -9,17 +9,17 @@ skill flags and execution safety rules. Rows were checked against
 
 | Upstream entry point | `evolve` command |
 | --- | --- |
-| `python -m evolution.skills.evolve_skill` | `evolve skill` — offline preflight with `--dry-run`, or live OpenAI-compatible HTTP evolution with an explicit endpoint and model IDs; test subprocesses are always refused |
-| `python -m evolution.skills.holdout_replay` | `evolve holdout-replay RUN_DIR [--json]` — offline replay of opt-in `holdout_evidence.jsonl`; exits 0 on an exact verdict, 1 when evidence is missing, incomplete or tampered, and 3 when intact evidence recomputes a different verdict |
-| `python -m evolution.skills.lesson_probes` | `evolve lesson-probes --baseline A/SKILL.md --candidate B.md [--probes F] [--report R.json] [--responder extractive]` — offline extractive probes; prints each `unguarded:` passage before the `PASS`/`FAIL` summary and exits 2 on failure |
+| `python -m evolution.skills.evolve_skill` | `evolve skill` - offline preflight with `--dry-run`, or live OpenAI-compatible HTTP evolution with an explicit endpoint and model IDs; test subprocesses are always refused |
+| `python -m evolution.skills.holdout_replay` | `evolve holdout-replay RUN_DIR [--json]` - offline replay of opt-in `holdout_evidence.jsonl`; exits 0 on an exact verdict, 1 when evidence is missing, incomplete or tampered, and 3 when intact evidence recomputes a different verdict |
+| `python -m evolution.skills.lesson_probes` | `evolve lesson-probes --baseline A/SKILL.md --candidate B.md [--probes F] [--report R.json] [--responder extractive]` - offline extractive probes; prints each `unguarded:` passage before the `PASS`/`FAIL` summary and exits 2 on failure |
 | `./evolve.sh <skill> [N]` | forwards to `evolve skill`; supply the required live configuration or use `--dry-run` for offline preflight |
-| `python -m evolution.routing {catalog,check,eval,compare,benchmark}` | `evolve routing {catalog,evaluate,order,shortlist,benchmark}` — catalog inspection, lexical evaluation, order planning or replay, shortlist reachability, and the offline benchmark |
-| `python -m evolution.targets.cli` | `evolve targets [args...]` — offline or guarded live HTTP target execution, preserving the JSON report and exit status |
-| `python -m evolution.continuation {freeze,verify,run,report}` | `evolve continuation [args...]` — no arguments verifies and summarizes the embedded manifest; arguments are forwarded to the continuation CLI |
-| `python -m evolution.monitor.library {pick,skills,runs,show}` | `evolve monitor {inventory,duplicates,inspect,snapshot,diff-snapshots,portable}` — bounded library inventory, duplicate findings, one-run inspection, snapshots, diffs, and portable summaries; whole-output run listing and interactive picking remain library calls, and `evolve report --run-dir` remains a one-run summary |
-| `python -m evolution.core.dataset_builder {audit,compare-sampling}` | `evolve dataset {audit,split}` — bounded JSONL audit and deterministic group-aware train/val/holdout writing |
-| `python -m evolution.core.pair_gate request.json [rows.json]` | `evolve pair-gate request.json [rows.json]` — freeze a commitment or score a scheduled prefix, optionally declaring earlier runs with repeatable `--prior` |
-| `python -m evolution.verification <subcommand>` | `evolve verify <subcommand> [args...]` — all 54 subcommands, with the same names as the Python module |
+| `python -m evolution.routing {catalog,check,eval,compare,benchmark}` | `evolve routing {catalog,evaluate,order,shortlist,benchmark}` - catalog inspection, lexical evaluation, order planning or replay, shortlist reachability, and the offline benchmark |
+| `python -m evolution.targets.cli` | `evolve targets [args...]` - offline or guarded live HTTP target execution, preserving the JSON report and exit status |
+| `python -m evolution.continuation {freeze,verify,run,report}` | `evolve continuation [args...]` - no arguments verifies and summarizes the embedded manifest; arguments are forwarded to the continuation CLI |
+| `python -m evolution.monitor.library {pick,skills,runs,show}` | `evolve monitor {inventory,duplicates,inspect,snapshot,diff-snapshots,portable}` - bounded library inventory, duplicate findings, one-run inspection, snapshots, diffs, and portable summaries; whole-output run listing and interactive picking remain library calls, and `evolve report --run-dir` remains a one-run summary |
+| `python -m evolution.core.dataset_builder {audit,compare-sampling}` | `evolve dataset {audit,split}` - bounded JSONL audit and deterministic group-aware train/val/holdout writing |
+| `python -m evolution.core.pair_gate request.json [rows.json]` | `evolve pair-gate request.json [rows.json]` - freeze a commitment or score a scheduled prefix, optionally declaring earlier runs with repeatable `--prior` |
+| `python -m evolution.verification <subcommand>` | `evolve verify <subcommand> [args...]` - 64 subcommands in one command surface (all 55 subcommands from python -m evolution.verification plus 9 standalone verification module entry points: attempt-ledger, rival-confirmation, shared-confirmation, campaign-usage, label-sensitivity, group-regressions, grader-controls, power-ceiling, and learned-selection) |
 
 `evolve verify queue-outcome` replays matched proposal queues under a shared
 check budget and a pinned plan. Optional exact order sensitivity is documented in
@@ -118,8 +118,8 @@ golden/synthetic/session dataset loading, optional model judging, and bounded
 reflective optimization. `gepa` and `mipro` both use the Rust whole-instruction
 search implementation rather than spawning an external optimizer.
 
-Local endpoints are the default. Loopback and private LAN endpoints —
-`localhost` names, loopback, RFC1918, and IPv6 unique-local addresses — count
+Local endpoints are the default. Loopback and private LAN endpoints -
+`localhost` names, loopback, RFC1918, and IPv6 unique-local addresses - count
 as local and accept plain HTTP. Link-local, cloud-metadata, and other
 special-purpose ranges are refused unconditionally, with or without remote
 permission. Public remote endpoints require explicit
@@ -129,8 +129,8 @@ remote `http://` is always refused. Transport disables proxies and redirects,
 filters every DNS answer, enforces the strict IPv6 allowlist, and applies the
 configured timeout and retry bounds. An environment key flag names a variable;
 it never accepts a secret value: credential-shaped values are rejected before
-any lookup without echoing them, and ambient host, cloud, and CI variables —
-including CI job tokens — are blocked. The corresponding file flag reads a
+any lookup without echoing them, and ambient host, cloud, and CI variables -
+including CI job tokens - are blocked. The corresponding file flag reads a
 bounded, non-symlink regular file with owner-only `0400` or `0600` permissions;
 environment and file sources conflict on the same endpoint. Credential values
 are not emitted in standard output, standard error, JSON, metrics, run

@@ -1,11 +1,87 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`aad05158a609` (2026-12-24). The previous recorded snapshot was
-`56a9b2a6ff89`.
+`04bb6eda8112` (2026-12-24). The previous recorded snapshot was
+`aad05158a609`.
 
 ## Recorded delta
 
+- `aad05158..04bb6eda8112` is **verified** as PRs #570-#574 and #576-#577
+  (`04bb6eda8112`, `04bb6eda811214decc8a70ebbaff632aa3796079`; 7 first-parent
+  PR merges, 14 commits total; 2 upstream Python modules added, 4 runtime
+  Python modules extended, and 1 grading script extended, all ported in Rust):
+  - PR #570 (`6f029c29`): reporting confirmation label sensitivity with
+    explicit bounds when unresolved, plus explicit file lock unlock
+    (`docs/content-placebo.md` gained the "Check how many wrong labels a
+    result can survive" section; `evolution/verification/label_sensitivity.py`
+    reads a campaign recorded under `campaign.json`,
+    `learned-selection.json` or `shared-confirmation.json`, uses the
+    campaign's own origins, retry rule and cutoff, and reports the smallest
+    number of recorded pass/fail labels in any arm that would undo a
+    supported confirmation as `changes` with one `example` set, or explicit
+    `at_least` and `at_most` bounds when the search stops, with exit 0 for
+    an exact number, 1 without one and 2 for refusal; the Rust port mirrors
+    it in `hermes-evolve-verification::label_sensitivity` and
+    `evolve verify label-sensitivity DIR DIGEST`, ports every upstream case
+    in `label_sensitivity_contracts`, and makes every acquired file lock
+    unlock explicitly through `verification::util::FileLock` before its
+    descriptor closes, reworking the `attempt_ledger` and
+    `shared_confirmation` lock paths through it with a dedicated unlock
+    regression; `exposed_commands` forwards the command through the CLI).
+  - PR #571 (`635c8298`): bounding the label-sensitivity search
+    (`evolution/verification/label_sensitivity.py` replaces subset-sum work
+    budgets with a grid-rounded bounded-width beam search and adds an exact
+    unrounded allocation fallback for small unresolved panels; the Rust
+    port mirrors it in `hermes-evolve-verification::label_sensitivity` with
+    `SensitivityOptions` width and grid knobs and the exact small-panel
+    fallback, and ports every updated upstream case in
+    `label_sensitivity_contracts`).
+  - PR #572 (`2b23e6a`): checking whether the pooled gain hides a family
+    that got worse (`docs/content-placebo.md` gained the "Check whether the
+    gain hides a family that got worse" section;
+    `evolution/verification/group_regressions.py` recomputes each family's
+    own gain over `absent` one family at a time and reports
+    `worse_than_no_skill`, `fewer_passes_than_no_skill` and
+    `worse_if_retries_count_against` with exit 0, 1 or 2; the Rust port
+    mirrors it in `hermes-evolve-verification::group_regressions` and
+    `evolve verify group-regressions DIR DIGEST`, and ports every upstream
+    case in `group_regressions_contracts`; `exposed_commands` forwards the
+    command through the CLI).
+  - PR #573 (`747e896`): recording routing identities and checking
+    provenance before scoring saved predictions
+    (`evolution/routing/selectors.py` requires the identity fields
+    `order --collect` writes (`dataset`, `catalog`, `arm`, `model`) to agree
+    across matched rows, refuses a digest for another split or listing and
+    mixed arms or models, and reports `dataset_bound` in the replay report;
+    `evolution/routing/cli.py` exposes the replay; the Rust port mirrors it
+    in `hermes-evolve-routing::selectors::PredictionsSelector` and
+    `evolve routing evaluate --predictions PATH [--split NAME]`, ports the
+    upstream regressions in `routing_contracts`, and adds
+    `routing_evaluate_scores_and_screens_recorded_predictions` to
+    `exposed_commands`).
+  - PR #574 (`20c991f`): showing skipped tests in repair outcomes and
+    paired grading reports (`evolution/verification/repair_outcome.py` and
+    `scripts/grade_git_pair.py` count required tests skipped in setup per
+    run; the Rust port mirrors it in
+    `hermes-evolve-verification::repair_outcome::compare_observed` and
+    `grade_git_pair_observed` reporting the `skipped` field, with the
+    upstream cases ported to `verification_contracts`).
+  - PR #576 (`17612cd`): requiring named critical tests to run before
+    crediting a repair, opt-in (`evolution/verification/repair_outcome.py`
+    accepts an optional `require_observed` list of distinct node IDs from
+    `required` and reports `unobserved` counts that hold the repair;
+    `scripts/grade_git_pair.py` accepts repeated `--require-observed NODEID`
+    arguments and refuses an ID missing from any run's collection; the
+    Rust port mirrors it in
+    `hermes-evolve-verification::repair_outcome::compare_observed` and
+    `grade_git_pair_observed` behind the `evolve verify repair-outcome`
+    panel key, with the upstream cases ported to `verification_contracts`).
+  - PR #577 (`04bb6eda8112`): refusing stale lesson-probe reports when no
+    probe sidecar ran (`evolution/skills/lesson_probes.py` refuses an
+    existing `--report` file with exit 2 without modifying it when no
+    probes ran, and fails closed on metadata inspection errors; the Rust
+    port mirrors it in `cli::commands::run_lesson_probes` and ports the
+    missing-sidecar matrix to `cli_contracts`).
 - `56a9b2a6..aad05158a609` is **verified** as PR #569 (`0f3c68a`,
   `aad05158a6093c5c1dab2bfe5f6070c8664a7058`; 1 commit, 1 upstream Python
   module and its verification documentation extended, 1 Python contract
@@ -279,7 +355,7 @@ The current recorded upstream snapshot is
     verified `metrics.json` skill gate reports (`matched_baselines`,
     `skill_gate_report`, `matched-baselines` CLI subcommand, and
     `docs/matched-baselines.md`) in `hermes-evolve-verification`.
-- Previous delta `3bbd448..cb7d94c` is **verified** as PRs #537–#544 (`cb7d94cda0b0`,
+- Previous delta `3bbd448..cb7d94c` is **verified** as PRs #537-#544 (`cb7d94cda0b0`,
   `cb7d94cda0b0e7cb1ad095a45f8ef166880b7172`; 14 commits, 0 Python files added):
   - PR #537 (`83e400b`): required variant rosters, per-row `variant`, strict
     parsing, split roster multiset revalidation, complete-scenario tracking,
