@@ -80,6 +80,7 @@ flowchart TD
     hermes-evolve-pipeline --> hermes-evolve-stats
     hermes-evolve-pipeline --> hermes-evolve-text
     hermes-evolve-verification --> hermes-evolve-core
+    hermes-evolve-verification --> hermes-evolve-factory
     hermes-evolve-verification --> hermes-evolve-instruments
     hermes-evolve-verification --> hermes-evolve-stats
     hermes-evolve-cli --> hermes-evolve-continuation
@@ -126,8 +127,8 @@ Every edge in the diagram is unconditional.
 | `hermes-evolve-targets` | library | 2 | hermes-evolve-core, hermes-evolve-stats, hermes-evolve-text |
 | `hermes-evolve-http` | library | 3 | hermes-evolve-continuation, hermes-evolve-lm |
 | `hermes-evolve-pipeline` | library | 3 | hermes-evolve-core, hermes-evolve-dataset, hermes-evolve-gates, hermes-evolve-ingest, hermes-evolve-lm, hermes-evolve-optimize, hermes-evolve-stats, hermes-evolve-text |
-| `hermes-evolve-verification` | library | 3 | hermes-evolve-core, hermes-evolve-instruments, hermes-evolve-stats |
+| `hermes-evolve-verification` | library | 3 | hermes-evolve-core, hermes-evolve-factory, hermes-evolve-instruments, hermes-evolve-stats |
 | `hermes-evolve-cli` | library | 4 | hermes-evolve-continuation, hermes-evolve-core, hermes-evolve-dataset, hermes-evolve-factory, hermes-evolve-gates, hermes-evolve-http, hermes-evolve-ingest, hermes-evolve-lm, hermes-evolve-optimize, hermes-evolve-pipeline, hermes-evolve-report, hermes-evolve-routing, hermes-evolve-stats, hermes-evolve-targets, hermes-evolve-verification |
 | `hermes-evolve` | binary | 5 | hermes-evolve-cli |
 
-Totals: 21 crates, 56 edges (56 unconditional, 0 feature-gated).
+Totals: 21 crates, 57 edges (57 unconditional, 0 feature-gated).
