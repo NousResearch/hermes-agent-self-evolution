@@ -1,0 +1,5 @@
+{"id": "n1", "query": "jot down standup decisions", "expected": "notes", "split": "test", "kind": "positive", "decoy": null, "source": "golden", "notes": ""}
+{"id": "n2", "query": "record the huddle outcomes", "expected": "notes", "split": "test", "kind": "positive", "decoy": null, "source": "golden", "notes": ""}
+{"id": "n3", "query": "write up the follow ups we agreed", "expected": "notes", "split": "test", "kind": "positive", "decoy": null, "source": "golden", "notes": ""}
+{"id": "none1", "query": "totally unrelated plugh", "expected": null, "split": "test", "kind": "no_skill", "decoy": null, "source": "golden", "notes": ""}
+{"id": "cal1", "query": "schedule a reminder for the event", "expected": "calendar", "split": "test", "kind": "positive", "decoy": null, "source": "golden", "notes": ""}
