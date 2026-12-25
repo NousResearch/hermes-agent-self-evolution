@@ -2021,6 +2021,39 @@ test definition. Reordering can also change fixture lifetimes and expose or hide
 order dependencies. Confirm the failure and verify the final repair in ordinary
 order **without** this plugin or `-x`. Keep historical tests out of generation.
 
+### After a source edit
+
+The same plugin can order any collected set of tests around changed source lines:
+
+```sh
+python -m pytest -x -p evolution.verification.changed_first \
+  --changed-line evolution/routing/order.py:40-44 --changed-line-map=/work/lines.json
+```
+
+Repeat `--changed-line` for each edited range. The optional map is JSON,
+`{"tests/routing/test_order.py::test_name": [["evolution/routing/order.py", 41]]}`:
+the source lines each test ran, with paths written as in `--changed-line`. Number
+the edited lines as they were in the revision that was mapped. This repository
+does not record the map for you. Keep the `=`: given a separate path, pytest treats
+it as a test location, can pick another root folder and then matches no test IDs.
+
+Tests run in this order, keeping collection order within each group:
+
+1. tests in the module's own `test_<module>.py` that ran a changed line
+2. other tests that ran a changed line
+3. the rest of `test_<module>.py`
+4. everything else
+
+If several test files share that name, one in a folder named like the module's
+folder is preferred; otherwise all of them count. Without a map that
+lists a collected test, only the file name is used, and pytest's collection summary
+says so. Every collected test
+is kept, including repeats. `rank(nodes, changed, lines)` gives the same order for
+a list of node IDs. With `--changed-first-from` as well, changed tests lead.
+
+A map can miss tests that work through child processes or read a source file as
+data, and it goes stale, so never use it to skip tests. The limits above apply here too.
+
 ## Shortlisting pytest orders for timing
 
 Run `python -m evolution.verification select-order panel.json` with a trusted
