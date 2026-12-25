@@ -74,7 +74,7 @@ By default the source stays untouched. `--apply` can replace the local skill aft
 | Question | Where to start |
 | --- | --- |
 | Can Hermes find the right skill among similar descriptions? | [Routing](docs/routing.md) · [Offline catalog search](docs/catalog-search.md) |
-| Does a lesson change behavior when it matters? | [Lesson probes](docs/probes.md) · [Run monitoring](docs/monitors.md) |
+| Does a lesson change behavior when it matters? | [Lesson probes](docs/probes.md) · [Edit effect](docs/edit-effect.md) · [Run monitoring](docs/monitors.md) |
 | Can a shorter tool description or prompt improve a decision? | [Target search](docs/targets.md) · [Demonstration selection](docs/demo-selection.md) |
 | Is the evaluation set leaking answers across splits? | [Dataset audit](docs/dataset.md) · [Session import](docs/import.md) |
 | Did a repair preserve working behavior and reduce cost? | [Verification checks](docs/gates.md) · [Paired performance](docs/pair-gate.md) · [Budget and quality](docs/budget-quality.md) · [Missing evidence](docs/decision-context.md) |
