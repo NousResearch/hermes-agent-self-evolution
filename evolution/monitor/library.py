@@ -86,7 +86,7 @@ def iter_skill_files(root: Path, *, visible_only=False) -> tuple[list[tuple[Path
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         for d in list(dirnames):
-            if visible_only and d.startswith("."):
+            if visible_only and (d.startswith(".") or d in EXCLUDED_SKILL_DIRS):
                 dirnames.remove(d)
                 continue
             if (here / d).is_symlink():

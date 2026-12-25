@@ -307,6 +307,19 @@ def test_pick_real_usage_shape_without_double_counting(tmp_path, capsys):
     assert _tree_digest(tmp_path) == before
 
 
+def test_pick_excludes_dependency_copies(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    _skill(tmp_path, "node_modules/unused", "unused", BODY_A)
+    _skill(tmp_path, "venv/review", "review", BODY_A)
+    _skill(tmp_path, "active/review", "review", BODY_A)
+    usage = {name: dict(use_count=10, state="active") for name in ("unused", "review")}
+    (tmp_path / ".usage.json").write_text(json.dumps(usage), encoding="utf-8")
+    assert find_skill("unused", search_dirs=[tmp_path]) is None
+    assert lib.main(["pick", "--root", str(tmp_path), "--output-dir", str(runs), "-n", "3"]) == 0
+    assert [row["name"] for row in json.loads(capsys.readouterr().out)["picks"]] == ["review"]
+
+
 def test_pick_refuses_unknown_lock_state(tmp_path, capsys):
     _skill(tmp_path, 'demo', 'demo', BODY_A)
     for text in ('[]', '{', '{"demo":{"locked":"false"}}', '{"demo":{"use_count":true}}',
