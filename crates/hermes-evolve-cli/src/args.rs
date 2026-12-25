@@ -569,7 +569,7 @@ pub struct MonitorInventoryArgs {
     /// Optional dataset root used to compute readiness metadata.
     #[arg(long = "datasets", value_name = "DIR", alias = "dataset-root")]
     pub datasets: Option<PathBuf>,
-    /// Skip dot-prefixed directories.
+    /// Skip dot-prefixed and excluded skill directories.
     #[arg(long = "visible-only")]
     pub visible_only: bool,
 }
@@ -588,7 +588,7 @@ pub struct MonitorDuplicatesArgs {
     /// Optional dataset root used to compute readiness metadata.
     #[arg(long = "datasets", value_name = "DIR", alias = "dataset-root")]
     pub datasets: Option<PathBuf>,
-    /// Skip dot-prefixed directories.
+    /// Skip dot-prefixed and excluded skill directories.
     #[arg(long = "visible-only")]
     pub visible_only: bool,
     /// Optional near-duplicate Jaccard threshold in the inclusive range 0 to 1.
@@ -624,7 +624,7 @@ pub struct MonitorSnapshotArgs {
     /// Snapshot file to write atomically outside every skill root.
     #[arg(long = "out", value_name = "PATH", alias = "output")]
     pub out: PathBuf,
-    /// Skip dot-prefixed directories.
+    /// Skip dot-prefixed and excluded skill directories.
     #[arg(long = "visible-only")]
     pub visible_only: bool,
 }
@@ -667,7 +667,7 @@ pub struct MonitorPortableArgs {
         default_value = "Skill library summary"
     )]
     pub title: String,
-    /// Skip dot-prefixed directories.
+    /// Skip dot-prefixed and excluded skill directories.
     #[arg(long = "visible-only")]
     pub visible_only: bool,
 }
