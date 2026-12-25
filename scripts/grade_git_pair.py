@@ -68,8 +68,16 @@ def _grade(broken, candidate, out, name, **policy):
     panel.write_text(json.dumps(dict(required=nodes, targets=broken["report"]["failed"],
                                      baseline=broken, candidate=candidate, **policy)), encoding="utf-8")
     proc = subprocess.run([sys.executable, "-B", "-m", "evolution.verification", "repair-outcome", str(panel)],
-                          cwd=REPO, capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=str(REPO)))
-    decision = json.loads(proc.stdout)["decision"] if proc.stdout.strip() else proc.stderr.strip()[-300:]
+                          cwd=REPO, capture_output=True, text=True, timeout=60,
+                          env=dict(os.environ, PYTHONPATH=str(REPO)))
+    if proc.stdout.strip():
+        try:
+            parsed = json.loads(proc.stdout)
+            decision = parsed.get("decision") if isinstance(parsed, dict) else proc.stdout.strip()[-300:]
+        except ValueError:
+            decision = proc.stdout.strip()[-300:]
+    else:
+        decision = proc.stderr.strip()[-300:]
     return dict(exit=proc.returncode, decision=decision)
 
 
