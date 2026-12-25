@@ -4,13 +4,16 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 90 | 0 | 0 | 1 | 91 |
+| 91 | 0 | 0 | 1 | 92 |
 
-Scope: PAR-01 through PAR-91.
+Scope: PAR-01 through PAR-92.
 
-Upstream reference: `da63a24021cf` (`da63a24021cf8ecbb1638c4d531aa3c39727e2f8`).
+Upstream reference: `e121778b6f94` (`e121778b6f9458d1f13b8bbe64453b513321b885`).
 
-Current delta: `4748e8a2..da63a24021cf` is **verified** with PR #587:
+Current delta: `da63a240..e121778b6f94` is **verified** with PR #588:
+skill edit effect comparison against repeat baseline and unrelated no-op edit
+(`PAR-92`).
+Previous delta `4748e8a2..da63a24021cf` is **verified** with PR #587:
 paired held-out budget and quality gate on every model with receipt replay
 (`PAR-91`).
 Previous delta `dbd89ed4..4748e8a2d916` is **verified** with PR #586:
@@ -369,3 +372,4 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-89 | verification | group correlated scenarios in the optional old-repeat test | verified | PR #585 (`0f2428c`, `dbd89ed4cfb8`); `verification::matched_baselines` and `evolve verify matched-baselines --old-repeat PATH` accept and validate optional plan `groups` mapping every planned task to a non-empty group name, compute exact `BigInt` DP and `BigRational` group-level relabelling tails in `grouped(...)`, emit `p_value`, `beyond_noise`, `informative_groups`, and `smallest_p_value` on both sides without altering pass/hold decisions or affecting runs without `--old-repeat`, document grouped repeats in `docs/matched-baselines.md`, and cover all 8 grouped-repeat contracts in `matched_baselines_contracts` |
 | PAR-90 | skills/monitor | skip excluded skill directories and sort shadowed lookups in `find_skill` path order | verified | PR #586 (`fe7c101`, `b742691`, `3e2958a`, `4748e8a2d916`); `hermes-evolve-text::frontmatter` exposes the 17-entry `EXCLUDED_SKILL_DIRS` list and `is_excluded_skill_dir`, `hermes-evolve-optimize::skill_module::find_skill` skips excluded subtrees, `hermes-evolve-report::library::inventory` excludes them from `resolution_report` and visible-only `iter_skill_files` scans while keeping them in full inventory and sorting shadowed lookup winners by component-wise `Path` order matching `find_skill`, `docs/monitors.md` records the exclusion rule, and regression contracts cover every path in `frontmatter_and_constraints`, `optimize_contracts`, and `report_contracts` |
 | PAR-91 | verification | paired held-out budget and quality gate across models with receipt replay | verified | PR #587 (`0cfd6b0`, `da63a24021cf`); `hermes-evolve-verification::budget_quality` and `evolve verify budget-quality` validate digest-pinned plans, bounded model/family/cell rosters (`MAX_MODELS`), unique settled receipt IDs, eager finite settled-cost checks before `unknown`, exact `BigRational` saving ratios, median and leave-one-family-out savings, exact binomial-tail `loss_bound`, decimal-marker provenance checks on both CLI (`parse_decimal`) and direct `compare` callers, and `--replay` pinning; `util::read_bounded` rejects leaf and ancestor symlinks and Windows reparse points; `docs/budget-quality.md` records rules and limits, and `budget_quality_contracts` covers all 21 contract cases |
+| PAR-92 | verification | compare skill edits with repeat baseline and unrelated no-op edit | verified | PR #588 (`57387fa`, `e121778b6f94`); `hermes-evolve-verification::edit_effect` and `evolve verify edit-effect` validate digest-pinned four-arm plans and text bundles, enforce pre-allocation streaming word/byte/cardinality/node bounds (`MAX_TEXT_BYTES`, `MAX_TERM_BYTES`, `MAX_TEXT_WORDS`, `MAX_TERM_WORDS`, `MAX_ROWS`, `MAX_DIFF_CELLS`), match Python `str.casefold()` and `re` `\w` via `hermes_evolve_instruments::{push_python_casefold, is_python_word}` and `SequenceMatcher` (`autojunk=False`) word diffs, reject giveaway/copied no-ops and decimal-marker spoofing, compute exact `BigInt`/`BigRational` sign-test and loss-bound decisions with `--replay` pinning, document rules in `docs/edit-effect.md`, and cover all 29 contract cases in `edit_effect_contracts` |

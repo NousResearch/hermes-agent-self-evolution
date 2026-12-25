@@ -1,12 +1,28 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`da63a24021cf` (2026-12-25). The previous recorded snapshot was
-`4748e8a2d916`.
+`e121778b6f94` (2026-12-25). The previous recorded snapshot was
+`da63a24021cf`.
 
 ## Recorded delta
 
-- `4748e8a2..da63a24021cf` is **verified** as PR #587
+- `da63a240..e121778b6f94` is **verified** as PR #588
+  (`e121778b6f94`, `e121778b6f9458d1f13b8bbe64453b513321b885`; 1 first-parent
+  PR merge, 2 commits total; 1 upstream Python verification module, 1 test
+  suite, `docs/edit-effect.md`, and `README.md` added/updated, fully ported
+  in pure Rust):
+  - PR #588 (`57387fa`): compare skill edits against a repeat baseline and an
+    unrelated no-op edit (`evolution/verification/edit_effect.py` ported in
+    `hermes-evolve-verification::edit_effect` and
+    `evolve verify edit-effect results.json --plan plan.json --texts texts.json --plan-sha256 DIGEST [--replay report.json]`,
+    enforcing pre-allocation streaming bounded tokenization and JSON node/row
+    cardinality limits, exact Python `str.casefold()` and `re` `\w` parity
+    via `hermes_evolve_instruments::{push_python_casefold, is_python_word}`,
+    Python-compatible `SequenceMatcher` word diffs, exact `BigInt`/`BigRational`
+    sign-test and loss-bound arithmetic, symlink/reparse-point hardened
+    `util::read_bounded`, `docs/edit-effect.md`, `README.md`, and 29 contract
+    tests in `edit_effect_contracts`).
+- Previous delta `4748e8a2..da63a24021cf` is **verified** as PR #587
   (`da63a24021cf`, `da63a24021cf8ecbb1638c4d531aa3c39727e2f8`; 1 first-parent
   PR merge, 2 commits total; 1 upstream Python verification module, 1 test
   suite, `docs/budget-quality.md`, and `README.md` added/updated, fully
