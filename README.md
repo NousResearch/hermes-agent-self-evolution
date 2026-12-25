@@ -77,7 +77,7 @@ By default the source stays untouched. `--apply` can replace the local skill aft
 | Does a lesson change behavior when it matters? | [Lesson probes](docs/probes.md) · [Run monitoring](docs/monitors.md) |
 | Can a shorter tool description or prompt improve a decision? | [Target search](docs/targets.md) · [Demonstration selection](docs/demo-selection.md) |
 | Is the evaluation set leaking answers across splits? | [Dataset audit](docs/dataset.md) · [Session import](docs/import.md) |
-| Did a repair preserve working behavior and reduce cost? | [Verification checks](docs/gates.md) · [Paired performance](docs/pair-gate.md) · [Missing evidence](docs/decision-context.md) |
+| Did a repair preserve working behavior and reduce cost? | [Verification checks](docs/gates.md) · [Paired performance](docs/pair-gate.md) · [Budget and quality](docs/budget-quality.md) · [Missing evidence](docs/decision-context.md) |
 | Can a model finish a task after a handoff? | [Continuation benchmark](docs/continuation.md) |
 | Can a counterexample guide code search? | [Policy search](docs/factory.md) · [Verified code experiment](docs/code-search.md) · [Python to Lean](docs/bridge.md) |
 
