@@ -91,7 +91,13 @@ class Splits:
 
 
 def load_suite(path: Path) -> Suite:
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    path = Path(path)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"invalid suite JSON in {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"suite JSON in {path} must be an object")
     return parse_suite(raw)
 
 
