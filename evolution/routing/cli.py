@@ -1,4 +1,4 @@
-"""python -m evolution.routing {catalog,check,eval,compare,benchmark}
+"""python -m evolution.routing {catalog,check,eval,compare,benchmark,mine-sessiondb}
 
 Exit codes: 0 ok/accepted, 1 gate rejected, 2 integrity or usage error.
 Fully offline: the lexical router runs locally; external model outputs are
@@ -17,6 +17,7 @@ from evolution.routing.catalog import SkillCatalog
 from evolution.routing.dataset import RoutingDataset, check_integrity
 from evolution.routing.evaluate import GatePolicy, calibrate_lexical, evaluate, regression_gate
 from evolution.routing.selectors import LexicalSelector, PredictionsSelector
+from evolution.routing.sessiondb import check_training_leakage, extract_sessiondb
 
 DEFAULT_DATASET = Path(__file__).with_name("data") / "hermes_public_v1.jsonl"
 
@@ -76,6 +77,11 @@ def main(argv=None) -> int:
     p = sub.add_parser("benchmark", help="ablations + negative controls on the test split")
     common(p)
     p.add_argument("--broaden-skill", default="github")
+    p = sub.add_parser("mine-sessiondb", help="extract reviewable routing corrections from a Hermes state.db")
+    p.add_argument("--db", type=Path, required=True, help="Hermes state.db (opened read-only)")
+    p.add_argument("--skills-dir", type=Path, required=True)
+    p.add_argument("--dataset", type=Path, required=True, help="held-out routing dataset used for leakage checks")
+    p.add_argument("--output", type=Path, required=True, help="new JSONL path for train-only review candidates")
     args = ap.parse_args(argv)
 
     try:
@@ -95,6 +101,51 @@ def main(argv=None) -> int:
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+
+    if args.cmd == "mine-sessiondb":
+        if args.output.exists():
+            print("error: output destination already exists", file=sys.stderr)
+            return 2
+        try:
+            result = extract_sessiondb(args.db, catalog)
+            integrity = check_training_leakage(result.examples, dataset, catalog)
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if not integrity.ok:
+            print(json.dumps({
+                "error": "held-out leakage check failed; no output written",
+                "sessions_scanned": result.sessions_scanned,
+                "messages_scanned": result.messages_scanned,
+                "corrections_seen": result.corrections_seen,
+                "accepted": 0,
+                "rejected": sum(result.rejected.values()) + len(result.examples),
+                "leakage_errors": len(integrity.errors),
+            }), file=sys.stderr)
+            return 2
+        try:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            with args.output.open("x", encoding="utf-8") as stream:
+                stream.write("".join(
+                    json.dumps(example.to_dict(), ensure_ascii=False) + "\n"
+                    for example in result.examples
+                ))
+        except FileExistsError:
+            print("error: output destination already exists", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(f"error: unable to write output destination: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps({
+            "sessions_scanned": result.sessions_scanned,
+            "messages_scanned": result.messages_scanned,
+            "corrections_seen": result.corrections_seen,
+            "accepted": len(result.examples),
+            "rejected": sum(result.rejected.values()),
+            "rejected_by_reason": result.rejected,
+            "output": str(args.output),
+        }))
+        return 0
 
     if args.cmd == "check":
         rep = check_integrity(dataset, catalog, blind=not args.no_blind)
