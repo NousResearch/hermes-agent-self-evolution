@@ -1336,6 +1336,403 @@ fn changed_first_prioritization_and_bounded_reads() {
     ));
 }
 
+fn changed_first_lines(entries: &[(&str, &[(&str, i64)])]) -> changed_first::LineMap {
+    entries
+        .iter()
+        .map(|(node, hits)| {
+            (
+                (*node).to_owned(),
+                hits.iter()
+                    .map(|(path, line)| ((*path).to_owned(), *line))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn changed_first_rank_orders_named_and_mapped_tests_and_drops_nothing() {
+    let nodes = [
+        "tests/a/test_z.py::t",
+        "tests/a/test_mod.py::t[x::y]",
+        "tests/b/test_mod.py::t",
+        "tests/a/test_mod.py::hit",
+        "tests/a/test_z.py::hit",
+        "tests/a/test_z.py::t",
+    ];
+    let owned: Vec<String> = nodes.iter().map(|node| (*node).to_owned()).collect();
+    let picked = |indices: &[usize]| -> Vec<String> {
+        indices
+            .iter()
+            .map(|index| nodes[*index].to_owned())
+            .collect()
+    };
+    let edit = |text: &str| changed_first::ChangedLine::parse(text).unwrap();
+    let lines = changed_first_lines(&[
+        (
+            "tests/a/test_z.py::hit",
+            &[("pkg/a/mod.py", 9), ("pkg/a/mod.py", 4)],
+        ),
+        ("tests/a/test_mod.py::hit", &[("pkg/a/mod.py", 5)]),
+        (
+            "tests/a/test_z.py::t",
+            &[("pkg/a/mod.py", 6), ("pkg/b/mod.py", 4)],
+        ),
+        ("tests/gone.py::t", &[("pkg/a/mod.py", 4)]),
+    ]);
+    let changed = [edit("pkg/a/mod.py:4-5")];
+    let expected = picked(&[3, 4, 1, 0, 2, 5]);
+    assert_eq!(
+        changed_first::rank(&owned, &changed, Some(&lines)),
+        expected
+    );
+    assert_eq!(
+        changed_first::rank(&nodes, &changed, Some(&lines)),
+        expected
+    );
+    assert_eq!(
+        changed_first::rank(&nodes, &changed, None),
+        picked(&[1, 3, 0, 2, 4, 5])
+    );
+    // Without a sibling folder, every file with the right name leads.
+    assert_eq!(
+        changed_first::rank(&nodes, &[edit("src/mod.py:1")], None),
+        picked(&[1, 2, 3, 0, 4, 5])
+    );
+    let untouched = picked(&[0, 1, 2, 3, 4, 5]);
+    assert_eq!(
+        changed_first::rank(&nodes, &[edit("pkg/other.py:1-9")], Some(&lines)),
+        untouched
+    );
+    assert_eq!(changed_first::rank(&nodes, &[], Some(&lines)), untouched);
+    // Two edits: each contributes its own named file and lines.
+    let both = [edit("pkg/a/mod.py:4-5"), edit("pkg/b/mod.py:4")];
+    let ranked = changed_first::rank(&nodes, &both, Some(&lines));
+    assert_eq!(ranked, picked(&[3, 0, 4, 5, 1, 2]));
+    // Nothing is dropped: the result is the same nodes, including the repeat.
+    let mut sorted = ranked.clone();
+    sorted.sort();
+    let mut collected = owned;
+    collected.sort();
+    assert_eq!(sorted, collected);
+    assert_eq!(
+        ranked
+            .iter()
+            .filter(|node| node.as_str() == nodes[0])
+            .count(),
+        2
+    );
+    // Paths outside ASCII compare by their characters, never by bytes.
+    let unicode = ["tests/π/test_z.py::t", "tests/π/test_mod.py::t"];
+    assert_eq!(
+        changed_first::rank(&unicode, &[edit("pkg/π/mod.py:1")], None),
+        ["tests/π/test_mod.py::t", "tests/π/test_z.py::t"]
+    );
+    // A node keeps its file part as written, so a non-normalised part is not named.
+    let dotted = ["./test_mod.py::t", "test_z.py::t"];
+    assert_eq!(
+        changed_first::rank(&dotted, &[edit("mod.py:1")], None),
+        dotted
+    );
+}
+
+#[test]
+fn changed_first_changed_line_parses_ranges_and_rejects_everything_else() {
+    let edit = |text: &str| changed_first::ChangedLine::parse(text).unwrap();
+    assert_eq!(
+        edit("mod.py:3"),
+        changed_first::ChangedLine {
+            path: "mod.py".to_owned(),
+            first: 3,
+            last: 3
+        }
+    );
+    assert_eq!(
+        edit("./pkg//a/./mod.py:2-4"),
+        changed_first::ChangedLine {
+            path: "pkg/a/mod.py".to_owned(),
+            first: 2,
+            last: 4
+        }
+    );
+    assert_eq!(
+        edit("/lib/π/mod.py:12-15"),
+        changed_first::ChangedLine {
+            path: "/lib/π/mod.py".to_owned(),
+            first: 12,
+            last: 15
+        }
+    );
+    // An empty last line repeats the first one.
+    assert_eq!(
+        edit("mod.py:7-"),
+        changed_first::ChangedLine {
+            path: "mod.py".to_owned(),
+            first: 7,
+            last: 7
+        }
+    );
+    assert_eq!(
+        edit("mod.py:18446744073709551615"),
+        changed_first::ChangedLine {
+            path: "mod.py".to_owned(),
+            first: u64::MAX,
+            last: u64::MAX
+        }
+    );
+    for bad in [
+        "mod.py",
+        "mod.py:0",
+        "mod.py:4-2",
+        ":3",
+        "",
+        "mod.py:",
+        "mod.py:x",
+        "mod.py:3-4-5",
+        "mod.py:3-0",
+        "mod.py: 3",
+        "mod.py:+3",
+        "mod.py:-3",
+        "mod.py:3--4",
+        "mod.py:1_0",
+        "mod.py:\u{663}",
+        "mod.py:18446744073709551616",
+        "mod.py:1-18446744073709551616",
+    ] {
+        assert_eq!(
+            changed_first::ChangedLine::parse(bad),
+            Err(InstrumentsError::Value(format!(
+                "expected FILE:LINE or FILE:FIRST-LAST, got '{bad}'"
+            ))),
+            "{bad}"
+        );
+    }
+    // Control characters and quotes are shown as Python's repr shows them.
+    for (bad, shown) in [
+        ("mo'd.py:x", "\"mo'd.py:x\""),
+        ("mo'd\"d.py:x", "'mo\\'d\"d.py:x'"),
+        ("mod.py:\n3", "'mod.py:\\n3'"),
+        ("mod.py:\t3", "'mod.py:\\t3'"),
+        ("mod.py:3-\u{7f}", "'mod.py:3-\\x7f'"),
+    ] {
+        assert_eq!(
+            changed_first::ChangedLine::parse(bad),
+            Err(InstrumentsError::Value(format!(
+                "expected FILE:LINE or FILE:FIRST-LAST, got {shown}"
+            ))),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn changed_first_changed_line_error_escapes_invisible_characters() {
+    // Invisible format characters must not reach a log or a terminal unescaped.
+    for (bad, shown) in [
+        ("mod.py:3\u{ad}", "'mod.py:3\\xad'"),
+        ("mod.py:3\u{200b}", "'mod.py:3\\u200b'"),
+        ("mod.py:3\u{202e}", "'mod.py:3\\u202e'"),
+        ("mod.py:3\u{2066}", "'mod.py:3\\u2066'"),
+        ("mod.py:3\u{feff}", "'mod.py:3\\ufeff'"),
+    ] {
+        assert_eq!(
+            changed_first::ChangedLine::parse(bad),
+            Err(InstrumentsError::Value(format!(
+                "expected FILE:LINE or FILE:FIRST-LAST, got {shown}"
+            ))),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn changed_first_line_map_loads_bounded_json_or_falls_back() {
+    let directory = tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| -> std::path::PathBuf {
+        let path = directory.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let deep = format!(
+        "{{\"test_a.py::test_other\":{}{}}}",
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    let malformed: &[&[u8]] = &[
+        br#"{"test_a.py::test_other": [["mod.py"]]}"#,
+        br#"{"test_a.py::test_other": [["mod.py", "3"]]}"#,
+        br#"{"test_a.py::test_other": [["mod.py", 3.0]]}"#,
+        br#"{"test_a.py::test_other": [["mod.py", true]]}"#,
+        br#"{"test_a.py::test_other": [["mod.py", 9223372036854775808]]}"#,
+        br#"{"test_a.py::test_other": ["mod.py", 3]}"#,
+        br#"{"test_a.py::test_other": [["mod.py", 3, 4]]}"#,
+        br#"{"test_a.py::test_other": "mod.py"}"#,
+        br#"{"test_a.py::test_other": null}"#,
+        br#"{"test_a.py::test_other": [["mod.py", 3]]} {"k": []}"#,
+        b"[]",
+        b"\"text\"",
+        b"5",
+        b"{",
+        deep.as_bytes(),
+    ];
+    for bytes in malformed {
+        let path = write("bad.json", bytes);
+        assert_eq!(changed_first::line_map(Some(&path)), None);
+    }
+    assert_eq!(changed_first::line_map(None), None);
+    assert_eq!(
+        changed_first::line_map(Some(&directory.path().join("missing.json"))),
+        None
+    );
+    assert_eq!(changed_first::line_map(Some(directory.path())), None);
+    assert_eq!(
+        changed_first::line_map(Some(&write("utf16.json", &[0xff, 0xfe, b'{', 0, b'}', 0]))),
+        None
+    );
+
+    let expected = changed_first_lines(&[
+        (
+            "test_a.py::test_far[x::y]",
+            &[("mod.py", 3), ("pkg/π.py", -1)],
+        ),
+        ("test_a.py::test_other", &[]),
+    ]);
+    let valid = r#"{"test_a.py::test_other": [], "test_a.py::test_far[x::y]": [["mod.py", 3], ["pkg/π.py", -1]]}"#;
+    let path = write("map.json", valid.as_bytes());
+    assert_eq!(changed_first::line_map(Some(&path)), Some(expected.clone()));
+    // A leading byte order mark is accepted, as the reference loader does.
+    let mut marked = b"\xef\xbb\xbf".to_vec();
+    marked.extend_from_slice(valid.as_bytes());
+    assert_eq!(
+        changed_first::line_map(Some(&write("marked.json", &marked))),
+        Some(expected)
+    );
+    assert_eq!(
+        changed_first::line_map(Some(&write("empty.json", b"{}"))),
+        Some(BTreeMap::new())
+    );
+    #[cfg(unix)]
+    {
+        let link = directory.path().join("link.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(changed_first::line_map(Some(&link)), None);
+    }
+    // A valid map is refused once padded past the size limit, for its size alone.
+    let valid_line_map = br#"{"test_a.py::t":[["a.py",1]]}"#;
+    assert_eq!(
+        changed_first::line_map(Some(&write("small.json", valid_line_map))),
+        Some(changed_first_lines(&[("test_a.py::t", &[("a.py", 1)])]))
+    );
+    let mut oversized_bytes = valid_line_map.to_vec();
+    oversized_bytes.resize(changed_first::MAX_LINE_MAP_BYTES + 1, b' ');
+    let oversized = write("oversized.json", &oversized_bytes);
+    assert_eq!(changed_first::line_map(Some(&oversized)), None);
+}
+
+#[test]
+fn changed_first_orders_a_collection_and_reports_the_line_map() {
+    fn order(
+        items: &mut [String],
+        changed: &[changed_first::ChangedLine],
+        lines: Option<&changed_first::LineMap>,
+    ) -> changed_first::CollectionNote {
+        changed_first::prioritize_changed_lines(items, changed, lines).unwrap()
+    }
+    let other = "test_a.py::test_other";
+    let far = "test_a.py::test_far[x::y]";
+    let near = "test_mod.py::test_near";
+    let baseline = [other, far, near];
+    let start = || -> Vec<String> { baseline.iter().map(|node| (*node).to_owned()).collect() };
+    let edit = changed_first::ChangedLine::parse("./mod.py:2-4").unwrap();
+    let mut items = start();
+    assert_eq!(
+        changed_first::prioritize_changed_lines(&mut items, &[], None),
+        None
+    );
+    assert_eq!(items, baseline);
+
+    let directory = tempdir().unwrap();
+    let map_path = directory.path().join("map.json");
+    fs::write(
+        &map_path,
+        r#"{"test_a.py::test_far[x::y]": [["mod.py", 3]]}"#,
+    )
+    .unwrap();
+    // The map lives outside the project folder and is still usable.
+    let lines = changed_first::line_map(Some(&map_path));
+    let mut items = start();
+    let note = order(&mut items, std::slice::from_ref(&edit), lines.as_ref());
+    assert_eq!(items, [far, near, other]);
+    assert_eq!(
+        note,
+        changed_first::CollectionNote {
+            mapped: 1,
+            named: 1,
+            other: 1,
+            usable_line_map: true
+        }
+    );
+    assert_eq!(note.report(), "changed-first: 1 mapped, 1 named, 1 other");
+    // The likely failure runs first, so stopping at the first failure reaches it.
+    let ranked = changed_first::rank(&baseline, std::slice::from_ref(&edit), lines.as_ref());
+    assert_eq!(ranked.first().map(String::as_str), Some(far));
+    assert_eq!(ranked.len(), baseline.len());
+
+    fs::write(
+        directory.path().join("bad.json"),
+        r#"{"test_a.py::test_other": [["mod.py"]]}"#,
+    )
+    .unwrap();
+    let missing = changed_first::line_map(Some(&directory.path().join("missing.json")));
+    let bad = changed_first::line_map(Some(&directory.path().join("bad.json")));
+    let fallback = [near, other, far];
+    let unusable = "changed-first: 0 mapped, 1 named, 2 other (no usable line map)";
+    for map in [None, missing, bad] {
+        let mut items = start();
+        let note = order(&mut items, std::slice::from_ref(&edit), map.as_ref());
+        assert_eq!(items, fallback);
+        assert_eq!(note.report(), unusable);
+    }
+    // A map that lists none of the collected tests is not usable either.
+    let gone = changed_first_lines(&[("test_gone.py::t", &[("mod.py", 3)])]);
+    let mut items = start();
+    let note = order(&mut items, std::slice::from_ref(&edit), Some(&gone));
+    assert_eq!(items, fallback);
+    assert_eq!(note.report(), unusable);
+    // The same test requested twice still runs twice.
+    let mut repeated: Vec<String> = [other, far, near, other, far]
+        .iter()
+        .map(|node| (*node).to_owned())
+        .collect();
+    order(&mut repeated, std::slice::from_ref(&edit), lines.as_ref());
+    assert_eq!(repeated, [far, far, near, other, other]);
+    // A deselected sibling must not suppress the remaining file name match.
+    let sibling = changed_first::ChangedLine::parse("pkg/mod.py:3").unwrap();
+    let mut items = start();
+    let note = order(&mut items, std::slice::from_ref(&sibling), None);
+    assert_eq!(items, fallback);
+    assert_eq!(note.report(), unusable);
+    // A collected sibling in the module's folder takes the lead instead.
+    let mut with_sibling: Vec<String> = [other, far, near, "pkg/test_mod.py::test_unselected"]
+        .iter()
+        .map(|node| (*node).to_owned())
+        .collect();
+    order(&mut with_sibling, std::slice::from_ref(&sibling), None);
+    assert_eq!(
+        with_sibling,
+        ["pkg/test_mod.py::test_unselected", other, far, near]
+    );
+    // Borrowed node IDs order as well as owned ones.
+    let mut borrowed = ["test_z.py::t", "test_b.py::t"];
+    let named = changed_first::ChangedLine::parse("b.py:1").unwrap();
+    let note =
+        changed_first::prioritize_changed_lines(&mut borrowed, std::slice::from_ref(&named), None)
+            .unwrap();
+    assert_eq!(borrowed, ["test_b.py::t", "test_z.py::t"]);
+    assert_eq!(note.named, 1);
+    assert_eq!(note.mapped + note.other, 1);
+}
+
 #[test]
 fn recombine_matches_reference_proposals() {
     let base = "A = 0\nB = 0\nC = 0\n";

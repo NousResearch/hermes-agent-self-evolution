@@ -35,7 +35,7 @@ pub mod batch_payback;
 pub mod blind_witness;
 /// Observe bound argument modes of one synchronous target per panel.
 pub mod caller_modes;
-/// Optional single-file ordering for historical failure reproduction.
+/// Optional ordering that reproduces a likely failure sooner. It never drops a test.
 pub mod changed_first;
 /// Screen control-side reach without deleting bypass costs.
 pub mod choice_transfer;
