@@ -17,6 +17,14 @@ import yaml
 
 from evolution.core.models import TrackedChainOfThought
 
+# Folders Hermes never loads skills from. Mirrors EXCLUDED_SKILL_DIRS in
+# hermes-agent's agent/skill_utils.py; Hermes does load other hidden folders.
+EXCLUDED_SKILL_DIRS = frozenset((
+    ".git", ".github", ".hub", ".archive", ".curator_backups", ".locks", ".hermes-dist",
+    ".venv", "venv", "node_modules", "site-packages", "__pycache__",
+    ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+))
+
 
 def split_frontmatter(raw: str) -> tuple[str, str]:
     """Split a SKILL.md into (frontmatter, body).
@@ -112,13 +120,14 @@ def _skill_files(root: Path):
     """Follow installed links, not arbitrary links in a source checkout."""
     installed = Path(os.getenv("HERMES_HOME") or Path.home() / ".hermes").expanduser() / "skills"
     if root.absolute() != installed.absolute():
-        yield from sorted(root.rglob("SKILL.md"))
+        yield from sorted(path for path in root.rglob("SKILL.md")
+                          if EXCLUDED_SKILL_DIRS.isdisjoint(path.relative_to(root).parts))
         return
     # A link may mount a skill, not a filesystem tree. Never follow a
     # nested link to another directory or a linked SKILL.md file.
     for directory, dirs, files in os.walk(root, followlinks=False):
         path = Path(directory)
-        dirs.sort()
+        dirs[:] = sorted(name for name in dirs if name not in EXCLUDED_SKILL_DIRS)
         if "SKILL.md" in files and not (path / "SKILL.md").is_symlink():
             yield path / "SKILL.md"
         for name in dirs:
@@ -139,6 +148,7 @@ def find_skill(
     ``skill_name`` may be a path to a SKILL.md or skill directory, which is
     returned as-is. Otherwise each search dir is scanned for a skill whose
     directory name matches, then for one whose frontmatter ``name`` matches.
+    The scan skips ``EXCLUDED_SKILL_DIRS``, such as ``.archive``.
     """
     candidate = Path(skill_name).expanduser()
     if candidate.is_file() and candidate.name == "SKILL.md":

@@ -22,6 +22,8 @@ python -m evolution.monitor.library skills --root path/a --root path/b --json
   directory-name match in a later root still beats a frontmatter-name match
   in an earlier root, so `name: deploy` can be hijacked by an unrelated
   `deploy/` directory. A test checks this against the real `find_skill`.
+  Archived skills and other folders Hermes never loads (`EXCLUDED_SKILL_DIRS`
+  in `skill_module`) stay in the inventory but are left out of this report.
 * **Duplicates** (issue #29): reported only, never merged.
   * Identical bodies, by `body_sha256`. This is the same hash that
     `metrics.json` records.

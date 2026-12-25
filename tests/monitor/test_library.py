@@ -68,6 +68,15 @@ def test_resolution_matches_find_skill(tmp_path):
     assert "other" not in report and "helper" not in report
 
 
+def test_resolution_order_matches_find_skill_for_prefixed_folders(tmp_path):
+    # As plain strings, "research-tools/" sorts before "research/".
+    first = _skill(tmp_path, "research/summarize", "summarize", "one")
+    other = _skill(tmp_path, "research-tools/summarize", "summarize", "two")
+    assert find_skill("summarize", search_dirs=[tmp_path]) == first
+    [row] = lib.resolution_report(lib.inventory([tmp_path])["skills"])
+    assert row["resolves_to"] == str(first) and row["shadowed"] == [str(other)]
+
+
 def test_duplicates_exact_name_and_near(tmp_path):
     root = tmp_path / "s"
     _skill(root, "x/one", "one", BODY_A)
@@ -80,6 +89,21 @@ def test_duplicates_exact_name_and_near(tmp_path):
     near_paths = {(n["a"], n["b"]) for n in d["near_body"]}
     assert all("unrelated" not in a + b for a, b in near_paths)
     assert any("near" in a + b for a, b in near_paths)
+
+
+def test_resolution_ignores_archived_copies_like_find_skill(tmp_path):
+    root = tmp_path / "skills"
+    _skill(root, ".archive/demo", "demo", "old")
+    _skill(root, "a/demo", "demo", "one")
+    _skill(root, "b/demo", "demo", "two")
+    _skill(root, ".archive/solo", "solo", "old")
+    _skill(root, "a/solo", "solo", "new")
+    skills = lib.inventory([root])["skills"]
+    assert len(skills) == 5  # archived files are still inventoried
+    report = {r["key"]: r for r in lib.resolution_report(skills)}
+    assert set(report) == {"demo"}
+    assert report["demo"]["resolves_to"] == str(find_skill("demo", search_dirs=[root]))
+    assert report["demo"]["shadowed"] == [str(root / "b/demo/SKILL.md")]
 
 
 def test_boilerplate_shingles_do_not_make_pairs_quadratic(tmp_path):
@@ -281,6 +305,19 @@ def test_pick_real_usage_shape_without_double_counting(tmp_path, capsys):
     assert [x['name'] for x in out['picks']] == ['first', 'second', 'past']
     assert out['picks'][1]['uses'] == 2
     assert _tree_digest(tmp_path) == before
+
+
+def test_pick_excludes_dependency_copies(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    _skill(tmp_path, "node_modules/unused", "unused", BODY_A)
+    _skill(tmp_path, "venv/review", "review", BODY_A)
+    _skill(tmp_path, "active/review", "review", BODY_A)
+    usage = {name: dict(use_count=10, state="active") for name in ("unused", "review")}
+    (tmp_path / ".usage.json").write_text(json.dumps(usage), encoding="utf-8")
+    assert find_skill("unused", search_dirs=[tmp_path]) is None
+    assert lib.main(["pick", "--root", str(tmp_path), "--output-dir", str(runs), "-n", "3"]) == 0
+    assert [row["name"] for row in json.loads(capsys.readouterr().out)["picks"]] == ["review"]
 
 
 def test_pick_refuses_unknown_lock_state(tmp_path, capsys):
