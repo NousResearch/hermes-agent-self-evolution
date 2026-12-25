@@ -96,10 +96,15 @@ def validate_papers(papers) -> list[Paper]:
 
 
 def load_papers(path: Path) -> list[Paper]:
-    data = Path(path).read_bytes()
+    path = Path(path)
+    data = path.read_bytes()
     if data.lstrip().startswith(b"<"):
         return parse_atom(data)
-    return validate_papers(json.loads(data))
+    try:
+        parsed = json.loads(data)
+    except ValueError as exc:
+        raise ValueError(f"invalid paper JSON in {path}: {exc}") from exc
+    return validate_papers(parsed)
 
 
 def normalize(text: str) -> str:
