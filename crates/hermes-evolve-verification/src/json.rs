@@ -118,6 +118,11 @@ impl Parser<'_> {
                 return self.error("expected a string key");
             }
             let key = self.parse_string()?;
+            if self.mode == NumberMode::Decimal && key == DECIMAL_MARKER {
+                return Err(VerificationError::Value(
+                    "reserved decimal marker key".to_owned(),
+                ));
+            }
             if object.contains_key(&key) {
                 return self.error("duplicate JSON key");
             }

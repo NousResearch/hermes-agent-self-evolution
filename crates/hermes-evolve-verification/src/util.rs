@@ -55,10 +55,49 @@ impl Drop for FileLock {
     }
 }
 
-/// Read a regular file without following symlinks and with a hard byte bound.
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT`: the attribute bit shared by
+/// symbolic links, NTFS junctions, and every other reparse point.
+#[cfg(any(windows, test))]
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Windows `FILE_FLAG_OPEN_REPARSE_POINT`: opens a reparse point itself
+/// instead of following it to its target.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Return whether Windows file attribute bits mark a reparse point.
+#[cfg(any(windows, test))]
+fn windows_reparse_bits(attributes: u32) -> bool {
+    attributes & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Return whether Windows metadata marks a reparse point, which covers the
+/// symbolic links and NTFS junctions a file type check alone can miss.
+#[cfg(windows)]
+fn metadata_is_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    windows_reparse_bits(metadata.file_attributes())
+}
+
+/// Non-Windows metadata has no reparse points.
+#[cfg(not(windows))]
+fn metadata_is_reparse_point(metadata: &fs::Metadata) -> bool {
+    let _ = metadata;
+    false
+}
+
+/// Return whether metadata describes a symbolic link or a Windows reparse
+/// point such as an NTFS junction.
+fn metadata_is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink() || metadata_is_reparse_point(metadata)
+}
+
+/// Read a regular file without following symlinks or Windows reparse points
+/// and with a hard byte bound.
 pub fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
+    ensure_no_symlink_components(path)?;
     let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() {
+    if metadata_is_symlink_or_reparse(&metadata) {
         return Err(VerificationError::Value(format!(
             "symbolic link refused: {}",
             path.display()
@@ -76,15 +115,22 @@ pub fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
             path.display()
         )));
     }
-    let file = File::open(path)?;
+    let file = open_read(path)?;
+    ensure_no_symlink_components(path)?;
     let opened = file.metadata()?;
+    if metadata_is_symlink_or_reparse(&opened) {
+        return Err(VerificationError::Value(format!(
+            "symbolic link refused: {}",
+            path.display()
+        )));
+    }
     if !opened.is_file() {
         return Err(VerificationError::Value(format!(
             "expected a regular file: {}",
             path.display()
         )));
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         if !same_file_identity(&metadata, &opened) {
             return Err(VerificationError::Value(format!(
@@ -114,6 +160,28 @@ pub fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Open `path` for reading without traversing a Windows reparse point.
+///
+/// Windows opens the handle with `FILE_FLAG_OPEN_REPARSE_POINT`, so the
+/// kernel hands back a reparse point itself, whether a symbolic link or an
+/// NTFS junction, instead of following it to the target; the caller refuses
+/// that handle through its metadata. Other platforms open the file after
+/// the surrounding component checks.
+#[cfg(windows)]
+fn open_read(path: &Path) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    Ok(OpenOptions::new()
+        .read(true)
+        .custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?)
+}
+
+/// Open `path` for reading.
+#[cfg(not(windows))]
+fn open_read(path: &Path) -> Result<File> {
+    Ok(File::open(path)?)
+}
+
 /// Return whether two metadata records describe the same Unix file.
 #[cfg(unix)]
 fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
@@ -121,9 +189,32 @@ fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     left.dev() == right.dev() && left.ino() == right.ino()
 }
 
-/// On non-Unix platforms identity checks fall back to the surrounding type
+/// Return whether two metadata records describe the same Windows file.
+///
+/// Stable stdlib Windows metadata exposes no file or handle index matching
+/// the Unix device and inode pair; reading one would require unsafe FFI,
+/// which this workspace forbids. The comparison instead binds the opened
+/// handle to the pre-open metadata through the attribute set, the creation
+/// and last-write timestamps, and the file size, and refuses a reparse
+/// point on either side. Combined with [`open_read`], which never
+/// traverses a reparse point, this stops symlink and junction traversal
+/// and the naive swap of the file between the stat and the open. Because
+/// it compares size and timestamps, it applies only across that
+/// stat-to-open window, where no write intervenes.
+#[cfg(windows)]
+fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    !windows_reparse_bits(left.file_attributes())
+        && !windows_reparse_bits(right.file_attributes())
+        && left.file_attributes() == right.file_attributes()
+        && left.creation_time() == right.creation_time()
+        && left.last_write_time() == right.last_write_time()
+        && left.file_size() == right.file_size()
+}
+
+/// On remaining platforms identity checks fall back to the surrounding type
 /// checks because no device or inode numbers are available.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     let _ = (left, right);
     true
@@ -262,18 +353,20 @@ fn finish_atomic_write(
     Ok(())
 }
 
-/// Report whether `path` is a symbolic link, including dangling links.
+/// Report whether `path` is a symbolic link or, on Windows, a reparse point
+/// such as an NTFS junction, including dangling links.
 fn is_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata_is_symlink_or_reparse(&metadata))
 }
 
-/// Report whether `path` is a symbolic link that is not a trusted macOS
-/// operating-system ancestor.
+/// Report whether `path` is a symbolic link or Windows reparse point that is
+/// not a trusted macOS operating-system ancestor.
 fn is_untrusted_symlink(path: &Path, is_leaf: bool) -> bool {
     is_symlink(path) && !hermes_evolve_core::fs::is_trusted_os_symlink(path, is_leaf)
 }
 
-/// Refuse a path when any existing component is a symbolic link.
+/// Refuse a path when any existing component is a symbolic link or, on
+/// Windows, a reparse point such as an NTFS junction.
 ///
 /// Relative paths are anchored against the process working directory, and
 /// components are walked one at a time over clean lexical prefixes, so `.` and
@@ -426,16 +519,25 @@ fn verify_directory(path: &Path, metadata: &fs::Metadata, is_leaf: bool) -> Resu
 /// Verify the parent directory still resolves to the same real directory.
 ///
 /// The parent is a strict ancestor of the target, so the trusted macOS
-/// operating-system links are accepted here.
+/// operating-system links are accepted here. The identity comparison runs
+/// only where a stable index exists: the Windows binding in
+/// [`same_file_identity`] also compares the size and timestamps that the
+/// atomic write itself changes between captures, so it is reserved for the
+/// stat-to-open window in [`read_bounded`].
 fn verify_parent(path: &Path, expected: &fs::Metadata) -> Result<()> {
+    #[cfg(windows)]
+    let _ = expected;
     ensure_no_symlink_components(path)?;
     let current = fs::symlink_metadata(path)?;
     verify_directory(path, &current, false)?;
-    if !same_file_identity(expected, &current) {
-        return Err(VerificationError::Value(format!(
-            "{}: directory changed during atomic write",
-            path.display()
-        )));
+    #[cfg(not(windows))]
+    {
+        if !same_file_identity(expected, &current) {
+            return Err(VerificationError::Value(format!(
+                "{}: directory changed during atomic write",
+                path.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -466,7 +568,13 @@ fn validate_target_path(path: &Path, exclusive: bool) -> Result<()> {
 }
 
 /// Verify the temporary path is still the regular file we opened.
+///
+/// Like [`verify_parent`], the identity comparison runs only where a stable
+/// index exists, because the Windows binding also compares the size and
+/// timestamps that writing the temporary file itself changes.
 fn verify_temporary(path: &Path, expected: &fs::Metadata) -> Result<()> {
+    #[cfg(windows)]
+    let _ = expected;
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         return Err(refuse_symlink(path));
@@ -474,11 +582,14 @@ fn verify_temporary(path: &Path, expected: &fs::Metadata) -> Result<()> {
     if !metadata.file_type().is_file() {
         return Err(expected_regular_file(path));
     }
-    if !same_file_identity(expected, &metadata) {
-        return Err(VerificationError::Value(format!(
-            "{}: temporary file changed during atomic write",
-            path.display()
-        )));
+    #[cfg(not(windows))]
+    {
+        if !same_file_identity(expected, &metadata) {
+            return Err(VerificationError::Value(format!(
+                "{}: temporary file changed during atomic write",
+                path.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -1051,5 +1162,28 @@ mod path_tests {
             });
             assert!(resolved.is_ok());
         }
+    }
+}
+
+#[cfg(test)]
+mod windows_attribute_tests {
+    use super::{WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT, windows_reparse_bits};
+
+    #[test]
+    fn reparse_point_attribute_bits_are_detected() {
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x0001;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0002;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0020;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
+        assert!(windows_reparse_bits(WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT));
+        assert!(windows_reparse_bits(
+            WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY
+        ));
+        assert!(!windows_reparse_bits(FILE_ATTRIBUTE_NORMAL));
+        assert!(!windows_reparse_bits(
+            FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE
+        ));
+        assert!(!windows_reparse_bits(0));
     }
 }

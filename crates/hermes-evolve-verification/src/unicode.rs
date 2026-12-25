@@ -1,5 +1,13 @@
 //! Restricted Unicode normalization helpers matching the grading rules.
 
+/// Return whether a character is whitespace for Python's `str.strip()`.
+///
+/// Rust's [`char::is_whitespace`] omits the ASCII information separators
+/// `U+001C..=U+001F`, which Python's text-mode stripping removes as whitespace.
+pub(crate) fn is_python_whitespace(character: char) -> bool {
+    character.is_whitespace() || matches!(character, '\u{1c}'..='\u{1f}')
+}
+
 /// Return whether a character is a combining mark.
 pub(crate) fn is_combining_mark(character: char) -> bool {
     matches!(

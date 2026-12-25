@@ -22,7 +22,7 @@
 [![Support on Ko-fi](https://img.shields.io/badge/Support-Ko--fi-6D28D9?style=flat-square&logo=kofi&logoColor=white)](https://ko-fi.com/madronis)
 
 `evolve` is a single Edition 2024 Rust binary that unifies skill evolution
-(`GEPA`/`MIPRO`), tool-description and prompt target search, 64 offline verification
+(`GEPA`/`MIPRO`), tool-description and prompt target search, 67 offline verification
 instruments, paired confirmation gates, continuation benchmarks, routing evaluation,
 dataset audits, and skill library monitoring without retraining models or spawning
 subprocesses. Every file operation enforces symlink refusal and hard byte caps, while
@@ -147,7 +147,7 @@ data: [`docs/generated/stats.json`](docs/generated/stats.json); deterministic up
 |---|---|
 | Upstream pin | [`SYNC_STATE`](SYNC_STATE) records `NousResearch/hermes-agent-self-evolution@<!-- stats:begin:upstream_sha_short -->4748e8a2d916<!-- stats:end:upstream_sha_short -->`. |
 | Parity | [`PARITY.md`](PARITY.md) tracks <!-- stats:begin:parity_total -->90<!-- stats:end:parity_total --> audited rows: <!-- stats:begin:parity_verified -->89<!-- stats:end:parity_verified --> `verified`, <!-- stats:begin:parity_ported -->0<!-- stats:end:parity_ported --> `ported`, <!-- stats:begin:parity_diverged -->1<!-- stats:end:parity_diverged --> `diverged`, <!-- stats:begin:parity_todo -->0<!-- stats:end:parity_todo --> `todo` = <!-- stats:begin:parity_pct -->98.9<!-- stats:end:parity_pct -->% verified. |
-| Verification &amp; fixtures | <!-- stats:begin:verify_subcommands -->66<!-- stats:end:verify_subcommands --> `evolve verify` subcommands (55 unified upstream subcommands plus 9 standalone verification module entry points); <!-- stats:begin:manifest_fixtures -->31<!-- stats:end:manifest_fixtures --> SHA-256 frozen fixtures verified by `manifest_contracts`; <!-- stats:begin:tests_listed_human -->1,598<!-- stats:end:tests_listed_human --> Rust tests. |
+| Verification &amp; fixtures | <!-- stats:begin:verify_subcommands -->67<!-- stats:end:verify_subcommands --> `evolve verify` subcommands (57 unified upstream subcommands plus 10 standalone verification module entry points); <!-- stats:begin:manifest_fixtures -->31<!-- stats:end:manifest_fixtures --> SHA-256 frozen fixtures verified by `manifest_contracts`; <!-- stats:begin:tests_listed_human -->1,598<!-- stats:end:tests_listed_human --> Rust tests. |
 | Supply chain | `cargo audit`, `cargo deny check`, `gitleaks`, `CodeQL`, `Scorecard`, and `zizmor` provide fail-closed CI security gates. |
 | Container | [`Containerfile`](Containerfile) uses `rust:1.100-slim` -> `gcr.io/distroless/cc-debian12:nonroot`, UID/GID `65532:65532`, and zero Python or shell artifacts in the runtime image. |
 | Benchmarks | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) records same-host Linux `x86_64` measurements at <!-- stats:begin:benchmark_measured_commit_short -->a14c81acb3b7<!-- stats:end:benchmark_measured_commit_short -->. |
@@ -174,7 +174,7 @@ flowchart TB
     end
     subgraph EnginesVerification["Engines & Verification"]
         PIPELINE["hermes-evolve-pipeline<br/>skill evolution · scoring · staged artifacts"]
-        VERIFICATION["hermes-evolve-verification<br/>64 offline instruments · digest-pinned replay"]
+        VERIFICATION["hermes-evolve-verification<br/>67 offline instruments · digest-pinned replay"]
         HTTP["hermes-evolve-http<br/>OpenAI-compatible transport · TLS · DNS pinning"]
         CONTINUATION["hermes-evolve-continuation<br/>frozen tasks · paired episodes · receipts"]
         ROUTING["hermes-evolve-routing<br/>catalog · evaluation · order · shortlist"]
@@ -282,7 +282,7 @@ flowchart LR
     INPUT["CLI / Local Inputs<br/>skills · datasets · plans · ledgers"]
     PATHGATE["Path & Input Gate<br/>symlink refusal · byte caps · zero subprocesses"]
     NETGATE["Transport & Policy Gate<br/>local/LAN default · explicit remote HTTPS · DNS pinning · env/0400-0600 keys"]
-    ENGINE["Bounded Engines<br/>shared call/wall budgets · GEPA/MIPRO · 64 verify instruments · exact rationals"]
+    ENGINE["Bounded Engines<br/>shared call/wall budgets · GEPA/MIPRO · 67 verify instruments · exact rationals"]
     VERIFY["Statistical & Holdout Gates<br/>paired permutation · protected veto · lesson probes · label sensitivity"]
     ARTIFACTS["Atomic Digest-Pinned Outputs<br/>metrics.json · ledgers · snapshots · candidate diffs"]
 
@@ -314,7 +314,7 @@ flowchart LR
 | **`hermes-evolve`** | Root package producing the single `evolve` binary. | Edition 2024 composition root; links only `hermes-evolve-cli`; zero unsafe code. |
 | **`hermes-evolve-cli`** | `clap 4.6` argument parsing, command dispatch, live backend wiring, and exit mapping. | 14 top-level commands; six deterministic exit codes; strict argument validation; subprocess-free execution. |
 | **`hermes-evolve-pipeline`** | End-to-end skill evolution, scoring, holdouts, protected behavior, and run artifacts. | Shared budgets; preserved candidates on incomplete evaluation; atomic output staging; apply requires a qualifying improvement. |
-| **`hermes-evolve-verification`** | Offline verification command surface, evidence replay, repair checks, and campaign contracts. | 64 subcommands; bounded symlink-refusing inputs; digest-pinned evidence; deterministic statuses. |
+| **`hermes-evolve-verification`** | Offline verification command surface, evidence replay, repair checks, and campaign contracts. | 67 subcommands; bounded symlink-refusing inputs; digest-pinned evidence; deterministic statuses. |
 | **`hermes-evolve-instruments`** | Shared primitives and decision, repair, placement, and workload instruments. | Exact values and rational arithmetic; strict schemas; reproducible panel evaluation. |
 | **`hermes-evolve-http`** | Guarded OpenAI-compatible HTTP/HTTPS transport and streaming response handling. | Local/LAN defaults; explicit remote opt-in; DNS pinning; disabled proxies and redirects; strict framing and timeouts. |
 | **`hermes-evolve-continuation`** | Frozen continuation tasks, paired episode grids, metering, and reports. | Manifest and response-digest verification; bounded routes; receipt reconciliation; paired statistics. |
@@ -341,7 +341,7 @@ The unified `clap 4.6` interface exposes 14 top-level commands: `skill`, `verify
 
 - `skill` performs offline preflight or guarded live search; `targets` covers offline and
   guarded live tool-description and prompt-target suites.
-- `verify` exposes 64 offline verification subcommands (55 unified upstream subcommands plus 9 standalone verification module entry points); `pair-gate`, `lesson-probes`,
+- `verify` exposes 67 offline verification subcommands (57 unified upstream subcommands plus 10 standalone verification module entry points); `pair-gate`, `lesson-probes`,
   `lesson-smoke`, and `holdout-replay` provide focused confirmation and replay surfaces.
 - `continuation` verifies, freezes, runs, and reports continuation benchmarks; `routing`
   covers catalogs, evaluation, order, shortlists, and benchmarks.
@@ -396,7 +396,7 @@ six exit codes defined in `crates/hermes-evolve-cli/src/lib.rs`:
 | Does a lesson change behavior when it matters? | [Lesson probes](docs/probes.md) · [Library monitoring](docs/monitors.md) |
 | Can a shorter tool description or prompt improve a decision? | [Target search](docs/targets.md) · [Demonstration selection](docs/demo-selection.md) |
 | Is the evaluation set leaking answers across splits? | [Dataset audit](docs/dataset.md) · [Session import](docs/import.md) |
-| Did a repair preserve working behavior? | [Verification checks](docs/gates.md) · [Paired performance](docs/pair-gate.md) · [Missing evidence](docs/decision-context.md) |
+| Did a repair preserve working behavior and reduce cost? | [Verification checks](docs/gates.md) · [Paired performance](docs/pair-gate.md) · [Budget and quality](docs/budget-quality.md) · [Missing evidence](docs/decision-context.md) |
 | Does fresh evidence support the learned content? | [Content placebo](docs/content-placebo.md) · [Matched baselines](docs/matched-baselines.md) · [Paired gain](docs/paired-gain.md) |
 | Are order and arrival effects responsible for a result? | [Three-arm order](docs/three-arm-order.md) · [Queue outcomes](docs/queue-outcome.md) |
 | Can a task be finished after a handoff? | [Continuation benchmark](docs/continuation.md) |
