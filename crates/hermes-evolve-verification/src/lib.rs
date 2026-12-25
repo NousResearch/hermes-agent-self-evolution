@@ -31,6 +31,8 @@ pub mod decision_ceiling;
 pub mod decision_support;
 /// Economics and usage summaries.
 pub mod economics;
+/// Recorded skill-edit effect against a repeat baseline and an unrelated edit.
+pub mod edit_effect;
 /// Verification error and result types.
 pub mod error;
 /// Evidence-stop summaries, probes, and budget frontiers.

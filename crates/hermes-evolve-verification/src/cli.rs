@@ -877,6 +877,52 @@ fn run_budget_quality(transport: &dyn CliTransport, args: &Args) -> Result<CliOu
     })
 }
 
+fn run_edit_effect(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
+    let results_path = positional(args, 0, 1)?;
+    let plan_path = required(args, "--plan")?;
+    let texts_path = required(args, "--texts")?;
+    let expected = required(args, "--plan-sha256")?;
+    let replay_path = args.options.get("--replay");
+    let plan_raw = transport.read_bytes(plan_path)?;
+    let texts_raw = transport.read_bytes(texts_path)?;
+    let results_raw = transport.read_bytes(results_path)?;
+    let plan_sha256 = sha256(&plan_raw);
+    let texts_sha256 = sha256(&texts_raw);
+    let results_sha256 = sha256(&results_raw);
+    if !digests_equal(&plan_sha256, expected) {
+        return Err(VerificationError::Value("plan digest mismatch".to_owned()));
+    }
+    let parse = |raw: &[u8]| -> Result<Value> {
+        let text = std::str::from_utf8(raw)
+            .map_err(|error| VerificationError::Value(format!("invalid utf-8: {error}")))?;
+        parse_unique(text)
+    };
+    let plan = parse(&plan_raw)?;
+    let texts = parse(&texts_raw)?;
+    let results = parse(&results_raw)?;
+    let mut result = crate::edit_effect::compare(&plan, &texts, &results)?;
+    let object = result
+        .as_object_mut()
+        .ok_or_else(|| VerificationError::Value("edit effect report is malformed".to_owned()))?;
+    object.insert("plan_sha256".to_owned(), Value::from(plan_sha256));
+    object.insert("texts_sha256".to_owned(), Value::from(texts_sha256));
+    object.insert("results_sha256".to_owned(), Value::from(results_sha256));
+    let text = dumps_default(&result)?;
+    if let Some(path) = replay_path
+        && transport.read(path)?.trim_matches(is_python_whitespace) != text.as_str()
+    {
+        return Err(VerificationError::Value(
+            "saved report does not match its inputs".to_owned(),
+        ));
+    }
+    let clears = result.get("decision").and_then(Value::as_str) == Some("clears");
+    Ok(CliOutcome {
+        exit_code: exit_flag(!clears),
+        stdout: format!("{text}\n"),
+        stderr: String::new(),
+    })
+}
+
 fn run_content_placebo(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
     let results_path = positional(args, 0, 1)?;
     let plan_path = required(args, "--plan")?;
@@ -1644,6 +1690,14 @@ fn dispatch_analysis(
         "budget-quality" => {
             let args = parse_args(rest, &["--plan", "--plan-sha256", "--replay"], &[])?;
             run_budget_quality(transport, &args)?
+        }
+        "edit-effect" => {
+            let args = parse_args(
+                rest,
+                &["--plan", "--plan-sha256", "--texts", "--replay"],
+                &[],
+            )?;
+            run_edit_effect(transport, &args)?
         }
         "content-placebo" => {
             let args = parse_args(

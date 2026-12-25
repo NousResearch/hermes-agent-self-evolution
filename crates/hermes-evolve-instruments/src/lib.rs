@@ -122,3 +122,26 @@ pub use error::{InstrumentsError, Result};
 
 /// Version of this crate at compile time, mirroring `CARGO_PKG_VERSION`.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Return whether a character belongs to a Python `\w` word.
+///
+/// Python's `\w` accepts what `str.isalnum()` accepts plus the underscore,
+/// so combining marks such as Hebrew vowel points end a word where
+/// [`char::is_alphanumeric`] would keep one going.
+pub fn is_python_word(ch: char) -> bool {
+    unicode_tables::is_python_word(ch)
+}
+
+/// Append the Python `str.casefold()` mapping of one character.
+///
+/// Characters without a case-fold mapping are appended unchanged.
+pub fn push_python_casefold(ch: char, output: &mut String) {
+    let mappings = unicode_tables::CASE_FOLD_MAPPINGS;
+    if let Ok(index) = mappings.binary_search_by_key(&ch, |(source, _)| *source)
+        && let Some((_, replacement)) = mappings.get(index)
+    {
+        output.push_str(replacement);
+    } else {
+        output.push(ch);
+    }
+}
