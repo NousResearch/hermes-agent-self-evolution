@@ -1,12 +1,27 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`4748e8a2d916` (2026-12-25). The previous recorded snapshot was
-`dbd89ed4cfb8`.
+`da63a24021cf` (2026-12-25). The previous recorded snapshot was
+`4748e8a2d916`.
 
 ## Recorded delta
 
-- `dbd89ed4..4748e8a2d916` is **verified** as PR #586
+- `4748e8a2..da63a24021cf` is **verified** as PR #587
+  (`da63a24021cf`, `da63a24021cf8ecbb1638c4d531aa3c39727e2f8`; 1 first-parent
+  PR merge, 2 commits total; 1 upstream Python verification module, 1 test
+  suite, `docs/budget-quality.md`, and `README.md` added/updated, fully
+  ported in pure Rust):
+  - PR #587 (`0cfd6b0`): require paired cost and quality evidence on every
+    model with receipt replay (`evolution/verification/budget_quality.py`
+    ported in `hermes-evolve-verification::budget_quality` and
+    `evolve verify budget-quality results.json --plan plan.json --plan-sha256 DIGEST [--replay report.json]`,
+    enforcing bounded model/family/cell counts, exact `BigRational` cost and
+    binomial-tail `loss_bound` checks, decimal-marker provenance checks on
+    both CLI and library `compare` entry points, eager finite settled-cost
+    validation before `unknown`, Windows reparse-point hardened
+    `util::read_bounded`, `docs/budget-quality.md`, `README.md`, and 21
+    contract tests in `budget_quality_contracts`).
+- Previous delta `dbd89ed4..4748e8a2d916` is **verified** as PR #586
   (`4748e8a2d916`, `4748e8a2d916bc74dcf6c260238f3b7e561f1425`; 1 first-parent
   PR merge, 4 commits total; 2 upstream Python modules and 1 doc updated,
   fully ported in pure Rust):

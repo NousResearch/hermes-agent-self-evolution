@@ -4,13 +4,16 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 89 | 0 | 0 | 1 | 90 |
+| 90 | 0 | 0 | 1 | 91 |
 
-Scope: PAR-01 through PAR-90.
+Scope: PAR-01 through PAR-91.
 
-Upstream reference: `4748e8a2d916` (`4748e8a2d916bc74dcf6c260238f3b7e561f1425`).
+Upstream reference: `da63a24021cf` (`da63a24021cf8ecbb1638c4d531aa3c39727e2f8`).
 
-Current delta: `dbd89ed4..4748e8a2d916` is **verified** with PR #586:
+Current delta: `4748e8a2..da63a24021cf` is **verified** with PR #587:
+paired held-out budget and quality gate on every model with receipt replay
+(`PAR-91`).
+Previous delta `dbd89ed4..4748e8a2d916` is **verified** with PR #586:
 skipping excluded archive/vendor directories in skill lookups and review
 targets, and sorting shadowed lookups in component-wise `find_skill` path
 order (`PAR-90`).
@@ -365,3 +368,4 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-88 | verification | skill recoveries and regressions against a repeat of the current skill | verified | PR #583 (`71d2b56`, `8b50bda597c4`); `verification::matched_baselines` and `evolve verify matched-baselines --old-repeat PATH` validate repeat task/grader digests, exact current-arm roster, and independent receipt IDs against both panel rows and `results["teaching"]` receipt lists, compute exact recoveries, regressions, excess counts, and exact `BigRational` binomial-tail p-values (`old_repeat` block without altering pass/hold decisions or panel costs), document the repeat rules in `docs/matched-baselines.md`, and cover all repeat contract, permutation, symmetry, and refusal cases in `matched_baselines_contracts` |
 | PAR-89 | verification | group correlated scenarios in the optional old-repeat test | verified | PR #585 (`0f2428c`, `dbd89ed4cfb8`); `verification::matched_baselines` and `evolve verify matched-baselines --old-repeat PATH` accept and validate optional plan `groups` mapping every planned task to a non-empty group name, compute exact `BigInt` DP and `BigRational` group-level relabelling tails in `grouped(...)`, emit `p_value`, `beyond_noise`, `informative_groups`, and `smallest_p_value` on both sides without altering pass/hold decisions or affecting runs without `--old-repeat`, document grouped repeats in `docs/matched-baselines.md`, and cover all 8 grouped-repeat contracts in `matched_baselines_contracts` |
 | PAR-90 | skills/monitor | skip excluded skill directories and sort shadowed lookups in `find_skill` path order | verified | PR #586 (`fe7c101`, `b742691`, `3e2958a`, `4748e8a2d916`); `hermes-evolve-text::frontmatter` exposes the 17-entry `EXCLUDED_SKILL_DIRS` list and `is_excluded_skill_dir`, `hermes-evolve-optimize::skill_module::find_skill` skips excluded subtrees, `hermes-evolve-report::library::inventory` excludes them from `resolution_report` and visible-only `iter_skill_files` scans while keeping them in full inventory and sorting shadowed lookup winners by component-wise `Path` order matching `find_skill`, `docs/monitors.md` records the exclusion rule, and regression contracts cover every path in `frontmatter_and_constraints`, `optimize_contracts`, and `report_contracts` |
+| PAR-91 | verification | paired held-out budget and quality gate across models with receipt replay | verified | PR #587 (`0cfd6b0`, `da63a24021cf`); `hermes-evolve-verification::budget_quality` and `evolve verify budget-quality` validate digest-pinned plans, bounded model/family/cell rosters (`MAX_MODELS`), unique settled receipt IDs, eager finite settled-cost checks before `unknown`, exact `BigRational` saving ratios, median and leave-one-family-out savings, exact binomial-tail `loss_bound`, decimal-marker provenance checks on both CLI (`parse_decimal`) and direct `compare` callers, and `--replay` pinning; `util::read_bounded` rejects leaf and ancestor symlinks and Windows reparse points; `docs/budget-quality.md` records rules and limits, and `budget_quality_contracts` covers all 21 contract cases |
