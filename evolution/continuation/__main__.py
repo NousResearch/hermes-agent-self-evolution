@@ -42,10 +42,16 @@ def main(argv=None) -> int:
 
     if a.cmd == "freeze":
         new = tasks.build_manifest()
-        if tasks.MANIFEST_PATH.exists() and json.loads(tasks.MANIFEST_PATH.read_text()) != new:
-            print("refusing: manifest exists and differs; bump GENERATOR_VERSION and review", file=sys.stderr)
-            return 2
-        tasks.MANIFEST_PATH.write_text(json.dumps(new, indent=1, sort_keys=True) + "\n")
+        if tasks.MANIFEST_PATH.exists():
+            try:
+                existing = json.loads(tasks.MANIFEST_PATH.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                print(f"refusing: existing manifest {tasks.MANIFEST_PATH} is invalid JSON ({exc})", file=sys.stderr)
+                return 2
+            if existing != new:
+                print("refusing: manifest exists and differs; bump GENERATOR_VERSION and review", file=sys.stderr)
+                return 2
+        tasks.MANIFEST_PATH.write_text(json.dumps(new, indent=1, sort_keys=True) + "\n", encoding="utf-8")
         print(f"frozen {len(new['instances'])} instances")
         return 0
     if a.cmd == "verify":
