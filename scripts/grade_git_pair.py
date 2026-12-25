@@ -101,7 +101,7 @@ def grade(checkout, source, tests, base, python, overlays=(), out=None, also=(),
     checkout = Path(checkout).resolve()
     out = Path(out or tempfile.mkdtemp(prefix="grade-pair-"))
     out.mkdir(parents=True, exist_ok=True)
-    old = {rel: subprocess.run(["git", "show", f"{base}:{rel}"], cwd=checkout, capture_output=True, check=True).stdout
+    old = {rel: subprocess.run(["git", "show", f"{base}:{rel}"], cwd=checkout, capture_output=True, check=True, timeout=60).stdout
            for rel in (source, *also)}
     saved = {rel: (checkout / rel).read_bytes() for rel in [source, *also, *(o[0] for o in overlays)]}
     cache_sources = _cache_sources(checkout, saved)
