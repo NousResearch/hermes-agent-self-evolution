@@ -503,6 +503,26 @@ fn directory_name_match_wins_over_earlier_frontmatter_match() {
     );
 }
 
+#[test]
+fn find_skill_skips_excluded_directories_but_honors_explicit_paths() -> std::io::Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path().join("skills");
+    let active = write_skill(&root, "deploy", "deploy");
+    let archived = write_skill(&root.join(".archive"), "deploy", "deploy");
+    write_skill(&root.join("node_modules"), "deploy", "deploy");
+    let dirs = vec![root];
+    assert_eq!(
+        find_skill("deploy", None, Some(dirs.as_slice())),
+        Some(active)
+    );
+    let no_dirs: [PathBuf; 0] = [];
+    assert_eq!(
+        find_skill(&archived.to_string_lossy(), None, Some(no_dirs.as_slice())),
+        Some(archived)
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn discovery_skips_symlinked_skills_and_directories() {

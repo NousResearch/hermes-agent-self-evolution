@@ -18,8 +18,8 @@ use std::os::unix::fs::symlink;
 use hermes_evolve_report::library::{
     DatasetStatus, InventoryOptions, MAX_RUN_ENTRIES, MAX_RUN_RECORDS, SkillEntry, WalkLimits,
     body_sha256, compare_snapshot, dataset_status, duplicate_report, duplicate_report_with,
-    inspect_run, inventory, inventory_with, list_runs, read_run_diff, read_snapshot,
-    resolution_report, snapshot_view, write_snapshot,
+    inspect_run, inventory, inventory_with, iter_skill_files, list_runs, read_run_diff,
+    read_snapshot, resolution_report, snapshot_view, write_snapshot,
 };
 use hermes_evolve_report::portable::{
     ReportField, ReportFormat, ReportTable, ReportValue, SummaryBlock, SummaryReport,
@@ -399,6 +399,47 @@ fn resolution_report_prefers_directory_matches_in_root_order() {
     );
     assert!(!report.contains_key("other"));
     assert!(!report.contains_key("helper"));
+}
+
+#[test]
+fn resolution_report_orders_shadowed_lookups_by_path_components() -> std::io::Result<()> {
+    let directory = tempdir()?;
+    let root = directory.path().join("s");
+    write_skill(&root, "research", "shared-lookup", "research body");
+    write_skill(
+        &root,
+        "research-tools",
+        "shared-lookup",
+        "research tools body",
+    );
+    let result = inventory(std::slice::from_ref(&root), None);
+    let report: BTreeMap<String, _> = resolution_report(&result.skills)
+        .into_iter()
+        .map(|entry| (entry.key.clone(), entry))
+        .collect();
+    let entry = &report["shared-lookup"];
+    assert_eq!(entry.via, "frontmatter_name");
+    assert_eq!(entry.resolves_to, skill_file_text(&root, &["research"]));
+    assert_eq!(
+        entry.shadowed,
+        vec![skill_file_text(&root, &["research-tools"])]
+    );
+    Ok(())
+}
+
+#[test]
+fn resolution_report_never_resolves_to_archived_copies() -> std::io::Result<()> {
+    let directory = tempdir()?;
+    let root = directory.path().join("s");
+    write_skill(&root, "deploy", "deploy", "active body");
+    write_skill(&root, ".archive/deploy", "deploy", "archived body");
+    let result = inventory(&[root], None);
+    assert_eq!(result.skills.len(), 2);
+    assert_eq!(
+        resolution_report(&result.skills),
+        [] as [hermes_evolve_report::library::ResolutionEntry; 0]
+    );
+    Ok(())
 }
 
 #[test]
@@ -1248,6 +1289,31 @@ fn visible_only_hides_dot_directories_and_missing_roots_are_empty() {
         missing.skipped,
         [] as [hermes_evolve_report::library::SkippedEntry; 0]
     );
+}
+
+#[test]
+fn visible_only_skips_dependency_and_tool_copies() -> std::io::Result<()> {
+    let directory = tempdir()?;
+    let root = directory.path().join("s");
+    write_skill(&root, "deploy", "deploy", "active body");
+    write_skill(
+        &root,
+        "node_modules/pkg/deploy",
+        "deploy",
+        "dependency body",
+    );
+    write_skill(&root, "venv/lib/deploy", "deploy", "virtualenv body");
+    write_skill(&root, "__pycache__/deploy", "deploy", "cache body");
+    let (visible, skipped) = iter_skill_files(&root, true);
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].path, root.join("deploy").join("SKILL.md"));
+    assert_eq!(
+        skipped,
+        [] as [hermes_evolve_report::library::SkippedEntry; 0]
+    );
+    let (all, _) = iter_skill_files(&root, false);
+    assert_eq!(all.len(), 4);
+    Ok(())
 }
 
 #[test]

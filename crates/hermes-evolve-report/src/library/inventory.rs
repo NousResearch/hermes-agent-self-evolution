@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 
 use hermes_evolve_core::digest::{sha256_str, slugify};
 use hermes_evolve_text::frontmatter::{
-    collapse_whitespace, frontmatter_field_text, parse_frontmatter, split_frontmatter,
+    collapse_whitespace, frontmatter_field_text, is_excluded_skill_dir, parse_frontmatter,
+    split_frontmatter,
 };
 
 use crate::fsutil::{path_text, read_capped};
@@ -110,7 +111,9 @@ impl WalkContext<'_> {
                 file_type.is_dir()
             };
             if target_is_dir {
-                if self.options.visible_only && dot_hidden {
+                if self.options.visible_only
+                    && (dot_hidden || is_excluded_skill_dir(name.as_os_str()))
+                {
                     continue;
                 }
                 if is_link {
@@ -184,7 +187,10 @@ impl WalkContext<'_> {
 
 /// List `SKILL.md` files under `root` without leaving the resolved root.
 ///
-/// Returns found files sorted by path together with skipped entries.
+/// Returns found files sorted by path together with skipped entries. When
+/// `visible_only` is set, subdirectories whose names start with a dot or are
+/// excluded skill directories are skipped, so archived and dependency copies
+/// stay out of the results.
 pub fn iter_skill_files(root: &Path, visible_only: bool) -> (Vec<SkillFile>, Vec<SkippedEntry>) {
     let options = InventoryOptions {
         visible_only,
@@ -330,24 +336,37 @@ fn load_skill_entry(
     })
 }
 
+/// Reports whether a skill's relative path enters an excluded directory.
+///
+/// Components are compared against the excluded skill directory names, so a
+/// file below an archive or dependency copy is ignored by lookups while a
+/// file with no excluded component stays eligible.
+fn rel_path_in_excluded_dir(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .components()
+        .any(|component| is_excluded_skill_dir(component.as_os_str()))
+}
+
 /// Report which file wins each lookup key and which files it shadows.
 ///
-/// Directory-name matches in any root win before frontmatter-name matches, and
-/// roots are searched in supplied order with sorted paths inside each root.
+/// Directory-name matches in any root win before frontmatter-name matches,
+/// and roots are searched in supplied order with paths inside each root
+/// compared component by component, matching discovery traversal order.
+/// Skills inside an excluded directory stay in the inventory but never
+/// answer a lookup and never shadow an active skill.
 pub fn resolution_report(skills: &[SkillEntry]) -> Vec<ResolutionEntry> {
     let mut order: Vec<usize> = (0..skills.len()).collect();
-    order.sort_by(|left, right| {
-        let left_skill = &skills[*left];
-        let right_skill = &skills[*right];
-        left_skill
-            .root_order
-            .cmp(&right_skill.root_order)
-            .then_with(|| left_skill.path.cmp(&right_skill.path))
+    order.sort_by_key(|index| {
+        let skill = &skills[*index];
+        (skill.root_order, Path::new(&skill.path))
     });
     let mut by_dir: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for index in order {
         let entry = &skills[index];
+        if rel_path_in_excluded_dir(&entry.rel_path) {
+            continue;
+        }
         by_dir
             .entry(entry.dir_name.clone())
             .or_default()

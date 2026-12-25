@@ -14,9 +14,9 @@ use hermes_evolve_lm::LmError;
 use hermes_evolve_lm::client::{ChatMessage, LlmClient, LlmRequest};
 
 pub use hermes_evolve_text::frontmatter::{
-    SkillDocument, collapse_whitespace, frontmatter_field_text, parse_frontmatter,
-    parse_frontmatter_strict, reassemble_skill, skill_search_dirs, skill_search_dirs_with,
-    split_frontmatter,
+    EXCLUDED_SKILL_DIRS, SkillDocument, collapse_whitespace, frontmatter_field_text,
+    is_excluded_skill_dir, parse_frontmatter, parse_frontmatter_strict, reassemble_skill,
+    skill_search_dirs, skill_search_dirs_with, split_frontmatter,
 };
 
 use crate::error::{OptimizeError, Result};
@@ -80,7 +80,10 @@ pub fn load_skill(skill_path: &Path) -> Result<SkillDocument> {
 /// order for a matching directory name, then the collected catalog is scanned
 /// for a matching frontmatter `name`. Symbolic links encountered during
 /// discovery are skipped, reads are bounded, and exceeding the depth, scan
-/// entry, or candidate caps fails closed by returning `None`.
+/// entry, or candidate caps fails closed by returning `None`. Discovery never
+/// enters the directories listed in [`EXCLUDED_SKILL_DIRS`], so archived and
+/// dependency copies stay out of the catalog while an explicit path is
+/// honored as given.
 pub fn find_skill(
     skill_name: &str,
     hermes_agent_path: Option<&Path>,
@@ -302,7 +305,9 @@ fn expand_tilde(path: &Path) -> PathBuf {
 ///
 /// Symbolic links are never followed and symbolic `SKILL.md` entries are never
 /// collected. Discovery fails closed with an error when the directory depth,
-/// scanned entry, or candidate caps are exceeded.
+/// scanned entry, or candidate caps are exceeded. Directories listed in
+/// [`EXCLUDED_SKILL_DIRS`] are never entered, so archived and dependency
+/// copies stay out of the catalog.
 fn skill_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut scanned_entries = 0usize;
@@ -358,6 +363,9 @@ fn collect_skill_files(
             }
             files.push(path);
         } else if file_type.is_dir() {
+            if is_excluded_skill_dir(&entry.file_name()) {
+                continue;
+            }
             let Some(next_depth) = depth.checked_add(1) else {
                 return Err(OptimizeError::value(format!(
                     "skill discovery exceeds maximum directory depth {MAX_DIRECTORY_DEPTH}: {}",

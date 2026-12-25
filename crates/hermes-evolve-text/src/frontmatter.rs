@@ -976,11 +976,44 @@ pub fn skill_search_dirs_with(
     deduplicate(directories)
 }
 
+/// Directory names never entered while collecting `SKILL.md` files.
+///
+/// Archives, version-control state, and dependency or tool caches can hold
+/// copies of a skill that must never answer a lookup or shadow an active
+/// skill. The names are matched against the components of a path relative to
+/// the search root, so an explicit path is unaffected.
+pub const EXCLUDED_SKILL_DIRS: &[&str] = &[
+    ".git",
+    ".github",
+    ".hub",
+    ".archive",
+    ".curator_backups",
+    ".locks",
+    ".hermes-dist",
+    ".venv",
+    "venv",
+    "node_modules",
+    "site-packages",
+    "__pycache__",
+    ".tox",
+    ".nox",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+];
+
+/// Reports whether `name` is listed in [`EXCLUDED_SKILL_DIRS`].
+pub fn is_excluded_skill_dir(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|text| EXCLUDED_SKILL_DIRS.contains(&text))
+}
+
 /// Finds a skill's `SKILL.md` by path, directory name, or frontmatter name.
 ///
 /// `repo_path` supplies the bundled search directories and `$HERMES_HOME` the
 /// installed one. A leading `~` in `skill_name` is expanded using the user's
-/// home directory.
+/// home directory. Discovery never enters the directories listed in
+/// [`EXCLUDED_SKILL_DIRS`], while an explicit path is honored as given.
 pub fn find_skill(skill_name: &str, repo_path: Option<&Path>) -> Option<PathBuf> {
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
     let candidate = expand_tilde(Path::new(skill_name), home_dir.as_deref());
@@ -1384,6 +1417,8 @@ fn find_skill_in_path(
 /// Candidates that traverse a symbolic link — including a symlinked search
 /// root — or exceed [`MAX_SKILL_FILE_BYTES`] are refused, so they can neither
 /// leak skills from outside the root nor enter the catalog oversized.
+/// Subdirectories listed in [`EXCLUDED_SKILL_DIRS`] are never entered, so
+/// archived and dependency copies stay out of the catalog.
 fn skill_files(root: &Path) -> Vec<PathBuf> {
     let Ok(canonical_root) = root.canonicalize() else {
         return Vec::new();
@@ -1400,7 +1435,8 @@ fn skill_files(root: &Path) -> Vec<PathBuf> {
 /// Symbolic `SKILL.md` files and symbolic subdirectories are skipped
 /// unconditionally in every root, and each collected file must canonicalize
 /// inside `canonical_root` so no linked ancestor or mount escape can leak
-/// candidates from outside it.
+/// candidates from outside it. Subdirectories listed in
+/// [`EXCLUDED_SKILL_DIRS`] are never entered.
 fn collect_skill_files(
     directory: &Path,
     depth: usize,
@@ -1430,6 +1466,9 @@ fn collect_skill_files(
                 files.push(path);
             }
         } else if file_type.is_dir() {
+            if is_excluded_skill_dir(&entry.file_name()) {
+                continue;
+            }
             collect_skill_files(&entry.path(), depth + 1, canonical_root, files);
         }
     }

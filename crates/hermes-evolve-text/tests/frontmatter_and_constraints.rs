@@ -487,6 +487,31 @@ fn find_skill_in_rejects_traversal_outside_search_dirs() {
 }
 
 #[test]
+fn find_skill_in_skips_excluded_directories_but_honors_explicit_paths() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let active = write_skill(
+        &root.path().join("deploy"),
+        "---\nname: deploy\ndescription: Active\n---\n\nActive body\n",
+    );
+    write_skill(
+        &root.path().join(".archive").join("deploy"),
+        "---\nname: deploy\ndescription: Archived\n---\n\nArchived body\n",
+    );
+    write_skill(
+        &root.path().join("node_modules").join("deploy"),
+        "---\nname: deploy\ndescription: Dependency\n---\n\nDependency body\n",
+    );
+    let search_dirs = [root.path().to_path_buf()];
+    assert_eq!(find_skill_in("deploy", &search_dirs), Some(active));
+    let archived = root.path().join(".archive").join("deploy").join("SKILL.md");
+    assert_eq!(
+        find_skill_in(&archived.to_string_lossy(), &search_dirs),
+        Some(archived)
+    );
+    Ok(())
+}
+
+#[test]
 fn search_dirs_preserve_reference_order() {
     let directories = skill_search_dirs_with(
         Some(Path::new("/srv/demo-repo")),

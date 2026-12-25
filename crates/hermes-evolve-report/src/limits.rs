@@ -62,7 +62,8 @@ impl Default for WalkLimits {
 /// Options controlling skill inventory collection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InventoryOptions {
-    /// When set, subdirectories whose names start with a dot are skipped.
+    /// When set, subdirectories whose names start with a dot or are excluded
+    /// skill directories are skipped.
     pub visible_only: bool,
     /// Walk and read bounds.
     pub limits: WalkLimits,
