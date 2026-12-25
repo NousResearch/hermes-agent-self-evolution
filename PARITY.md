@@ -4,13 +4,17 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 88 | 0 | 0 | 1 | 89 |
+| 89 | 0 | 0 | 1 | 90 |
 
-Scope: PAR-01 through PAR-89.
+Scope: PAR-01 through PAR-90.
 
-Upstream reference: `dbd89ed4cfb8` (`dbd89ed4cfb882be2d8758e06ae9341c53df2e12`).
+Upstream reference: `4748e8a2d916` (`4748e8a2d916bc74dcf6c260238f3b7e561f1425`).
 
-Current delta: `8b50bda5..dbd89ed4cfb8` is **verified** with PR #585:
+Current delta: `dbd89ed4..4748e8a2d916` is **verified** with PR #586:
+skipping excluded archive/vendor directories in skill lookups and review
+targets, and sorting shadowed lookups in component-wise `find_skill` path
+order (`PAR-90`).
+Previous delta `8b50bda5..dbd89ed4cfb8` is **verified** with PR #585:
 grouping correlated scenarios in the optional old-repeat test (`PAR-89`).
 Previous delta `0fba5599..8b50bda597c4` is **verified** with PR #583:
 reporting skill recoveries and regressions against a repeat of the current
@@ -360,3 +364,4 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-87 | verification | matched skill baseline cost per solved scenario comparison | verified | PR #582 (`d649c9c`, `0fba5599f263`); `verification::matched_baselines` and `evolve verify matched-baselines` support the optional frozen `costs` contract (`model`, `provider`, `uses`, `unsolved_cost`), validate per-row `receipts` and `teaching` with unique receipt IDs and exact `BigRational` decimal arithmetic matching Python `Fraction(str(value))`, charge teaching once plus panel spend times `uses`, emit `costs`, `cost_per_solved`, and `pays_from_unsolved_cost`, preserve refusal/veto precedence and unscored `unknown` output, and cover all 28 contract tests including 31 refusal cases in `matched_baselines_contracts`; `docs/matched-baselines.md` records the cost rules |
 | PAR-88 | verification | skill recoveries and regressions against a repeat of the current skill | verified | PR #583 (`71d2b56`, `8b50bda597c4`); `verification::matched_baselines` and `evolve verify matched-baselines --old-repeat PATH` validate repeat task/grader digests, exact current-arm roster, and independent receipt IDs against both panel rows and `results["teaching"]` receipt lists, compute exact recoveries, regressions, excess counts, and exact `BigRational` binomial-tail p-values (`old_repeat` block without altering pass/hold decisions or panel costs), document the repeat rules in `docs/matched-baselines.md`, and cover all repeat contract, permutation, symmetry, and refusal cases in `matched_baselines_contracts` |
 | PAR-89 | verification | group correlated scenarios in the optional old-repeat test | verified | PR #585 (`0f2428c`, `dbd89ed4cfb8`); `verification::matched_baselines` and `evolve verify matched-baselines --old-repeat PATH` accept and validate optional plan `groups` mapping every planned task to a non-empty group name, compute exact `BigInt` DP and `BigRational` group-level relabelling tails in `grouped(...)`, emit `p_value`, `beyond_noise`, `informative_groups`, and `smallest_p_value` on both sides without altering pass/hold decisions or affecting runs without `--old-repeat`, document grouped repeats in `docs/matched-baselines.md`, and cover all 8 grouped-repeat contracts in `matched_baselines_contracts` |
+| PAR-90 | skills/monitor | skip excluded skill directories and sort shadowed lookups in `find_skill` path order | verified | PR #586 (`fe7c101`, `b742691`, `3e2958a`, `4748e8a2d916`); `hermes-evolve-text::frontmatter` exposes the 17-entry `EXCLUDED_SKILL_DIRS` list and `is_excluded_skill_dir`, `hermes-evolve-optimize::skill_module::find_skill` skips excluded subtrees, `hermes-evolve-report::library::inventory` excludes them from `resolution_report` and visible-only `iter_skill_files` scans while keeping them in full inventory and sorting shadowed lookup winners by component-wise `Path` order matching `find_skill`, `docs/monitors.md` records the exclusion rule, and regression contracts cover every path in `frontmatter_and_constraints`, `optimize_contracts`, and `report_contracts` |

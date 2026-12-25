@@ -1,12 +1,28 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`dbd89ed4cfb8` (2026-12-24). The previous recorded snapshot was
-`8b50bda597c4`.
+`4748e8a2d916` (2026-12-25). The previous recorded snapshot was
+`dbd89ed4cfb8`.
 
 ## Recorded delta
 
-- `8b50bda5..dbd89ed4cfb8` is **verified** as PR #585
+- `dbd89ed4..4748e8a2d916` is **verified** as PR #586
+  (`4748e8a2d916`, `4748e8a2d916bc74dcf6c260238f3b7e561f1425`; 1 first-parent
+  PR merge, 4 commits total; 2 upstream Python modules and 1 doc updated,
+  fully ported in pure Rust):
+  - PR #586 (`fe7c101`, `b742691`, `3e2958a`): skip archived, vendor, and
+    dependency folders (`EXCLUDED_SKILL_DIRS`, 17 entries, matched by
+    `is_excluded_skill_dir`) in skill lookups, shadowed-lookup
+    `resolution_report` entries, and visible-only `iter_skill_files` scans,
+    and sort shadowed-lookup candidates by component-wise `Path` order
+    matching `find_skill` (`evolution/skills/skill_module.py` and
+    `evolution/monitor/library.py` ported in
+    `hermes-evolve-text::frontmatter`, `hermes-evolve-optimize::skill_module`,
+    and `hermes-evolve-report::library::inventory`, updating
+    `docs/monitors.md` and adding regression contracts in
+    `frontmatter_and_constraints`, `optimize_contracts`, and
+    `report_contracts`).
+- Previous delta `8b50bda5..dbd89ed4cfb8` is **verified** as PR #585
   (`dbd89ed4cfb8`, `dbd89ed4cfb882be2d8758e06ae9341c53df2e12`; 1 first-parent
   PR merge, 2 commits total; 1 upstream Python verification module extended,
   fully ported in pure Rust):
