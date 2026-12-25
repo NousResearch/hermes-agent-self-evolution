@@ -4,13 +4,16 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 91 | 0 | 0 | 1 | 92 |
+| 92 | 0 | 0 | 1 | 93 |
 
-Scope: PAR-01 through PAR-92.
+Scope: PAR-01 through PAR-93.
 
-Upstream reference: `e121778b6f94` (`e121778b6f9458d1f13b8bbe64453b513321b885`).
+Upstream reference: `f2f35d5e4248` (`f2f35d5e4248820b092d25c17641792577e57f65`).
 
-Current delta: `da63a240..e121778b6f94` is **verified** with PR #588:
+Current delta: `e121778b..f2f35d5e4248` is **verified** with PR #589:
+prioritizing pytest failures from changed lines without dropping selected tests
+(`PAR-93`).
+Previous delta `da63a240..e121778b6f94` is **verified** with PR #588:
 skill edit effect comparison against repeat baseline and unrelated no-op edit
 (`PAR-92`).
 Previous delta `4748e8a2..da63a24021cf` is **verified** with PR #587:
@@ -373,3 +376,4 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-90 | skills/monitor | skip excluded skill directories and sort shadowed lookups in `find_skill` path order | verified | PR #586 (`fe7c101`, `b742691`, `3e2958a`, `4748e8a2d916`); `hermes-evolve-text::frontmatter` exposes the 17-entry `EXCLUDED_SKILL_DIRS` list and `is_excluded_skill_dir`, `hermes-evolve-optimize::skill_module::find_skill` skips excluded subtrees, `hermes-evolve-report::library::inventory` excludes them from `resolution_report` and visible-only `iter_skill_files` scans while keeping them in full inventory and sorting shadowed lookup winners by component-wise `Path` order matching `find_skill`, `docs/monitors.md` records the exclusion rule, and regression contracts cover every path in `frontmatter_and_constraints`, `optimize_contracts`, and `report_contracts` |
 | PAR-91 | verification | paired held-out budget and quality gate across models with receipt replay | verified | PR #587 (`0cfd6b0`, `da63a24021cf`); `hermes-evolve-verification::budget_quality` and `evolve verify budget-quality` validate digest-pinned plans, bounded model/family/cell rosters (`MAX_MODELS`), unique settled receipt IDs, eager finite settled-cost checks before `unknown`, exact `BigRational` saving ratios, median and leave-one-family-out savings, exact binomial-tail `loss_bound`, decimal-marker provenance checks on both CLI (`parse_decimal`) and direct `compare` callers, and `--replay` pinning; `util::read_bounded` rejects leaf and ancestor symlinks and Windows reparse points; `docs/budget-quality.md` records rules and limits, and `budget_quality_contracts` covers all 21 contract cases |
 | PAR-92 | verification | compare skill edits with repeat baseline and unrelated no-op edit | verified | PR #588 (`57387fa`, `e121778b6f94`); `hermes-evolve-verification::edit_effect` and `evolve verify edit-effect` validate digest-pinned four-arm plans and text bundles, enforce pre-allocation streaming word/byte/cardinality/node bounds (`MAX_TEXT_BYTES`, `MAX_TERM_BYTES`, `MAX_TEXT_WORDS`, `MAX_TERM_WORDS`, `MAX_ROWS`, `MAX_DIFF_CELLS`), match Python `str.casefold()` and `re` `\w` via `hermes_evolve_instruments::{push_python_casefold, is_python_word}` and `SequenceMatcher` (`autojunk=False`) word diffs, reject giveaway/copied no-ops and decimal-marker spoofing, compute exact `BigInt`/`BigRational` sign-test and loss-bound decisions with `--replay` pinning, document rules in `docs/edit-effect.md`, and cover all 29 contract cases in `edit_effect_contracts` |
+| PAR-93 | verification | prioritize pytest failures from changed lines without dropping selected tests | verified | PR #589 (`f2f35d5e4248`, `f2f35d5e4248820b092d25c17641792577e57f65`); `hermes-evolve-instruments::changed_first` ports `evolution/verification/changed_first.py`, keeping exact Python `PurePosixPath` normalization, `crate::pyjson::python_str_repr` quoting, bounded 16 MiB symlink-refusing `read_bounded_bytes` line-map loading, and stable changed-line tier ordering that keeps every collected node, including repeats, with file-name fallback when no usable map lists a collected test; `docs/gates.md` records the ordering and limits, and all 33 contract tests in `instruments_contracts` cover the plugin behavior |

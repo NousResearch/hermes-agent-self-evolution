@@ -1,12 +1,24 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`e121778b6f94` (2026-12-25). The previous recorded snapshot was
-`da63a24021cf`.
+`f2f35d5e4248` (2026-12-25). The previous recorded snapshot was
+`e121778b6f94`.
 
 ## Recorded delta
 
-- `da63a240..e121778b6f94` is **verified** as PR #588
+- `e121778b..f2f35d5e4248` is **verified** as PR #589
+  (`f2f35d5e4248`, `f2f35d5e4248820b092d25c17641792577e57f65`; 1 upstream Python
+  verification module and `docs/gates.md` updated, fully ported in pure Rust):
+  - PR #589: prioritize pytest failures from changed source lines without
+    dropping selected tests
+    (`evolution/verification/changed_first.py` ported in
+    `hermes-evolve-instruments::changed_first`, keeping exact Python
+    `PurePosixPath` normalization, `crate::pyjson::python_str_repr` quoting,
+    bounded 16 MiB symlink-refusing `read_bounded_bytes` line-map loading, and
+    stable changed-line tier ordering without dropping selected tests; 33
+    contract tests in `instruments_contracts`; `docs/gates.md` records the
+    ordering and limits).
+- Previous delta `da63a240..e121778b6f94` is **verified** as PR #588
   (`e121778b6f94`, `e121778b6f9458d1f13b8bbe64453b513321b885`; 1 first-parent
   PR merge, 2 commits total; 1 upstream Python verification module, 1 test
   suite, `docs/edit-effect.md`, and `README.md` added/updated, fully ported
