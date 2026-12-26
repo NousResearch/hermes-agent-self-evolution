@@ -11,8 +11,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
@@ -20,7 +18,9 @@ use crate::content_placebo::check_placebo_plan;
 use crate::error::{Result, VerificationError};
 use crate::harness::sha256;
 use crate::json::{dumps_default, is_sha256, parse_unique};
-use crate::util::{FileLock, MAX_DOCUMENT_BYTES, ensure_no_symlink_components, resolve_path};
+use crate::util::{
+    FileLock, MAX_DOCUMENT_BYTES, apply_no_follow, ensure_no_symlink_components, resolve_path,
+};
 
 /// One planned run cell: arm, task, variant, and repeat index.
 pub type Cell = (String, String, String, i64);
@@ -33,9 +33,6 @@ const OUTCOME: [&str; 5] = [
     "requests",
     "passed",
 ];
-
-/// Counter combined with the clock and process id to build unique run names.
-static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn value_error(message: impl Into<String>) -> VerificationError {
     VerificationError::Value(message.into())
@@ -80,13 +77,8 @@ fn refuse_linked_directory(path: &Path) -> Result<()> {
 }
 
 /// Build a unique 32-hex-digit run name for one launch.
-fn new_run_id() -> String {
-    let counter = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or_default(|elapsed| elapsed.as_nanos());
-    let seed = format!("{}:{nanos}:{counter}", std::process::id());
-    sha256(seed.as_bytes())[..32].to_owned()
+fn new_run_id() -> Result<String> {
+    Ok(hermes_evolve_core::fs::random_hex(16)?)
 }
 
 /// One command invocation's captured output and exit status.
@@ -419,7 +411,10 @@ where
     F: FnOnce(&Recorded) -> Result<()>,
 {
     refuse_linked_file(path)?;
-    let mut file = FileLock::new(OpenOptions::new().read(true).write(true).open(path)?);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    apply_no_follow(&mut options)?;
+    let mut file = FileLock::new(options.open(path)?);
     file.file().lock()?;
     if file.file().metadata()?.len() > MAX_DOCUMENT_BYTES {
         return Err(value_error(format!(
@@ -483,7 +478,10 @@ pub fn create(path: &Path, plan: &Value, plan_sha256: &str) -> Result<()> {
     // Refuse a path reached through a symbolic link, so a new ledger is
     // never created outside its own folder.
     ensure_no_symlink_components(path)?;
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    apply_no_follow(&mut options)?;
+    let mut file = options.open(path)?;
     let mut header = Map::new();
     header.insert("n".to_owned(), Value::from(0));
     header.insert("plan_sha256".to_owned(), Value::from(plan_sha256));
@@ -513,6 +511,45 @@ enum Launch {
     Saved,
     /// The command ran but left no usable outcome; carries the reason.
     Unfinished(String),
+}
+
+fn bounded_output(program: &mut Command) -> std::io::Result<std::process::Output> {
+    let mut child = program.spawn()?;
+    let Some(stdout) = child.stdout.take() else {
+        return Err(std::io::Error::other("missing child stdout"));
+    };
+    let reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        stdout
+            .take(MAX_DOCUMENT_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err(error);
+        }
+    };
+    let stdout = match reader.join() {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => return Err(error),
+        Err(_) => return Err(std::io::Error::other("stdout reader failed")),
+    };
+    if u64::try_from(stdout.len()).is_none_or(|length| length > MAX_DOCUMENT_BYTES) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("command stdout exceeds {MAX_DOCUMENT_BYTES} bytes"),
+        ));
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
 }
 
 /// Launch one run of a cell: append the start line, run the command, and
@@ -550,7 +587,7 @@ where
         .env("ATTEMPT_RUN", &name)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    let output = match program.output() {
+    let output = match bounded_output(&mut program) {
         Ok(output) => output,
         Err(error) => return Ok((name, Launch::Unfinished(error.to_string()))),
     };
@@ -644,7 +681,7 @@ pub fn run_cell(
         }
         Ok(())
     };
-    let name = new_run_id();
+    let name = new_run_id()?;
     let mut start = Map::new();
     start.insert("start".to_owned(), Value::String(name.clone()));
     start.insert("arm".to_owned(), Value::from(arm));
@@ -688,12 +725,10 @@ pub fn run_cell(
     }
     let lock_path = folder.join(sha256(key.as_bytes()));
     refuse_linked_file(&lock_path)?;
-    let lock = FileLock::new(
-        OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&lock_path)?,
-    );
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    apply_no_follow(&mut options)?;
+    let lock = FileLock::new(options.open(&lock_path)?);
     match lock.file().try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {

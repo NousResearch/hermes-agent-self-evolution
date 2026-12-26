@@ -6,7 +6,6 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::AtomicU64;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -25,9 +24,6 @@ pub const MAX_DIR_DEPTH: usize = 32;
 pub const MAX_DIR_ENTRIES: usize = 10_000;
 /// Maximum total bytes inspected during workspace walks.
 pub const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
-
-/// Counter used to build unique temporary names for atomic writes.
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A file lock released explicitly before its descriptor is closed.
 pub(crate) struct FileLock(File);
@@ -55,15 +51,109 @@ impl Drop for FileLock {
     }
 }
 
+#[cfg(not(unix))]
+const CAMPAIGN_LOCK_FILE: &str = ".shared-confirmation.lock";
+
+/// Lock one campaign folder across selection and publication.
+#[cfg(unix)]
+pub(crate) fn lock_campaign_folder(folder: &Path) -> Result<FileLock> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    ensure_no_symlink_components(folder)?;
+    let before = fs::symlink_metadata(folder)?;
+    if before.file_type().is_symlink() || !before.is_dir() {
+        return Err(VerificationError::Value(format!(
+            "expected a campaign directory reached without symbolic links: {}",
+            folder.display()
+        )));
+    }
+    let directory = FileLock::new(File::open(folder)?);
+    directory.file().lock()?;
+    ensure_no_symlink_components(folder)?;
+    let opened = directory.file().metadata()?;
+    let after = fs::symlink_metadata(folder)?;
+    if !opened.is_dir()
+        || after.file_type().is_symlink()
+        || !after.is_dir()
+        || opened.dev() != before.dev()
+        || opened.ino() != before.ino()
+        || opened.dev() != after.dev()
+        || opened.ino() != after.ino()
+    {
+        return Err(VerificationError::Value(format!(
+            "campaign folder changed while it was locked: {}",
+            folder.display()
+        )));
+    }
+    Ok(directory)
+}
+
+#[cfg(not(unix))]
+fn check_lock_path(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => Err(
+            VerificationError::Value(format!("expected a regular lock file: {}", path.display())),
+        ),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(not(unix))]
+fn check_locked_file(path: &Path, file: &File) -> Result<()> {
+    ensure_no_symlink_components(path)?;
+    let after = fs::symlink_metadata(path)?;
+    if after.file_type().is_symlink() || !after.is_file() || !file.metadata()?.is_file() {
+        return Err(VerificationError::Value(format!(
+            "expected a regular lock file: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+/// Lock a campaign folder through a reparse-point-refusing lock file.
+pub(crate) fn lock_campaign_folder(folder: &Path) -> Result<FileLock> {
+    let path = folder.join(CAMPAIGN_LOCK_FILE);
+    ensure_no_symlink_components(&path)?;
+    check_lock_path(&path)?;
+    let file = FileLock::new(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(0x0020_0000)
+            .open(&path)?,
+    );
+    file.file().lock()?;
+    check_locked_file(&path, file.file())?;
+    Ok(file)
+}
+
+#[cfg(all(not(unix), not(windows)))]
+/// Lock a campaign folder through a regular lock file.
+pub(crate) fn lock_campaign_folder(folder: &Path) -> Result<FileLock> {
+    let path = folder.join(CAMPAIGN_LOCK_FILE);
+    ensure_no_symlink_components(&path)?;
+    check_lock_path(&path)?;
+    let file = FileLock::new(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&path)?,
+    );
+    file.file().lock()?;
+    check_locked_file(&path, file.file())?;
+    Ok(file)
+}
+
 /// Windows `FILE_ATTRIBUTE_REPARSE_POINT`: the attribute bit shared by
 /// symbolic links, NTFS junctions, and every other reparse point.
 #[cfg(any(windows, test))]
 const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-/// Windows `FILE_FLAG_OPEN_REPARSE_POINT`: opens a reparse point itself
-/// instead of following it to its target.
-#[cfg(windows)]
-const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Return whether Windows file attribute bits mark a reparse point.
 #[cfg(any(windows, test))]
@@ -160,26 +250,11 @@ pub fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Open `path` for reading without traversing a Windows reparse point.
-///
-/// Windows opens the handle with `FILE_FLAG_OPEN_REPARSE_POINT`, so the
-/// kernel hands back a reparse point itself, whether a symbolic link or an
-/// NTFS junction, instead of following it to the target; the caller refuses
-/// that handle through its metadata. Other platforms open the file after
-/// the surrounding component checks.
-#[cfg(windows)]
+/// Open a regular file without following symbolic links or blocking on a FIFO.
 fn open_read(path: &Path) -> Result<File> {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    Ok(OpenOptions::new()
-        .read(true)
-        .custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?)
-}
-
-/// Open `path` for reading.
-#[cfg(not(windows))]
-fn open_read(path: &Path) -> Result<File> {
-    Ok(File::open(path)?)
+    Ok(hermes_evolve_core::fs::open_regular_readonly_no_follow(
+        path,
+    )?)
 }
 
 /// Return whether two metadata records describe the same Unix file.
@@ -258,14 +333,13 @@ pub fn write_bytes(path: &Path, bytes: &[u8], exclusive: bool) -> Result<()> {
         || "output".to_owned(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let process = std::process::id();
     let mut last_error: Option<std::io::Error> = None;
     for _ in 0..100 {
-        let counter = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let temporary = parent.join(format!(".{base_name}.{process}.{counter}.tmp"));
+        let nonce = hermes_evolve_core::fs::random_hex(16)?;
+        let temporary = parent.join(format!(".{base_name}.{nonce}.tmp"));
         ensure_no_symlink_components(&temporary)?;
         verify_parent(parent, &parent_metadata)?;
-        match temporary_open_options().open(&temporary) {
+        match temporary_open_options()?.open(&temporary) {
             Ok(file) => {
                 let outcome = finish_atomic_write(
                     file,
@@ -297,16 +371,117 @@ pub fn write_bytes(path: &Path, bytes: &[u8], exclusive: bool) -> Result<()> {
     Err(VerificationError::Io(error))
 }
 
-/// Open options that create an exclusive owner-only temporary file on Unix.
-fn temporary_open_options() -> OpenOptions {
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )
+))]
+const O_NOFOLLOW: Option<i32> = Some(0x8000);
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )
+))]
+const O_NOFOLLOW: Option<i32> = Some(0x2_0000);
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW: Option<i32> = Some(0x0100);
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW: Option<i32> = None;
+
+/// Apply the platform no-follow flag to an open, failing closed when unknown.
+pub(crate) fn apply_no_follow(options: &mut OpenOptions) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flag = O_NOFOLLOW.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "O_NOFOLLOW is unsupported on this Unix target",
+            )
+        })?;
+        options.custom_flags(flag);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(any(unix, windows))]
+    {
+        Ok(())
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = options;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no-follow opens are unsupported on this target",
+        ))
+    }
+}
+
+/// Open options that create an exclusive owner-only no-follow temporary file.
+fn temporary_open_options() -> std::io::Result<OpenOptions> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
+    apply_no_follow(&mut options)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    options
+    Ok(options)
 }
 
 /// Write, flush, sync, re-verify, and publish a temporary file.

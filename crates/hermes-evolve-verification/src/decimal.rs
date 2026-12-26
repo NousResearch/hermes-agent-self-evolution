@@ -122,6 +122,18 @@ impl Decimal {
         Self::parse(&repr_f64(float))
     }
 
+    /// Convert a JSON value to a decimal only when it is exact.
+    ///
+    /// Returns `None` for a binary floating point number, whose stored value
+    /// is the nearest machine number rather than the decimal a document
+    /// showed. Consumers that must refuse such a number convert through
+    /// this method, so every one of them draws the same line.
+    pub fn from_exact_value(value: &Value) -> Option<Self> {
+        is_exact_decimal_or_int(value)
+            .then(|| Self::from_value(value))
+            .flatten()
+    }
+
     /// Return whether this decimal is zero.
     pub fn is_zero(&self) -> bool {
         self.coeff.is_zero()
@@ -255,6 +267,18 @@ impl Ord for Decimal {
             }
             other => other,
         }
+    }
+}
+
+/// Return whether a JSON value is an exact number.
+///
+/// Integers and the decimal lexemes that [`crate::json::parse_decimal`]
+/// preserves are exact. A binary floating point number is not: it holds the
+/// nearest machine number rather than the decimal a document showed.
+pub fn is_exact_decimal_or_int(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => number.is_i64() || number.is_u64(),
+        _ => decimal_lexeme(value).is_some(),
     }
 }
 

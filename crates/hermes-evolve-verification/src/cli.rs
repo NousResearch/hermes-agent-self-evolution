@@ -759,7 +759,7 @@ fn run_paired_gain(transport: &dyn CliTransport, args: &Args) -> Result<CliOutco
     let verdict_raw = transport.read_bytes(verdict_path)?;
     let plan_sha256 = sha256(&plan_raw);
     let verdict_sha256 = sha256(&verdict_raw);
-    if plan_sha256 != expected {
+    if !digests_equal(&plan_sha256, expected) {
         return Err(VerificationError::Value("plan digest mismatch".to_owned()));
     }
     let plan_text = std::str::from_utf8(&plan_raw)
@@ -797,7 +797,7 @@ fn run_matched_baselines(transport: &dyn CliTransport, args: &Args) -> Result<Cl
     let results_sha256 = sha256(&results_raw);
     let gate_sha256 = sha256(&gate_raw);
     let repeat_sha256 = repeat_raw.as_ref().map(|raw| sha256(raw));
-    if plan_sha256 != expected {
+    if !digests_equal(&plan_sha256, expected) {
         return Err(VerificationError::Value("plan digest mismatch".to_owned()));
     }
     let parse = |raw: &[u8]| -> Result<Value> {
@@ -814,7 +814,7 @@ fn run_matched_baselines(transport: &dyn CliTransport, args: &Args) -> Result<Cl
         .get("gate_sha256")
         .and_then(Value::as_str)
         .ok_or_else(|| VerificationError::Value("gate report digest mismatch".to_owned()))?;
-    if gate_sha256 != plan_gate_sha256 {
+    if !digests_equal(&gate_sha256, plan_gate_sha256) {
         return Err(VerificationError::Value(
             "gate report digest mismatch".to_owned(),
         ));
@@ -941,7 +941,7 @@ fn run_content_placebo(transport: &dyn CliTransport, args: &Args) -> Result<CliO
     let texts_sha256 = sha256(&texts_raw);
     let matched_plan_sha256 = sha256(&matched_plan_raw);
     let matched_sha256 = sha256(&matched_raw);
-    if plan_sha256 != expected {
+    if !digests_equal(&plan_sha256, expected) {
         return Err(VerificationError::Value("plan digest mismatch".to_owned()));
     }
     let parse = |raw: &[u8]| -> Result<Value> {
@@ -1024,7 +1024,7 @@ fn run_queue_outcome(transport: &dyn CliTransport, args: &Args) -> Result<CliOut
         .map(|path| transport.read_bytes(path))
         .transpose()?;
     let plan_sha256 = sha256(&plan_raw);
-    if plan_sha256 != expected {
+    if !digests_equal(&plan_sha256, expected) {
         return Err(VerificationError::Value("plan digest mismatch".to_owned()));
     }
     let parse = |raw: &[u8]| -> Result<Value> {
@@ -1248,7 +1248,7 @@ fn run_selection_bounds(transport: &dyn CliTransport, args: &Args) -> Result<Cli
     let observed_path = positional(args, 1, 2)?;
     let expected = required(args, "--sha256")?;
     let raw = transport.read_bytes(plan_path)?;
-    if sha256(&raw) != expected {
+    if !digests_equal(&sha256(&raw), expected) {
         return Err(VerificationError::Value(
             "selection plan digest mismatch".to_owned(),
         ));
@@ -1307,7 +1307,7 @@ fn run_all_routes(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcom
     let evidence_path = positional(args, 1, 2)?;
     let expected = required(args, "--sha256")?;
     let raw = transport.read_bytes(plan_path)?;
-    if sha256(&raw) != expected {
+    if !digests_equal(&sha256(&raw), expected) {
         return Err(VerificationError::Value(
             "route plan digest mismatch".to_owned(),
         ));
@@ -1838,7 +1838,7 @@ fn dispatch_instruments(
             let evidence_path = positional(&args, 1, 2)?;
             let expected = required(&args, "--sha256")?;
             let raw = transport.read_bytes(plan_path)?;
-            if sha256(&raw) != expected {
+            if !digests_equal(&sha256(&raw), expected) {
                 return Err(VerificationError::Value(
                     "dispatch plan digest mismatch".to_owned(),
                 ));
@@ -1918,7 +1918,7 @@ fn dispatch_instruments_extra(
             let capture_path = positional(&args, 1, 2)?;
             let expected = required(&args, "--sha256")?;
             let raw = transport.read_bytes(ledger_path)?;
-            if !crate::json::is_sha256_str(expected) || sha256(&raw) != expected {
+            if !crate::json::is_sha256_str(expected) || !digests_equal(&sha256(&raw), expected) {
                 return Err(VerificationError::Value(
                     "dispatch ledger digest mismatch".to_owned(),
                 ));

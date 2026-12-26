@@ -265,25 +265,79 @@ fn grade(command: &[String], task: &str, variant: &str, answer: &str) -> Result<
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        program.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        program.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
     grade_process(program.spawn()?, task, variant, answer)
+}
+
+/// Stop a grader that has not exited on its own.
+///
+/// Called only before the grader is reaped, while its process group still
+/// belongs to it. Killing the group also reaches a descendant that kept a
+/// pipe open, so the helper threads end on their own; one still blocked after
+/// that is held by a process outside the group, and nothing waits for it.
+#[cfg(unix)]
+fn terminate_grader(child: &mut Child) {
+    let group = child.id().to_string();
+    let _ = Command::new("/bin/kill")
+        .arg("-KILL")
+        .arg(format!("-{group}"))
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Stop a grader that has not exited on its own.
+///
+/// Called only before the grader is reaped, so its process ID cannot name
+/// another process. The tree kill also reaches a descendant that kept a pipe
+/// open, so the helper threads end on their own; nothing waits for them.
+#[cfg(windows)]
+fn terminate_grader(child: &mut Child) {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &child.id().to_string(), "/T", "/F"])
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Collect both helper threads once each has reported, so neither join waits.
+fn join_grader_threads(writer: thread::JoinHandle<()>, reader: thread::JoinHandle<()>) {
+    let _ = writer.join();
+    let _ = reader.join();
+}
+
+/// Time left before the deadline.
+fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
 }
 
 /// Wait for one launched grader under the deadline and read its verdict.
 ///
-/// A crash is not a failed answer: it would make a broken grader look
-/// watchful. One shared deadline spans the wait loop and the verdict read,
-/// so a single grader call never takes more than one `GRADE_TIMEOUT`.
+/// One shared deadline spans the verdict read, the answer write and the wait
+/// for the exit status. The exit status is collected last: until then the
+/// grader has not been reaped, so one that misses the deadline can still be
+/// terminated together with its descendants. Once it is reaped its process
+/// group may name another process, so nothing is signalled after that point.
 fn grade_process(mut child: Child, task: &str, variant: &str, answer: &str) -> Result<bool> {
-    // Feed the answer from its own thread: a grader that never reads standard
-    // input must not block the deadline. Writing to an exited grader's pipe
-    // fails harmlessly; the verdict line still decides. The pipe is dropped
-    // when the thread ends, and killing the grader closes the pipe for it.
+    let timeout = || value_error(format!("{task}/{variant}: grader did not answer in time"));
     let answer_bytes = answer.as_bytes().to_owned();
     let stdin = child.stdin.take();
-    thread::spawn(move || {
+    let (written, written_rx) = mpsc::channel::<()>();
+    let writer = thread::spawn(move || {
         if let Some(mut pipe) = stdin {
             let _ = pipe.write_all(&answer_bytes);
         }
+        let _ = written.send(());
     });
     // Read the verdict from its own thread so a chatty grader cannot fill
     // the pipe and block. The read is capped, so a chatty grader cannot
@@ -291,7 +345,7 @@ fn grade_process(mut child: Child, task: &str, variant: &str, answer: &str) -> R
     // unusable.
     let stdout = child.stdout.take();
     let (sender, receiver) = mpsc::channel::<Vec<u8>>();
-    thread::spawn(move || {
+    let reader = thread::spawn(move || {
         let mut buffer = Vec::new();
         if let Some(pipe) = stdout {
             let _ = pipe
@@ -300,25 +354,40 @@ fn grade_process(mut child: Child, task: &str, variant: &str, answer: &str) -> R
         }
         let _ = sender.send(buffer);
     });
+    // Each thread reports once it is done, so every wait is bounded by the
+    // one deadline and a thread is collected only after it reported.
     let deadline = Instant::now() + GRADE_TIMEOUT;
+    let output = match receiver.recv_timeout(remaining(deadline)) {
+        Ok(output) => output,
+        Err(_) => {
+            terminate_grader(&mut child);
+            return Err(timeout());
+        }
+    };
+    if written_rx.recv_timeout(remaining(deadline)).is_err() {
+        terminate_grader(&mut child);
+        return Err(timeout());
+    }
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            // The grader is no longer waitable and may have been reaped
+            // elsewhere, so nothing is signalled to it.
+            Err(error) => {
+                join_grader_threads(writer, reader);
+                return Err(VerificationError::Io(error));
+            }
         }
         if Instant::now() >= deadline {
-            // The grader may exit between the check and the signal; either
-            // way the pipes close and the helper threads finish.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(value_error(format!(
-                "{task}/{variant}: grader did not answer in time"
-            )));
+            terminate_grader(&mut child);
+            return Err(timeout());
         }
         thread::sleep(GRADE_POLL);
     };
-    let output = receiver
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| value_error(format!("{task}/{variant}: grader did not answer in time")))?;
+    // The grader is reaped and both threads reported, so collecting them
+    // returns at once.
+    join_grader_threads(writer, reader);
     if u64::try_from(output.len()).is_ok_and(|length| length > MAX_GRADER_STDOUT_BYTES) {
         return Err(value_error(format!(
             "{task}/{variant}: grader printed more than {MAX_GRADER_STDOUT_BYTES} bytes"
@@ -499,10 +568,37 @@ fn file_digests(paths: &[PathBuf]) -> Result<Map<String, Value>> {
 /// Returns [`VerificationError::Value`] when the report is not a passing
 /// grader control report for this plan.
 pub fn check_report(report: &Value, plan: &Value) -> Result<()> {
+    const REQUIRED: [&str; 9] = [
+        "scope",
+        "decision",
+        "grader_runs",
+        "missed",
+        "rejected",
+        "covered",
+        "tasks_sha256",
+        "grader_sha256",
+        "controls_sha256",
+    ];
     let object = report
         .as_object()
-        .filter(|object| object.get("scope").and_then(Value::as_str) == Some(SCOPE))
+        .filter(|object| {
+            object.get("scope").and_then(Value::as_str) == Some(SCOPE)
+                && REQUIRED.iter().all(|field| object.contains_key(*field))
+                && object
+                    .keys()
+                    .all(|field| REQUIRED.contains(&field.as_str()) || field == "files")
+        })
         .ok_or_else(|| value_error("not a grader control report"))?;
+    if object
+        .get("controls_sha256")
+        .is_none_or(|value| !is_sha256(value))
+        || object.get("grader_runs").and_then(Value::as_u64) == Some(0)
+        || object.get("grader_runs").and_then(Value::as_u64).is_none()
+        || !object.get("missed").is_some_and(Value::is_array)
+        || !object.get("rejected").is_some_and(Value::is_array)
+    {
+        return Err(value_error("not a grader control report"));
+    }
     for field in ["tasks_sha256", "grader_sha256"] {
         if object.get(field) != plan.get(field) {
             return Err(value_error(
@@ -516,7 +612,16 @@ pub fn check_report(report: &Value, plan: &Value) -> Result<()> {
             "grader controls do not cover the planned tasks and variants",
         ));
     }
-    if object.get("decision").and_then(Value::as_str) != Some("sees_listed_faults") {
+    if object.get("decision").and_then(Value::as_str) != Some("sees_listed_faults")
+        || !object
+            .get("missed")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        || !object
+            .get("rejected")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+    {
         let mut held: Vec<String> = Vec::new();
         for field in ["missed", "rejected"] {
             for entry in object
@@ -671,23 +776,15 @@ pub fn run_with_output(args: &[String]) -> LedgerOutcome {
         if sha256(&grader_bytes) != planned {
             return Err(value_error("grader is not the planned one"));
         }
-        // Record the grader and every named helper before any grader runs, so
-        // a change during the controls is refused rather than reported.
-        let files = if parsed.helpers.is_empty() {
-            None
-        } else {
-            let mut paths = Vec::with_capacity(parsed.helpers.len() + 1);
-            paths.push(grader_path.to_path_buf());
-            paths.extend(parsed.helpers.iter().cloned());
-            Some(file_digests(&paths)?)
-        };
+        let mut paths = Vec::with_capacity(parsed.helpers.len() + 1);
+        paths.push(grader_path.to_path_buf());
+        paths.extend(parsed.helpers.iter().cloned());
+        let files = file_digests(&paths)?;
         let mut report = run(&plan, &controls, &parsed.command)?;
-        if let Some(files) = &files {
-            verify_file_digests(files)?;
-        }
+        verify_file_digests(&files)?;
         if let Some(object) = report.as_object_mut() {
             object.insert("controls_sha256".to_owned(), Value::from(sha256(&raw)));
-            if let Some(files) = files {
+            if !parsed.helpers.is_empty() {
                 object.insert("files".to_owned(), Value::Object(files));
             }
         }

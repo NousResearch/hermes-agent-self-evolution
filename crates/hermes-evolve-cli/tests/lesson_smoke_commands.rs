@@ -282,6 +282,13 @@ fn duplicate_smoke_flags_are_refused() {
     assert_eq!(outcome.code, 2);
     assert!(outcome.stderr.contains("multiple times"));
     assert!(!out.exists());
+
+    let mut leading_json = vec!["--json"];
+    leading_json.extend(args);
+    let outcome = invoke(&leading_json, &context(true, true));
+    assert_eq!(outcome.code, 2);
+    assert!(outcome.stderr.contains("multiple times"));
+    assert!(!out.exists());
 }
 
 #[test]

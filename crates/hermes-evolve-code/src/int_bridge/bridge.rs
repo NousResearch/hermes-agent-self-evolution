@@ -1,13 +1,12 @@
 //! Differential execution helpers: CPython child runner, Lean runner, cases.
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::Write;
+#[cfg(test)]
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use hermes_evolve_core::PyRandom;
 use num_bigint::BigInt;
@@ -38,8 +37,6 @@ const MAX_CASES: usize = 100_000;
 const MAX_CASE_VALUES: usize = 256;
 /// Maximum Lean output expressions composed in one program.
 const MAX_LEAN_PRINTS: usize = 100_000;
-/// Counter used to make Lean temp-file names unique.
-static LEAN_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Lean identifiers and markers rejected in generated unit text.
 const FORBIDDEN_LEAN_WORDS: [&str; 15] = [
     "import",
@@ -833,76 +830,11 @@ fn lean_command(lean: &Path, source: &Path, workdir: &Path) -> Command {
     command
 }
 
-/// Exclusive, uniquely named Lean source file removed when dropped.
-struct LeanTempFile {
-    path: PathBuf,
-}
+type LeanTempFile = crate::fsutil::ScratchFile;
 
-impl LeanTempFile {
-    /// Create a new exclusive source file inside the work directory.
-    fn create(workdir: &Path, contents: &[u8]) -> Result<Self> {
-        for _ in 0..128_u32 {
-            let path = unique_lean_temp_path(workdir);
-            match open_exclusive_temp(&path) {
-                Ok(mut file) => {
-                    if let Err(error) = file.write_all(contents).and_then(|()| file.flush()) {
-                        drop(file);
-                        let _ = std::fs::remove_file(&path);
-                        return Err(error.into());
-                    }
-                    return Ok(Self { path });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Err(CodeError::Io(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "could not create a unique Lean source file",
-        )))
-    }
-
-    /// Return the source path.
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for LeanTempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// Generate an unpredictable, unique Lean source filename.
-fn unique_lean_temp_path(workdir: &Path) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let counter = LEAN_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    workdir.join(format!(
-        ".int-bridge-diff-{}-{nanos}-{counter}.lean",
-        std::process::id()
-    ))
-}
-
-/// Open a new source file without following an existing symlink.
+#[cfg(test)]
 fn open_exclusive_temp(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const O_NOFOLLOW: i32 = 0o400_000;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        const O_NOFOLLOW: i32 = 0;
-
-        options.mode(0o600);
-        options.custom_flags(O_NOFOLLOW);
-    }
-    options.open(path)
+    crate::fsutil::open_private_new(path)
 }
 
 #[cfg(test)]

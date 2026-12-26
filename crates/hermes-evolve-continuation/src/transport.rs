@@ -7,7 +7,7 @@
 //! implementation supplied by the caller.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -27,7 +27,7 @@ pub(crate) const HTTPS_TRANSPORT_REQUIRED_MESSAGE: &str = "remote HTTPS endpoint
      (BuiltinTransport is loopback-only for Ollama and no TLS crate is linked)";
 
 /// One HTTP request sent to an inference route.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HttpRequest<'a> {
     /// URL scheme (`http` or `https`).
     pub scheme: &'a str,
@@ -43,6 +43,21 @@ pub struct HttpRequest<'a> {
     pub body: &'a [u8],
     /// Request timeout in seconds.
     pub timeout_seconds: f64,
+}
+
+impl fmt::Debug for HttpRequest<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HttpRequest")
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("path", &self.path)
+            .field("header_names", &self.headers.keys().collect::<Vec<_>>())
+            .field("body_bytes", &self.body.len())
+            .field("timeout_seconds", &self.timeout_seconds)
+            .finish()
+    }
 }
 
 /// Complete-body framing proven by an HTTP transport.
@@ -303,6 +318,7 @@ fn read_bounded_response(mut stream: TcpStream, timeout: Duration) -> Result<Vec
                     "HTTP response read deadline exceeded",
                 ));
             }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.into()),
         }
     }
@@ -323,16 +339,36 @@ fn parse_response(bytes: &[u8]) -> Result<HttpResponse> {
     let status_line = lines
         .next()
         .ok_or_else(|| ContinuationError::runtime("invalid HTTP response: missing status line"))?;
-    let mut status_parts = status_line.split_whitespace();
-    let protocol = status_parts.next().unwrap_or("");
-    if !protocol.starts_with("HTTP/") {
+    let Some((protocol, status_and_reason)) = status_line.split_once(' ') else {
+        return Err(ContinuationError::runtime(
+            "invalid HTTP response: malformed status line",
+        ));
+    };
+    if protocol != "HTTP/1.1"
+        || status_and_reason
+            .bytes()
+            .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7f)
+    {
         return Err(ContinuationError::runtime(
             "invalid HTTP response: unsupported protocol",
         ));
     }
-    let status = status_parts
-        .next()
-        .and_then(|text| text.parse::<u16>().ok())
+    let status_text = status_and_reason.get(..3).unwrap_or("");
+    if status_text.len() != 3
+        || !status_text.bytes().all(|byte| byte.is_ascii_digit())
+        || status_and_reason
+            .as_bytes()
+            .get(3)
+            .is_some_and(|byte| *byte != b' ')
+    {
+        return Err(ContinuationError::runtime(
+            "invalid HTTP response: invalid status code",
+        ));
+    }
+    let status = status_text
+        .parse::<u16>()
+        .ok()
+        .filter(|status| (100..=599).contains(status))
         .ok_or_else(|| ContinuationError::runtime("invalid HTTP response: invalid status code"))?;
     let mut transfer_encodings: Vec<String> = Vec::new();
     let mut content_lengths: Vec<String> = Vec::new();
@@ -348,6 +384,14 @@ fn parse_response(bytes: &[u8]) -> Result<HttpResponse> {
         if !is_header_name_token(name) {
             return Err(ContinuationError::runtime(
                 "invalid HTTP response: malformed header name",
+            ));
+        }
+        if value
+            .bytes()
+            .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7f)
+        {
+            return Err(ContinuationError::runtime(
+                "invalid HTTP response: control in header value",
             ));
         }
         let lowered = name.to_ascii_lowercase();
@@ -445,7 +489,10 @@ fn decode_chunked(data: &[u8]) -> (Vec<u8>, bool) {
         let Ok(size_text) = std::str::from_utf8(size_line) else {
             return (out, false);
         };
-        let size_token = size_text.split(';').next().unwrap_or("").trim();
+        let size_token = size_text.split(';').next().unwrap_or("");
+        if size_token.is_empty() || !size_token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return (out, false);
+        }
         let Ok(size) = usize::from_str_radix(size_token, 16) else {
             return (out, false);
         };
@@ -568,6 +615,27 @@ mod tests {
         }
         let headers = BTreeMap::from([("Authorization".to_owned(), "Bearer token".to_owned())]);
         assert!(build_request_head(&request(&headers)).is_ok());
+        let debug = format!("{:?}", request(&headers));
+        assert!(debug.contains("Authorization"));
+        assert!(!debug.contains("Bearer token"));
+        assert!(!debug.contains("request body"));
+    }
+
+    #[test]
+    fn response_headers_and_chunk_sizes_use_strict_grammars() {
+        for raw in [
+            &b"HTTP/1.2 200 OK\r\n\r\n"[..],
+            b"HTTP/1.1 200 OK\r\nX-Test: bad\nvalue\r\n\r\n",
+        ] {
+            assert!(parse_http_response(raw).is_err(), "{raw:?}");
+        }
+        for raw in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n"[..],
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n 5\r\nhello\r\n0\r\n\r\n",
+        ] {
+            let response = parse_http_response(raw).expect("partial response");
+            assert_eq!(response.framing, HttpBodyFraming::Truncated);
+        }
     }
 
     #[test]

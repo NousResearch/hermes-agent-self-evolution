@@ -294,23 +294,21 @@ fn walk_python_files(
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path)?;
             let file_type = metadata.file_type();
-            let follows_dir = if file_type.is_symlink() {
-                fs::metadata(&path).is_ok_and(|meta| meta.is_dir())
-            } else {
-                file_type.is_dir()
-            };
-            if follows_dir {
-                if !file_type.is_symlink() {
-                    let next_depth = depth.checked_add(1).ok_or_else(|| {
-                        VerificationError::Value("directory depth overflow".to_owned())
-                    })?;
-                    if next_depth > MAX_DIR_DEPTH {
-                        return Err(VerificationError::Value(format!(
-                            "directory walk exceeds depth {MAX_DIR_DEPTH}"
-                        )));
-                    }
-                    pending.push((path, next_depth));
+            if file_type.is_symlink() && fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                return Err(VerificationError::Value(
+                    "linked directory in source tree".to_owned(),
+                ));
+            }
+            if file_type.is_dir() {
+                let next_depth = depth.checked_add(1).ok_or_else(|| {
+                    VerificationError::Value("directory depth overflow".to_owned())
+                })?;
+                if next_depth > MAX_DIR_DEPTH {
+                    return Err(VerificationError::Value(format!(
+                        "directory walk exceeds depth {MAX_DIR_DEPTH}"
+                    )));
                 }
+                pending.push((path, next_depth));
                 continue;
             }
             total_bytes = total_bytes.saturating_add(metadata.len());
@@ -441,23 +439,21 @@ fn collect_bytecode(
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path)?;
             let file_type = metadata.file_type();
-            let follows_dir = if file_type.is_symlink() {
-                fs::metadata(&path).is_ok_and(|meta| meta.is_dir())
-            } else {
-                file_type.is_dir()
-            };
-            if follows_dir {
-                if !file_type.is_symlink() {
-                    let next_depth = depth.checked_add(1).ok_or_else(|| {
-                        VerificationError::Value("directory depth overflow".to_owned())
-                    })?;
-                    if next_depth > MAX_DIR_DEPTH {
-                        return Err(VerificationError::Value(format!(
-                            "directory walk exceeds depth {MAX_DIR_DEPTH}"
-                        )));
-                    }
-                    pending.push((path, next_depth));
+            if file_type.is_symlink() && fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                return Err(VerificationError::Value(
+                    "linked directory in source tree".to_owned(),
+                ));
+            }
+            if file_type.is_dir() {
+                let next_depth = depth.checked_add(1).ok_or_else(|| {
+                    VerificationError::Value("directory depth overflow".to_owned())
+                })?;
+                if next_depth > MAX_DIR_DEPTH {
+                    return Err(VerificationError::Value(format!(
+                        "directory walk exceeds depth {MAX_DIR_DEPTH}"
+                    )));
                 }
+                pending.push((path, next_depth));
                 continue;
             }
             total_bytes = total_bytes.saturating_add(metadata.len());

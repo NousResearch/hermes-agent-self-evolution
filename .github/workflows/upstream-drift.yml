@@ -50,9 +50,27 @@ jobs:
           fi
 
           # --- Parse the upstream repository and pinned merge-base -------
-          # The state file is whitespace separated:
-          #   <name> <owner/repo> <40-hex-commit> [base=<owner/repo>:<branch>]
-          parsed="$(awk 'NF >= 3 { print $2, $3, $4; exit }' "${state_file}")"
+          if [ "${state_file}" = "SYNC_STATE.toml" ]; then
+              parsed="$(awk '
+                  function trim(value) {
+                      gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+                      gsub(/^"|"$/, "", value)
+                      return value
+                  }
+                  /^[[:space:]]*(upstream|upstream_repo|repository|pinned_commit|merge_base|base)[[:space:]]*=/ {
+                      split($0, fields, "=")
+                      key = trim(fields[1])
+                      value = trim(substr($0, index($0, "=") + 1))
+                      if (key == "upstream" || key == "upstream_repo" || key == "repository") repo = value
+                      if (key == "pinned_commit" || key == "merge_base") commit = value
+                      if (key == "base") base = value
+                  }
+                  END { print repo, commit, base }
+              ' "${state_file}")"
+          else
+              # Legacy form: <name> <owner/repo> <40-hex-commit> [base=<owner/repo>:<branch>]
+              parsed="$(awk 'NF >= 3 { print $2, $3, $4; exit }' "${state_file}")"
+          fi
           upstream_repo="$(printf '%s\n' "${parsed}" | awk '{ print $1 }')"
           pinned_commit="$(printf '%s\n' "${parsed}" | awk '{ print $2 }')"
           base_field="$(printf '%s\n' "${parsed}" | awk '{ print $3 }')"

@@ -256,6 +256,19 @@ fn portable_markdown_and_json_escape_content() {
 }
 
 #[test]
+fn portable_markdown_cannot_start_blocks_from_paragraph_text() {
+    let mut report = sample_report();
+    report.sections[0].blocks[0] = SummaryBlock::Paragraph {
+        text: "safe\n# injected heading\n- injected item\n    injected code".to_owned(),
+    };
+    let markdown = report.render(ReportFormat::Markdown).unwrap();
+    assert!(markdown.contains("safe \\# injected heading - injected item"));
+    assert!(!markdown.contains("\n# injected heading"));
+    assert!(!markdown.contains("\n- injected item"));
+    assert!(!markdown.contains("\n    injected code"));
+}
+
+#[test]
 fn portable_validation_rejects_bad_values_and_formats() {
     assert!(ReportValue::finite_float(f64::NAN).is_err());
     assert!(ReportValue::finite_float(f64::INFINITY).is_err());
@@ -722,6 +735,32 @@ fn inspect_run_checks_hashes_constraints_and_live_state() {
     assert!(inspect_run(&run_dir, false).live.is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn linked_live_skill_and_output_ancestors_are_refused() {
+    let directory = tempdir().unwrap();
+    let skills_root = directory.path().join("skills");
+    let output_root = directory.path().join("output");
+    let (run_dir, _, _) = build_run(
+        &skills_root,
+        &output_root,
+        "20260101_000000_000001",
+        "improved",
+    );
+    let skill_path = skills_root.join("c/one/SKILL.md");
+    let outside = directory.path().join("outside.md");
+    fs::write(&outside, "outside").unwrap();
+    fs::remove_file(&skill_path).unwrap();
+    symlink(&outside, &skill_path).unwrap();
+    assert_eq!(inspect_run(&run_dir, true).live.as_deref(), Some("missing"));
+
+    let linked_parent = directory.path().join("linked-output");
+    symlink(directory.path(), &linked_parent).unwrap();
+    let target = linked_parent.join("portable.md");
+    let report = sample_report();
+    assert!(write_portable_report(&target, &report, ReportFormat::Markdown).is_err());
+}
+
 #[test]
 fn placeholder_runs_are_valid_clean_and_tamper_flagged() {
     for stage_key in ["budget", "optimization"] {
@@ -1108,6 +1147,9 @@ fn snapshot_write_refuses_skill_roots_and_symlinks() {
             .to_string()
             .contains("unsupported snapshot schema: 'other'")
     );
+    let wrong_path = directory.path().join("wrong-schema.json");
+    fs::write(&wrong_path, r#"{"schema":"other","roots":[],"skills":[]}"#).unwrap();
+    assert!(read_snapshot(&wrong_path).is_err());
     let missing = directory.path().join("missing.json");
     assert!(read_snapshot(&missing).is_err());
     #[cfg(unix)]
@@ -1117,6 +1159,11 @@ fn snapshot_write_refuses_skill_roots_and_symlinks() {
         let error = write_snapshot(&link, &snapshot, std::slice::from_ref(&root)).unwrap_err();
         assert!(error.to_string().contains("symlinked snapshot path"));
         assert!(!directory.path().join("elsewhere.json").exists());
+        let linked_parent = directory.path().join("linked-snapshot-parent");
+        symlink(directory.path(), &linked_parent).unwrap();
+        let nested = linked_parent.join("nested/snapshot.json");
+        assert!(write_snapshot(&nested, &snapshot, &[]).is_err());
+        assert!(!directory.path().join("nested/snapshot.json").exists());
     }
 }
 

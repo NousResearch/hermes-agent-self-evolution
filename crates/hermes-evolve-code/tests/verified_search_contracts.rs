@@ -644,6 +644,28 @@ fn replay_requires_an_intact_verdict_and_receipt() -> AnyResult<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn replay_refuses_a_linked_receipt_path() -> AnyResult<()> {
+    use std::os::unix::fs::symlink;
+
+    let env = env()?;
+    let roster = vs::roster();
+    let report = search(&env, &roster, BUDGET)?;
+    let frozen = freeze(&env, &report)?;
+    let verdict = confirm(&env, &report, &frozen, &roster)?;
+    let receipt = vs::receipt_path(&env.store, &frozen)?;
+    let bytes = fs::read(&receipt)?;
+    let outside = env.root.path().join("outside-receipt.json");
+    fs::write(&outside, bytes)?;
+    fs::remove_file(&receipt)?;
+    symlink(&outside, &receipt)?;
+    let error = error_text(replay(&env, &report, &frozen, &verdict, &roster));
+    assert!(error.contains("receipt"), "{error}");
+    assert!(fs::symlink_metadata(&receipt)?.file_type().is_symlink());
+    Ok(())
+}
+
 #[test]
 fn freeze_requires_a_reverted_workspace_and_a_successful_search() -> AnyResult<()> {
     let env = env()?;

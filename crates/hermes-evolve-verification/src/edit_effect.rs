@@ -1130,12 +1130,10 @@ const MAX_MARKER_SCAN_NODES: usize = 500_000;
 
 /// Refuse any object carrying the reserved decimal marker key.
 ///
-/// Only `json::parse_decimal` may build marker objects, and it rejects the
-/// key in untrusted source text, so a value from any other route that still
-/// contains one is a spoofed provenance claim. The walk uses an explicit
-/// stack so deeply nested values cannot overflow the call stack, and the
-/// queue is refused growth past the scan node budget before children are
-/// pushed, so wide values cannot exhaust the allocation instead.
+/// Marker objects are not numbers. Rejecting the reserved key prevents object
+/// values from being confused with exact decimal input. The explicit stack is
+/// bounded before growing, so deep or wide values cannot overflow the call
+/// stack or exhaust its allocation.
 fn refuse_decimal_markers(value: &Value) -> Result<()> {
     let mut pending = vec![value];
     while let Some(current) = pending.pop() {

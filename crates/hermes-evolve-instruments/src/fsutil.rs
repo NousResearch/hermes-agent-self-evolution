@@ -1,10 +1,8 @@
 //! Bounded, symlink-refusing file access and scratch capability helpers.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -28,13 +26,8 @@ pub(crate) fn read_bounded_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
             "refusing non-regular file".to_owned(),
         ));
     }
-    let file = File::open(path)?;
+    let file = hermes_evolve_core::fs::open_regular_readonly_no_follow(path)?;
     let file_metadata = file.metadata()?;
-    if !file_metadata.is_file() {
-        return Err(InstrumentsError::Value(
-            "refusing non-regular file".to_owned(),
-        ));
-    }
     #[cfg(unix)]
     {
         if metadata.dev() != file_metadata.dev() || metadata.ino() != file_metadata.ino() {
@@ -74,36 +67,7 @@ pub(crate) fn random_hex(count: usize) -> Result<String> {
             "random byte count outside supported range".to_owned(),
         ));
     }
-    if let Ok(file) = File::open("/dev/urandom") {
-        let mut limited = file.take(u64::try_from(count).unwrap_or(u64::MAX));
-        let mut bytes = vec![0_u8; count];
-        if limited.read_exact(&mut bytes).is_ok() {
-            return Ok(hex::encode(bytes));
-        }
-    }
-    Ok(hex::encode(fallback_random_bytes(count)))
-}
-
-/// Time and counter based fallback used only when the random device fails.
-fn fallback_random_bytes(count: usize) -> Vec<u8> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let mut material = format!("{nanos}:{}:{counter}", std::process::id()).into_bytes();
-    let mut output = Vec::with_capacity(count.saturating_add(32));
-    while output.len() < count {
-        let digest = hermes_evolve_core::digest::sha256_hex(&material);
-        let bytes = hex::decode(digest).unwrap_or_default();
-        if bytes.is_empty() {
-            break;
-        }
-        output.extend_from_slice(&bytes);
-        material.extend_from_slice(&bytes);
-    }
-    output.truncate(count);
-    output
+    Ok(hermes_evolve_core::fs::random_hex(count)?)
 }
 
 /// Removes a scratch file when dropped.
@@ -120,18 +84,20 @@ impl Drop for TempGuard {
 
 /// Create a uniquely named scratch file in `directory` containing one byte.
 pub(crate) fn create_probe_file(directory: &Path) -> Option<TempGuard> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
     if !directory.is_dir() {
         return None;
     }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
     for _ in 0..16 {
-        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let name = format!(".probe-{}-{nanos}-{sequence}", std::process::id());
+        let name = format!(".probe-{}", hermes_evolve_core::fs::random_hex(16).ok()?);
         let path = directory.join(name);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
             Ok(mut file) => {
                 if file.write_all(b"x").is_ok() {
                     return Some(TempGuard { path });

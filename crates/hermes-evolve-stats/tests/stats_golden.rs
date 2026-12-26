@@ -98,6 +98,16 @@ fn wilson_golden() {
 }
 
 #[test]
+fn wilson_rejects_invalid_inputs_without_inverting() {
+    for z in [-1.0, f64::NAN, f64::INFINITY] {
+        assert!(hermes_evolve_stats::continuation::wilson_checked(0, 4, z).is_err());
+        assert_eq!(wilson(0, 4, z), (0.0, 1.0));
+    }
+    assert!(hermes_evolve_stats::continuation::wilson_checked(5, 4, DEFAULT_WILSON_Z).is_err());
+    assert_eq!(wilson(5, 4, DEFAULT_WILSON_Z), (0.0, 1.0));
+}
+
+#[test]
 fn mcnemar_golden() {
     for case in golden().mcnemar_exact {
         let p = mcnemar_exact(case.b, case.c).unwrap();
@@ -770,6 +780,11 @@ fn economics_receipts() {
 #[test]
 fn economics_errors() {
     let attempts = json!({"a1": [{"models": ["m"], "prompt": 1, "output": 1, "cost": 1.0}]});
+    let duplicate_verified = ["a1".to_owned(), "a1".to_owned()];
+    assert_eq!(
+        summarize("m", &attempts, &duplicate_verified).unwrap_err(),
+        StatsError::Value("expected distinct verified attempt IDs".to_owned())
+    );
     assert_eq!(
         summarize("m", &attempts, &["zz".to_owned()]).unwrap_err(),
         StatsError::Value("verified IDs must be a subset of attempt IDs".to_owned())

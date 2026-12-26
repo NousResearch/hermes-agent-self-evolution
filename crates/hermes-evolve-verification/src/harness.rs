@@ -1,7 +1,6 @@
 //! Sealed hidden-set evaluation of a frozen control against a frozen candidate.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -20,8 +19,6 @@ pub const SCHEMA: &str = "hermes.verification.arxiv/2";
 pub const MAX_RESPONSE_CHARS: usize = 20_000;
 /// Pinned digest of the grading sources.
 const GRADER_DIGEST: &str = "88243d2dc9da6ba293e490a5b8a5c071279ba4d8e6333e27ed40aa874ec6138c";
-static SALT_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// Pinned evaluation policy. Only the default values are accepted.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PinnedPolicy {
@@ -58,19 +55,8 @@ pub fn grader_digest() -> String {
     GRADER_DIGEST.to_owned()
 }
 
-fn random_salt() -> String {
-    let counter = SALT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0_u128, |duration| duration.as_nanos());
-    let pid = u64::from(std::process::id());
-    let mut hasher = Sha256::new();
-    hasher.update(nanos.to_le_bytes());
-    hasher.update(pid.to_le_bytes());
-    hasher.update(counter.to_le_bytes());
-    let first = hasher.finalize_reset();
-    hasher.update(first);
-    hex::encode(&hasher.finalize()[..32])
+fn random_salt() -> Result<String> {
+    Ok(hermes_evolve_core::fs::random_hex(32)?)
 }
 
 fn decode_hex_lenient(text: &str) -> Result<Vec<u8>> {
@@ -107,8 +93,16 @@ pub fn seal(
     let validated = validate_papers(papers.to_vec())?;
     let split = split_by_paper(&validated, seed, hidden_fraction, 0.2)?;
     let chosen_salt = match salt {
-        Some(value) if !value.is_empty() => value.to_owned(),
-        _ => random_salt(),
+        Some(value) if !value.is_empty() => {
+            if value.chars().count() != 64 {
+                return Err(VerificationError::Value(
+                    "sealing salt must contain exactly 64 hexadecimal characters".to_owned(),
+                ));
+            }
+            decode_hex_lenient(value)?;
+            value.to_owned()
+        }
+        _ => random_salt()?,
     };
     let hidden = tasks_for(&split.hidden);
     let hidden_commitment = commitment(&chosen_salt, &hidden)?;
@@ -970,4 +964,19 @@ pub fn replay(
         ));
     }
     Ok(again)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn generated_salts_are_full_width_os_random_values() {
+        let first = super::random_salt();
+        let second = super::random_salt();
+        assert!(first.is_ok() && second.is_ok());
+        if let (Ok(first), Ok(second)) = (first, second) {
+            assert_eq!(first.len(), 64);
+            assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert_ne!(first, second);
+        }
+    }
 }

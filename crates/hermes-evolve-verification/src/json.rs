@@ -6,7 +6,12 @@ use serde_json::{Map, Number, Value};
 
 use crate::error::{Result, VerificationError};
 
-/// Private marker key used to preserve exact JSON decimal lexemes.
+/// Private marker key under which [`parse_decimal`] keeps an exact decimal lexeme.
+///
+/// Only the strict parser builds objects with this key, and it refuses the
+/// key wherever source text carries it, whichever parser reads the text. A
+/// marker therefore cannot be read from a document; [`decimal_lexeme`] honours
+/// one only when its entry is exactly what the parser would have stored.
 pub(crate) const DECIMAL_MARKER: &str = "__hermes_evolve_decimal__";
 /// Maximum nesting depth accepted while parsing and serializing JSON documents.
 pub const MAX_JSON_DEPTH: usize = 128;
@@ -20,12 +25,15 @@ enum NumberMode {
     Decimal,
 }
 
-/// Parse strict JSON with duplicate keys rejected and finite numbers required.
+/// Parse strict JSON with duplicate keys and the reserved decimal marker key
+/// rejected and finite numbers required.
 pub fn parse_unique(raw: &str) -> Result<Value> {
     parse_document(raw, NumberMode::Float)
 }
 
 /// Parse strict JSON, preserving non-integer lexemes for exact decimal checks.
+///
+/// The reserved decimal marker key is rejected like it is in [`parse_unique`].
 pub fn parse_decimal(raw: &str) -> Result<Value> {
     parse_document(raw, NumberMode::Decimal)
 }
@@ -118,7 +126,9 @@ impl Parser<'_> {
                 return self.error("expected a string key");
             }
             let key = self.parse_string()?;
-            if self.mode == NumberMode::Decimal && key == DECIMAL_MARKER {
+            // Refused in both modes: a marker found in a value can then only
+            // be one this parser built for a number literal.
+            if key == DECIMAL_MARKER {
                 return Err(VerificationError::Value(
                     "reserved decimal marker key".to_owned(),
                 ));
@@ -304,16 +314,12 @@ impl Parser<'_> {
                 return Ok(Value::Number(Number::from(value)));
             }
             if self.mode == NumberMode::Decimal {
-                let mut marker = Map::new();
-                marker.insert(DECIMAL_MARKER.to_owned(), Value::String(lexeme.to_owned()));
-                return Ok(Value::Object(marker));
+                return Ok(decimal_marker(lexeme));
             }
             return self.error("integer out of range");
         }
         if self.mode == NumberMode::Decimal {
-            let mut marker = Map::new();
-            marker.insert(DECIMAL_MARKER.to_owned(), Value::String(lexeme.to_owned()));
-            return Ok(Value::Object(marker));
+            return Ok(decimal_marker(lexeme));
         }
         let Ok(float) = lexeme.parse::<f64>() else {
             return self.error("invalid number");
@@ -328,13 +334,40 @@ impl Parser<'_> {
     }
 }
 
-/// Extract the preserved decimal lexeme from a tagged value, if present.
+/// Wrap one number lexeme in the private decimal marker object.
+fn decimal_marker(lexeme: &str) -> Value {
+    let mut marker = Map::new();
+    marker.insert(DECIMAL_MARKER.to_owned(), Value::String(lexeme.to_owned()));
+    Value::Object(marker)
+}
+
+/// Inspect a decimal-marker object built by [`parse_decimal`], if present.
+///
+/// A marker is honoured only in the shape the parser stores: a single entry
+/// holding one strict JSON number lexeme that is not an integer the parser
+/// keeps as a plain number. An object carrying the key in any other shape is
+/// not a number.
 pub(crate) fn decimal_lexeme(value: &Value) -> Option<&str> {
     let object = value.as_object()?;
     if object.len() != 1 {
         return None;
     }
-    object.get(DECIMAL_MARKER).and_then(Value::as_str)
+    let lexeme = object.get(DECIMAL_MARKER).and_then(Value::as_str)?;
+    is_preserved_lexeme(lexeme).then_some(lexeme)
+}
+
+/// Return whether [`parse_decimal`] stores `lexeme` as a decimal marker.
+fn is_preserved_lexeme(lexeme: &str) -> bool {
+    if lexeme.parse::<i64>().is_ok() || lexeme.parse::<u64>().is_ok() {
+        return false;
+    }
+    let mut parser = Parser {
+        bytes: lexeme.as_bytes(),
+        source: lexeme,
+        pos: 0,
+        mode: NumberMode::Decimal,
+    };
+    parser.parse_number().is_ok() && parser.pos == lexeme.len()
 }
 
 /// Format a finite floating point value like Python's `repr(float)`.

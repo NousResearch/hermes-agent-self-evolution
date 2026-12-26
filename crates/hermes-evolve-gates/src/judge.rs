@@ -336,13 +336,24 @@ fn parse_json(completion: &str) -> Result<JudgeResult> {
 }
 
 fn strip_json_fence(text: &str) -> &str {
-    if (text.starts_with("```json\n") || text.starts_with("```\n"))
-        && text.ends_with("```")
-        && let Some(start) = text.find('\n').map(|index| index + 1)
+    let normalized = text.strip_suffix("\r\n").unwrap_or(text);
+    if (normalized.starts_with("```json\r\n") || normalized.starts_with("```\r\n"))
+        && normalized.ends_with("```")
+        && let Some(start) = normalized.find("\r\n").map(|index| index + 2)
     {
-        return text.get(start..text.len() - 3).unwrap_or(text);
+        return normalized
+            .get(start..normalized.len() - 3)
+            .unwrap_or(normalized);
     }
-    text
+    if (normalized.starts_with("```json\n") || normalized.starts_with("```\n"))
+        && normalized.ends_with("```")
+        && let Some(start) = normalized.find('\n').map(|index| index + 1)
+    {
+        return normalized
+            .get(start..normalized.len() - 3)
+            .unwrap_or(normalized);
+    }
+    normalized
 }
 
 fn take_json_score(fields: &mut BTreeMap<String, JsonValue>, field: &str) -> Result<ScoreValue> {
@@ -567,5 +578,17 @@ impl<'a> JsonParser<'a> {
 
     fn peek(&self) -> Option<u8> {
         self.input.get(self.position).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_json_fence;
+
+    #[test]
+    fn json_fences_accept_lf_and_crlf_only() {
+        assert_eq!(strip_json_fence("```json\n{}\n```"), "{}\n");
+        assert_eq!(strip_json_fence("```json\r\n{}\r\n```"), "{}\r\n");
+        assert_eq!(strip_json_fence("```json\t{}\t```"), "```json\t{}\t```");
     }
 }

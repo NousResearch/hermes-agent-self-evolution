@@ -505,6 +505,24 @@ fn visibility_counterfactual_contracts() {
 }
 
 #[test]
+fn ollama_refuses_truncated_or_unusable_framing() {
+    for framing in [
+        HttpBodyFraming::Truncated,
+        HttpBodyFraming::Unusable,
+        HttpBodyFraming::ContentLength { declared: 1 },
+    ] {
+        let reply = ollama_reply("qwen4:35b", "stop", "ACTION: inspect");
+        let mut transport = FixtureTransport::new(reply.status, reply.body);
+        let Some(fixture) = Arc::get_mut(&mut transport) else {
+            continue;
+        };
+        fixture.reply.framing = framing;
+        let model = runner::OllamaLocal::with_transport("qwen4:35b", 32, transport).unwrap();
+        assert!(model.call(&[]).is_err());
+    }
+}
+
+#[test]
 fn ollama_guard_request_and_response_contracts() {
     for bad in [
         json!(true),

@@ -9,11 +9,7 @@
 //! outcome; 2 refused.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-#[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use num_bigint::BigInt;
@@ -26,7 +22,9 @@ use crate::error::{Result, VerificationError};
 use crate::harness::sha256;
 use crate::json::{dumps_default, is_sha256_str};
 use crate::rival_confirmation::{self, Rival, SCOPE, STAGES};
-use crate::util::{FileLock, MAX_DOCUMENT_BYTES, ensure_no_symlink_components, read_bounded};
+use crate::util::{
+    MAX_DOCUMENT_BYTES, ensure_no_symlink_components, lock_campaign_folder, read_bounded,
+};
 
 /// The contract file read next to `campaign.json`.
 const CONTRACT_FILE: &str = "shared-confirmation.json";
@@ -36,13 +34,6 @@ const MIN_ATTEMPTS: u64 = 1;
 const MAX_ATTEMPTS: u64 = 10_000;
 /// Denominator of the significance level: 0.05 is one in twenty.
 const ALPHA_DENOMINATOR: u64 = 20;
-/// Non-Unix lock file kept beside a campaign folder.
-#[cfg(not(unix))]
-const LOCK_FILE: &str = ".shared-confirmation.lock";
-/// Win32 `FILE_FLAG_OPEN_REPARSE_POINT`: open the reparse point itself, never
-/// follow it.
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 fn value_error(message: impl Into<String>) -> VerificationError {
     VerificationError::Value(message.into())
@@ -55,18 +46,14 @@ fn contract_error() -> VerificationError {
     )
 }
 
-/// Report whether a unanimous panel of `origins` units reaches p below the
-/// exact cutoff. The smallest such p value is exactly one over two to the
-/// number of origins.
-fn unanimous_below(origins: usize, cutoff: &BigRational) -> bool {
-    let denominator = cutoff.denom();
-    let mut power = BigInt::from(1);
-    let mut step = 0_usize;
-    while step < origins && &power <= denominator {
-        power *= BigInt::from(2);
-        step += 1;
-    }
-    &power > denominator
+/// Report whether the shipped scorer can go below the cutoff on a unanimous panel.
+fn unanimous_below(origins: usize, cutoff: &BigRational) -> Result<bool> {
+    let p_value = hermes_evolve_stats::permutation::paired_permutation_pvalue(
+        &vec![0.0_f64; origins],
+        &vec![1.0_f64; origins],
+        hermes_evolve_stats::permutation::PairedPermutationOptions::default(),
+    )?;
+    Ok(below_cutoff(p_value, cutoff))
 }
 
 fn below_cutoff(p_value: f64, cutoff: &BigRational) -> bool {
@@ -126,7 +113,7 @@ pub fn load(folder: &Path, pin: &str) -> Result<(Vec<Rival>, String, BigRational
             })?
             .len()
     };
-    if !unanimous_below(origins, &cutoff) {
+    if !unanimous_below(origins, &cutoff)? {
         return Err(value_error(format!(
             "confirm: {origins} independent origins can never reach p < {cutoff}"
         )));
@@ -173,106 +160,6 @@ fn check_headers(folder: &Path, rivals: &[Rival]) -> Result<()> {
     Ok(())
 }
 
-/// Lock a campaign folder without creating any file inside it.
-#[cfg(unix)]
-fn lock_folder(folder: &Path) -> Result<FileLock> {
-    ensure_no_symlink_components(folder)?;
-    let before = fs::symlink_metadata(folder)?;
-    if before.file_type().is_symlink() || !before.is_dir() {
-        return Err(value_error(format!(
-            "expected a directory reached without symbolic links: {}",
-            folder.display()
-        )));
-    }
-    let directory = FileLock::new(File::open(folder)?);
-    directory.file().lock()?;
-    // Hold the lock while proving the opened folder is still the one that was
-    // checked and no ancestor became a symbolic link.
-    ensure_no_symlink_components(folder)?;
-    let opened = directory.file().metadata()?;
-    let after = fs::symlink_metadata(folder)?;
-    if !opened.is_dir()
-        || after.file_type().is_symlink()
-        || !after.is_dir()
-        || opened.dev() != before.dev()
-        || opened.ino() != before.ino()
-        || opened.dev() != after.dev()
-        || opened.ino() != after.ino()
-    {
-        return Err(value_error(format!(
-            "campaign folder changed while it was locked: {}",
-            folder.display()
-        )));
-    }
-    Ok(directory)
-}
-
-/// Refuse an existing lock path that is not a regular file.
-#[cfg(not(unix))]
-fn check_lock_path(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => Err(
-            value_error(format!("expected a regular lock file: {}", path.display())),
-        ),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Re-check a held lock file and the path that named it.
-#[cfg(not(unix))]
-fn check_locked_file(path: &Path, file: &File) -> Result<()> {
-    ensure_no_symlink_components(path)?;
-    let after = fs::symlink_metadata(path)?;
-    if after.file_type().is_symlink() || !after.is_file() || !file.metadata()?.is_file() {
-        return Err(value_error(format!(
-            "expected a regular lock file: {}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-/// Lock a campaign folder through a symlink-refusing lock file.
-#[cfg(windows)]
-fn lock_folder(folder: &Path) -> Result<FileLock> {
-    let path = folder.join(LOCK_FILE);
-    ensure_no_symlink_components(&path)?;
-    check_lock_path(&path)?;
-    let file = FileLock::new(
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)?,
-    );
-    file.file().lock()?;
-    // Hold the lock while proving the opened handle is a regular file.
-    check_locked_file(&path, file.file())?;
-    Ok(file)
-}
-
-/// Lock a campaign folder through a symlink-refusing lock file.
-#[cfg(all(not(unix), not(windows)))]
-fn lock_folder(folder: &Path) -> Result<FileLock> {
-    let path = folder.join(LOCK_FILE);
-    ensure_no_symlink_components(&path)?;
-    check_lock_path(&path)?;
-    let file = FileLock::new(
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(&path)?,
-    );
-    file.file().lock()?;
-    // Hold the lock while proving the opened handle is a regular file.
-    check_locked_file(&path, file.file())?;
-    Ok(file)
-}
-
 /// Create a campaign ledger after checking every header under one folder
 /// lock, so two starters cannot open ledgers under different contracts.
 fn create_locked(
@@ -296,7 +183,7 @@ fn create_locked(
             folder.display()
         )));
     }
-    let _lock = lock_folder(folder)?;
+    let _lock = lock_campaign_folder(folder)?;
     check_headers(folder, rivals)?;
     attempt_ledger::create(ledger, plan, plan_sha256)
 }
@@ -746,4 +633,16 @@ pub fn main(args: &[String]) -> i32 {
     print!("{}", outcome.stdout);
     eprint!("{}", outcome.stderr);
     outcome.exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unanimous_cutoff_check_uses_the_shipped_scorer() {
+        let cutoff = BigRational::new(BigInt::from(1), BigInt::from(200_000));
+        assert_eq!(unanimous_below(17, &cutoff).ok(), Some(false));
+        assert_eq!(unanimous_below(18, &cutoff).ok(), Some(true));
+    }
 }

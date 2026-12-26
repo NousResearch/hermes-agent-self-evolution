@@ -34,8 +34,8 @@
 //! set, and a clean visible suite. Anything else is rejected.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::fs::{self, File};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use hermes_evolve_core::PyRandom;
@@ -1433,10 +1433,9 @@ pub fn replay(
         return Err(invalid("verdict file was edited after it was written"));
     }
     let receipt = receipt_path(store, frozen)?;
-    if !receipt.is_file() {
-        return Err(invalid("missing confirmation receipt"));
-    }
-    let recorded: Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+    let raw = crate::fsutil::read_regular_file(&receipt, crate::fsutil::MAX_SOURCE_BYTES)
+        .map_err(|_| invalid("missing or unreadable confirmation receipt"))?;
+    let recorded: Value = serde_json::from_slice(&raw)?;
     let frozen_value = serde_json::to_value(frozen)?;
     if recorded.get("frozen_sha256").and_then(Value::as_str)
         != Some(canonical_digest(&frozen_value)?.as_str())
@@ -1491,22 +1490,20 @@ fn confirm_with_consumption(
     let frozen_value = serde_json::to_value(frozen)?;
     let frozen_sha256 = canonical_digest(&frozen_value)?;
     let mut trace = frozen_sha256.clone();
+    let mut receipt_reservation = None;
     if consume {
         // Fail closed after interruption: a partial grade still used holdout.
         let receipt = receipt_path(store, frozen)?;
-        fs::create_dir_all(store)?;
+        crate::fsutil::ensure_private_directory(store)?;
         restrict_directory(store)?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        set_private_mode(&mut options);
-        let file = options.open(&receipt).map_err(|error| {
+        let file = crate::fsutil::open_private_new(&receipt).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 invalid("confirmation already consumed for this freeze")
             } else {
                 CodeError::Io(error)
             }
         })?;
-        drop(file);
+        receipt_reservation = Some(file);
     }
     let mut adaptive_pass = None;
     let mut frozen_pass = None;
@@ -1606,7 +1603,10 @@ fn confirm_with_consumption(
             ..body
         };
         if consume {
-            write_receipt(store, frozen, &verdict)?;
+            let receipt = receipt_reservation
+                .as_mut()
+                .ok_or_else(|| invalid("missing receipt reservation"))?;
+            write_receipt(frozen, &verdict, receipt)?;
         }
         return Ok(verdict);
     }
@@ -1647,26 +1647,23 @@ fn confirm_with_consumption(
         ..body
     };
     if consume {
-        write_receipt(store, frozen, &verdict)?;
+        let receipt = receipt_reservation
+            .as_mut()
+            .ok_or_else(|| invalid("missing receipt reservation"))?;
+        write_receipt(frozen, &verdict, receipt)?;
     }
     Ok(verdict)
 }
 
-/// Write the one-shot receipt for a completed confirmation.
-fn write_receipt(store: &Path, frozen: &Frozen, verdict: &Verdict) -> Result<()> {
-    let receipt = receipt_path(store, frozen)?;
+/// Write a completed verdict through its original one-shot reservation handle.
+fn write_receipt(frozen: &Frozen, verdict: &Verdict, writer: &mut File) -> Result<()> {
     let frozen_value = serde_json::to_value(frozen)?;
     let payload = canonical(&json!({
         "frozen_sha256": canonical_digest(&frozen_value)?,
         "verdict_sha256": verdict.verdict_sha256.clone(),
     }))?;
-    let mut options = OpenOptions::new();
-    options.write(true).truncate(true).create(true);
-    set_private_mode(&mut options);
-    let file = options.open(receipt)?;
-    let mut writer = file;
     writer.write_all(payload.as_bytes())?;
-    writer.flush()?;
+    writer.sync_all()?;
     Ok(())
 }
 
@@ -1674,19 +1671,6 @@ fn write_receipt(store: &Path, frozen: &Frozen, verdict: &Verdict) -> Result<()>
 fn round_six(value: f64) -> f64 {
     let scaled = value * 1_000_000.0;
     scaled.round() / 1_000_000.0
-}
-
-/// Set private permissions on Unix without failing on other platforms.
-fn set_private_mode(options: &mut OpenOptions) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = options;
-    }
 }
 
 /// Restrict a receipt store directory to the owner on Unix.
@@ -1802,16 +1786,6 @@ fn invalid(message: impl Into<String>) -> CodeError {
     CodeError::Value(message.into())
 }
 
-/// Encode bytes as lowercase hexadecimal.
-fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut output = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
-}
-
 /// Decode lowercase or uppercase hexadecimal pairs.
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
@@ -1839,12 +1813,9 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-/// Generate a fresh 32-byte salt from the operating-system random device.
+/// Generate a fresh 32-byte salt from the operating-system random source.
 fn random_salt() -> Result<String> {
-    let mut bytes = [0_u8; SALT_BYTES];
-    let mut file = File::open("/dev/urandom")?;
-    file.read_exact(&mut bytes)?;
-    Ok(hex_encode(&bytes))
+    Ok(hermes_evolve_core::fs::random_hex(SALT_BYTES)?)
 }
 
 #[cfg(test)]

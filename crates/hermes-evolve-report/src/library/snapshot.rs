@@ -119,7 +119,7 @@ pub fn write_snapshot(path: &Path, snapshot: &Snapshot, roots: &[PathBuf]) -> Re
     }
     let value = serde_json::to_value(snapshot)?;
     let contents = pyjson::to_pretty_line(&value)?;
-    atomic_write(&target, contents.as_bytes())
+    atomic_write(&expanded, contents.as_bytes())
 }
 
 /// Read and deserialize a snapshot file with a byte limit.
@@ -127,6 +127,12 @@ pub fn read_snapshot(path: &Path) -> Result<Snapshot> {
     let expanded = expand_tilde(path);
     let text = read_capped(&expanded, MAX_SNAPSHOT_BYTES)?;
     let snapshot: Snapshot = serde_json::from_str(&text)?;
+    if snapshot.schema != SNAPSHOT_SCHEMA {
+        return Err(ReportError::value(format!(
+            "unsupported snapshot schema: {}",
+            python_repr(&snapshot.schema)
+        )));
+    }
     Ok(snapshot)
 }
 

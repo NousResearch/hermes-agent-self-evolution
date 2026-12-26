@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::fsutil::{
-    MAX_SOURCE_BYTES, TempDir, absolute_path, read_text, resolve_executable, resolve_or_absolute,
+    MAX_SOURCE_BYTES, ScratchFile, TempDir, absolute_path, read_text, resolve_executable,
 };
 use crate::int_bridge::bridge::{
     InputValue, case_to_json, lean_literal, random_cases, run_cpython, run_lean_exec,
@@ -341,7 +341,11 @@ pub fn challenge(
 /// Execute `lean --json` and parse each stdout line as a diagnostic message.
 pub fn lean_messages(lean: &Path, path: &Path) -> Result<(i32, Vec<LeanMessage>)> {
     let mut command = Command::new(lean);
-    command.arg("--json").arg(path);
+    command
+        .arg("--json")
+        .arg(path)
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin");
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -397,9 +401,8 @@ pub fn audit(lean: &Path, text: &str, axiom_line: usize, workdir: &Path) -> Resu
             "proof text exceeds {MAX_AUDIT_BYTES} bytes"
         )));
     }
-    let path = workdir.join("Equiv.lean");
-    std::fs::write(&path, text.as_bytes())?;
-    let (rc, messages) = lean_messages(lean, &path)?;
+    let source = ScratchFile::create(workdir, text.as_bytes())?;
+    let (rc, messages) = lean_messages(lean, source.path())?;
     let target_line = i64::try_from(axiom_line).unwrap_or(i64::MAX);
     let mut errors = Vec::new();
     let mut warnings = 0_usize;
@@ -496,7 +499,7 @@ pub fn check(ref_src: &str, opt_src: &str, options: &CheckOptions) -> Result<Ver
         lean_units.push(("pre".to_owned(), pre.clone()));
     }
     let (workdir, _temp) = if let Some(directory) = &options.workdir {
-        (resolve_or_absolute(directory), None)
+        (absolute_path(directory), None)
     } else {
         let temporary = TempDir::create("intbridge-")?;
         let path = temporary.path().to_path_buf();
@@ -669,9 +672,8 @@ fn refutation(
             "{PRELUDE}\n\n{}\n\n{}\n\ntheorem refuted : opt_fn {literals} ≠ ref_fn {literals} := by decide\n#print axioms refuted\n",
             reference.lean, optimized.lean
         );
-        let refute_path = workdir.join("Refute.lean");
-        std::fs::write(&refute_path, text.as_bytes())?;
-        let (rc, messages) = lean_messages(lean, &refute_path)?;
+        let refutation = ScratchFile::create(workdir, text.as_bytes())?;
+        let (rc, messages) = lean_messages(lean, refutation.path())?;
         let kernel = rc == 0
             && !messages
                 .iter()
@@ -718,6 +720,20 @@ struct ProofContext<'a> {
     options: &'a CheckOptions,
 }
 
+fn trailer_axiom_line(prefix: &str, trailer: &str) -> Result<usize> {
+    let trailer_offset = trailer
+        .find("#print axioms opt_equiv")
+        .ok_or_else(|| CodeError::Value("missing axiom audit line".to_owned()))?;
+    let position = prefix.len().saturating_add(trailer_offset);
+    let text = format!("{prefix}{trailer}");
+    Ok(text
+        .get(..position)
+        .map_or(0, |prefix| {
+            prefix.bytes().filter(|&byte| byte == b'\n').count()
+        })
+        .saturating_add(1))
+}
+
 /// Try closed templates or user tactics under the positioned axiom audit.
 #[allow(clippy::cognitive_complexity)]
 fn attempt_proofs(context: &ProofContext<'_>) -> Result<Verdict> {
@@ -758,16 +774,9 @@ fn attempt_proofs(context: &ProofContext<'_>) -> Result<Verdict> {
     let mut attempts: Vec<Value> = Vec::new();
     for (name, tactics) in tries {
         let body = render_body(&tactics);
-        let text = format!("{base}{header}{body}{trailer}");
-        let position = text
-            .find("#print axioms opt_equiv")
-            .ok_or_else(|| CodeError::Value("missing axiom audit line".to_owned()))?;
-        let axiom_line = text
-            .get(..position)
-            .map_or(0, |prefix| {
-                prefix.bytes().filter(|&byte| byte == b'\n').count()
-            })
-            .saturating_add(1);
+        let prefix = format!("{base}{header}{body}");
+        let axiom_line = trailer_axiom_line(&prefix, &trailer)?;
+        let text = format!("{prefix}{trailer}");
         let result = audit(context.lean, &text, axiom_line, context.workdir)?;
         attempts.push(json!({
             "template": name,
@@ -992,8 +1001,16 @@ fn head_chars(text: &str, limit: usize) -> String {
 #[cfg(all(test, not(feature = "cpython-reference")))]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{CheckOptions, VerdictStatus, check};
+    use super::{CheckOptions, VerdictStatus, check, trailer_axiom_line};
     use serde_json::Value;
+
+    #[test]
+    fn axiom_position_is_always_relative_to_the_real_trailer() {
+        let prefix = "base\n#print axioms opt_equiv\nbody\n";
+        let trailer = "\n#print axioms opt_equiv\n";
+        assert_eq!(trailer_axiom_line(prefix, trailer).ok(), Some(5));
+        assert!(trailer_axiom_line(prefix, "no directive").is_err());
+    }
 
     #[test]
     fn check_reports_unavailable_reference_interpreter() {
