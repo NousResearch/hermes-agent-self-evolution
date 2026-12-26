@@ -199,6 +199,7 @@ pub(crate) fn ensure_private_directory(path: &Path) -> Result<()> {
         match fs::symlink_metadata(&current) {
             Ok(_) => verify_directory(&current)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                #[cfg_attr(not(unix), allow(unused_mut))]
                 let mut builder = fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
@@ -317,6 +318,7 @@ impl TempDir {
                 "{prefix}{}",
                 hermes_evolve_core::fs::random_hex(16)?
             ));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {

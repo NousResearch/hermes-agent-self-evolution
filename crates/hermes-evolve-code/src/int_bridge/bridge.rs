@@ -1,7 +1,7 @@
 //! Differential execution helpers: CPython child runner, Lean runner, cases.
 
 use std::collections::BTreeMap;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::fs::File;
 use std::path::Path;
 #[cfg(feature = "cpython-reference")]
@@ -834,7 +834,7 @@ fn lean_command(lean: &Path, source: &Path, workdir: &Path) -> Command {
 
 type LeanTempFile = crate::fsutil::ScratchFile;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn open_exclusive_temp(path: &Path) -> std::io::Result<File> {
     crate::fsutil::open_private_new(path)
 }
