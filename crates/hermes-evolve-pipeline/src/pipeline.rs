@@ -36,8 +36,8 @@ use serde_json::{Map, Value};
 
 use crate::artifacts::RunDirectory;
 use crate::dataset::{
-    DatasetProvider, DatasetRequest, HoldoutUnit, audit_dataset, exact_unit_means, holdout_units,
-    split_overlap_counts, validate_dataset_limits,
+    DatasetProvenance, DatasetProvider, DatasetRequest, HoldoutUnit, audit_dataset,
+    exact_unit_means, holdout_units, split_overlap_counts, validate_dataset_limits,
 };
 use crate::diff::unified_diff;
 use crate::error::{PipelineError, Result};
@@ -56,6 +56,13 @@ use crate::{
 
 /// Fatal message reported when the baseline skill cannot be parsed or validated.
 const INVALID_BASELINE_SKILL: &str = "Invalid baseline skill; repair it before optimization";
+
+/// Refusal for an apply run whose evaluation data was generated from the skill itself.
+///
+/// A holdout built from the skill's own text can only confirm the skill as
+/// written, so a win on it says nothing about real tasks and cannot authorize
+/// overwriting the skill.
+const SELF_GENERATED_APPLY: &str = "--apply needs evaluation data that does not come from the skill itself; self-generated synthetic examples cannot authorize overwriting a skill, use --eval-source golden or sessiondb";
 
 /// Largest mixed keyword vote count the bounded tail histogram handles.
 const KEYWORD_TAIL_MAX_N: usize = 512;
@@ -303,6 +310,7 @@ struct PreparedRun {
     factory: ModelFactory,
     skill: SkillDocument,
     skill_path: PathBuf,
+    /// Identity of the skill file, confirmed unchanged across the baseline read.
     skill_identity: fsutil::FileIdentity,
     skill_slug: String,
     baseline_full: String,
@@ -331,7 +339,10 @@ fn prepare_run(
     )?;
     let hermes_path = resolve_hermes_path(options);
     let skill_path = find_skill_path(options, hermes_path.as_deref())?;
-    let skill_identity = fsutil::file_identity(&skill_path)?;
+    // The recorded identity must belong to the file that was parsed, so the
+    // file is pinned on both sides of the read. A replacement landing inside
+    // the read is refused here instead of being blamed on a later apply.
+    let identity_before_read = fsutil::file_identity(&skill_path)?;
     let skill = load_skill(&skill_path).map_err(|error| {
         let message = error.to_string();
         if message.contains("frontmatter") || message.contains("delimiter") {
@@ -340,6 +351,12 @@ fn prepare_run(
             PipelineError::Value(format!("cannot load skill: {message}"))
         }
     })?;
+    let skill_identity = fsutil::file_identity(&skill_path)?;
+    if !skill_identity.same_as(identity_before_read) {
+        return Err(PipelineError::Value(
+            "The skill file was replaced while it was being loaded; run again".to_owned(),
+        ));
+    }
     let skill_slug = safe_skill_slug(&skill);
     let probes = if options.lesson_probes {
         match dependencies.probe_set.clone() {
@@ -652,6 +669,22 @@ fn validate_after_baseline(
             "run_tests requires an injected candidate test gate".to_owned(),
         ));
     }
+    validate_apply_provenance(options, dependencies.dataset)
+}
+
+/// Refuse an apply run before any work when its provider generates examples from the skill.
+///
+/// The check reads the provider's declared provenance, never the requested
+/// `--eval-source`: callers inject their own evaluation data under any source,
+/// and only a provider that generates its examples from the skill text is
+/// refused.
+fn validate_apply_provenance(
+    options: &PipelineOptions,
+    dataset: &dyn DatasetProvider,
+) -> Result<()> {
+    if options.apply && dataset.provenance() == DatasetProvenance::SelfGenerated {
+        return Err(PipelineError::Value(SELF_GENERATED_APPLY.to_owned()));
+    }
     Ok(())
 }
 
@@ -921,6 +954,11 @@ fn execute_run(
         ControlFlow::Continue(evaluation) => evaluation,
         ControlFlow::Break(result) => return Ok(result),
     };
+    // Externally loaded rows can still be self-generated: a saved synthetic
+    // dataset renamed to a golden directory keeps its row labels.
+    if prepared.options.apply && dataset_provider.is_self_generated(&dataset) {
+        return Err(PipelineError::Value(SELF_GENERATED_APPLY.to_owned()));
+    }
     if let Some(result) = resolution_gate(prepared, &units) {
         return Ok(result);
     }
@@ -1229,7 +1267,14 @@ fn verify_and_finish(
         &baseline_exact,
         &evolved_exact,
     )?;
-    if source_changed(prepared, &eval_stats, vetoed)? {
+    let status = verdict_status(prepared.options.metric, eval_stats.significant, vetoed);
+    // An apply writes the skill before any verdict is recorded, so a recorded
+    // `improved` status on an apply run always describes an applied skill.
+    if prepared.options.apply
+        && eval_stats.significant
+        && !vetoed
+        && !apply_if_unchanged(prepared, context.evolved_full)?
+    {
         let mut extras = Map::new();
         if let Some(audit) = &protected_audit {
             extras.insert("protected_holdout".to_owned(), audit.to_value());
@@ -1237,19 +1282,11 @@ fn verify_and_finish(
         state.finish(RunStatus::SourceChanged, extras)?;
         return Err(PipelineError::SourceChanged);
     }
-    let status = verdict_status(prepared.options.metric, eval_stats.significant, vetoed);
     let mut extras = success_extras(&constraints, &eval_stats)?;
     if let Some(audit) = protected_audit {
         extras.insert("protected_holdout".to_owned(), audit.into_value());
     }
-    let result = state.finish(status, extras)?;
-    if prepared.options.apply && eval_stats.significant && !vetoed {
-        if source_changed(prepared, &eval_stats, vetoed)? {
-            return Err(PipelineError::SourceChanged);
-        }
-        fsutil::write_atomic(&prepared.skill_path, context.evolved_full.as_bytes())?;
-    }
-    Ok(result)
+    state.finish(status, extras)
 }
 
 /// Build the fixed evidence metadata for one holdout recording.
@@ -2248,11 +2285,23 @@ fn verdict_status(metric: MetricKind, significant: bool, vetoed: bool) -> RunSta
     }
 }
 
-/// Report whether an apply run must stop because the source skill changed.
-fn source_changed(prepared: &PreparedRun, stats: &HoldoutStats, vetoed: bool) -> Result<bool> {
-    if !(prepared.options.apply && stats.significant && !vetoed) {
+/// Write `evolved_full` over the source skill while it still is the baseline.
+///
+/// The source check and the atomic write are adjacent, so no pipeline work runs
+/// between them. Returns `false` without writing when the source changed.
+fn apply_if_unchanged(prepared: &PreparedRun, evolved_full: &str) -> Result<bool> {
+    if source_changed(prepared)? {
         return Ok(false);
     }
+    fsutil::write_atomic(&prepared.skill_path, evolved_full.as_bytes())?;
+    Ok(true)
+}
+
+/// Report whether the skill file still holds the baseline this run loaded.
+///
+/// Both the text and the file identity must match: an in-place edit changes
+/// the text, and a replacement changes the identity.
+fn source_changed(prepared: &PreparedRun) -> Result<bool> {
     let (current, identity) =
         fsutil::read_bounded_utf8_with_identity(&prepared.skill_path, MAX_SKILL_FILE_BYTES)?;
     Ok(current != prepared.baseline_full || !identity.same_as(prepared.skill_identity))

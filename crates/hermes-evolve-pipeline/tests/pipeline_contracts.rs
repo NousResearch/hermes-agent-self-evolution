@@ -10,11 +10,13 @@
     clippy::unreadable_literal
 )]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
@@ -41,8 +43,8 @@ use hermes_evolve_optimize::lesson_probes::{
 };
 use hermes_evolve_optimize::skill_module::{SkillPredictor, split_frontmatter};
 use hermes_evolve_pipeline::dataset::{
-    DatasetProvider, DatasetRequest, GoldenDatasetProvider, HoldoutUnit, RawDatasetProvider,
-    SessionDatasetProvider, SyntheticDatasetProvider, exact_unit_means,
+    DatasetProvenance, DatasetProvider, DatasetRequest, GoldenDatasetProvider, HoldoutUnit,
+    RawDatasetProvider, SessionDatasetProvider, SyntheticDatasetProvider, exact_unit_means,
 };
 use hermes_evolve_pipeline::diff::unified_diff;
 use hermes_evolve_pipeline::fsutil;
@@ -1790,6 +1792,169 @@ fn apply_writes_evolved_skill_after_significant_judge_win() {
 }
 
 #[test]
+fn apply_refuses_a_self_generated_synthetic_dataset_before_any_work() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let original = fs::read_to_string(&skill).unwrap();
+    let cases: Vec<Value> = (0..12)
+        .map(|index| {
+            json!({
+                "task_input": format!("synthetic{index}"),
+                "expected_behavior": RUBRIC,
+            })
+        })
+        .collect();
+    let calls = Rc::new(Cell::new(0_usize));
+    let generator = CountingGenerator {
+        output: serde_json::to_string(&Value::Array(cases)).unwrap(),
+        calls: Rc::clone(&calls),
+    };
+    let mut options = base_options(&skill, root);
+    options.metric = MetricKind::Judge;
+    options.apply = true;
+    let save_dir = root.join("synth-data");
+    options.dataset_path = Some(save_dir.clone());
+    let predictor = ScriptedPredictor::new().with_fallback("draft");
+    let provider = SyntheticDatasetProvider::new(generator);
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let judge = Arc::new(ScriptedJudge::new().with_fallback(judge_result(1.0, "ok")));
+
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_judge(judge)
+            .with_timestamp(TIMESTAMP),
+    )
+    .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("self-generated synthetic examples")
+    );
+    assert_eq!(
+        calls.get(),
+        0,
+        "no test case may be generated for an apply run"
+    );
+    assert!(optimizer.requests().is_empty());
+    assert!(!save_dir.exists());
+    assert!(!root.join("out").exists());
+    assert_eq!(fs::read_to_string(&skill).unwrap(), original);
+}
+
+#[test]
+fn dataset_provenance_follows_the_provider_not_the_eval_source() {
+    assert_eq!(
+        StaticDatasetProvider::new(DatasetSplit::default()).provenance(),
+        DatasetProvenance::External
+    );
+    assert_eq!(
+        RawDatasetProvider::new(Vec::new()).provenance(),
+        DatasetProvenance::External
+    );
+    assert_eq!(
+        GoldenDatasetProvider.provenance(),
+        DatasetProvenance::External
+    );
+    assert_eq!(
+        SyntheticDatasetProvider::new(StaticSyntheticGenerator::new("[]")).provenance(),
+        DatasetProvenance::SelfGenerated
+    );
+    let empty = DatasetSplit::default();
+    assert!(!GoldenDatasetProvider.is_self_generated(&empty));
+    assert!(!StaticDatasetProvider::new(empty.clone()).is_self_generated(&empty));
+}
+
+#[test]
+fn apply_refuses_golden_rows_that_declare_a_synthetic_origin() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let original = fs::read_to_string(&skill).unwrap();
+    let judge = Arc::new(
+        ScriptedJudge::new()
+            .with_output_result("draft", judge_result(0.1, "weak"))
+            .with_output_result("final", judge_result(1.0, "strong")),
+    );
+    // The labelled rows are refused first; the unlabelled rows then apply, so
+    // the refusal depends on the row origin and not on the golden source.
+    for (label, applies) in [(Some("synthetic"), false), (None, true)] {
+        let golden = root.join(label.unwrap_or("curated"));
+        fs::create_dir_all(&golden).unwrap();
+        for (name, count) in [("train", 2), ("val", 1), ("holdout", 8)] {
+            let mut text = String::new();
+            for index in 0..count {
+                let mut row = json!({
+                    "task_input": format!("{name}-{index}"),
+                    "expected_behavior": RUBRIC,
+                });
+                if let Some(label) = label {
+                    row["source"] = json!(label);
+                }
+                text.push_str(&row.to_string());
+                text.push('\n');
+            }
+            fs::write(golden.join(format!("{name}.jsonl")), text).unwrap();
+        }
+        let mut predictor = ScriptedPredictor::new().with_fallback("draft");
+        for index in 0..8 {
+            predictor = predictor.with_response(EVOLVED_BODY, format!("holdout-{index}"), "final");
+        }
+        let mut options = base_options(&skill, root);
+        options.eval_source = EvalSource::Golden;
+        options.metric = MetricKind::Judge;
+        options.apply = true;
+        options.dataset_path = Some(golden.clone());
+        let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+
+        let outcome = evolve(
+            &options,
+            PipelineDependencies::new(&predictor, &GoldenDatasetProvider, &mut optimizer)
+                .with_judge(Arc::clone(&judge))
+                .with_timestamp(TIMESTAMP),
+        );
+
+        if applies {
+            assert_eq!(outcome.unwrap().status, RunStatus::Improved);
+            assert_eq!(
+                fs::read_to_string(&skill).unwrap(),
+                skill_doc("addition", EVOLVED_BODY)
+            );
+        } else {
+            let error = outcome.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("self-generated synthetic examples")
+            );
+            assert!(optimizer.requests().is_empty());
+            assert!(!root.join("out").exists());
+            assert_eq!(fs::read_to_string(&skill).unwrap(), original);
+        }
+    }
+}
+
+/// Synthetic generator that counts how often it is asked for test cases.
+struct CountingGenerator {
+    output: String,
+    calls: Rc<Cell<usize>>,
+}
+
+impl SyntheticGenerator for CountingGenerator {
+    fn generate(
+        &self,
+        _artifact_text: &str,
+        _artifact_type: &str,
+        _num_cases: usize,
+    ) -> hermes_evolve_pipeline::Result<String> {
+        self.calls.set(self.calls.get().saturating_add(1));
+        Ok(self.output.clone())
+    }
+}
+
+#[test]
 fn source_change_during_optimization_is_refused() {
     let temp = tempdir().unwrap();
     let root = temp.path();
@@ -1827,6 +1992,184 @@ fn source_change_during_optimization_is_refused() {
     );
     let metrics = read_metrics(&root.join("out"), "addition", TIMESTAMP);
     assert_eq!(metrics["status"], json!("source_changed"));
+}
+
+#[test]
+fn source_change_during_holdout_scoring_never_records_an_improved_run() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let holdout = heuristic_rows(3..11);
+    let mut scripted = ScriptedPredictor::new().with_fallback("draft");
+    for row in &holdout {
+        scripted = scripted.with_response(EVOLVED_BODY, row.task_input.as_str(), "final");
+    }
+    let replacement = "changed while the holdout was scored".to_owned();
+    let predictor = HoldoutMutatingPredictor {
+        inner: scripted,
+        skill_path: skill.clone(),
+        replacement: replacement.clone(),
+        mutated: Cell::new(false),
+    };
+    let judge = Arc::new(
+        ScriptedJudge::new()
+            .with_output_result("draft", judge_result(0.1, "weak"))
+            .with_output_result("final", judge_result(1.0, "strong")),
+    );
+    let mut options = base_options(&skill, root);
+    options.metric = MetricKind::Judge;
+    options.apply = true;
+    let provider = StaticDatasetProvider::new(heuristic_split(holdout));
+    let mut optimizer = StaticOptimizer::new(EVOLVED_BODY);
+    let error = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_judge(judge)
+            .with_timestamp(TIMESTAMP),
+    )
+    .unwrap_err();
+
+    assert!(matches!(error, PipelineError::SourceChanged));
+    assert!(predictor.mutated.get());
+    assert_eq!(fs::read_to_string(&skill).unwrap(), replacement);
+    let metrics = read_metrics(&root.join("out"), "addition", TIMESTAMP);
+    assert_eq!(metrics["status"], json!("source_changed"));
+    for key in [
+        "constraints_passed",
+        "baseline_score",
+        "evolved_score",
+        "improvement",
+        "p_value",
+    ] {
+        assert!(metrics.get(key).is_none(), "{key}: {}", metrics[key]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_apply_leaves_no_improved_metrics_behind() {
+    if bypasses_directory_permissions() {
+        eprintln!("skipping: this process bypasses directory permissions");
+        return;
+    }
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let skill = write_skill(root, "addition", BASELINE_BODY);
+    let original = fs::read_to_string(&skill).unwrap();
+    let holdout = heuristic_rows(3..11);
+    let mut predictor = ScriptedPredictor::new().with_fallback("draft");
+    for row in &holdout {
+        predictor = predictor.with_response(EVOLVED_BODY, row.task_input.as_str(), "final");
+    }
+    let judge = Arc::new(
+        ScriptedJudge::new()
+            .with_output_result("draft", judge_result(0.1, "weak"))
+            .with_output_result("final", judge_result(1.0, "strong")),
+    );
+    let mut options = base_options(&skill, root);
+    options.metric = MetricKind::Judge;
+    options.apply = true;
+    let provider = StaticDatasetProvider::new(heuristic_split(holdout));
+    let skill_dir = skill.parent().unwrap().to_path_buf();
+    let mut optimizer = LockingOptimizer {
+        skill_dir: skill_dir.clone(),
+        body: EVOLVED_BODY.to_owned(),
+    };
+    let result = evolve(
+        &options,
+        PipelineDependencies::new(&predictor, &provider, &mut optimizer)
+            .with_judge(judge)
+            .with_timestamp(TIMESTAMP),
+    );
+    let restored = restore_directory_mode(&skill_dir);
+
+    let error = result.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PipelineError::Io(ref cause) if cause.kind() == std::io::ErrorKind::PermissionDenied
+        ),
+        "{error}"
+    );
+    assert!(
+        restored.is_ok(),
+        "restore skill directory mode: {restored:?}"
+    );
+    assert_eq!(fs::read_to_string(&skill).unwrap(), original);
+    assert!(
+        !root
+            .join("out")
+            .join("addition")
+            .join(TIMESTAMP)
+            .join("metrics.json")
+            .exists(),
+        "an apply that failed must not leave a recorded verdict behind"
+    );
+}
+
+/// Report whether this process can create files inside a read-only directory.
+#[cfg(unix)]
+fn bypasses_directory_permissions() -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Ok(temp) = tempdir() else {
+        return true;
+    };
+    let dir = temp.path().join("locked");
+    if fs::create_dir(&dir).is_err() {
+        return true;
+    }
+    if fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).is_err() {
+        return true;
+    }
+    let created = fs::File::create(dir.join("probe")).is_ok();
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    created
+}
+
+/// Return a skill directory to owner access after a locked-directory test.
+#[cfg(unix)]
+fn restore_directory_mode(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+/// Optimizer that makes the skill directory read-only before the apply.
+#[cfg(unix)]
+struct LockingOptimizer {
+    skill_dir: PathBuf,
+    body: String,
+}
+
+#[cfg(unix)]
+impl SkillOptimizer for LockingOptimizer {
+    fn optimize(
+        &mut self,
+        _request: &mut OptimizeRequest<'_>,
+    ) -> hermes_evolve_pipeline::Result<String> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::set_permissions(&self.skill_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        Ok(self.body.clone())
+    }
+}
+
+/// Predictor that replaces the skill file while the holdout is being scored.
+struct HoldoutMutatingPredictor {
+    inner: ScriptedPredictor,
+    skill_path: PathBuf,
+    replacement: String,
+    mutated: Cell<bool>,
+}
+
+impl SkillPredictor for HoldoutMutatingPredictor {
+    fn predict(&self, skill_text: &str, task_input: &str) -> std::result::Result<String, LmError> {
+        if skill_text == EVOLVED_BODY && !self.mutated.replace(true) {
+            fs::write(&self.skill_path, &self.replacement).unwrap();
+        }
+        self.inner.predict(skill_text, task_input)
+    }
 }
 
 #[test]

@@ -15,6 +15,7 @@ use hermes_evolve_optimize::OptimizeError;
 use hermes_evolve_optimize::gepa_budget::{GepaBudget, MINIBATCH, MetricPhase};
 use hermes_evolve_optimize::proposer::ReflectionLm;
 use hermes_evolve_optimize::skill_module::CountedSkillModule;
+use hermes_evolve_text::constraints::char_count;
 use serde_json::{Value, json};
 
 use crate::error::{PipelineError, Result};
@@ -187,7 +188,9 @@ impl ReflectiveOptimizer<'_> {
             let Some(child_body) = proposal else {
                 continue;
             };
-            if child_body == parent_body || child_body.len() > request.proposer.max_chars() {
+            // The proposer budget counts characters, so a multi-byte body
+            // must never be dropped for its UTF-8 byte length.
+            if child_body == parent_body || char_count(&child_body) > request.proposer.max_chars() {
                 continue;
             }
 

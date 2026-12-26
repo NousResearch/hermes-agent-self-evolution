@@ -962,6 +962,9 @@ fn load_json(path: &Path, name: &str) -> std::result::Result<Value, HoldoutRepla
 }
 
 /// Read a regular file with a hard byte cap.
+///
+/// The shared reader refuses symbolic links, non-regular files, and FIFOs and
+/// bounds the read, so nothing can be swapped in between a check and the open.
 fn read_bounded(path: &Path, missing: &str) -> std::result::Result<Vec<u8>, HoldoutReplayError> {
     let limit = if path
         .file_name()
@@ -971,20 +974,13 @@ fn read_bounded(path: &Path, missing: &str) -> std::result::Result<Vec<u8>, Hold
     } else {
         MAX_METRICS_BYTES
     };
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+    hermes_evolve_core::fs::read_regular_file_bounded(path, limit).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             refuse(missing)
         } else {
             refuse(format!("Unreadable {}", path.display()))
         }
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(refuse(format!("Unreadable {}", path.display())));
-    }
-    if metadata.len() > u64::try_from(limit).unwrap_or(u64::MAX) {
-        return Err(refuse(format!("Unreadable {}", path.display())));
-    }
-    std::fs::read(path).map_err(|_| refuse(format!("Unreadable {}", path.display())))
+    })
 }
 
 /// Strict JSON parser that rejects duplicate object keys and non-finite numbers.

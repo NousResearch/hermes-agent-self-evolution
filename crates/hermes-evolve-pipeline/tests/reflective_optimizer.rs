@@ -177,6 +177,41 @@ fn reflective_optimizer_accepts_child_that_improves_minibatch_and_validation() {
 }
 
 #[test]
+fn reflective_optimizer_measures_child_length_in_characters() {
+    // Sixty two-byte characters fit a 100-character budget while exceeding
+    // it in bytes, so a byte-length check would silently drop this child.
+    let baseline = "Provide the baseline answer with enough detail to keep its structure intact.";
+    let child = "é".repeat(60);
+    let max_chars = 100;
+    assert!(child.len() > max_chars);
+    assert!(child.chars().count() <= max_chars);
+    let context = TestContext::new(1, 1);
+    let mut predictor = ScriptedPredictor::new().with_fallback("wrong");
+    for example in context.train.iter().chain(&context.val) {
+        predictor = predictor.with_response(child.as_str(), &example.task_input, "correct");
+    }
+    let mock = MockLlm::new(vec![response(&child)]);
+    let mut proposer = SkillEditProposer::new(baseline, max_chars, 1.0).unwrap();
+    let mut optimizer = ReflectiveOptimizer::new(ReflectionLm::new(&mock, "reflection"));
+    let mut budget = GepaBudget::new(
+        context.config.iterations,
+        context.train.len(),
+        context.val.len(),
+    )
+    .unwrap();
+    let mut request = OptimizeRequest {
+        baseline_body: baseline,
+        ..context.request(&predictor, &mut proposer, &mut budget)
+    };
+
+    let body = optimizer.optimize(&mut request).unwrap();
+
+    assert_eq!(body, child);
+    assert_eq!(predictor.calls().len(), 8);
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[test]
 fn reflective_optimizer_skips_children_rejected_by_constraints() {
     let baseline = "Follow the procedure and run `check` before finishing.";
     let rejected = "Follow the procedure before finishing.";

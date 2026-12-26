@@ -129,8 +129,7 @@ pub fn find_skill(
 /// macOS exposes `/var`, `/tmp`, and `/etc` as root-owned symlinks into
 /// `/private`, so every system temporary directory under `/var/folders` and
 /// every `/tmp` path traverses one of them. This is a local mirror of the
-/// canonical helper in `hermes-evolve-core`, kept because this crate does not
-/// depend on it; both tables must stay identical.
+/// canonical helper in `hermes-evolve-core`; both tables must stay identical.
 #[cfg(any(target_os = "macos", test))]
 const TRUSTED_MACOS_OS_SYMLINKS: [(&str, [&str; 2]); 3] = [
     ("/var", ["private/var", "/private/var"]),

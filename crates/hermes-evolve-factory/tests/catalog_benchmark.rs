@@ -433,6 +433,53 @@ fn routing_dataset_refuses_symlinked_files() {
     assert!(error.to_string().starts_with("refusing symlink:"));
 }
 
+#[cfg(unix)]
+#[test]
+fn routing_dataset_refuses_a_dataset_below_a_symlinked_directory() {
+    let temporary = tempdir().unwrap();
+    let real_dir = temporary.path().join("real");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::write(
+        real_dir.join("data.jsonl"),
+        "{\"id\": \"t1\", \"query\": \"q\", \"split\": \"test\"}\n",
+    )
+    .unwrap();
+    let linked = temporary.path().join("linked");
+    std::os::unix::fs::symlink(&real_dir, &linked).unwrap();
+
+    let error = RoutingDataset::load(&linked.join("data.jsonl")).unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .starts_with("refusing symbolic link or non-regular file:")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn routing_dataset_save_refuses_a_symlinked_target_without_touching_it() {
+    let temporary = tempdir().unwrap();
+    let real = temporary.path().join("real.jsonl");
+    fs::write(&real, "original\n").unwrap();
+    let linked = temporary.path().join("linked.jsonl");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+
+    let error = RoutingDataset::default().save(&linked).unwrap_err();
+
+    assert!(error.to_string().starts_with("refusing symlink:"));
+    assert_eq!(fs::read_to_string(&real).unwrap(), "original\n");
+    let names: Vec<String> = fs::read_dir(temporary.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names.len(),
+        2,
+        "no temporary file may be left behind: {names:?}"
+    );
+}
+
 #[test]
 fn normalization_stemming_and_tokenization_match_reference() {
     assert_eq!(

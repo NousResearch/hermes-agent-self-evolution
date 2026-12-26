@@ -9,10 +9,10 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use hermes_evolve_lm::client::{ChatMessage, LlmClient, LlmRequest};
-use hermes_evolve_text::constraints::{char_count, code_span_retention};
-use hermes_evolve_text::frontmatter::{
-    collapse_whitespace, parse_frontmatter, split_frontmatter, split_lines,
+use hermes_evolve_text::constraints::{
+    char_count, code_span_retention, has_nested_frontmatter, prose_retention_failure,
 };
+use hermes_evolve_text::frontmatter::{split_frontmatter, split_lines};
 use regex::Regex;
 use serde_json::Value;
 
@@ -207,7 +207,7 @@ impl SkillEditProposer {
         if has_nested_frontmatter(&body) {
             found.push("remove the nested skill frontmatter; return only the body".to_owned());
         }
-        if let Some(failure) = prose_retention_failure(&body, baseline) {
+        if let Some(failure) = prose_retention_problem(&body, baseline) {
             found.push(failure);
         }
         let (retention, lost) = code_span_retention(text, baseline);
@@ -225,11 +225,29 @@ impl SkillEditProposer {
 
     /// Ask for one revision of `current`, repairing a rejected draft on later attempts.
     ///
+    /// Every draft is measured against [`SkillEditProposer::baseline_body`],
+    /// never against `current`: a parent that already dropped part of the
+    /// baseline must not lower the retention floor for its own children, which
+    /// would let successive rounds erode the skill one permitted loss at a
+    /// time.
+    ///
     /// Returns `None` when every attempt violates the limits.
     pub fn propose_component(
         &mut self,
         lm: &ReflectionLm<'_>,
         current: &str,
+        dataset: &[Value],
+    ) -> Result<Option<String>> {
+        let baseline = self.baseline_body.as_str();
+        Self::propose_against(&*self, lm, current, baseline, dataset)
+    }
+
+    /// Ask for one revision of `current`, measuring retention against `baseline`.
+    fn propose_against(
+        &self,
+        lm: &ReflectionLm<'_>,
+        current: &str,
+        baseline: &str,
         dataset: &[Value],
     ) -> Result<Option<String>> {
         let max_chars_text = self.max_chars.to_string();
@@ -242,7 +260,7 @@ impl SkillEditProposer {
         )?;
         let mut attempt = 0;
         while attempt < self.max_attempts {
-            let issues = self.problems_against(&proposal, current);
+            let issues = self.problems_against(&proposal, baseline);
             if issues.is_empty() {
                 return Ok(Some(proposal));
             }
@@ -259,7 +277,7 @@ impl SkillEditProposer {
                 RETRY_TEMPLATE,
                 &[
                     ("issues", joined_issues.as_str()),
-                    ("original", current),
+                    ("original", baseline),
                     ("max_chars", retry_max_chars.as_str()),
                 ],
             )?;
@@ -271,6 +289,9 @@ impl SkillEditProposer {
     ///
     /// Components whose proposal cannot be repaired keep their parent text and
     /// increment [`SkillEditProposer::rejected`].
+    ///
+    /// Each component keeps its own text as the retention reference, because a
+    /// component is not the baseline body the proposer was built for.
     pub fn propose(
         &mut self,
         lm: &ReflectionLm<'_>,
@@ -285,12 +306,13 @@ impl SkillEditProposer {
             };
             let empty: Vec<Value> = Vec::new();
             let dataset = reflective_dataset.get(name).unwrap_or(&empty);
-            let proposal = if let Some(text) = self.propose_component(lm, current, dataset)? {
-                text
-            } else {
-                self.rejected = self.rejected.saturating_add(1);
-                current.clone()
-            };
+            let proposal =
+                if let Some(text) = self.propose_against(lm, current, current, dataset)? {
+                    text
+                } else {
+                    self.rejected = self.rejected.saturating_add(1);
+                    current.clone()
+                };
             updates.insert(name.clone(), proposal);
         }
         Ok(updates)
@@ -303,70 +325,18 @@ fn normalized_lines(text: &str) -> String {
     split_lines(text).join("\n").trim().to_owned()
 }
 
-/// Reports whether `body` opens with a second skill frontmatter block.
-///
-/// Only a nested block declaring `name` or `description` counts; an unrelated
-/// frontmatter-shaped header stays part of the body.
-fn has_nested_frontmatter(body: &str) -> bool {
-    let (nested, _) = split_frontmatter(body);
-    if nested.is_empty() {
-        return false;
-    }
-    let meta = parse_frontmatter(&nested);
-    meta.get("name").is_some() || meta.get("description").is_some()
-}
-
 /// Returns the first prose-retention violation between a body and its baseline.
 ///
-/// Prominent warning lines must survive verbatim after whitespace collapse and
-/// the body may not shrink below half of the baseline. An empty body is
+/// This is the final gate's own check, run on both bodies without frontmatter,
+/// so a draft accepted here cannot fail that gate later. An empty body is
 /// reported as empty by the caller, not as a prose loss.
-fn prose_retention_failure(body: &str, baseline: &str) -> Option<String> {
+fn prose_retention_problem(body: &str, baseline: &str) -> Option<String> {
     let original = split_frontmatter(baseline.trim()).1;
     let text = split_frontmatter(body).1;
     if text.trim().is_empty() {
         return None;
     }
-    let flat_body = collapse_whitespace(&text);
-    for line in split_lines(&original) {
-        if is_warning_line(line) && !flat_body.contains(collapse_whitespace(line).as_str()) {
-            return Some("Removed or modified warning line".to_owned());
-        }
-    }
-    if char_count(&text) * 2 < char_count(&original) {
-        return Some("Removed over half of the original body".to_owned());
-    }
-    None
-}
-
-/// Reports whether a line opens with a prominent warning keyword.
-fn is_warning_line(line: &str) -> bool {
-    const KEYWORDS: [&str; 5] = ["warning", "important", "caution", "incident", "never"];
-    let stripped = line.trim_start_matches(|character: char| {
-        matches!(character, ' ' | '>' | '*' | '#' | '_' | '!' | '-')
-    });
-    KEYWORDS
-        .into_iter()
-        .any(|keyword| starts_with_keyword(stripped, keyword))
-}
-
-/// Reports whether `text` starts with `keyword` as a whole word.
-fn starts_with_keyword(text: &str, keyword: &str) -> bool {
-    let mut characters = text.chars();
-    for expected in keyword.chars() {
-        let matched = characters
-            .next()
-            .is_some_and(|actual| actual.eq_ignore_ascii_case(&expected));
-        if !matched {
-            return false;
-        }
-    }
-    !characters.next().is_some_and(is_word_char)
-}
-
-/// Reports whether a character continues a word for boundary purposes.
-fn is_word_char(character: char) -> bool {
-    character.is_alphanumeric() || character == '_'
+    prose_retention_failure(&text, &original).map(|failure| failure.message)
 }
 
 /// Render a prompt, ask the reflection model, and extract the revised skill.
