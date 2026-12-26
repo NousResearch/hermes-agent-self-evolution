@@ -22,19 +22,19 @@ at layer 0.
 ```mermaid
 flowchart TD
     hermes-evolve-core
-    hermes-evolve-text
     hermes-evolve-code
     hermes-evolve-dataset
+    hermes-evolve-lm
+    hermes-evolve-python-src
+    hermes-evolve-stats
+    hermes-evolve-text
+    hermes-evolve-continuation
     hermes-evolve-factory
     hermes-evolve-gates
     hermes-evolve-ingest
-    hermes-evolve-lm
-    hermes-evolve-python-src
-    hermes-evolve-report
-    hermes-evolve-stats
-    hermes-evolve-continuation
     hermes-evolve-instruments
     hermes-evolve-optimize
+    hermes-evolve-report
     hermes-evolve-routing
     hermes-evolve-targets
     hermes-evolve-http
@@ -44,28 +44,31 @@ flowchart TD
     hermes-evolve
     hermes-evolve-code --> hermes-evolve-core
     hermes-evolve-dataset --> hermes-evolve-core
+    hermes-evolve-lm --> hermes-evolve-core
+    hermes-evolve-python-src --> hermes-evolve-core
+    hermes-evolve-stats --> hermes-evolve-core
+    hermes-evolve-text --> hermes-evolve-core
+    hermes-evolve-continuation --> hermes-evolve-core
+    hermes-evolve-continuation --> hermes-evolve-lm
+    hermes-evolve-continuation --> hermes-evolve-stats
     hermes-evolve-factory --> hermes-evolve-core
     hermes-evolve-factory --> hermes-evolve-text
     hermes-evolve-gates --> hermes-evolve-core
     hermes-evolve-gates --> hermes-evolve-text
     hermes-evolve-ingest --> hermes-evolve-core
     hermes-evolve-ingest --> hermes-evolve-text
-    hermes-evolve-lm --> hermes-evolve-core
-    hermes-evolve-python-src --> hermes-evolve-core
-    hermes-evolve-report --> hermes-evolve-core
-    hermes-evolve-report --> hermes-evolve-text
-    hermes-evolve-stats --> hermes-evolve-core
-    hermes-evolve-continuation --> hermes-evolve-core
-    hermes-evolve-continuation --> hermes-evolve-lm
-    hermes-evolve-continuation --> hermes-evolve-stats
     hermes-evolve-instruments --> hermes-evolve-core
     hermes-evolve-instruments --> hermes-evolve-python-src
     hermes-evolve-instruments --> hermes-evolve-stats
+    hermes-evolve-optimize --> hermes-evolve-core
     hermes-evolve-optimize --> hermes-evolve-lm
     hermes-evolve-optimize --> hermes-evolve-text
+    hermes-evolve-report --> hermes-evolve-core
+    hermes-evolve-report --> hermes-evolve-text
     hermes-evolve-routing --> hermes-evolve-core
     hermes-evolve-routing --> hermes-evolve-lm
     hermes-evolve-routing --> hermes-evolve-stats
+    hermes-evolve-routing --> hermes-evolve-text
     hermes-evolve-targets --> hermes-evolve-core
     hermes-evolve-targets --> hermes-evolve-stats
     hermes-evolve-targets --> hermes-evolve-text
@@ -110,20 +113,20 @@ Every edge in the diagram is unconditional.
 | Crate | Kind | Layer | Direct workspace dependencies |
 |---|---|---|---|
 | `hermes-evolve-core` | library | 0 | (none) |
-| `hermes-evolve-text` | library | 0 | (none) |
 | `hermes-evolve-code` | library | 1 | hermes-evolve-core |
 | `hermes-evolve-dataset` | library | 1 | hermes-evolve-core |
-| `hermes-evolve-factory` | library | 1 | hermes-evolve-core, hermes-evolve-text |
-| `hermes-evolve-gates` | library | 1 | hermes-evolve-core, hermes-evolve-text |
-| `hermes-evolve-ingest` | library | 1 | hermes-evolve-core, hermes-evolve-text |
 | `hermes-evolve-lm` | library | 1 | hermes-evolve-core |
 | `hermes-evolve-python-src` | library | 1 | hermes-evolve-core |
-| `hermes-evolve-report` | library | 1 | hermes-evolve-core, hermes-evolve-text |
 | `hermes-evolve-stats` | library | 1 | hermes-evolve-core |
+| `hermes-evolve-text` | library | 1 | hermes-evolve-core |
 | `hermes-evolve-continuation` | library | 2 | hermes-evolve-core, hermes-evolve-lm, hermes-evolve-stats |
+| `hermes-evolve-factory` | library | 2 | hermes-evolve-core, hermes-evolve-text |
+| `hermes-evolve-gates` | library | 2 | hermes-evolve-core, hermes-evolve-text |
+| `hermes-evolve-ingest` | library | 2 | hermes-evolve-core, hermes-evolve-text |
 | `hermes-evolve-instruments` | library | 2 | hermes-evolve-core, hermes-evolve-python-src, hermes-evolve-stats |
-| `hermes-evolve-optimize` | library | 2 | hermes-evolve-lm, hermes-evolve-text |
-| `hermes-evolve-routing` | library | 2 | hermes-evolve-core, hermes-evolve-lm, hermes-evolve-stats |
+| `hermes-evolve-optimize` | library | 2 | hermes-evolve-core, hermes-evolve-lm, hermes-evolve-text |
+| `hermes-evolve-report` | library | 2 | hermes-evolve-core, hermes-evolve-text |
+| `hermes-evolve-routing` | library | 2 | hermes-evolve-core, hermes-evolve-lm, hermes-evolve-stats, hermes-evolve-text |
 | `hermes-evolve-targets` | library | 2 | hermes-evolve-core, hermes-evolve-stats, hermes-evolve-text |
 | `hermes-evolve-http` | library | 3 | hermes-evolve-continuation, hermes-evolve-lm |
 | `hermes-evolve-pipeline` | library | 3 | hermes-evolve-core, hermes-evolve-dataset, hermes-evolve-gates, hermes-evolve-ingest, hermes-evolve-lm, hermes-evolve-optimize, hermes-evolve-stats, hermes-evolve-text |
@@ -131,4 +134,4 @@ Every edge in the diagram is unconditional.
 | `hermes-evolve-cli` | library | 4 | hermes-evolve-continuation, hermes-evolve-core, hermes-evolve-dataset, hermes-evolve-factory, hermes-evolve-gates, hermes-evolve-http, hermes-evolve-ingest, hermes-evolve-lm, hermes-evolve-optimize, hermes-evolve-pipeline, hermes-evolve-report, hermes-evolve-routing, hermes-evolve-stats, hermes-evolve-targets, hermes-evolve-verification |
 | `hermes-evolve` | binary | 5 | hermes-evolve-cli |
 
-Totals: 21 crates, 57 edges (57 unconditional, 0 feature-gated).
+Totals: 21 crates, 60 edges (60 unconditional, 0 feature-gated).
