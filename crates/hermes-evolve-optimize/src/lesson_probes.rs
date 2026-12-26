@@ -34,7 +34,7 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -3417,24 +3417,29 @@ pub fn pool_repeats(reports: &[Value]) -> std::result::Result<PooledRepeats, Inc
 
 /// Reads one offline pool report with a hard byte cap.
 ///
-/// The reader asks for at most `limit + 1` bytes so a file exactly at the cap
-/// is accepted while anything larger fails closed before JSON parsing. The
-/// returned error is human-readable and never echoes file contents.
+/// The shared reader refuses symbolic links, non-regular files, and FIFOs and
+/// asks for at most `limit + 1` bytes, so a file exactly at the cap is accepted
+/// while anything larger fails closed before JSON parsing. The returned error
+/// is human-readable and never echoes file contents.
 fn read_pool_report_text(path: &Path, limit: usize) -> std::result::Result<String, String> {
-    let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let limit = u64::try_from(limit).unwrap_or(u64::MAX);
-    let mut reader = file.take(limit.saturating_add(1));
-    let mut bytes = Vec::new();
-    reader
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
-        return Err(format!(
-            "{}: report larger than {limit} bytes",
-            path.display()
-        ));
-    }
+    let bytes = hermes_evolve_core::fs::read_regular_file_bounded(path, limit)
+        .map_err(|error| report_read_error(path, limit, &error))?;
     String::from_utf8(bytes).map_err(|_| format!("{}: report is not UTF-8", path.display()))
+}
+
+/// Describe a refused report read without quoting its contents.
+fn report_read_error(path: &Path, limit: usize, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        format!("{}: report larger than {limit} bytes", path.display())
+    } else {
+        format!("{}: {error}", path.display())
+    }
+}
+
+/// Write the pooled report atomically without following links.
+fn write_pool_report(path: &Path, pooled: &PooledRepeats) -> std::io::Result<()> {
+    hermes_evolve_core::fs::write_atomic(path, pooled.to_json_pretty().as_bytes())
+        .map_err(std::io::Error::other)
 }
 
 /// Runs the offline pool CLI, appending human-readable output to `stdout`.
@@ -3534,7 +3539,7 @@ pub fn pool_main_with_output(argv: &[String], stdout: &mut String) -> i32 {
         list_or_none(&pooled.status_changed),
     );
     if let Some(path) = report_path
-        && let Err(error) = fs::write(&path, pooled.to_json_pretty())
+        && let Err(error) = write_pool_report(&path, &pooled)
     {
         eprintln!("error: {}: {error}", path.display());
         return 1;

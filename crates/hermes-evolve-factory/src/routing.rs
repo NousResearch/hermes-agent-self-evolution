@@ -7,9 +7,8 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::hash::BuildHasher;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -368,17 +367,19 @@ fn read_bounded_text(path: &Path, max_bytes: usize, label: &str) -> Result<Strin
     if metadata.len() > limit {
         return Err(size_limit_error(path, label, max_bytes));
     }
-    let file = File::open(path)?;
-    let metadata = file.metadata()?;
-    if metadata.len() > limit {
-        return Err(size_limit_error(path, label, max_bytes));
-    }
-    let mut reader = file.take(limit.saturating_add(1));
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(size_limit_error(path, label, max_bytes));
-    }
+    // The shared reader opens without following a link or blocking on a FIFO
+    // and bounds the read, so nothing can be swapped in after the checks above.
+    let bytes =
+        hermes_evolve_core::fs::read_regular_file_bounded(path, max_bytes).map_err(|error| {
+            match error.kind() {
+                std::io::ErrorKind::InvalidData => size_limit_error(path, label, max_bytes),
+                std::io::ErrorKind::InvalidInput => FactoryError::Value(format!(
+                    "refusing symbolic link or non-regular file: {}",
+                    path.display()
+                )),
+                _ => FactoryError::Io(error),
+            }
+        })?;
     String::from_utf8(bytes).map_err(|error| {
         FactoryError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -602,6 +603,9 @@ impl RoutingDataset {
     }
 
     /// Save as JSONL using Python `json.dumps(..., ensure_ascii=False)`.
+    ///
+    /// The file is replaced atomically and a target reached through a
+    /// symbolic link is refused.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -614,8 +618,8 @@ impl RoutingDataset {
             text.push_str(&dump_python(&example.to_pyjson(), &options)?);
             text.push('\n');
         }
-        fs::write(path, text)?;
-        Ok(())
+        hermes_evolve_core::fs::write_atomic(path, text.as_bytes())
+            .map_err(|error| FactoryError::Value(error.to_string()))
     }
 
     /// Select examples belonging to one split, preserving order.

@@ -1816,18 +1816,11 @@ pub fn main(argv: &[String]) -> i32 {
             return 2;
         }
     };
-    if let Some(output) = &parsed.output {
-        if let Some(parent) = output.parent()
-            && !parent.as_os_str().is_empty()
-            && let Err(error) = fs::create_dir_all(parent)
-        {
-            eprintln!("error: {error}");
-            return 2;
-        }
-        if let Err(error) = fs::write(output, format!("{text}\n")) {
-            eprintln!("error: {error}");
-            return 2;
-        }
+    if let Some(output) = &parsed.output
+        && let Err(error) = write_report(output, &text)
+    {
+        eprintln!("error: {error}");
+        return 2;
     }
     let development = report.get("development");
     let field = |name: &str| {
@@ -1849,6 +1842,20 @@ pub fn main(argv: &[String]) -> i32 {
         }
     }
     0
+}
+
+/// Write one catalog report atomically, refusing a target reached through a link.
+///
+/// A reader never observes a partial report, and a path swapped for a
+/// symbolic link between validation and the write is never followed.
+fn write_report(path: &Path, text: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    hermes_evolve_core::fs::write_atomic(path, format!("{text}\n").as_bytes())
+        .map_err(|error| FactoryError::Value(error.to_string()))
 }
 
 #[cfg(test)]

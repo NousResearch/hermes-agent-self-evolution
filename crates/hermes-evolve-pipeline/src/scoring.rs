@@ -454,7 +454,7 @@ fn score_one(
         return Err(ScoreFailure::failed("ValueError", false, location));
     }
     let value = Fraction::from_f64(detail.score)
-        .map_err(|_| ScoreFailure::failed("ValueError", false, None))?;
+        .map_err(|_| ScoreFailure::failed("ValueError", false, location))?;
     Ok(ExampleScore {
         value,
         rendered: detail.score,

@@ -48,6 +48,9 @@ use hermes_evolve_optimize::skill_module::{
     parse_frontmatter, parse_frontmatter_strict, reassemble_skill, skill_search_dirs_with,
     split_frontmatter,
 };
+use hermes_evolve_text::constraints::{
+    ConstraintLimits, check_content_retention, check_skill_structure,
+};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -774,6 +777,98 @@ fn proposer_accepts_reflow_and_exact_half_without_retry() {
         proposer
             .problems(&format!("---\ncategory: report\n---\n{body}"))
             .is_empty()
+    );
+}
+
+#[test]
+fn proposer_nested_frontmatter_detection_matches_the_final_gate() {
+    let base = proposer_base();
+    let frontmatter = "name: p\ndescription: A small test skill";
+    let nested_issue = "remove the nested skill frontmatter; return only the body";
+    let proposer = SkillEditProposer::new(base, 1_000, 0.8).unwrap();
+    let bodies = [
+        base.to_owned(),
+        format!("{base}\n---\nname: second\ndescription: overlay\n---\nInjected block."),
+        format!("---\ncategory: report\n---\n{base}"),
+        "# Skill\n\n```\n---\nname: fenced\n---\n```\n\nRun `tool --flag` then `tool --verify`."
+            .to_owned(),
+    ];
+    for body in &bodies {
+        let flagged = proposer
+            .problems(body)
+            .iter()
+            .any(|issue| issue.as_str() == nested_issue);
+        let gate = check_skill_structure(&reassemble_skill(frontmatter, body));
+        let gate_nested = !gate.passed && gate.message.contains("nested skill frontmatter");
+        assert_eq!(flagged, gate_nested, "{body}");
+    }
+    assert!(
+        proposer
+            .problems(&bodies[1])
+            .iter()
+            .any(|issue| issue.as_str() == nested_issue),
+        "a skill frontmatter block after a heading must be refused like the gate refuses it"
+    );
+}
+
+#[test]
+fn proposer_warning_retention_matches_the_final_gate() {
+    // A numbered list item is still a warning, and the final gate protects it.
+    let warning = "1. Important: record the exit code before continuing.";
+    let context = "Review the output and summarize the result for the release notes. ".repeat(3);
+    let baseline = format!("{}\n{warning}", context.trim_end());
+    let kept = context.trim_end().to_owned();
+    let frontmatter = "name: p\ndescription: A small test skill";
+    let limits = ConstraintLimits::default();
+    let gate = check_content_retention(
+        &reassemble_skill(frontmatter, &kept),
+        &reassemble_skill(frontmatter, &baseline),
+        &limits,
+    );
+    assert!(!gate.passed);
+    assert_eq!(gate.message, "Removed or modified warning line");
+
+    let proposer = SkillEditProposer::new(baseline.clone(), 1_000, 0.8).unwrap();
+    assert_eq!(
+        proposer.problems(&kept),
+        ["Removed or modified warning line".to_owned()]
+    );
+    assert!(proposer.problems(&baseline).is_empty());
+}
+
+#[test]
+fn propose_component_keeps_the_baseline_as_the_retention_reference() {
+    // The parent already lost one of five commands and keeps 80% of the
+    // baseline. Losing another keeps 75% of the parent, which used to be
+    // accepted round after round until the final gate rejected the result.
+    let baseline = "# Skill\nRun `one` then `two` then `three` then `four` then `five`.\n";
+    let parent = "# Skill\nRun `one` then `two` then `three` then `four`.\n";
+    let eroded = "# Skill\nRun `one` then `two` then `three`.\n";
+    let restored = baseline.trim();
+    let mut proposer = SkillEditProposer::new(baseline, 500, 0.7).unwrap();
+    let issues = proposer.problems(eroded.as_str());
+    assert!(
+        issues.iter().any(|issue| issue.starts_with(
+            "it dropped 2 commands/code snippets from the original skill (kept 60%, need 70%)"
+        )),
+        "{issues:?}"
+    );
+
+    let mock = MockLlm::new(vec![
+        source_response(&format!("<skill>{eroded}</skill>")),
+        source_response(&format!("<skill>{restored}</skill>")),
+    ]);
+    let lm = ReflectionLm::new(&mock, "reflection-model");
+    let proposal = proposer.propose_component(&lm, parent, &[]).unwrap();
+
+    assert_eq!(proposal.as_deref(), Some(restored));
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let retry = &requests[1].messages[0].content;
+    assert!(retry.contains("kept 60%, need 70%"), "{retry}");
+    assert!(
+        retry.contains(&format!("<original>\n{baseline}\n</original>")),
+        "the repair must see the baseline it is measured against: {retry}"
     );
 }
 
@@ -3192,6 +3287,55 @@ fn cli_pool_refuses_a_copied_report_and_writes_nothing() {
         "{stdout}"
     );
     assert!(!output.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_pool_refuses_linked_reports_and_linked_report_targets() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let reports = reworded_pair(dir.path());
+    let paths: Vec<PathBuf> = reports
+        .iter()
+        .enumerate()
+        .map(|(index, report)| {
+            let path = dir.path().join(format!("r{index}.json"));
+            fs::write(&path, report.to_string()).unwrap();
+            path
+        })
+        .collect();
+    let linked_report = dir.path().join("linked-report.json");
+    symlink(&paths[0], &linked_report).unwrap();
+    let mut stdout = String::new();
+    let code = pool_main_with_output(
+        &[
+            linked_report.to_string_lossy().into_owned(),
+            paths[1].to_string_lossy().into_owned(),
+        ],
+        &mut stdout,
+    );
+    assert_eq!(code, 1, "a linked report must fail the read: {stdout}");
+
+    let real_target = dir.path().join("real-target.json");
+    fs::write(&real_target, "untouched").unwrap();
+    let linked_target = dir.path().join("linked-target.json");
+    symlink(&real_target, &linked_target).unwrap();
+    let mut stdout = String::new();
+    let code = pool_main_with_output(
+        &[
+            paths[0].to_string_lossy().into_owned(),
+            paths[1].to_string_lossy().into_owned(),
+            "--report".to_owned(),
+            linked_target.to_string_lossy().into_owned(),
+        ],
+        &mut stdout,
+    );
+    assert_eq!(
+        code, 1,
+        "a linked report target must not be written: {stdout}"
+    );
+    assert_eq!(fs::read_to_string(&real_target).unwrap(), "untouched");
 }
 
 #[test]

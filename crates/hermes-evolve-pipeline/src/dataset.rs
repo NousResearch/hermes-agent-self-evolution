@@ -47,11 +47,40 @@ pub struct DatasetRequest<'a> {
     pub allow_session_data: bool,
 }
 
+/// Where the evaluation examples a provider serves come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatasetProvenance {
+    /// Curated files, caller-supplied examples, or mined session history.
+    External,
+    /// Text a model generated from the skill document itself.
+    SelfGenerated,
+}
+
 /// Produces the evaluation dataset for a run.
 pub trait DatasetProvider {
     /// Load, generate, or split the dataset for `request`.
     fn load(&self, request: &DatasetRequest<'_>) -> Result<DatasetSplit>;
+
+    /// Report where this provider's examples come from.
+    ///
+    /// Providers serve external examples unless they say otherwise.
+    fn provenance(&self) -> DatasetProvenance {
+        DatasetProvenance::External
+    }
+
+    /// Report whether `dataset`, as returned by [`load`](Self::load), was
+    /// generated from the skill document itself.
+    ///
+    /// The answer follows [`provenance`](Self::provenance). A provider whose
+    /// rows record their own origin inspects them here, because the origin of
+    /// its rows is only known once they are loaded.
+    fn is_self_generated(&self, _dataset: &DatasetSplit) -> bool {
+        self.provenance() == DatasetProvenance::SelfGenerated
+    }
 }
+
+/// Label of a row a model generated from the skill document itself.
+const SYNTHETIC_ROW_SOURCE: &str = "synthetic";
 
 /// Loads curated golden datasets through the workspace loader.
 #[derive(Debug, Clone, Copy, Default)]
@@ -80,6 +109,18 @@ impl DatasetProvider for GoldenDatasetProvider {
         let dataset = GoldenDatasetLoader::load(path, Some(skill_name), seed, true)
             .map_err(|error| PipelineError::Dataset(error.to_string()))?;
         convert_ingest_dataset(&dataset)
+    }
+
+    /// A golden row is labelled `golden` unless it states another origin, so a
+    /// row that declares itself `synthetic` was generated, not curated. A
+    /// saved synthetic dataset renamed to a golden directory keeps its labels.
+    fn is_self_generated(&self, dataset: &DatasetSplit) -> bool {
+        Split::ALL.iter().any(|split| {
+            dataset
+                .split(*split)
+                .iter()
+                .any(|row| row.source == SYNTHETIC_ROW_SOURCE)
+        })
     }
 }
 
@@ -169,6 +210,12 @@ impl SyntheticDatasetProvider {
 }
 
 impl DatasetProvider for SyntheticDatasetProvider {
+    /// Every example is generated from the skill text, so a holdout win on
+    /// this dataset says nothing about real tasks.
+    fn provenance(&self) -> DatasetProvenance {
+        DatasetProvenance::SelfGenerated
+    }
+
     fn load(&self, request: &DatasetRequest<'_>) -> Result<DatasetSplit> {
         if request.eval_source != EvalSource::Synthetic {
             return Err(PipelineError::Value(format!(
