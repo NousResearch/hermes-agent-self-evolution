@@ -131,7 +131,7 @@ fn read_verified_unix(root: &Path, relative: &[&str], limit: usize) -> Result<Ve
         )));
     }
     let target_identity = (target.dev(), target.ino());
-    let file = File::open(&path)?;
+    let file = hermes_evolve_core::fs::open_regular_readonly_no_follow(&path)?;
     let opened = file.metadata()?;
     if !opened.is_file() || (opened.dev(), opened.ino()) != target_identity {
         return Err(value_error(format!(
@@ -199,7 +199,7 @@ fn read_verified_windows(root: &Path, relative: &[&str], limit: usize) -> Result
 fn read_verified_other(root: &Path, relative: &[&str], limit: usize) -> Result<Vec<u8>> {
     let (path, _) = verified_path(root, relative)?;
     ensure_regular_file(&path)?;
-    let file = File::open(&path)?;
+    let file = hermes_evolve_core::fs::open_regular_readonly_no_follow(&path)?;
     if !file.metadata()?.is_file() {
         return Err(value_error(format!(
             "expected a regular file: {}",

@@ -494,7 +494,7 @@ fn open_bounded(path: &Path, max_bytes: usize) -> Result<BufReader<Take<File>>> 
             path.display()
         )));
     }
-    let file = OpenOptions::new().read(true).open(path)?;
+    let file = hermes_evolve_core::fs::open_regular_readonly_no_follow(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(ContinuationError::value(format!(

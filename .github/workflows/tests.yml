@@ -52,7 +52,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Run workspace test suite
         run: cargo test --workspace --locked
@@ -105,7 +105,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Run workspace test suite
         run: cargo test --workspace --locked

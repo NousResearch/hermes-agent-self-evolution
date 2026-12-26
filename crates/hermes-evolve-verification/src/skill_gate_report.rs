@@ -372,11 +372,11 @@ fn check_scores(object: &Map<String, Value>) -> Result<[Vec<f64>; 2]> {
     };
     let recomputed = paired_permutation_pvalue_exact(exact_before, exact_after, options)?;
     need(
-        isclose(saved, recomputed, 1e-9, 0.0),
+        exact_f64_eq(saved, recomputed),
         "p_value contradicts the scores",
     )?;
     need(
-        after > before && saved < ALPHA,
+        after > before && recomputed < ALPHA,
         "improved without a significant gain",
     )?;
     Ok(rows)
@@ -616,4 +616,37 @@ pub fn vetoes(gate: &Value, candidate: &str, current: &str) -> Result<Vec<String
         check_protected(audit, &baseline_rows, &evolved_rows, single_rows)?;
     }
     Ok(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn scores(p_value: Value) -> Map<String, Value> {
+        json!({
+            "holdout_examples": 6,
+            "holdout_units": 6,
+            "seed": 0,
+            "baseline_scores": [0, 0, 0, 0, 0, 0],
+            "evolved_scores": [1, 1, 1, 1, 1, 1],
+            "baseline_unit_scores": [0, 0, 0, 0, 0, 0],
+            "evolved_unit_scores": [1, 1, 1, 1, 1, 1],
+            "fitness": "exact",
+            "baseline_score": 0,
+            "evolved_score": 1,
+            "improvement": 1,
+            "p_value": p_value,
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+    }
+
+    #[test]
+    fn significance_uses_the_exact_recomputed_p_value() {
+        assert!(check_scores(&scores(json!(1.0 / 64.0))).is_ok());
+        assert!(check_scores(&scores(json!(0.062_500_000_000_000_01))).is_err());
+    }
 }

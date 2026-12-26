@@ -25,7 +25,9 @@ use crate::policies::{POLICY_NAMES, call_default_policy};
 use crate::pyjson::PyJson;
 use crate::pytext;
 use crate::tasks::{Spec, build_checkpoint, load_split};
-use crate::transport::{BuiltinTransport, HttpRequest, HttpTransport, ensure_request_size};
+use crate::transport::{
+    BuiltinTransport, HttpBodyFraming, HttpRequest, HttpTransport, ensure_request_size,
+};
 
 /// Loopback base URL allowed by the local client.
 pub const LOCAL_OLLAMA: &str = "http://127.0.0.1:11434";
@@ -545,6 +547,20 @@ impl Model for OllamaLocal {
                 "local Ollama returned HTTP {}",
                 response.status
             )));
+        }
+        match response.framing {
+            HttpBodyFraming::Eof | HttpBodyFraming::Chunked => {}
+            HttpBodyFraming::ContentLength { declared } if declared == response.body.len() => {}
+            HttpBodyFraming::ContentLength { .. } | HttpBodyFraming::Truncated => {
+                return Err(ContinuationError::runtime(
+                    "local Ollama response body was cut short",
+                ));
+            }
+            HttpBodyFraming::Unusable => {
+                return Err(ContinuationError::runtime(
+                    "local Ollama response body framing is unusable",
+                ));
+            }
         }
         let data: Value = serde_json::from_slice(&response.body)?;
         let object = data

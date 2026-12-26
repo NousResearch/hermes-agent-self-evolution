@@ -163,6 +163,11 @@ pub fn summarize(model: &str, attempts: &Value, verified: &[String]) -> Result<U
     if attempt_map.is_empty() {
         return Err(StatsError::Value("expected metered attempts".to_owned()));
     }
+    if HashSet::<&str>::from_iter(verified.iter().map(String::as_str)).len() != verified.len() {
+        return Err(StatsError::Value(
+            "expected distinct verified attempt IDs".to_owned(),
+        ));
+    }
     if !verified.iter().all(|id| attempt_map.contains_key(id)) {
         return Err(StatsError::Value(
             "verified IDs must be a subset of attempt IDs".to_owned(),

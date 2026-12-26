@@ -154,24 +154,11 @@ impl CliError {
 /// [`CliError::Usage`] with exit code [`ExitCode::Usage`].
 pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
     refuse_duplicate_smoke_flags(args)?;
-    let mut full_args = Vec::with_capacity(args.len() + 1);
-    full_args.push("evolve".to_owned());
-    let mut json = false;
-    let mut positional_only = false;
-    for argument in args {
-        if !positional_only && argument.as_str() == "--" {
-            positional_only = true;
-        } else if !positional_only && argument.as_str() == "--json" {
-            json = true;
-            continue;
-        }
-        full_args.push(argument.clone());
-    }
+    let full_args = std::iter::once("evolve".to_owned())
+        .chain(args.iter().cloned())
+        .collect::<Vec<_>>();
     match Cli::try_parse_from(full_args) {
-        Ok(mut cli) => {
-            cli.json |= json;
-            Ok(cli)
-        }
+        Ok(cli) => Ok(cli),
         Err(error) => {
             let kind = error.kind();
             let text = error.to_string();
@@ -190,13 +177,21 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
 /// reference parser. Values may start with a single hyphen; only a second
 /// `--flag` occurrence is refused.
 fn refuse_duplicate_smoke_flags(args: &[String]) -> Result<(), CliError> {
-    if args.first().map(String::as_str) != Some("lesson-smoke")
-        || args.get(1).map(String::as_str) != Some("run")
+    let mut commands = args
+        .iter()
+        .filter(|argument| argument.as_str() != "--json")
+        .take(2);
+    if commands.next().map(String::as_str) != Some("lesson-smoke")
+        || commands.next().map(String::as_str) != Some("run")
     {
         return Ok(());
     }
     let mut seen = std::collections::BTreeSet::new();
-    for argument in args.iter().skip(2) {
+    for argument in args
+        .iter()
+        .skip_while(|argument| argument.as_str() != "run")
+        .skip(1)
+    {
         let Some(flag) = argument.strip_prefix("--") else {
             continue;
         };

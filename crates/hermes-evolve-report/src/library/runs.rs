@@ -267,12 +267,12 @@ fn inspect_artifacts(info: &mut RunInfo, run_dir: &Path, map: &Map<String, Value
             info.findings.push(format!("unreadable artifact {name}"));
             continue;
         };
-        if let Some(recorded) = map.get(key)
-            && value_truthy(recorded)
-            && recorded.as_str() != Some(digest.as_str())
-        {
-            info.findings
-                .push(format!("{name} does not match recorded {key}"));
+        match map.get(key).filter(|recorded| value_truthy(recorded)) {
+            Some(recorded) if recorded.as_str() == Some(digest.as_str()) => {}
+            Some(_) => info
+                .findings
+                .push(format!("{name} does not match recorded {key}")),
+            None => info.findings.push(format!("missing recorded {key}")),
         }
     }
 }
@@ -367,7 +367,15 @@ fn value_to_path_string(value: &Value) -> String {
 /// has drifted.
 fn live_state(path: &Path, metrics: &Map<String, Value>, approved: bool) -> String {
     let named_skill = path.file_name().and_then(std::ffi::OsStr::to_str) == Some("SKILL.md");
-    if !named_skill || !path.is_file() {
+    let clean_path = !path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir));
+    if !named_skill || !clean_path {
+        return "missing".to_owned();
+    }
+    let regular = std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.file_type().is_file() && !metadata.file_type().is_symlink());
+    if !regular {
         return "missing".to_owned();
     }
     let Ok(raw) = read_capped(path, MAX_SKILL_BYTES) else {

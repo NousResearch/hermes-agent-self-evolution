@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::decimal::Decimal;
 use crate::error::{Result, VerificationError};
 use crate::futility::measure_arm;
-use crate::json::{decimal_lexeme, is_sha256_str, strict_i64};
+use crate::json::{is_sha256_str, strict_i64};
 
 /// Maximum frontier points retained before classifying as unresolved.
 pub const FRONTIER_LIMIT: usize = 4096;
@@ -27,11 +27,7 @@ fn rat_int(value: i64) -> BigRational {
 }
 
 fn overhead(selector_cost: &Value, selector_ns: i64) -> Result<(BigRational, BigRational)> {
-    let allowed = match selector_cost {
-        Value::Number(number) => number.is_i64() || number.is_u64(),
-        _ => decimal_lexeme(selector_cost).is_some(),
-    };
-    let Some(decimal) = Decimal::from_value(selector_cost).filter(|_| allowed) else {
+    let Some(decimal) = Decimal::from_exact_value(selector_cost) else {
         return Err(VerificationError::Value(
             "expected nonnegative per-case overhead".to_owned(),
         ));

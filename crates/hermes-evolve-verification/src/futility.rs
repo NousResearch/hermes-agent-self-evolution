@@ -26,36 +26,8 @@ pub(crate) fn settings(model: &str, provider: &str, min_saving_pct: i64) -> Resu
     Ok(())
 }
 
-fn rational_from_int(value: &Value) -> Option<BigRational> {
-    let number = value.as_number()?;
-    if let Some(unsigned) = number.as_u64() {
-        return Some(BigRational::from_integer(BigInt::from(unsigned)));
-    }
-    number
-        .as_i64()
-        .map(|signed| BigRational::from_integer(BigInt::from(signed)))
-}
-
 fn receipt_cost(row: &Value) -> Result<BigRational> {
-    let Some(value) = row.get("cost") else {
-        return Err(VerificationError::Value(
-            "expected finite nonnegative decimal cost".to_owned(),
-        ));
-    };
-    if let Some(rational) = rational_from_int(value) {
-        if rational < BigRational::zero() {
-            return Err(VerificationError::Value(
-                "expected finite nonnegative decimal cost".to_owned(),
-            ));
-        }
-        return Ok(rational);
-    }
-    if crate::json::decimal_lexeme(value).is_none() {
-        return Err(VerificationError::Value(
-            "expected finite nonnegative decimal cost".to_owned(),
-        ));
-    }
-    let Some(decimal) = Decimal::from_value(value) else {
+    let Some(decimal) = row.get("cost").and_then(Decimal::from_exact_value) else {
         return Err(VerificationError::Value(
             "expected finite nonnegative decimal cost".to_owned(),
         ));

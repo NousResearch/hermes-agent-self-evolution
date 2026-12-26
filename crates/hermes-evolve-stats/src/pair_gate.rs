@@ -398,7 +398,24 @@ fn sanitize_report_text(text: &str) -> String {
             break;
         }
         if character.is_control()
-            || matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || matches!(
+                character,
+                '\u{00ad}'
+                    | '\u{0600}'..='\u{0605}'
+                    | '\u{061c}'
+                    | '\u{06dd}'
+                    | '\u{070f}'
+                    | '\u{08e2}'
+                    | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{206f}'
+                    | '\u{fe00}'..='\u{feff}'
+                    | '\u{fff9}'..='\u{fffb}'
+                    | '\u{e0000}'..='\u{e007f}'
+                    | '\u{e0100}'..='\u{e01ef}'
+            )
         {
             let _ = write!(out, "\\u{{{:x}}}", u32::from(character));
         } else {
@@ -506,7 +523,14 @@ pub fn plan(input: PlanInput) -> Result<GatePlan> {
 ///
 /// Returns [`StatsError::Value`] for every invalid field described by
 /// [`plan`], or when `prior` is empty, repeated, or structurally invalid.
-pub fn plan_with_prior(input: PlanInput, prior: Option<Vec<EvidenceReceipt>>) -> Result<GatePlan> {
+pub fn plan_with_prior(
+    mut input: PlanInput,
+    prior: Option<Vec<EvidenceReceipt>>,
+) -> Result<GatePlan> {
+    for (case, cluster) in &mut input.cases {
+        *case = normalize_identifier(case).to_owned();
+        *cluster = normalize_identifier(cluster).to_owned();
+    }
     let labels_error = || StatsError::Value("missing labels or identical revisions".to_owned());
     let labels = [
         &input.baseline,
@@ -541,7 +565,10 @@ pub fn plan_with_prior(input: PlanInput, prior: Option<Vec<EvidenceReceipt>>) ->
         return Err(StatsError::Value("clusters must be contiguous".to_owned()));
     }
     if input.looks.is_empty()
-        || input.looks.iter().any(|look| *look < 1)
+        || input
+            .looks
+            .iter()
+            .any(|look| *look < 1 || *look > MAX_EXACT_COUNT)
         || !input.looks.windows(2).all(|pair| pair[0] < pair[1])
         || input
             .looks
@@ -656,16 +683,17 @@ pub fn plan_with_history(request: &Value, history: &[PriorRun]) -> Result<GatePl
     plan_with_prior(input, Some(entries))
 }
 
-/// Maximum exact binomial/convolution sample count accepted before rejecting
-/// to avoid unbounded shift or memory allocation on hostile inputs.
+/// Maximum exact binomial sample count accepted before rejecting.
 pub const MAX_EXACT_COUNT: u64 = 10_000;
+/// Maximum convolution size accepted for sequential exact spending.
+pub const MAX_CONVOLUTION_COUNT: u64 = 1_024;
 
 /// Yield (required wins, cumulative fair-coin crossing probability) per look.
 ///
 /// # Errors
 ///
 /// Returns [`StatsError::Value`] when `family == 0`, `looks` is not strictly
-/// increasing, or any look exceeds [`MAX_EXACT_COUNT`].
+/// increasing, or any look exceeds [`MAX_CONVOLUTION_COUNT`].
 pub fn boundaries(looks: &[u64], family: u64) -> Result<Vec<LookBoundary>> {
     if family == 0 {
         return Err(StatsError::Value(
@@ -678,7 +706,7 @@ pub fn boundaries(looks: &[u64], family: u64) -> Result<Vec<LookBoundary>> {
     let denominator = BigInt::from(20u32) * BigInt::from(family) * BigInt::from(looks.len());
     let mut out = Vec::with_capacity(looks.len());
     for (index, &n) in looks.iter().enumerate() {
-        if n <= previous || n > MAX_EXACT_COUNT {
+        if n <= previous || n > MAX_CONVOLUTION_COUNT {
             return Err(StatsError::Value(
                 "invalid look schedule or count exceeds supported exact limit".to_owned(),
             ));
@@ -1471,5 +1499,36 @@ mod tests {
         );
         assert!(control.contains("\\u{1}"), "{control}");
         assert!(!control.contains('\u{1}'), "{control}");
+    }
+
+    #[test]
+    fn normalized_identifiers_cannot_pseudo_replicate_clusters() {
+        let input = vec![
+            ("case-a".to_owned(), " cluster ".to_owned()),
+            (" case-a ".to_owned(), " cluster ".to_owned()),
+            ("case-b".to_owned(), "cluster".to_owned()),
+        ];
+        assert_eq!(
+            error_text(plan(request(&input)).expect_err("alias must fail")),
+            "duplicate case"
+        );
+        let separate = vec![
+            ("case-a".to_owned(), " cluster ".to_owned()),
+            ("case-b".to_owned(), "cluster".to_owned()),
+        ];
+        let mut request = request(&separate);
+        request.looks = vec![1];
+        let gate = plan(request).expect("canonical plan");
+        assert_eq!(gate.cases[0].1, "cluster");
+        assert_eq!(gate.looks, vec![1]);
+    }
+
+    #[test]
+    fn convolution_and_report_sanitizing_have_hard_bounds() {
+        assert!(boundaries(&[MAX_CONVOLUTION_COUNT.saturating_add(1)], 1).is_err());
+        assert_eq!(
+            sanitize_report_text("x\u{200b}\u{e0001}\u{fe0f}"),
+            "x\\u{200b}\\u{e0001}\\u{fe0f}"
+        );
     }
 }

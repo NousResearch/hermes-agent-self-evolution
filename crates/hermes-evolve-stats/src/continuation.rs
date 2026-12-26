@@ -21,13 +21,22 @@ use crate::numeric::{narrow_u64, repr_f64};
 /// Default z-score for the Wilson score interval (95%).
 pub const DEFAULT_WILSON_Z: f64 = 1.959_964;
 
-/// Wilson score interval for `k` successes out of `n` trials.
+/// Checked Wilson score interval for `k` successes out of `n` trials.
 ///
-/// Returns `(0.0, 1.0)` when `n` is zero.
+/// Returns `(0.0, 1.0)` when `n` and `k` are both zero.
+///
+/// # Errors
+///
+/// Rejects `k > n` and negative or non-finite z-scores.
 #[allow(clippy::cast_precision_loss, clippy::many_single_char_names)]
-pub fn wilson(k: u64, n: u64, z: f64) -> (f64, f64) {
+pub fn wilson_checked(k: u64, n: u64, z: f64) -> Result<(f64, f64)> {
+    if k > n || !z.is_finite() || z < 0.0 {
+        return Err(StatsError::Value(
+            "invalid Wilson interval input".to_owned(),
+        ));
+    }
     if n == 0 {
-        return (0.0, 1.0);
+        return Ok((0.0, 1.0));
     }
     let p = BigRational::new(BigInt::from(k), BigInt::from(n))
         .to_f64()
@@ -40,7 +49,22 @@ pub fn wilson(k: u64, n: u64, z: f64) -> (f64, f64) {
         None => 4.0 * float_n * float_n,
     };
     let h = z * (p * (1.0 - p) / float_n + z * z / four_nn).sqrt() / d;
-    ((c - h).max(0.0), (c + h).min(1.0))
+    let interval = ((c - h).max(0.0), (c + h).min(1.0));
+    if interval.0.is_finite() && interval.1.is_finite() && interval.0 <= interval.1 {
+        Ok(interval)
+    } else {
+        Err(StatsError::Value(
+            "invalid Wilson interval input".to_owned(),
+        ))
+    }
+}
+
+/// Wilson score interval for `k` successes out of `n` trials.
+///
+/// Invalid inputs return the uninformative full interval instead of an inverted
+/// or non-finite bound. Use [`wilson_checked`] to distinguish rejection.
+pub fn wilson(k: u64, n: u64, z: f64) -> (f64, f64) {
+    wilson_checked(k, n, z).unwrap_or((0.0, 1.0))
 }
 
 /// Maximum discordant pair count accepted by [`mcnemar_exact`].

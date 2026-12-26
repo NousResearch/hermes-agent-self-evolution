@@ -2,15 +2,10 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{ReportError, Result};
-
-/// Counter used to build unique temporary names for atomic writes.
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Report whether `path` is a symbolic link, including dangling links.
 pub(crate) fn is_symlink(path: &Path) -> bool {
@@ -33,7 +28,7 @@ pub(crate) fn read_capped_bytes(path: &Path, cap: usize) -> Result<Vec<u8>> {
     if !metadata.file_type().is_file() {
         return Err(not_regular_file(path));
     }
-    let file = File::open(path)?;
+    let file = hermes_evolve_core::fs::open_regular_readonly_no_follow(path)?;
     let opened = file.metadata()?;
     if !opened.is_file() {
         return Err(not_regular_file(path));
@@ -257,51 +252,70 @@ pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     resolved
 }
 
-/// Write `bytes` atomically by creating a sibling temporary file and renaming.
-pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| ReportError::Value("target path has no parent directory".to_owned()))?;
-    std::fs::create_dir_all(parent)?;
-    let base_name = target.file_name().map_or_else(
-        || "output".to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    let process = std::process::id();
-    let mut last_error: Option<std::io::Error> = None;
-    for _ in 0..100 {
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(".{base_name}.{process}.{counter}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
-            Ok(mut file) => {
-                if let Err(error) = file.write_all(bytes).and_then(|()| file.flush()) {
-                    let _ = std::fs::remove_file(&temporary);
-                    return Err(ReportError::Io(error));
-                }
-                drop(file);
-                if let Err(error) = std::fs::rename(&temporary, target) {
-                    let _ = std::fs::remove_file(&temporary);
-                    return Err(ReportError::Io(error));
-                }
-                return Ok(());
+/// Create a target's parent directories without traversing symbolic links.
+fn create_parent_directories(target: &Path) -> Result<()> {
+    let parent = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let anchored = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(parent)
+    };
+    let mut current = PathBuf::new();
+    for component in anchored.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                current.pop();
+                continue;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                last_error = Some(error);
+            Component::Prefix(_) | Component::RootDir => {
+                current.push(component.as_os_str());
+                continue;
+            }
+            Component::Normal(part) => current.push(part),
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink()
+                    && !hermes_evolve_core::fs::is_trusted_os_symlink(&current, false)
+                {
+                    return Err(ReportError::value(format!(
+                        "refusing symbolic-link ancestor: {}",
+                        current.display()
+                    )));
+                }
+                if !metadata.is_dir()
+                    && !hermes_evolve_core::fs::is_trusted_os_symlink(&current, false)
+                {
+                    return Err(ReportError::value(format!(
+                        "not a directory: {}",
+                        current.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt as _;
+                    builder.mode(0o700);
+                }
+                builder.create(&current)?;
             }
             Err(error) => return Err(ReportError::Io(error)),
         }
     }
-    let error = last_error.unwrap_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "temporary file collision",
-        )
-    });
-    Err(ReportError::Io(error))
+    Ok(())
+}
+
+/// Write bytes with the shared no-follow atomic replacement contract.
+pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> Result<()> {
+    create_parent_directories(target)?;
+    hermes_evolve_core::fs::write_atomic(target, bytes)
+        .map_err(|error| ReportError::Io(std::io::Error::other(error)))
 }
 
 #[cfg(test)]

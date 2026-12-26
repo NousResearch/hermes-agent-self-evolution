@@ -33,6 +33,35 @@ impl Default for PairedPermutationOptions {
     }
 }
 
+const MAX_EXACT_ENUMERATION_N: usize = 26;
+
+fn validate_options(opts: PairedPermutationOptions) -> Result<()> {
+    if opts.samples == 0 || opts.samples.checked_add(1).is_none() {
+        return Err(StatsError::Value(
+            "Monte Carlo sample count must be positive and non-overflowing".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn permutation_decision(
+    abs_diffs: &[BigInt],
+    observed: &BigInt,
+    n: usize,
+    opts: PairedPermutationOptions,
+) -> Result<f64> {
+    if n <= opts.exact_max_n {
+        if n > MAX_EXACT_ENUMERATION_N {
+            return Err(StatsError::Value(format!(
+                "exact enumeration supports at most {MAX_EXACT_ENUMERATION_N} differences"
+            )));
+        }
+        Ok(exact_pvalue(abs_diffs, observed, n))
+    } else {
+        monte_carlo_pvalue(abs_diffs, observed, opts)
+    }
+}
+
 /// One-sided p-value that `evolved` scores higher than `baseline`.
 ///
 /// Paired sign-flip randomization test on per-example differences: under
@@ -57,6 +86,7 @@ pub fn paired_permutation_pvalue(
     evolved: &[f64],
     opts: PairedPermutationOptions,
 ) -> Result<f64> {
+    validate_options(opts)?;
     if baseline.len() != evolved.len() {
         return Err(StatsError::Value(
             "baseline and evolved must be the same length".to_owned(),
@@ -100,11 +130,7 @@ pub fn paired_permutation_pvalue(
     let weights = scaled_weights(&diffs);
     let observed: BigInt = weights.iter().sum();
     let abs_diffs: Vec<BigInt> = weights.iter().map(Signed::abs).collect();
-    if n <= opts.exact_max_n {
-        Ok(exact_pvalue(&abs_diffs, &observed, n))
-    } else {
-        Ok(monte_carlo_pvalue(&abs_diffs, &observed, opts))
-    }
+    permutation_decision(&abs_diffs, &observed, n, opts)
 }
 
 /// One-sided paired sign-flip test over exact rational scores.
@@ -120,6 +146,7 @@ pub fn paired_permutation_pvalue_exact(
     evolved: &[BigRational],
     opts: PairedPermutationOptions,
 ) -> Result<f64> {
+    validate_options(opts)?;
     if baseline.len() != evolved.len() {
         return Err(StatsError::Value(
             "baseline and evolved must be the same length".to_owned(),
@@ -154,11 +181,7 @@ pub fn paired_permutation_pvalue_exact(
     let weights = scaled_rational_weights(&diffs);
     let observed: BigInt = weights.iter().sum();
     let abs_diffs: Vec<BigInt> = weights.iter().map(Signed::abs).collect();
-    if n <= opts.exact_max_n {
-        Ok(exact_pvalue(&abs_diffs, &observed, n))
-    } else {
-        Ok(monte_carlo_pvalue(&abs_diffs, &observed, opts))
-    }
+    permutation_decision(&abs_diffs, &observed, n, opts)
 }
 
 /// Scale signed rational differences to integers over their common denominator.
@@ -238,56 +261,24 @@ fn scaled_weights(diffs: &[f64]) -> Vec<BigInt> {
         .collect()
 }
 
-/// Exhaustive sign-flip enumeration below the exact cutoff.
+/// Exhaustive sign-flip enumeration with bounded meet-in-the-middle storage.
 fn exact_pvalue(abs_diffs: &[BigInt], observed: &BigInt, n: usize) -> f64 {
-    if n <= 24 {
-        // Flipping a subset from all-positive subtracts twice its weight.
-        // Count every subset (including ties) with a meet-in-the-middle
-        // split; the bound is always even because sum(abs) - sum(weights)
-        // collapses to twice the negative weights.
-        let sum_abs: BigInt = abs_diffs.iter().sum();
-        let limit = (sum_abs - observed) >> 1;
-        let mid = n / 2;
-        let mut right = subset_sums(&abs_diffs[mid..]);
-        right.sort();
-        let mut hits = BigInt::zero();
-        for partial in subset_sums(&abs_diffs[..mid]) {
-            let bound = &limit - partial;
-            hits += BigInt::from(right.partition_point(|value| value <= &bound));
-        }
-        BigRational::new(hits, BigInt::one() << n)
-            .to_f64()
-            .unwrap_or(0.0)
-    } else {
-        let mut hits = BigInt::zero();
-        let mut positive = vec![false; n];
-        loop {
-            let total: BigInt = positive
-                .iter()
-                .zip(abs_diffs)
-                .map(
-                    |(plus, weight)| {
-                        if *plus { weight.clone() } else { -weight }
-                    },
-                )
-                .sum();
-            if total >= *observed {
-                hits += BigInt::one();
-            }
-            let mut index = 0;
-            while index < n && positive[index] {
-                positive[index] = false;
-                index += 1;
-            }
-            if index == n {
-                break;
-            }
-            positive[index] = true;
-        }
-        BigRational::new(hits, BigInt::one() << n)
-            .to_f64()
-            .unwrap_or(0.0)
+    // Flipping a subset from all-positive subtracts twice its weight.
+    // Count every subset (including ties); the bound is always even because
+    // sum(abs) - sum(weights) collapses to twice the negative weights.
+    let sum_abs: BigInt = abs_diffs.iter().sum();
+    let limit = (sum_abs - observed) >> 1;
+    let mid = n / 2;
+    let mut right = subset_sums(&abs_diffs[mid..]);
+    right.sort();
+    let mut hits = BigInt::zero();
+    for partial in subset_sums(&abs_diffs[..mid]) {
+        let bound = &limit - partial;
+        hits += BigInt::from(right.partition_point(|value| value <= &bound));
     }
+    BigRational::new(hits, BigInt::one() << n)
+        .to_f64()
+        .unwrap_or(0.0)
 }
 
 /// All subset sums, in enumeration order.
@@ -308,7 +299,7 @@ fn monte_carlo_pvalue(
     abs_diffs: &[BigInt],
     observed: &BigInt,
     opts: PairedPermutationOptions,
-) -> f64 {
+) -> Result<f64> {
     let mut rng = PyRandom::from_seed_i64(opts.seed);
     let mut hits: u64 = 0;
     for _ in 0..opts.samples {
@@ -321,15 +312,84 @@ fn monte_carlo_pvalue(
             }
         }
         if total >= *observed {
-            hits += 1;
+            hits = hits
+                .checked_add(1)
+                .ok_or_else(|| StatsError::Value("Monte Carlo hit count overflow".to_owned()))?;
         }
     }
     // +1 smoothing keeps a Monte Carlo estimate from reporting exactly 0.
-    smoothed_rate(hits + 1, opts.samples + 1)
+    let hits = hits
+        .checked_add(1)
+        .ok_or_else(|| StatsError::Value("Monte Carlo hit count overflow".to_owned()))?;
+    let samples = opts
+        .samples
+        .checked_add(1)
+        .ok_or_else(|| StatsError::Value("Monte Carlo sample count overflow".to_owned()))?;
+    Ok(smoothed_rate(hits, samples))
 }
 
 /// Correctly rounded (hits)/(samples) for counts that convert exactly.
 #[allow(clippy::cast_precision_loss)]
 fn smoothed_rate(hits: u64, samples: usize) -> f64 {
     (hits as f64) / (samples as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_sampling_and_exact_bounds_fail_closed() {
+        let base = vec![0.0; 27];
+        let evolved = (0..27)
+            .map(|index| {
+                if index == 0 {
+                    -0.5
+                } else {
+                    index as f64 + 0.25
+                }
+            })
+            .collect::<Vec<_>>();
+        for samples in [0, usize::MAX] {
+            assert!(
+                paired_permutation_pvalue(
+                    &base,
+                    &evolved,
+                    PairedPermutationOptions {
+                        samples,
+                        ..PairedPermutationOptions::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            paired_permutation_pvalue(
+                &base,
+                &evolved,
+                PairedPermutationOptions {
+                    exact_max_n: usize::MAX,
+                    ..PairedPermutationOptions::default()
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn exact_twenty_six_pair_contract_remains_bounded() {
+        let base: Vec<f64> = (0..26).map(|index| f64::from(index % 7)).collect();
+        let evolved: Vec<f64> = (0..26)
+            .map(|index| f64::from((index * 3) % 5) * 0.5)
+            .collect();
+        let result = paired_permutation_pvalue(
+            &base,
+            &evolved,
+            PairedPermutationOptions {
+                exact_max_n: 26,
+                ..PairedPermutationOptions::default()
+            },
+        );
+        assert_eq!(result.ok(), Some(0.999_942_123_889_923_1));
+    }
 }

@@ -1,11 +1,9 @@
 //! Host-side recovery of intermediate repair candidates, never completion claims.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
 use serde_json::{Map, Value, json};
@@ -15,8 +13,6 @@ use crate::harness::sha256;
 use crate::json::{canonical_string, dumps_default, is_sha256_str, parse_unique, strict_i64};
 use crate::repair_edits::{FileKind, files};
 use crate::util::{MAX_DOCUMENT_BYTES, MAX_SOURCE_BYTES, is_within, read_bounded, resolve_path};
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn path_to_posix(path: &Path) -> String {
     path.components()
@@ -67,43 +63,8 @@ fn must_be_separate(work: &Path, snapshot: &Path, store: &Path) -> Result<()> {
 }
 
 fn atomic_store(target: &Path, data: &[u8]) -> Result<()> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| VerificationError::Value("invalid checkpoint target".to_owned()))?;
-    for _ in 0..100 {
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(
-            ".checkpoint.{}.{}.tmp",
-            std::process::id(),
-            counter
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        match options.open(&temporary) {
-            Ok(mut file) => {
-                if let Err(error) = file.write_all(data).and_then(|()| file.sync_all()) {
-                    let _ = fs::remove_file(&temporary);
-                    return Err(VerificationError::Io(error));
-                }
-                drop(file);
-                if let Err(error) = fs::rename(&temporary, target) {
-                    let _ = fs::remove_file(&temporary);
-                    return Err(VerificationError::Io(error));
-                }
-                return Ok(());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(VerificationError::Io(error)),
-        }
-    }
-    Err(VerificationError::Value(
-        "could not create a checkpoint file".to_owned(),
-    ))
+    hermes_evolve_core::fs::write_atomic(target, data)
+        .map_err(|error| VerificationError::Io(std::io::Error::other(error)))
 }
 
 /// Capture an eligible workspace edit under a content address.
@@ -333,6 +294,18 @@ pub struct SpeculativeSession {
 }
 
 impl SpeculativeSession {
+    fn join_pending(&mut self) -> Result<Option<Value>> {
+        let Some(handle) = self.pending.take() else {
+            return Ok(None);
+        };
+        let Ok(result) = handle.join() else {
+            return Err(VerificationError::Integrity(
+                "checkpoint grade failed".to_owned(),
+            ));
+        };
+        Ok(Some(result?))
+    }
+
     /// Join the grade against the trusted final capture and contract.
     pub fn finish(&mut self, final_receipt: &Value, final_contract: &str) -> Result<Value> {
         if self.closed {
@@ -342,25 +315,26 @@ impl SpeculativeSession {
         }
         self.closed = true;
         let key = identity(final_receipt, final_contract)?;
+        let initial_result = self.join_pending()?.ok_or_else(|| {
+            VerificationError::Integrity("checkpoint grade unavailable".to_owned())
+        })?;
         if key == self.initial {
-            let Some(handle) = self.pending.take() else {
-                return Err(VerificationError::Integrity(
-                    "checkpoint grade unavailable".to_owned(),
-                ));
-            };
-            let Ok(result) = handle.join() else {
-                return Err(VerificationError::Integrity(
-                    "checkpoint grade failed".to_owned(),
-                ));
-            };
             recover(&self.snapshot, &self.store, &key.0)?;
-            return result;
+            return Ok(initial_result);
         }
         let edits = recover(&self.snapshot, &self.store, &key.0)?;
         let grade: &GradeFn = &*self.grade;
         let result = grade(&edits, &key.1)?;
         recover(&self.snapshot, &self.store, &key.0)?;
         Ok(result)
+    }
+}
+
+impl Drop for SpeculativeSession {
+    fn drop(&mut self) {
+        if let Some(handle) = self.pending.take() {
+            let _ = handle.join();
+        }
     }
 }
 

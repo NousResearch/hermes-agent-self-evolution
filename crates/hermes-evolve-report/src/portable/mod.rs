@@ -570,14 +570,9 @@ fn markdown_line(text: &str) -> String {
     markdown_escape(&normalized.replace('\n', " "))
 }
 
-/// Escape a paragraph while keeping explicit line breaks.
+/// Escape paragraph text without allowing a new block to start.
 fn markdown_paragraph(text: &str) -> String {
-    let normalized = normalize_newlines(text);
-    normalized
-        .split('\n')
-        .map(markdown_escape)
-        .collect::<Vec<_>>()
-        .join("\n")
+    markdown_line(text)
 }
 
 /// Find the longest run of backticks in code text.

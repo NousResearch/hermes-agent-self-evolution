@@ -26,8 +26,8 @@ use crate::grader_controls::check_report;
 use crate::harness::sha256;
 use crate::json::{dumps_default, is_sha256, is_sha256_str, parse_unique};
 use crate::util::{
-    MAX_DOCUMENT_BYTES, ensure_no_symlink_components, finite_f64_value, rational_to_f64,
-    read_bounded, write_bytes,
+    MAX_DOCUMENT_BYTES, ensure_no_symlink_components, finite_f64_value, lock_campaign_folder,
+    rational_to_f64, read_bounded, write_bytes,
 };
 
 /// Limit of the claim supported by this report.
@@ -969,6 +969,7 @@ pub(crate) fn select_with(
     choose: &Choose<'_>,
 ) -> Result<Value> {
     ensure_no_symlink_components(folder)?;
+    let _lock = lock_campaign_folder(folder)?;
     if fs::symlink_metadata(folder.join("selection.json")).is_ok() {
         return Err(value_error("a leader was already selected"));
     }

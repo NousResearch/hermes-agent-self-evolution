@@ -440,11 +440,27 @@ impl Nous {
                 "elapsed seconds must be a finite nonnegative number",
             ));
         }
+        let mut position =
+            if self.scope == NousScope::Continuation {
+                match &self.action_position {
+                    Some(position) => Some(position.lock().map_err(|_| {
+                        ContinuationError::runtime("action position lock is unusable")
+                    })?),
+                    None => None,
+                }
+            } else {
+                None
+            };
+        let current_position = position.as_ref().map(|position| **position);
         let mut state = StreamState::default();
         let read = match self.scope {
-            NousScope::Continuation => {
-                self.read_stream(&mut state, lines, request_hash, framing_error)
-            }
+            NousScope::Continuation => self.read_stream(
+                &mut state,
+                lines,
+                request_hash,
+                framing_error,
+                current_position,
+            ),
             NousScope::LessonSmoke => self.read_smoke_stream_with(
                 &mut state,
                 lines,
@@ -496,6 +512,9 @@ impl Nous {
         } else {
             None
         };
+        if let Some(position) = position.as_mut() {
+            **position = (**position).saturating_add(1);
+        }
         Ok(ModelOutput {
             text: if incomplete.is_some() {
                 String::new()
@@ -520,6 +539,7 @@ impl Nous {
         lines: impl IntoIterator<Item = &'a str>,
         request_hash: &str,
         framing_error: Option<&str>,
+        action_position: Option<usize>,
     ) -> Result<()> {
         for line in lines {
             if line
@@ -537,11 +557,19 @@ impl Nous {
             }
             let event = stream_event(payload)?;
             let duplicate = event.duplicate;
+            let duplicate_charge = event.keys.contains("usage")
+                || event
+                    .child_keys
+                    .get("usage")
+                    .is_some_and(|keys| keys.contains("cost"));
             let object = event
                 .value
                 .as_object()
                 .ok_or_else(|| invalid_value("expected a Nous stream object"))?;
             merge_usage(state, object)?;
+            if duplicate_charge && !state.costs.contains(&Value::Null) {
+                state.costs.push(Value::Null);
+            }
             if duplicate {
                 return Err(invalid_value(
                     "duplicate Nous stream field; check billing before retrying",
@@ -578,15 +606,11 @@ impl Nous {
         }
         let stop = is_single_finish(&state.finishes, "stop");
         let length = is_single_finish(&state.finishes, "length");
-        if let Some(position) = &self.action_position
+        if let Some(position) = action_position
             && (stop || length)
         {
-            let mut position = position
-                .lock()
-                .map_err(|_| ContinuationError::runtime("action position lock is unusable"))?;
-            let evidence = capture_action(&state.text, &state.finishes, request_hash, *position);
+            let evidence = capture_action(&state.text, &state.finishes, request_hash, position);
             state.action_evidence = Some(evidence);
-            *position = position.saturating_add(1);
         } else if stop && self.bind_output {
             state.output_digest = Some(sha256_str(&state.text));
         }
@@ -1187,6 +1211,17 @@ fn stream_event(payload: &str) -> Result<StreamEvent> {
     Ok(event)
 }
 
+#[allow(clippy::float_cmp)]
+fn same_metered_value(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => left
+            .as_f64()
+            .zip(right.as_f64())
+            .is_some_and(|(left, right)| left == right),
+        _ => left == right,
+    }
+}
+
 /// Merge one event's usage snapshot into the accumulated usage fields.
 fn merge_usage(state: &mut StreamState, object: &Map<String, Value>) -> Result<()> {
     let Some(reported) = object.get("usage").filter(|value| !value.is_null()) else {
@@ -1197,14 +1232,17 @@ fn merge_usage(state: &mut StreamState, object: &Map<String, Value>) -> Result<(
         .ok_or_else(|| invalid_value("invalid Nous usage"))?;
     let mut snapshot = usage_snapshot(snapshot_object);
     if let Some((_, cost)) = snapshot.iter().find(|(key, _)| *key == "cost")
-        && !state.costs.contains(cost)
+        && !state
+            .costs
+            .iter()
+            .any(|seen| same_metered_value(seen, cost))
     {
         state.costs.push(cost.clone());
     }
     // Only a single complete snapshot can authorize scoring; keep the last
     // reported billing fields even if a later update omits them.
     let snapshot_keys: Vec<&str> = snapshot.iter().map(|(key, _)| *key).collect();
-    state.partial = !state
+    state.partial |= !state
         .usage
         .keys()
         .all(|key| snapshot_keys.contains(&key.as_str()));
@@ -2191,5 +2229,111 @@ mod smoke_scope_tests {
             return;
         };
         assert_eq!(output.text, "ACTION: look");
+    }
+
+    #[test]
+    fn numeric_zero_costs_do_not_create_conflicts() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = MODELS[0];
+        let Ok(client) = Nous::with_transport(
+            model,
+            512,
+            temp.path().join("receipts.jsonl"),
+            "offline-fixture",
+            Arc::new(NoopTransport),
+        ) else {
+            return;
+        };
+        let lines = [
+            reply(model, "done", Some("stop"), Some(usage(0.0))),
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":14,\"cost\":0}}".to_owned(),
+            "data: [DONE]".to_owned(),
+        ];
+        assert!(
+            client
+                .call_stream(lines.iter().map(String::as_str), &hash(), 0.0)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn duplicate_charge_fields_are_retained_as_unknown_cost() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = MODELS[0];
+        let path = temp.path().join("receipts.jsonl");
+        let Ok(client) = Nous::with_transport(
+            model,
+            512,
+            &path,
+            "offline-fixture",
+            Arc::new(NoopTransport),
+        ) else {
+            return;
+        };
+        let lines = [
+            reply(model, "done", Some("stop"), Some(usage(0.0004))),
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":14,\"cost\":0.1,\"cost\":0.2}}".to_owned(),
+        ];
+        assert!(
+            client
+                .call_stream(lines.iter().map(String::as_str), &hash(), 0.0)
+                .is_err()
+        );
+        let records = receipts(&path);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].get("cost").is_some_and(Value::is_null));
+        assert_eq!(
+            records[0].get("reported_costs"),
+            Some(&serde_json::json!([0.0004, null]))
+        );
+    }
+
+    #[test]
+    fn failed_stream_does_not_advance_action_position() {
+        let Ok(temp) = tempfile::tempdir() else {
+            return;
+        };
+        let model = MODELS[0];
+        let path = temp.path().join("receipts.jsonl");
+        let Ok(client) = Nous::with_transport(
+            model,
+            512,
+            &path,
+            "offline-fixture",
+            Arc::new(NoopTransport),
+        ) else {
+            return;
+        };
+        let client = client.with_action_protocol();
+        let missing = [reply(model, "ACTION: go", Some("stop"), None)];
+        assert!(
+            client
+                .call_stream(missing.iter().map(String::as_str), &hash(), 0.0)
+                .is_err()
+        );
+        let complete = [reply(model, "ACTION: go", Some("stop"), Some(usage(0.0)))];
+        assert!(
+            client
+                .call_stream(complete.iter().map(String::as_str), &hash(), 0.0)
+                .is_ok()
+        );
+        let records = receipts(&path);
+        assert_eq!(records.len(), 1);
+        let expected = action_link(
+            &hash(),
+            &sha256_str("ACTION: go"),
+            &serde_json::json!(["stop"]),
+            &serde_json::Value::String("go".to_owned()),
+            true,
+            0,
+        );
+        assert_eq!(
+            records[0].get("action_link").and_then(Value::as_str),
+            Some(expected.as_str())
+        );
     }
 }

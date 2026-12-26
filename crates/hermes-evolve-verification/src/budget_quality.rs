@@ -1096,10 +1096,9 @@ fn header(plan: &Plan, tasks: usize) -> Result<Map<String, Value>> {
 
 /// Refuse any object carrying the reserved decimal marker key.
 ///
-/// Only `json::parse_decimal` may build marker objects, and it rejects the
-/// key in untrusted source text, so a value from any other route that still
-/// contains one is a spoofed provenance claim. The walk uses an explicit
-/// stack so deeply nested values cannot overflow the call stack.
+/// Marker objects are not numbers. Rejecting the reserved key prevents object
+/// values from being confused with exact decimal input. An explicit stack
+/// keeps deeply nested values from overflowing the call stack.
 fn refuse_decimal_markers(value: &Value) -> Result<()> {
     let mut pending = vec![value];
     while let Some(current) = pending.pop() {
@@ -1119,11 +1118,8 @@ fn refuse_decimal_markers(value: &Value) -> Result<()> {
 
 /// Compare recorded control and candidate runs against a pinned plan.
 ///
-/// This entry point is for callers that built `serde_json` values
-/// themselves: it refuses any object carrying the reserved decimal marker
-/// key before validating, so a hand-built value cannot pass a tagged cost
-/// off as `json::parse_decimal` output. Callers that already parsed with
-/// that parser go through `compare_parsed` instead.
+/// This entry point refuses reserved decimal-marker objects before validating
+/// hand-built values. Exact-decimal documents go through `compare_parsed`.
 ///
 /// # Errors
 ///
@@ -1139,10 +1135,8 @@ pub fn compare(plan: &Value, results: &Value) -> Result<Value> {
 
 /// Compare parsed control and candidate runs against a pinned plan.
 ///
-/// Both documents must come from `json::parse_decimal`: its marker objects
-/// are the accepted representation of decimal lexemes, and that parser
-/// already refuses the reserved marker key in the source text, so every
-/// marker found here was produced from an ordinary decimal literal.
+/// Both documents must come from `json::parse_decimal`, which preserves exact
+/// number lexemes and refuses reserved marker keys in source documents.
 ///
 /// # Errors
 ///

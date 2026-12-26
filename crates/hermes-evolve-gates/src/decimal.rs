@@ -287,13 +287,16 @@ impl fmt::Display for Decimal {
         }
         if self.exponent >= 0 {
             formatter.write_str(&self.digits)?;
-            let zeros = usize::try_from(self.exponent)
-                .map_err(|_| fmt::Error)?
-                .min(MAX_DIGITS);
-            for _ in 0..zeros {
+            let zeros = usize::try_from(self.exponent).map_err(|_| fmt::Error)?;
+            let rendered = zeros.min(MAX_DIGITS);
+            for _ in 0..rendered {
                 formatter.write_str("0")?;
             }
-            return Ok(());
+            return if zeros == rendered {
+                Ok(())
+            } else {
+                Err(fmt::Error)
+            };
         }
         let scale = self.exponent.unsigned_abs();
         let scale = usize::try_from(scale).map_err(|_| fmt::Error)?;
@@ -303,8 +306,13 @@ impl fmt::Display for Decimal {
             return write!(formatter, "{whole}.{fraction}");
         }
         formatter.write_str("0.")?;
-        for _ in 0..scale.saturating_sub(self.digits.len()).min(MAX_DIGITS) {
+        let zeros = scale.saturating_sub(self.digits.len());
+        let rendered = zeros.min(MAX_DIGITS);
+        for _ in 0..rendered {
             formatter.write_str("0")?;
+        }
+        if zeros != rendered {
+            return Err(fmt::Error);
         }
         formatter.write_str(&self.digits)
     }
@@ -395,4 +403,20 @@ fn subtract_magnitudes(left: &str, right: &str) -> Option<String> {
     }
     output.reverse();
     String::from_utf8(output).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::Decimal;
+
+    #[test]
+    fn excessive_display_width_is_an_error_not_a_truncation() {
+        let Some(decimal) = Decimal::parse("1e5000") else {
+            return;
+        };
+        let mut output = String::new();
+        assert!(write!(&mut output, "{decimal}").is_err());
+    }
 }

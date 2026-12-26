@@ -1255,6 +1255,23 @@ fn incomplete_or_foreign_control_reports_are_refused() -> TestResult {
     assert_eq!(code, 2);
     assert!(refused(result)?.contains("not a grader control report"));
 
+    for (field, value) in [
+        ("grader_runs", json!(0)),
+        ("missed", json!(["injected"])),
+        ("rejected", json!(["injected"])),
+        ("controls_sha256", json!(null)),
+        ("unexpected", json!(true)),
+    ] {
+        let mut malformed = select.clone();
+        if let Some(object) = malformed.as_object_mut() {
+            object.insert(field.to_owned(), value);
+        }
+        camp.use_reports(malformed, confirm.clone())?;
+        let (code, result) = camp.do_cmd("check");
+        assert_eq!(code, 2, "{field}");
+        assert!(refused(result)?.contains("grader control"), "{field}");
+    }
+
     // Good reports again, but the file no longer holds the pinned bytes.
     camp.use_reports(select.clone(), confirm)?;
     fs::write(camp.root.join("select-controls.json"), "{}")?;

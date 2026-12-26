@@ -15,7 +15,7 @@ use hermes_evolve_verification::arxiv::{
     task_id, tasks_for, validate_papers,
 };
 use hermes_evolve_verification::cli::{CliTransport, run_with_transport};
-use hermes_evolve_verification::decimal::{Decimal, MAX_DECIMAL_DIGITS};
+use hermes_evolve_verification::decimal::{Decimal, MAX_DECIMAL_DIGITS, is_exact_decimal_or_int};
 use hermes_evolve_verification::decision_ceiling;
 use hermes_evolve_verification::decision_support;
 use hermes_evolve_verification::economics::{self, GenerationBudgetInput, Objective};
@@ -291,6 +291,85 @@ fn strict_json_decimal_and_serialization_contracts() -> TestResult {
         "]".repeat(json::MAX_JSON_DEPTH + 1)
     );
     assert!(parse_unique(&deep_json).is_err());
+    Ok(())
+}
+
+#[test]
+fn reserved_decimal_marker_cannot_be_forged() -> TestResult {
+    // A decimal the parser preserved keeps every digit.
+    let decimal = parse_decimal("1.00000000000000001")?;
+    let exact = Decimal::from_value(&decimal)
+        .and_then(|value| value.to_rational())
+        .ok_or(VerificationError::Value("missing exact decimal".to_owned()))?;
+    assert_eq!(
+        exact,
+        BigRational::new(
+            BigInt::parse_bytes(b"100000000000000001", 10)
+                .ok_or(VerificationError::Value("invalid numerator".to_owned()))?,
+            BigInt::from(100_000_000_000_000_000_u64),
+        )
+    );
+
+    // Source text is refused for carrying the marker key, whichever parser
+    // reads it, wherever the key sits and whatever the entry holds.
+    for document in [
+        r#"{"__hermes_evolve_decimal__":"0.03"}"#,
+        r#"{"__hermes_evolve_decimal__":"1"}"#,
+        r#"{"__hermes_evolve_decimal__":7}"#,
+        r#"{"__hermes_evolve_decimal__":null}"#,
+        r#"{"a":1,"__hermes_evolve_decimal__":"0.03"}"#,
+        r#"{"a":{"__hermes_evolve_decimal__":"0.03"}}"#,
+        r#"[{"__hermes_evolve_decimal__":"0.03"}]"#,
+    ] {
+        for parsed in [parse_unique(document), parse_decimal(document)] {
+            assert!(
+                matches!(
+                    parsed,
+                    Err(VerificationError::Value(ref message))
+                        if message == "reserved decimal marker key"
+                ),
+                "{document}"
+            );
+        }
+    }
+
+    // A marker built by hand is a number only in the shape the parser
+    // stores, and then it denotes exactly the decimal its lexeme shows.
+    for lexeme in ["7.5", "-0.03", "1e-9", "18446744073709551616"] {
+        let marker = json!({"__hermes_evolve_decimal__": lexeme});
+        assert!(is_exact_decimal_or_int(&marker), "{lexeme}");
+        assert!(Decimal::from_value(&marker).is_some(), "{lexeme}");
+    }
+    assert_eq!(
+        Decimal::from_value(&json!({"__hermes_evolve_decimal__": "7.5"})),
+        Decimal::from_value(&parse_decimal("7.5")?)
+    );
+    for lexeme in [
+        "7", "-3", "+7.5", " 7.5", "7.5 ", "007", ".5", "7.", "1e", "0x10", "1_000", "NaN", "",
+    ] {
+        let marker = json!({"__hermes_evolve_decimal__": lexeme});
+        assert!(!is_exact_decimal_or_int(&marker), "{lexeme}");
+        assert!(Decimal::from_value(&marker).is_none(), "{lexeme}");
+    }
+    for other in [
+        json!({"__hermes_evolve_decimal__": 7.5}),
+        json!({"__hermes_evolve_decimal__": "7.5", "other": 1}),
+        json!({}),
+        json!("7.5"),
+    ] {
+        assert!(!is_exact_decimal_or_int(&other));
+        assert!(Decimal::from_value(&other).is_none());
+    }
+
+    // A binary float is never exact, an integer always is.
+    assert!(!is_exact_decimal_or_int(&json!(7.5)));
+    assert!(!is_exact_decimal_or_int(&json!(7.0)));
+    assert!(!is_exact_decimal_or_int(&parse_unique("7.5")?));
+    assert!(Decimal::from_exact_value(&json!(7.5)).is_none());
+    for integer in [json!(7), parse_unique("7")?, parse_decimal("7")?] {
+        assert!(is_exact_decimal_or_int(&integer));
+    }
+    assert!(is_exact_decimal_or_int(&parse_decimal("7.5")?));
     Ok(())
 }
 
@@ -1966,6 +2045,7 @@ fn repair_edits_checkpoint_controller_and_resources_contracts() -> TestResult {
         second_grade.get("content").and_then(Value::as_str),
         Some("second")
     );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     Ok(())
 }
 
@@ -2091,6 +2171,27 @@ fn repair_sources_flags_symlink_alias_bytecode() -> TestResult {
         redirected.pointer("/rows/0/bytecode"),
         Some(&json!(["prefix:runtime/compat.cpython-312.pyc"]))
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_sources_refuses_linked_directories() -> TestResult {
+    let temp = tempdir()?;
+    let root = temp.path().join("root");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(root.join("runtime"))?;
+    fs::create_dir_all(&outside)?;
+    let old = b"return_old = 1";
+    fs::write(root.join("runtime/catalog.py"), old)?;
+    fs::write(outside.join("copied.py"), b"return_new = 2")?;
+    std::os::unix::fs::symlink(&outside, root.join("runtime/linked"))?;
+    let targets = repair_sources::targets_value(&[SourceTarget {
+        path: "runtime/catalog.py".to_owned(),
+        parent: harness::sha256(old),
+        fix: harness::sha256(b"return_new = 2"),
+    }]);
+    assert!(repair_sources::audit(&root, &targets).is_err());
     Ok(())
 }
 
@@ -2276,10 +2377,34 @@ fn decision_and_selection_instruments_contracts() -> TestResult {
         selector_ceiling::classify_with_limit(&rows, 1),
         "unresolved"
     );
+
+    // The per-case overhead passes only as an exact number: an integer or a
+    // decimal the parser preserved. A binary float is refused by name.
+    let pairs = json!([{
+        "id": "p1",
+        "control": {"verified": true, "elapsed_ns": 100, "receipts": [
+            {"id": "c1", "provider": "p", "models": ["m"], "prompt": 40, "output": 7, "cost": 10}
+        ]},
+        "variant": {"verified": true, "elapsed_ns": 100, "receipts": [
+            {"id": "v1", "provider": "p", "models": ["m"], "prompt": 40, "output": 7, "cost": 8}
+        ]}
+    }]);
+    let refused = |overhead: &Value| {
+        matches!(
+            selector_ceiling::screen("m", "p", &pairs, 20, None, overhead, 0),
+            Err(VerificationError::Value(ref message))
+                if message == "expected nonnegative per-case overhead"
+        )
+    };
     let float_cost = Value::Number(
         Number::from_f64(1.5).ok_or(VerificationError::Value("bad float".to_owned()))?,
     );
-    assert!(selector_ceiling::screen("m", "p", &json!([]), 20, None, &float_cost, 0).is_err());
+    assert!(refused(&float_cost));
+    assert!(refused(&parse_unique("1.5")?));
+    assert!(refused(&parse_decimal("-1.5")?));
+    for exact in [parse_decimal("1.5")?, json!(1)] {
+        assert!(selector_ceiling::screen("m", "p", &pairs, 20, None, &exact, 0).is_ok());
+    }
     Ok(())
 }
 
