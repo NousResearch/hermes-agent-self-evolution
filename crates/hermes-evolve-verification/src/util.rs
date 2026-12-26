@@ -116,6 +116,9 @@ fn check_locked_file(path: &Path, file: &File) -> Result<()> {
 #[cfg(windows)]
 /// Lock a campaign folder through a reparse-point-refusing lock file.
 pub(crate) fn lock_campaign_folder(folder: &Path) -> Result<FileLock> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     let path = folder.join(CAMPAIGN_LOCK_FILE);
     ensure_no_symlink_components(&path)?;
     check_lock_path(&path)?;
@@ -124,7 +127,7 @@ pub(crate) fn lock_campaign_folder(folder: &Path) -> Result<FileLock> {
             .read(true)
             .write(true)
             .create(true)
-            .custom_flags(0x0020_0000)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&path)?,
     );
     file.file().lock()?;

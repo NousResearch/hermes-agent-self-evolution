@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-24.04, windows-2025]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,28 +52,50 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        # shell: bash keeps one script for both matrix legs; the runner
+        # images ship bash, grep, sed, head, and tee.
+        shell: bash
+        run: |
+          # Stream the full log to the job output while capturing it, then
+          # surface up to 25 diagnostic lines as ::error:: annotations and
+          # re-exit with cargo's own status.
+          status=0
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings 2>&1 | tee clippy-output.log || status=$?
+          if [ "$status" -ne 0 ]; then
+              grep -E '^error(\[|:)' clippy-output.log | head -n 25 | sed -e 's/\r$//' -e 's/^/::error::/' || true
+          fi
+          exit "$status"
 
       - name: Run workspace test suite
-        run: cargo test --workspace --locked
+        shell: bash
+        run: |
+          # Same capture-and-annotate contract as the Clippy step: up to 25
+          # failing-test and error lines become ::error:: annotations, then
+          # the step re-exits with cargo's own status.
+          status=0
+          cargo test --workspace --locked 2>&1 | tee test-output.log || status=$?
+          if [ "$status" -ne 0 ]; then
+              grep -E '^test .* FAILED|^error(\[|:)' test-output.log | head -n 25 | sed -e 's/\r$//' -e 's/^/::error::/' || true
+          fi
+          exit "$status"
 
       - name: Check shell script syntax
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: bash -n scripts/*.sh benchmarks/*.sh
 
       - name: Verify stats, comparison histogram, and architecture
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           scripts/gen-stats.sh --check
           scripts/gen-architecture.sh --check
           benchmarks/bench_evolve.sh --self-test
 
       - name: Check documentation
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
       - name: Build release binary
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: cargo build --release --locked --bin evolve
 
   # The arm64 macos-latest pool is chronically oversubscribed, so runs time out
@@ -105,10 +127,27 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        # Same capture-and-annotate contract as the matrix job's Clippy step:
+        # up to 25 diagnostic lines become ::error:: annotations on failure,
+        # and the step re-exits with cargo's own status.
+        shell: bash
+        run: |
+          status=0
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings 2>&1 | tee clippy-output.log || status=$?
+          if [ "$status" -ne 0 ]; then
+              grep -E '^error(\[|:)' clippy-output.log | head -n 25 | sed -e 's/\r$//' -e 's/^/::error::/' || true
+          fi
+          exit "$status"
 
       - name: Run workspace test suite
-        run: cargo test --workspace --locked
+        shell: bash
+        run: |
+          status=0
+          cargo test --workspace --locked 2>&1 | tee test-output.log || status=$?
+          if [ "$status" -ne 0 ]; then
+              grep -E '^test .* FAILED|^error(\[|:)' test-output.log | head -n 25 | sed -e 's/\r$//' -e 's/^/::error::/' || true
+          fi
+          exit "$status"
 
   security:
     name: Security
