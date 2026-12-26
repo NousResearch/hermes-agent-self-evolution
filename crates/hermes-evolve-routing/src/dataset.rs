@@ -207,21 +207,13 @@ impl RoutingDataset {
     }
 
     /// Loads a bounded JSONL file of routing examples.
+    ///
+    /// The read refuses symlinked paths and non-regular files through the
+    /// shared no-follow open. A leaf swapped for a link between the
+    /// component check and the open fails closed; swapping an ancestor
+    /// directory inside that window is a residual of the shared opener.
     pub fn load(path: &Path) -> Result<Self> {
-        let metadata = std::fs::metadata(path)?;
-        if metadata.len() > u64::try_from(MAX_DATASET_BYTES).unwrap_or(u64::MAX) {
-            return Err(RoutingError::Value(format!(
-                "{}: dataset exceeds {MAX_DATASET_BYTES} bytes",
-                path.display()
-            )));
-        }
-        let text = std::fs::read_to_string(path)?;
-        if text.len() > MAX_DATASET_BYTES {
-            return Err(RoutingError::Value(format!(
-                "{}: dataset exceeds {MAX_DATASET_BYTES} bytes",
-                path.display()
-            )));
-        }
+        let text = read_dataset_text(path)?;
         let mut examples = Vec::new();
         for (number, line) in split_lines(&text).into_iter().enumerate() {
             if line.trim().is_empty() {
@@ -240,6 +232,10 @@ impl RoutingDataset {
     }
 
     /// Writes the dataset as JSONL with the reference formatting.
+    ///
+    /// The rows are committed through an atomic temporary-file rename, so a
+    /// reader never observes a half-written dataset and a symlinked target is
+    /// refused instead of clobbered.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -251,8 +247,10 @@ impl RoutingDataset {
             text.push_str(&example_json_default(example));
             text.push('\n');
         }
-        std::fs::write(path, text)?;
-        Ok(())
+        hermes_evolve_core::fs::write_atomic(path, text.as_bytes()).map_err(|error| match error {
+            hermes_evolve_core::EvolutionError::Io(io) => RoutingError::Io(io),
+            other => RoutingError::Value(other.to_string()),
+        })
     }
 
     /// Returns a dataset containing only examples of one split.
@@ -281,6 +279,24 @@ fn bad_line(path: &Path, number: usize, detail: &str) -> RoutingError {
         "{}:{number}: bad routing example: {detail}",
         path.display()
     ))
+}
+
+/// Reads a bounded UTF-8 dataset without following symbolic links.
+///
+/// The oversize refusal keeps the reference text, and decoding happens here
+/// so a UTF-8 failure is reported as an I/O error like `read_to_string`.
+fn read_dataset_text(path: &Path) -> Result<String> {
+    let bytes = hermes_evolve_core::fs::read_regular_file_bounded(path, MAX_DATASET_BYTES)
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidData => RoutingError::Value(format!(
+                "{}: dataset exceeds {MAX_DATASET_BYTES} bytes",
+                path.display()
+            )),
+            _ => RoutingError::Io(error),
+        })?;
+    String::from_utf8(bytes).map_err(|error| {
+        RoutingError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    })
 }
 
 /// Renders an optional string as a JSON value.

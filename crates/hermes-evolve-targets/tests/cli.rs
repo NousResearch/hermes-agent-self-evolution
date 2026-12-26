@@ -709,3 +709,62 @@ fn unsaved_result_is_incomplete_and_publishes_no_partial_files() {
     assert!(!out.join("candidate.txt").exists());
     assert!(out.join("report.json").is_dir());
 }
+
+#[test]
+fn cli_validates_options_before_touching_the_suite() {
+    // An invalid flag combination is reported even when the suite path does
+    // not exist, proving option validation runs before any suite loading or
+    // split preparation.
+    let missing = "/nonexistent/routing-suite.json";
+    assert_invalid(&[missing, "--direct"], "--direct requires --mode live");
+    assert_invalid(
+        &[missing, "--out", "   "],
+        "--out requires a non-empty path",
+    );
+}
+
+#[test]
+fn cli_rejects_nonpositive_live_numeric_flags() {
+    let suite = example_path().to_string_lossy().into_owned();
+    for (flag, value) in [
+        ("--request-timeout", "0"),
+        ("--request-timeout", "nan"),
+        ("--request-timeout", "-5"),
+        ("--max-wall-seconds", "-1"),
+        ("--max-wall-seconds", "inf"),
+    ] {
+        assert_invalid(
+            &[suite.as_str(), flag, value],
+            "requires a positive number of seconds",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_symlinked_suite_exits_invalid_without_wrong_exit_code() {
+    // Pins the targets-crate half of the exit-code contract: the internal
+    // entry point maps the suite symlink refusal (a TargetsError::Contract
+    // "refusing symlink" error serialized into the "invalid" report) to
+    // INVALID (2), and the outer evolve CLI maps that integer to its
+    // invalid/usage code. The wrapper's own validate_target_paths pre-check
+    // still reports the same refusal with exit code 1 through a plain
+    // message error; flipping that mapping and the wrapper contract tests
+    // that pin 1 belongs to the CLI lane that owns the wrapper.
+    let directory = tempdir().unwrap();
+    let real = directory.path().join("real-suite.json");
+    fs::copy(example_path(), &real).unwrap();
+    let linked = directory.path().join("linked-suite.json");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    let (code, stdout) = run_writer(&[linked.to_str().unwrap()]);
+    assert_eq!(code, INVALID, "stdout: {stdout}");
+    let document: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(document["decision"], "invalid", "{document}");
+    assert!(
+        document["error"]
+            .as_str()
+            .unwrap()
+            .contains("refusing symlink"),
+        "{document}"
+    );
+}

@@ -12,6 +12,7 @@ publish.workspace = true
 hermes-evolve-core.workspace = true
 hermes-evolve-lm.workspace = true
 hermes-evolve-stats.workspace = true
+hermes-evolve-text.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true

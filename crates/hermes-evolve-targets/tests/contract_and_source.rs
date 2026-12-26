@@ -156,15 +156,7 @@ fn parse_suite_applies_defaults_and_coerces_numbers() {
     let suite = parse_suite(&raw_strings).unwrap();
     assert_eq!(suite.target.max_chars, 700);
     assert!((suite.target.max_growth - 0.5).abs() < f64::EPSILON);
-    assert_eq!(
-        suite.target.protected,
-        vec![
-            "K".to_owned(),
-            "e".to_owned(),
-            "e".to_owned(),
-            "p".to_owned()
-        ]
-    );
+    assert_eq!(suite.target.protected, vec!["Keep".to_owned()]);
     assert_eq!(suite.cards.get("b").map(String::as_str), Some("7"));
     assert_eq!(suite.seed, 3);
     assert!((suite.train_ratio - 0.6).abs() < f64::EPSILON);
@@ -271,6 +263,33 @@ fn validate_suite_catches_direct_mutations() {
     suite.alternatives.clear();
     let error = validate_suite(&suite).unwrap_err();
     assert!(error.to_string().contains("alternative"));
+}
+
+#[test]
+fn protected_string_stays_one_whole_phrase() {
+    let mut raw = example_raw();
+    raw["target"]["protected"] = json!("Ripgrep");
+    let suite = parse_suite(&raw).unwrap();
+    assert_eq!(suite.target.protected, vec!["Ripgrep".to_owned()]);
+    // A phrase that only appears as scattered characters is refused, so the
+    // protection cannot be satisfied character by character.
+    raw["target"]["protected"] = json!("search Ripgrep");
+    assert_contract_error(&raw, "protected pattern");
+}
+
+#[test]
+fn negative_or_nonfinite_target_budgets_fail_closed() {
+    let mut raw = example_raw();
+    raw["target"]["max_chars"] = json!(-1);
+    assert_contract_error(&raw, "max_chars must be a non-negative integer");
+
+    let mut raw = example_raw();
+    raw["target"]["max_growth"] = json!("nan");
+    assert_contract_error(&raw, "max_growth must be a finite non-negative number");
+
+    let mut raw = example_raw();
+    raw["target"]["max_growth"] = json!(-0.5);
+    assert_contract_error(&raw, "max_growth must be a finite non-negative number");
 }
 
 #[test]

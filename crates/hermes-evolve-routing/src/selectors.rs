@@ -245,7 +245,7 @@ pub fn tokenize(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Cached per-catalog ranking index.
+/// Built BM25 postings structure for one catalog.
 #[derive(Clone, Debug)]
 struct RankedIndex {
     names: Vec<String>,
@@ -256,11 +256,16 @@ struct RankedIndex {
     first: Vec<String>,
 }
 
-/// Cache entry keyed by catalog entries and field list.
+/// Cache entry keyed by the catalog fields that feed one ranking index.
 #[derive(Clone, Debug)]
 struct CachedIndex {
-    entries: Vec<SkillEntry>,
+    /// Field names the index was built over.
     fields: Vec<String>,
+    /// Per-entry key of the fields the ranking index reads: the name plus
+    /// each selected field, in canonical order. Fields the index never reads
+    /// (for example the body under the default field set) are neither copied
+    /// nor compared.
+    keys: Vec<Vec<String>>,
     index: Rc<RankedIndex>,
 }
 
@@ -372,13 +377,24 @@ impl LexicalSelector {
     }
 
     /// Returns the cached ranking index for a catalog and field list.
+    ///
+    /// A slot matches only when every entry still carries the same values in
+    /// every field the index reads. The comparison skips the fields the index
+    /// never consults, so a body edit cannot invalidate a name-and-description
+    /// index, and the hot lookup never scans skill bodies under the default
+    /// field set.
     fn index(&self, catalog: &SkillCatalog) -> Rc<RankedIndex> {
         {
             let cache = self.cache.borrow();
-            if let Some(found) = cache
-                .iter()
-                .find(|entry| entry.fields == self.fields && entry.entries == catalog.entries)
-            {
+            if let Some(found) = cache.iter().find(|entry| {
+                entry.fields == self.fields
+                    && entry.keys.len() == catalog.entries.len()
+                    && entry
+                        .keys
+                        .iter()
+                        .zip(&catalog.entries)
+                        .all(|(key, entry)| self.index_key_matches(key, entry))
+            }) {
                 return Rc::clone(&found.index);
             }
         }
@@ -388,11 +404,65 @@ impl LexicalSelector {
             cache.clear();
         }
         cache.push(CachedIndex {
-            entries: catalog.entries.clone(),
             fields: self.fields.clone(),
+            keys: catalog
+                .entries
+                .iter()
+                .map(|entry| self.index_key(entry))
+                .collect(),
             index: Rc::clone(&index),
         });
         index
+    }
+
+    /// Reports whether one field appears in the selector's field list.
+    fn uses_field(&self, field: &str) -> bool {
+        self.fields.iter().any(|visible| visible == field)
+    }
+
+    /// Builds the per-entry cache key of every field the index reads.
+    ///
+    /// The name is always part of the key because the ranking structure
+    /// stores it directly; each other field is included only when selected.
+    fn index_key(&self, entry: &SkillEntry) -> Vec<String> {
+        let mut key = Vec::with_capacity(4);
+        key.push(entry.name.clone());
+        if self.uses_field("description") {
+            key.push(entry.description.clone());
+        }
+        if self.uses_field("category") {
+            key.push(entry.category.clone());
+        }
+        if self.uses_field("body") {
+            key.push(entry.body.clone());
+        }
+        key
+    }
+
+    /// Reports whether a cached per-entry key still matches `entry`.
+    ///
+    /// The cached values are compared slot by slot without building a new
+    /// key, and the trailing length check keeps the walk honest should the
+    /// field list ever disagree with the stored layout.
+    fn index_key_matches(&self, cached: &[String], entry: &SkillEntry) -> bool {
+        let mut slot = 0_usize;
+        Self::cache_slot_matches(cached, &mut slot, &entry.name)
+            && (!self.uses_field("description")
+                || Self::cache_slot_matches(cached, &mut slot, &entry.description))
+            && (!self.uses_field("category")
+                || Self::cache_slot_matches(cached, &mut slot, &entry.category))
+            && (!self.uses_field("body")
+                || Self::cache_slot_matches(cached, &mut slot, &entry.body))
+            && slot == cached.len()
+    }
+
+    /// Compares one cached key slot against `value`, advancing the slot.
+    fn cache_slot_matches(cached: &[String], slot: &mut usize, value: &str) -> bool {
+        let Some(cached_value) = cached.get(*slot) else {
+            return false;
+        };
+        *slot += 1;
+        cached_value == value
     }
 
     /// Builds the BM25 postings structure for one catalog.
@@ -750,7 +820,7 @@ impl PredictionsSelector {
     /// Refuse scored rows recorded for other requests, another listing, or
     /// mixed arms or models.
     ///
-    /// Each matched row may carry the fields `routing order` records —
+    /// Each matched row may carry the fields `routing order` records:
     /// `dataset`, `catalog`, `arm`, `model` and `requested`. Every supplied
     /// `dataset` or `catalog` digest must equal the scored one, `arm` must
     /// agree across rows, and `requested`, when present, must equal `model`.

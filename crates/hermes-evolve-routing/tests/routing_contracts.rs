@@ -349,6 +349,48 @@ fn catalog_loads_documents_from_directory() {
 }
 
 #[test]
+fn catalog_rejects_anchors_hidden_by_block_scalars() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("skills");
+    // The quote inside the literal block scalar once desynchronized the
+    // hand-rolled scanner, hiding the anchor and alias on later lines.
+    let anchored = root.join("dev").join("anchored");
+    fs::create_dir_all(&anchored).unwrap();
+    fs::write(
+        anchored.join("SKILL.md"),
+        "---\nname: ghost\ndescription: |\n  keeps \" quotes loose\nextra: &anchor [1, 2]\nother: *anchor\n---\nbody\n",
+    )
+    .unwrap();
+    // A folded block scalar hides a merge key the same way, and the alias
+    // expands a nested map under it.
+    let merged = root.join("dev").join("merged");
+    fs::create_dir_all(&merged).unwrap();
+    fs::write(
+        merged.join("SKILL.md"),
+        "---\nname: merged\ndescription: >\n  folded \" text\nbase: &base\n  a: 1\nmerged:\n  <<: *base\n---\nbody\n",
+    )
+    .unwrap();
+    // A clean document with the same block-scalar shapes still loads.
+    let clean = root.join("dev").join("clean");
+    fs::create_dir_all(&clean).unwrap();
+    fs::write(
+        clean.join("SKILL.md"),
+        "---\nname: clean\ndescription: |\n  keeps \" quotes loose\n---\nbody\n",
+    )
+    .unwrap();
+
+    let loaded = SkillCatalog::from_skills_dir(&root).unwrap();
+    let names: Vec<&str> = loaded
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["clean"]);
+    let entry = loaded.get("clean").unwrap();
+    assert_eq!(entry.description, "keeps \" quotes loose");
+}
+
+#[test]
 fn catalog_refuses_symlinks_and_duplicate_names() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("dups");

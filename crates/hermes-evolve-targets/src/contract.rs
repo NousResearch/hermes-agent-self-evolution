@@ -263,10 +263,7 @@ fn coerce_float(value: &Value) -> Result<f64> {
 fn coerce_protected(value: &Value) -> Result<Vec<String>> {
     let items: Vec<Value> = match value {
         Value::Array(items) => items.clone(),
-        Value::String(text) => text
-            .chars()
-            .map(|character| Value::String(character.to_string()))
-            .collect(),
+        Value::String(text) => vec![Value::String(text.clone())],
         Value::Object(map) => map.keys().map(|key| Value::String(key.clone())).collect(),
         _ => return Err(malformed_missing("protected")),
     };
@@ -654,6 +651,16 @@ pub fn validate_suite(suite: &Suite) -> Result<()> {
     if trim_py(&target.text).is_empty() {
         return Err(TargetsError::Contract(
             "baseline target text is empty".to_owned(),
+        ));
+    }
+    if target.max_chars < 0 {
+        return Err(TargetsError::Contract(
+            "max_chars must be a non-negative integer".to_owned(),
+        ));
+    }
+    if !target.max_growth.is_finite() || target.max_growth < 0.0 {
+        return Err(TargetsError::Contract(
+            "max_growth must be a finite non-negative number".to_owned(),
         ));
     }
     for pattern in &target.protected {

@@ -1,25 +1,21 @@
 //! Skill catalog snapshots: the descriptions that compete in a shared listing.
 //!
-//! Document parsing is self-contained. YAML anchors, aliases, and merge keys
-//! are rejected before parsing so an untrusted document cannot expand into an
-//! unbounded structure.
+//! Document parsing reuses the shared strict frontmatter parser, so YAML
+//! anchors, aliases, merge keys, and block-scalar-hidden expansions are
+//! rejected before the YAML parser ever expands them: an untrusted document
+//! cannot decode into an unbounded structure.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use hermes_evolve_core::digest::sha256_str;
+use hermes_evolve_text::frontmatter::{parse_frontmatter_strict, split_frontmatter};
 use serde::{Deserialize, Serialize};
-use serde_yaml_ng::{Mapping, Value as YamlValue};
+use serde_json::{Map, Value};
 
 use crate::error::{Result, RoutingError};
-use crate::util::{json_string, python_list_repr, python_repr, read_bounded_text, split_lines};
+use crate::util::{json_string, python_list_repr, python_repr, python_truthy_json};
 
-/// Maximum raw YAML frontmatter size accepted before structural parsing.
-const MAX_YAML_BYTES: usize = 256 * 1024;
-/// Maximum number of YAML nodes accepted in one frontmatter mapping.
-const MAX_YAML_NODES: usize = 100_000;
-/// Maximum YAML nesting depth accepted in one frontmatter mapping.
-const MAX_YAML_DEPTH: usize = 128;
 /// Maximum number of skill documents collected from one directory tree.
 pub const MAX_CATALOG_FILES: usize = 10_000;
 /// Maximum directory depth visited when collecting skill documents.
@@ -111,6 +107,10 @@ impl SkillCatalog {
     }
 
     /// Looks up one entry by exact name.
+    ///
+    /// The scan is linear, matching the reference loader exactly. A hash index
+    /// would go stale because `entries` is a public field that callers can
+    /// rebuild or mutate after construction, so the always-correct scan stays.
     pub fn get(&self, name: &str) -> Option<&SkillEntry> {
         self.entries.iter().find(|entry| entry.name == name)
     }
@@ -255,26 +255,17 @@ fn load_skill_document(path: &Path, skills_dir: &Path) -> Result<Option<SkillEnt
             path.display()
         )));
     }
-    let raw = read_bounded_text(path, MAX_CATALOG_FILE_BYTES)?;
+    let raw = read_skill_document(path, MAX_CATALOG_FILE_BYTES)?;
     let (frontmatter, body) = split_frontmatter(&raw);
-    let Some(mapping) = parse_yaml_mapping(&frontmatter) else {
+    let Some(mapping) = parse_frontmatter_object(&frontmatter) else {
         return Ok(None);
     };
-    let mut name_value = None;
-    let mut description_value = None;
-    for (key, value) in &mapping {
-        if let YamlValue::String(key) = key {
-            if key == "name" {
-                name_value = Some(value);
-            } else if key == "description" {
-                description_value = Some(value);
-            }
-        }
-    }
-    let Some(name_source) = name_value.filter(|value| yaml_truthy(value)) else {
+    let name_value = mapping.get("name");
+    let description_value = mapping.get("description");
+    let Some(name_source) = name_value.filter(|value| python_truthy_json(value)) else {
         return Ok(None);
     };
-    let description_source = description_value.filter(|value| yaml_truthy(value));
+    let description_source = description_value.filter(|value| python_truthy_json(value));
     let relative = relative_components(path, skills_dir)?;
     let category = if relative.len() > 2 {
         relative[0].clone()
@@ -282,9 +273,9 @@ fn load_skill_document(path: &Path, skills_dir: &Path) -> Result<Option<SkillEnt
         String::new()
     };
     Ok(Some(SkillEntry {
-        name: yaml_text(name_source).trim().to_owned(),
+        name: frontmatter_text(name_source).trim().to_owned(),
         description: description_source
-            .map_or_default(yaml_text)
+            .map_or_default(frontmatter_text)
             .trim()
             .to_owned(),
         category,
@@ -293,172 +284,73 @@ fn load_skill_document(path: &Path, skills_dir: &Path) -> Result<Option<SkillEnt
     }))
 }
 
-/// Splits a document into frontmatter text and trimmed body.
-fn split_frontmatter(raw: &str) -> (String, String) {
-    let lines = split_lines(raw);
-    let mut start = 0;
-    while start < lines.len() && lines[start].trim().is_empty() {
-        start += 1;
-    }
-    if start >= lines.len() || lines[start].trim() != "---" {
-        return (String::new(), raw.trim().to_owned());
-    }
-    for (index, line) in lines.iter().enumerate().skip(start + 1) {
-        if line.trim() == "---" {
-            let frontmatter = lines[start + 1..index].join("\n");
-            let body = lines[index + 1..].join("\n").trim().to_owned();
-            return (frontmatter, body);
-        }
-    }
-    (String::new(), raw.trim().to_owned())
+/// Reads a bounded UTF-8 skill document without following symbolic links.
+///
+/// The pre-check keeps the reference refusal text for a symlinked document.
+/// The shared no-follow open additionally refuses a leaf swapped for a link
+/// between the two calls; swapping an ancestor directory inside that window
+/// is a residual of the shared opener that this layer does not close.
+fn read_skill_document(path: &Path, max_file_bytes: usize) -> Result<String> {
+    let bytes = hermes_evolve_core::fs::read_regular_file_bounded(path, max_file_bytes)
+        .map_err(|error| skill_read_error(path, max_file_bytes, error))?;
+    String::from_utf8(bytes)
+        .map_err(|error| RoutingError::Value(format!("{}: invalid UTF-8: {error}", path.display())))
 }
 
-/// Parses frontmatter YAML into a mapping, returning `None` on any problem.
-fn parse_yaml_mapping(frontmatter: &str) -> Option<Mapping> {
-    if frontmatter.is_empty()
-        || frontmatter.len() > MAX_YAML_BYTES
-        || has_disallowed_yaml_construct(frontmatter)
-    {
-        return None;
+/// Converts a no-follow read failure into the reference error text.
+///
+/// The shared opener reports ancestor symlink traversal, a leaf swapped
+/// for a link, and non-regular leaves all as `InvalidInput`. The re-check
+/// below names the actual reason so a FIFO or directory is never reported
+/// as a symlink. A regular, missing, or symlinked leaf at re-check time
+/// means the refusal came from an ancestor component or a swapped link,
+/// which keeps the reference symlink text.
+fn skill_read_error(path: &Path, max_file_bytes: usize, error: std::io::Error) -> RoutingError {
+    match error.kind() {
+        std::io::ErrorKind::InvalidData => RoutingError::Value(format!(
+            "{}: file exceeds {max_file_bytes} bytes",
+            path.display()
+        )),
+        std::io::ErrorKind::InvalidInput => {
+            let non_regular = match std::fs::symlink_metadata(path) {
+                Ok(metadata) => {
+                    let file_type = metadata.file_type();
+                    !file_type.is_file() && !file_type.is_symlink()
+                }
+                Err(_) => false,
+            };
+            let reason = if non_regular {
+                "refusing non-regular file"
+            } else {
+                "refusing symlink"
+            };
+            RoutingError::Value(format!("{reason}: {}", path.display()))
+        }
+        _ => RoutingError::Io(error),
     }
-    let parsed: YamlValue = serde_yaml_ng::from_str(frontmatter).ok()?;
-    if !yaml_within_limits(&parsed) {
-        return None;
-    }
-    match parsed {
-        YamlValue::Mapping(mapping) => Some(mapping),
+}
+
+/// Parses frontmatter YAML into an object, returning `None` on any problem.
+///
+/// The shared strict parser rejects anchors, aliases, and merge keys before
+/// expansion, bounds the raw size at 256 KiB, and caps the produced node
+/// count and nesting depth, so every rejection path fails closed.
+fn parse_frontmatter_object(frontmatter: &str) -> Option<Map<String, Value>> {
+    match parse_frontmatter_strict(frontmatter) {
+        Ok(Value::Object(object)) => Some(object),
         _ => None,
     }
 }
 
-/// Rejects YAML anchors, aliases, and merge keys before parser expansion.
-fn has_disallowed_yaml_construct(input: &str) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut in_comment = false;
-    let mut prev_delim = true;
-    let bytes = input.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if in_comment {
-            if byte == b'\n' || byte == b'\r' {
-                in_comment = false;
-                prev_delim = true;
-            }
-            index += 1;
-            continue;
-        }
-        if in_single {
-            if byte == b'\'' {
-                if bytes.get(index + 1) == Some(&b'\'') {
-                    index += 2;
-                    continue;
-                }
-                in_single = false;
-                prev_delim = false;
-            }
-            index += 1;
-            continue;
-        }
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_double = false;
-                prev_delim = false;
-            }
-            index += 1;
-            continue;
-        }
-        match byte {
-            b'#' if prev_delim => in_comment = true,
-            b'\'' if prev_delim => in_single = true,
-            b'"' if prev_delim => in_double = true,
-            b'&' | b'*' if prev_delim => {
-                if let Some(&next) = bytes.get(index + 1)
-                    && !matches!(next, b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}')
-                {
-                    return true;
-                }
-                prev_delim = false;
-            }
-            b'<' if prev_delim && bytes.get(index + 1) == Some(&b'<') => {
-                let mut probe = index + 2;
-                while matches!(bytes.get(probe), Some(b' ' | b'\t')) {
-                    probe += 1;
-                }
-                if bytes.get(probe) == Some(&b':') {
-                    return true;
-                }
-                prev_delim = false;
-            }
-            b' ' | b'\t' | b'\r' | b'\n' | b':' | b',' | b'[' | b']' | b'{' | b'}' | b'-' => {
-                prev_delim = true;
-            }
-            _ => prev_delim = false,
-        }
-        index += 1;
-    }
-    false
-}
-
-/// Bounds the node count and nesting depth of a parsed YAML value.
-fn yaml_within_limits(root: &YamlValue) -> bool {
-    let mut stack: Vec<(&YamlValue, usize)> = vec![(root, 0)];
-    let mut nodes = 0usize;
-    while let Some((value, depth)) = stack.pop() {
-        if depth > MAX_YAML_DEPTH {
-            return false;
-        }
-        nodes += 1;
-        if nodes > MAX_YAML_NODES {
-            return false;
-        }
-        match value {
-            YamlValue::Sequence(items) => {
-                for item in items {
-                    stack.push((item, depth + 1));
-                }
-            }
-            YamlValue::Mapping(mapping) => {
-                for (key, item) in mapping {
-                    stack.push((key, depth + 1));
-                    stack.push((item, depth + 1));
-                }
-            }
-            YamlValue::Tagged(tagged) => stack.push((&tagged.value, depth + 1)),
-            _ => {}
-        }
-    }
-    true
-}
-
-/// Applies Python truthiness to a YAML value.
+/// Converts a parsed frontmatter value to the text Python's `str()` would
+/// produce.
 #[allow(clippy::float_cmp)]
-fn yaml_truthy(value: &YamlValue) -> bool {
+fn frontmatter_text(value: &Value) -> String {
     match value {
-        YamlValue::Null => false,
-        YamlValue::Bool(flag) => *flag,
-        YamlValue::Number(number) => number.as_f64().is_some_and(|float| float != 0.0),
-        YamlValue::String(text) => !text.is_empty(),
-        YamlValue::Sequence(items) => !items.is_empty(),
-        YamlValue::Mapping(mapping) => !mapping.is_empty(),
-        YamlValue::Tagged(tagged) => yaml_truthy(&tagged.value),
-    }
-}
-
-/// Converts a YAML scalar to the text Python's `str()` would produce.
-#[allow(clippy::float_cmp)]
-fn yaml_text(value: &YamlValue) -> String {
-    match value {
-        YamlValue::Null => "None".to_owned(),
-        YamlValue::Bool(true) => "True".to_owned(),
-        YamlValue::Bool(false) => "False".to_owned(),
-        YamlValue::Number(number) => {
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::Number(number) => {
             if let Some(value) = number.as_i64() {
                 value.to_string()
             } else if let Some(value) = number.as_u64() {
@@ -473,13 +365,12 @@ fn yaml_text(value: &YamlValue) -> String {
                 String::new()
             }
         }
-        YamlValue::String(text) => text.clone(),
-        YamlValue::Sequence(items) => {
-            let rendered: Vec<String> = items.iter().map(yaml_text).collect();
+        Value::String(text) => text.clone(),
+        Value::Array(items) => {
+            let rendered: Vec<String> = items.iter().map(frontmatter_text).collect();
             format!("[{}]", rendered.join(", "))
         }
-        YamlValue::Mapping(_) => "{}".to_owned(),
-        YamlValue::Tagged(tagged) => yaml_text(&tagged.value),
+        Value::Object(_) => "{}".to_owned(),
     }
 }
 
