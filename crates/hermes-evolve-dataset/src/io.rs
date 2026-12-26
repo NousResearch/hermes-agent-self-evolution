@@ -2,16 +2,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+use hermes_evolve_core::EvolutionError;
+use hermes_evolve_core::fs::{open_regular_readonly_no_follow, write_atomic};
 use serde_json::Value;
 
-use crate::audit::{audit_leakage_default, leakage_errors};
+use crate::audit::{audit_leakage_default_checked, leakage_errors};
 use crate::error::{DatasetError, Result};
 use crate::split::{
-    DEFAULT_TRAIN_RATIO, DEFAULT_VAL_RATIO, link_related, link_related_default, split_examples,
+    DEFAULT_TRAIN_RATIO, DEFAULT_VAL_RATIO, link_related, link_related_default_checked,
+    split_examples,
 };
 use crate::types::{DatasetSplit, EvalExample, Split, normalize_case};
 
@@ -19,6 +21,10 @@ use crate::types::{DatasetSplit, EvalExample, Split, normalize_case};
 pub const MAX_LINE_BYTES: usize = 1_048_576;
 /// Maximum examples accepted from one JSONL file by default.
 pub const MAX_EXAMPLES: usize = 1_000_000;
+/// Maximum bytes accepted from one JSONL file by default.
+pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum blank physical lines accepted from one JSONL file by default.
+pub const MAX_BLANK_LINES: usize = 100_000;
 
 /// Validation and size limits for JSONL loading.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +35,8 @@ pub struct JsonlLoadOptions {
     pub allow_empty: bool,
     /// Maximum bytes per physical line, including its line terminator.
     pub max_line_bytes: usize,
+    /// Maximum bytes accepted from the whole file.
+    pub max_file_bytes: usize,
     /// Maximum number of examples accepted from the file.
     pub max_examples: usize,
 }
@@ -39,6 +47,7 @@ impl Default for JsonlLoadOptions {
             skill: None,
             allow_empty: false,
             max_line_bytes: MAX_LINE_BYTES,
+            max_file_bytes: MAX_FILE_BYTES,
             max_examples: MAX_EXAMPLES,
         }
     }
@@ -91,15 +100,28 @@ pub fn load_jsonl_with_options(
             "max_line_bytes must be greater than zero".to_owned(),
         ));
     }
+    if options.max_file_bytes == 0 {
+        return Err(DatasetError::LimitExceeded(
+            "max_file_bytes must be greater than zero".to_owned(),
+        ));
+    }
     let mut examples = Vec::new();
     let mut first_lines: BTreeMap<String, usize> = BTreeMap::new();
+    let mut blank_lines = 0usize;
     let display = path.display();
     for_each_line(
         path,
         options.max_line_bytes,
+        options.max_file_bytes,
         |line_number: usize, line: &str| -> Result<()> {
             let trimmed = line.trim();
             if trimmed.is_empty() {
+                blank_lines += 1;
+                if blank_lines > MAX_BLANK_LINES {
+                    return Err(DatasetError::LimitExceeded(format!(
+                        "{display}: blank line count exceeds limit of {MAX_BLANK_LINES}"
+                    )));
+                }
                 return Ok(());
             }
             if examples.len() >= options.max_examples {
@@ -165,7 +187,7 @@ pub fn write_jsonl_with_options(
         return Err(DatasetError::EmptyInput(format!("{display}: no cases")));
     }
     let mut first_rows: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut lines = Vec::with_capacity(examples.len());
+    let mut payload: Vec<u8> = Vec::new();
     for (index, example) in examples.iter().enumerate() {
         let row_number = index + 1;
         if !example.case_id.is_empty()
@@ -183,20 +205,23 @@ pub fn write_jsonl_with_options(
                 "{display}: row {row_number}: line exceeds {limit} bytes"
             )));
         }
-        lines.push(line);
+        payload.extend_from_slice(line.as_bytes());
+        payload.push(b'\n');
     }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut file = File::create(path)?;
-    for line in lines {
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")?;
-    }
-    file.flush()?;
-    Ok(())
+    write_atomic_dataset(path, &payload)
+}
+
+/// Map the shared atomic-write error contract into dataset errors.
+fn write_atomic_dataset(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic(path, bytes).map_err(|error| match error {
+        EvolutionError::Io(error) => DatasetError::Io(error),
+        other => DatasetError::Validation(other.to_string()),
+    })
 }
 
 /// Read one named split from a directory of JSONL files.
@@ -241,7 +266,7 @@ pub fn load_dataset_dir(path: &Path) -> Result<DatasetSplit> {
     let mut found = false;
     for split in Split::ALL {
         let file = path.join(split.file_name());
-        if file.exists() {
+        if std::fs::symlink_metadata(&file).is_ok() {
             found = true;
             let examples = load_jsonl_with_skill(&file, None, true)?;
             *dataset.split_mut(split) = examples;
@@ -350,7 +375,7 @@ fn load_golden_dataset_with_mode(
         if require_complete {
             require_complete_splits(path)?
         } else {
-            path.join("train.jsonl").exists()
+            std::fs::symlink_metadata(path.join("train.jsonl")).is_ok()
         }
     } else {
         false
@@ -359,12 +384,12 @@ fn load_golden_dataset_with_mode(
         let mut dataset = DatasetSplit::default();
         for split in Split::ALL {
             let file = path.join(split.file_name());
-            if require_complete || file.exists() {
+            if require_complete || std::fs::symlink_metadata(&file).is_ok() {
                 let examples = load_jsonl_with_skill(&file, skill, true)?;
                 *dataset.split_mut(split) = examples;
             }
         }
-        let findings = audit_leakage_default(&dataset);
+        let findings = audit_leakage_default_checked(&dataset)?;
         let errors = leakage_errors(&findings);
         if strict && !errors.is_empty() {
             let preview: Vec<String> = errors
@@ -392,7 +417,7 @@ fn load_golden_dataset_with_mode(
     }
 
     let golden_file = resolve_golden_file(path);
-    if !golden_file.exists() {
+    if std::fs::symlink_metadata(&golden_file).is_err() {
         let display = golden_file.display();
         return Err(DatasetError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -400,7 +425,7 @@ fn load_golden_dataset_with_mode(
         )));
     }
     let examples = load_jsonl_with_skill(&golden_file, skill, false)?;
-    let linked = link_related_default(&examples);
+    let linked = link_related_default_checked(&examples)?;
     Ok(split_examples(
         &linked,
         DEFAULT_TRAIN_RATIO,
@@ -441,14 +466,20 @@ fn resolve_golden_file(path: &Path) -> PathBuf {
     }
 }
 
-fn for_each_line<F>(path: &Path, max_line_bytes: usize, mut visit: F) -> Result<()>
+fn for_each_line<F>(
+    path: &Path,
+    max_line_bytes: usize,
+    max_file_bytes: usize,
+    mut visit: F,
+) -> Result<()>
 where
     F: FnMut(usize, &str) -> Result<()>,
 {
-    let file = File::open(path)?;
+    let file = open_regular_readonly_no_follow(path)?;
     let mut reader = BufReader::new(file);
     let mut buffer: Vec<u8> = Vec::new();
     let mut line_number = 0usize;
+    let mut total_bytes = 0usize;
     loop {
         buffer.clear();
         line_number += 1;
@@ -461,10 +492,17 @@ where
                 }
                 let newline = chunk.iter().position(|&byte| byte == b'\n');
                 let take = newline.map_or(chunk.len(), |position| position + 1);
+                if total_bytes.saturating_add(take) > max_file_bytes {
+                    return Err(DatasetError::LimitExceeded(format!(
+                        "{}: file exceeds {max_file_bytes} bytes",
+                        path.display()
+                    )));
+                }
                 if buffer.len().saturating_add(take) > max_line_bytes {
                     None
                 } else {
                     buffer.extend_from_slice(&chunk[..take]);
+                    total_bytes = total_bytes.saturating_add(take);
                     Some((newline.is_some(), take))
                 }
             };

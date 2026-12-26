@@ -669,3 +669,39 @@ fn secret_helpers_are_consistent() {
     assert!(!contains_secret(concat!("to", "ken=abc")));
     assert_eq!(scrub_for_dataset(concat!(r"C:\Us", r"ers\Bob\x")), r"~\x");
 }
+
+#[test]
+fn validated_examples_scrub_rubrics_and_reject_credentials() {
+    let email = ["alice", "example.org"].join("@");
+    let rubric = format!("Reply to {email}\u{0007} with the summary");
+    let validated = validate_eval_example(
+        Some("summarize the report"),
+        Some(&rubric),
+        Some("medium"),
+        Some("summary"),
+    )
+    .unwrap();
+    assert!(!validated.expected_behavior.contains("alice"));
+    assert!(validated.expected_behavior.contains("<email>"));
+    assert!(!validated.expected_behavior.contains('\u{0007}'));
+
+    let secret = concat!("sk-", "ant-api03-abcdefghijklmnopqrstuvwxyz");
+    assert!(
+        validate_eval_example(
+            Some(&format!("use {secret} to call the API")),
+            Some("rubric"),
+            Some("easy"),
+            Some("cat"),
+        )
+        .is_none()
+    );
+    assert!(
+        validate_eval_example(
+            Some("task text"),
+            Some(&format!("rubric with {secret}")),
+            Some("easy"),
+            Some("cat"),
+        )
+        .is_none()
+    );
+}

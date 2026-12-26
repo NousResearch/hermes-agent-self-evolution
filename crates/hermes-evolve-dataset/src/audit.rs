@@ -7,7 +7,7 @@ use hermes_evolve_core::pyrand::PyRandom;
 
 use crate::error::{DatasetError, Result};
 use crate::types::{
-    AuditReport, DatasetSplit, DiversityReport, EvalExample, KIND_CASE_REFERENCE,
+    AuditReport, DatasetSplit, DiversityReport, EvalExample, KIND_AUDIT_ERROR, KIND_CASE_REFERENCE,
     KIND_DUPLICATE_ID, KIND_DUPLICATE_INPUT, KIND_NEAR_DUPLICATE, KIND_SHARED_GROUP, LabelCoverage,
     LabelKind, LeakageFinding, PreviousExposure, RepeatedTask, SamplingComparison, SamplingSummary,
     Split, SplitBalance, exact_target, label_kind,
@@ -18,14 +18,14 @@ pub const NEAR_DUPLICATE_THRESHOLD: f64 = 0.9;
 /// Alias of [`NEAR_DUPLICATE_THRESHOLD`] matching the reference name.
 pub const NEAR_DUPLICATE: f64 = NEAR_DUPLICATE_THRESHOLD;
 
-/// Split text into lowercase Unicode word tokens.
+/// Split text into lowercase Unicode word tokens using the shared case fold.
 pub fn tokenize(text: &str) -> BTreeSet<String> {
-    word_tokens(&text.to_lowercase()).into_iter().collect()
+    word_tokens(&casefold(text)).into_iter().collect()
 }
 
-/// Normalize text to lowercase word tokens joined by single spaces.
+/// Normalize text to case-folded word tokens joined by single spaces.
 pub fn normalized_input(text: &str) -> String {
-    word_tokens(&text.to_lowercase()).join(" ")
+    word_tokens(&casefold(text)).join(" ")
 }
 
 /// Return the case-folded word sequence used to detect repeated tasks.
@@ -53,6 +53,18 @@ pub fn similarity(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f64 {
 /// Maximum number of near-duplicate pairs materialized by [`near_pairs`].
 pub const MAX_NEAR_PAIRS: usize = 250_000;
 
+/// Maximum token-set similarity comparisons performed by [`visit_near_pairs`].
+pub const MAX_NEAR_COMPARISONS: usize = 2_000_000;
+
+/// Maximum case-reference pairs collected for one corpus.
+pub const MAX_CASE_REFERENCES: usize = 1_000_000;
+
+/// Maximum examples used for pairwise diversity distances.
+///
+/// Larger datasets still report total counts and category entropy; only the
+/// quadratic pairwise metrics are bounded.
+pub const MAX_DIVERSITY_PAIRWISE_ITEMS: usize = 2_000;
+
 /// Stream candidate `(previous, current, score)` near-duplicate pairs without
 /// materializing all pairs in memory.
 pub(crate) fn visit_near_pairs(
@@ -65,6 +77,7 @@ pub(crate) fn visit_near_pairs(
             "similarity threshold must be in [0, 1]".to_owned(),
         ));
     }
+    let mut comparisons = 0usize;
     let mut frequency: BTreeMap<&str, usize> = BTreeMap::new();
     for row in tokens {
         for word in row {
@@ -99,6 +112,12 @@ pub(crate) fn visit_near_pairs(
             }
             found.into_iter().collect()
         };
+        comparisons = comparisons.saturating_add(candidates.len());
+        if comparisons > MAX_NEAR_COMPARISONS {
+            return Err(DatasetError::LimitExceeded(format!(
+                "near-duplicate comparison count exceeds limit of {MAX_NEAR_COMPARISONS}"
+            )));
+        }
         for previous in candidates {
             let score = similarity(&tokens[previous], row);
             if score >= threshold {
@@ -113,6 +132,12 @@ pub(crate) fn visit_near_pairs(
 }
 
 /// Find `(previous, current, score)` pairs meeting the Jaccard threshold.
+///
+/// # Errors
+///
+/// Returns [`DatasetError::LimitExceeded`] when the pair or comparison cap is
+/// reached, and [`DatasetError::Validation`] when the threshold is outside
+/// `[0, 1]`.
 pub fn near_pairs(tokens: &[BTreeSet<String>], threshold: f64) -> Result<Vec<(usize, usize, f64)>> {
     let mut pairs = Vec::new();
     let mut overflow = false;
@@ -124,7 +149,7 @@ pub fn near_pairs(tokens: &[BTreeSet<String>], threshold: f64) -> Result<Vec<(us
         pairs.push((previous, current, score));
     })?;
     if overflow {
-        return Err(DatasetError::Validation(format!(
+        return Err(DatasetError::LimitExceeded(format!(
             "near-duplicate pair count exceeds limit of {MAX_NEAR_PAIRS}"
         )));
     }
@@ -132,12 +157,30 @@ pub fn near_pairs(tokens: &[BTreeSet<String>], threshold: f64) -> Result<Vec<(us
 }
 
 /// Return `(referenced, referring)` index pairs where an input mentions a case id.
+///
+/// Findings are capped at [`MAX_CASE_REFERENCES`]; use
+/// [`case_references_checked`] when a truncated result must be an error.
 pub fn case_references(examples: &[EvalExample]) -> Vec<(usize, usize)> {
     let refs: Vec<&EvalExample> = examples.iter().collect();
     case_references_in(&refs)
 }
 
+/// Return case-reference pairs, failing when [`MAX_CASE_REFERENCES`] is exceeded.
+pub fn case_references_checked(examples: &[EvalExample]) -> Result<Vec<(usize, usize)>> {
+    let refs: Vec<&EvalExample> = examples.iter().collect();
+    case_references_internal(&refs, true)
+}
+
 pub(crate) fn case_references_in(examples: &[&EvalExample]) -> Vec<(usize, usize)> {
+    case_references_internal(examples, false).unwrap_or_default()
+}
+
+/// Index case identifiers by their first character so scanning text only
+/// probes identifiers that can start at the current position.
+fn case_references_internal(
+    examples: &[&EvalExample],
+    enforce_limit: bool,
+) -> Result<Vec<(usize, usize)>> {
     let mut ids: BTreeMap<String, usize> = BTreeMap::new();
     for (index, example) in examples.iter().enumerate() {
         if example.case_id.chars().count() >= 4 {
@@ -145,24 +188,35 @@ pub(crate) fn case_references_in(examples: &[&EvalExample]) -> Vec<(usize, usize
         }
     }
     if ids.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let mut patterns: Vec<(&str, usize)> = ids
-        .iter()
-        .map(|(case_id, index)| (case_id.as_str(), *index))
-        .collect();
-    patterns.sort_by_key(|(case_id, _)| Reverse(case_id.chars().count()));
+    let mut patterns: BTreeMap<char, Vec<(&str, usize)>> = BTreeMap::new();
+    for (case_id, index) in &ids {
+        let Some(first) = case_id.chars().next() else {
+            continue;
+        };
+        patterns
+            .entry(first)
+            .or_default()
+            .push((case_id.as_str(), *index));
+    }
+    for candidates in patterns.values_mut() {
+        candidates.sort_by_key(|(case_id, _)| Reverse(case_id.chars().count()));
+    }
 
     let mut references = Vec::new();
-    for (referring, example) in examples.iter().enumerate() {
+    'referring: for (referring, example) in examples.iter().enumerate() {
         let text = example.task_input.as_str();
         let mut start = 0usize;
         while start < text.len() {
+            let Some(ch) = text[start..].chars().next() else {
+                break;
+            };
             let before = text[..start].chars().next_back();
             let before_ok = before.is_none_or(|ch| !word_or_hyphen(ch));
             let mut matched: Option<(usize, usize)> = None;
-            if before_ok {
-                for &(case_id, referenced) in &patterns {
+            if before_ok && let Some(candidates) = patterns.get(&ch) {
+                for &(case_id, referenced) in candidates {
                     if text[start..].starts_with(case_id) {
                         let end = start + case_id.len();
                         let after = text[end..].chars().next();
@@ -176,17 +230,22 @@ pub(crate) fn case_references_in(examples: &[&EvalExample]) -> Vec<(usize, usize
             if let Some((length, referenced)) = matched {
                 if referenced != referring {
                     references.push((referenced, referring));
+                    if references.len() >= MAX_CASE_REFERENCES {
+                        if enforce_limit {
+                            return Err(DatasetError::LimitExceeded(format!(
+                                "case-reference count exceeds limit of {MAX_CASE_REFERENCES}"
+                            )));
+                        }
+                        break 'referring;
+                    }
                 }
                 start += length;
             } else {
-                let Some(ch) = text[start..].chars().next() else {
-                    break;
-                };
                 start += ch.len_utf8();
             }
         }
     }
-    references
+    Ok(references)
 }
 
 /// List cross-split leaks: shared identifiers or groups, identical or
@@ -224,8 +283,13 @@ pub fn audit_leakage(dataset: &DatasetSplit, threshold: f64) -> Result<Vec<Leaka
     };
 
     let mut findings = Vec::new();
-    let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut seen: BTreeMap<(String, String), [Option<usize>; 3]> = BTreeMap::new();
     for (index, (split, example)) in named.iter().enumerate() {
+        let slot = match split {
+            Split::Train => 0usize,
+            Split::Val => 1,
+            Split::Holdout => 2,
+        };
         let mut keys: Vec<(&str, String)> =
             vec![(KIND_DUPLICATE_INPUT, normalized_input(&example.task_input))];
         if !example.case_id.is_empty() {
@@ -236,26 +300,37 @@ pub fn audit_leakage(dataset: &DatasetSplit, threshold: f64) -> Result<Vec<Leaka
         }
         for (kind, value) in keys {
             let map_key = (kind.to_owned(), value);
-            if let Some(&first) = seen.get(&map_key) {
-                let origin = named[first].0;
-                if origin != *split {
-                    let left = location(first);
-                    let right = location(index);
-                    findings.push(LeakageFinding {
-                        kind: kind.to_owned(),
-                        key: format!("{left} / {right}"),
-                        splits: sorted_split_names(origin, *split),
-                        similarity: None,
-                    });
-                }
-            } else {
-                seen.insert(map_key, index);
+            let slots = seen.entry(map_key).or_insert([None; 3]);
+            if slots[slot].is_some() {
+                continue;
             }
+            for (other, first) in slots.iter().enumerate() {
+                if other == slot {
+                    continue;
+                }
+                let Some(first) = *first else {
+                    continue;
+                };
+                let (left, right) = if other < slot {
+                    (first, index)
+                } else {
+                    (index, first)
+                };
+                let origin = named[left].0;
+                let destination = named[right].0;
+                findings.push(LeakageFinding {
+                    kind: kind.to_owned(),
+                    key: format!("{} / {}", location(left), location(right)),
+                    splits: sorted_split_names(origin, destination),
+                    similarity: None,
+                });
+            }
+            slots[slot] = Some(index);
         }
     }
 
     let refs: Vec<&EvalExample> = named.iter().map(|(_, example)| *example).collect();
-    for (first, second) in case_references_in(&refs) {
+    for (first, second) in case_references_internal(&refs, true)? {
         let first_split = named[first].0;
         let second_split = named[second].0;
         if first_split != second_split {
@@ -295,8 +370,28 @@ pub fn audit_leakage(dataset: &DatasetSplit, threshold: f64) -> Result<Vec<Leaka
 }
 
 /// List cross-split leaks with the default near-duplicate threshold.
+///
+/// Errors are represented as a single hard [`KIND_AUDIT_ERROR`] finding so a
+/// caller that only renders a report still fails closed. Strict callers should
+/// use [`audit_leakage_default_checked`], which returns the underlying error.
 pub fn audit_leakage_default(dataset: &DatasetSplit) -> Vec<LeakageFinding> {
-    audit_leakage(dataset, NEAR_DUPLICATE_THRESHOLD).unwrap_or_default()
+    audit_leakage_default_checked(dataset).unwrap_or_else(|error| vec![audit_error_finding(&error)])
+}
+
+/// List cross-split leaks with the default threshold, propagating audit errors.
+pub fn audit_leakage_default_checked(dataset: &DatasetSplit) -> Result<Vec<LeakageFinding>> {
+    audit_leakage(dataset, NEAR_DUPLICATE_THRESHOLD)
+}
+
+/// Represent a failed audit as a hard finding so clean-looking reports cannot
+/// hide it.
+fn audit_error_finding(error: &DatasetError) -> LeakageFinding {
+    LeakageFinding {
+        kind: KIND_AUDIT_ERROR.to_owned(),
+        key: error.to_string(),
+        splits: Vec::new(),
+        similarity: None,
+    }
 }
 
 /// Filter findings down to hard errors, excluding near-duplicate warnings.
@@ -416,11 +511,20 @@ pub fn straddling_groups(dataset: &DatasetSplit) -> Vec<String> {
 }
 
 /// Return cross-split `shared_group` findings for explicit groups.
+///
+/// A failed audit yields a hard [`KIND_AUDIT_ERROR`] finding instead of an
+/// empty list; [`group_overlap_findings_checked`] returns the error.
 pub fn group_overlap_findings(dataset: &DatasetSplit) -> Vec<LeakageFinding> {
-    audit_leakage_default(dataset)
+    group_overlap_findings_checked(dataset)
+        .unwrap_or_else(|error| vec![audit_error_finding(&error)])
+}
+
+/// Return cross-split `shared_group` findings, propagating audit errors.
+pub fn group_overlap_findings_checked(dataset: &DatasetSplit) -> Result<Vec<LeakageFinding>> {
+    Ok(audit_leakage_default_checked(dataset)?
         .into_iter()
         .filter(|finding| finding.kind == KIND_SHARED_GROUP)
-        .collect()
+        .collect())
 }
 
 /// Reject any explicit group that appears in more than one split.
@@ -599,12 +703,28 @@ pub fn compare_sampling(examples: &[EvalExample], k: usize, trials: usize) -> Sa
 }
 
 /// Audit split sizes, groups, repeated tasks, leakage, and diversity.
+///
+/// A failed leakage audit is reported as a hard [`KIND_AUDIT_ERROR`] finding
+/// with `ok == false`; [`audit_dataset_checked`] returns the underlying error.
 pub fn audit_dataset(dataset: &DatasetSplit) -> AuditReport {
-    let leakage = audit_leakage_default(dataset);
+    audit_dataset_checked(dataset).unwrap_or_else(|error| AuditReport {
+        ok: false,
+        repeated_tasks: repeated_tasks(dataset),
+        splits: dataset.counts(),
+        linked_groups: dataset.linked_groups(),
+        diversity: DiversityReport::default(),
+        leakage: vec![audit_error_finding(&error)],
+        previous_exposure: None,
+    })
+}
+
+/// Audit split sizes, groups, repeated tasks, leakage, and diversity.
+pub fn audit_dataset_checked(dataset: &DatasetSplit) -> Result<AuditReport> {
+    let leakage = audit_leakage_default_checked(dataset)?;
     let repeats = repeated_tasks(dataset);
     let errors = leakage_errors(&leakage);
     let straddling = straddling_groups(dataset);
-    AuditReport {
+    Ok(AuditReport {
         ok: errors.is_empty() && repeats.is_empty() && straddling.is_empty(),
         repeated_tasks: repeats,
         splits: dataset.counts(),
@@ -612,7 +732,7 @@ pub fn audit_dataset(dataset: &DatasetSplit) -> AuditReport {
         diversity: diversity_report(&dataset.all_examples()),
         leakage,
         previous_exposure: None,
-    }
+    })
 }
 
 /// Ensure every `exact:` or `json:` label in a dataset resolves to a target.
@@ -644,7 +764,7 @@ pub fn validate_dataset(dataset: &DatasetSplit) -> Result<()> {
             repeats.len()
         )));
     }
-    let findings = audit_leakage_default(dataset);
+    let findings = audit_leakage_default_checked(dataset)?;
     let errors = leakage_errors(&findings);
     if !errors.is_empty() {
         let preview: Vec<String> = errors
@@ -760,28 +880,32 @@ fn diversity_for_refs(examples: &[&EvalExample]) -> DiversityReport {
     };
     let toks: Vec<BTreeSet<String>> = examples
         .iter()
+        .take(MAX_DIVERSITY_PAIRWISE_ITEMS)
         .map(|example| tokenize(&example.task_input))
         .collect();
-    let mut distances = Vec::new();
-    for (left_index, left_tokens) in toks.iter().enumerate() {
-        for right_tokens in toks.iter().skip(left_index + 1) {
-            distances.push(1.0 - similarity(left_tokens, right_tokens));
+    let pairwise = toks.len();
+    let mut pair_count = 0usize;
+    let mut sum = 0.0_f64;
+    let mut min_distance = f64::INFINITY;
+    let mut near_duplicate_pairs = 0usize;
+    for left_index in 0..pairwise {
+        for right_index in (left_index + 1)..pairwise {
+            let distance = 1.0 - similarity(&toks[left_index], &toks[right_index]);
+            pair_count += 1;
+            sum += distance;
+            if distance < min_distance {
+                min_distance = distance;
+            }
+            if distance <= 1.0 - NEAR_DUPLICATE_THRESHOLD {
+                near_duplicate_pairs += 1;
+            }
         }
     }
-    let mean_distance = if distances.is_empty() {
-        0.0
+    let (mean_distance, min_distance) = if pair_count == 0 {
+        (0.0, 0.0)
     } else {
-        distances.iter().sum::<f64>() / as_f64(distances.len())
+        (sum / as_f64(pair_count), min_distance)
     };
-    let min_distance = if distances.is_empty() {
-        0.0
-    } else {
-        distances.iter().copied().fold(f64::INFINITY, f64::min)
-    };
-    let near_duplicate_pairs = distances
-        .iter()
-        .filter(|&&distance| distance <= 1.0 - NEAR_DUPLICATE_THRESHOLD)
-        .count();
     let difficulties: Vec<String> = examples
         .iter()
         .map(|example| example.difficulty.clone())

@@ -1,11 +1,9 @@
 //! Internal helpers shared by the ingestion modules.
 
+use std::collections::BinaryHeap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 
 use num_traits::ToPrimitive;
 use serde_json::Value;
@@ -36,8 +34,11 @@ fn too_large_error(path: &Path, max_bytes: usize) -> IngestError {
 }
 
 /// Opens `path` after rejecting files whose metadata length exceeds `max_bytes`.
+///
+/// Opens go through the shared no-follow helper, so leaf or ancestor symbolic
+/// links, FIFOs, and other non-regular files fail closed without blocking.
 pub(crate) fn open_bounded_file(path: &Path, max_bytes: usize) -> Result<File> {
-    let file = File::open(path)?;
+    let file = hermes_evolve_core::fs::open_regular_readonly_no_follow(path)?;
     let metadata = file.metadata()?;
     if metadata.len() > u64_like(max_bytes) {
         return Err(too_large_error(path, max_bytes));
@@ -47,14 +48,13 @@ pub(crate) fn open_bounded_file(path: &Path, max_bytes: usize) -> Result<File> {
 
 /// Reads a whole file into memory, failing once it grows past `max_bytes`.
 pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
-    let file = open_bounded_file(path, max_bytes)?;
-    let mut bytes = Vec::new();
-    let mut reader = file.take(u64_like(max_bytes).saturating_add(1));
-    reader.read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(too_large_error(path, max_bytes));
+    match hermes_evolve_core::fs::read_regular_file_bounded(path, max_bytes) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            Err(too_large_error(path, max_bytes))
+        }
+        Err(error) => Err(IngestError::Io(error)),
     }
-    Ok(bytes)
 }
 
 /// Reads a whole UTF-8 file into memory, failing when it exceeds `max_bytes`.
@@ -173,9 +173,8 @@ fn refusing_symlink(path: &Path) -> io::Error {
 /// Reads a regular UTF-8 file without following symbolic links.
 ///
 /// Returns `Ok(None)` when the file, or one of its parent directories, does not
-/// exist. Ancestor or leaf symbolic links, non-regular files, identity changes
-/// between metadata lookup and open, oversized files, and invalid UTF-8 all
-/// fail closed.
+/// exist. Ancestor or leaf symbolic links, non-regular files such as FIFOs,
+/// oversized files, and invalid UTF-8 all fail closed.
 pub(crate) fn read_regular_string_no_follow(
     path: &Path,
     max_bytes: usize,
@@ -185,35 +184,13 @@ pub(crate) fn read_regular_string_no_follow(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(IngestError::Io(error)),
     }
-    let lstat_metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
+    let file = match hermes_evolve_core::fs::open_regular_readonly_no_follow(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(IngestError::Io(error)),
     };
-    if !lstat_metadata.file_type().is_file() {
-        return Err(IngestError::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{}: not a regular file", path.display()),
-        )));
-    }
-    let file = fs::OpenOptions::new().read(true).open(path)?;
-    let fd_metadata = file.metadata()?;
-    if !fd_metadata.file_type().is_file() {
-        return Err(IngestError::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{}: not a regular file", path.display()),
-        )));
-    }
-    #[cfg(unix)]
-    {
-        if lstat_metadata.dev() != fd_metadata.dev() || lstat_metadata.ino() != fd_metadata.ino() {
-            return Err(IngestError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{}: file changed during open", path.display()),
-            )));
-        }
-    }
-    if fd_metadata.len() > u64_like(max_bytes) {
+    let metadata = file.metadata()?;
+    if metadata.len() > u64_like(max_bytes) {
         return Err(too_large_error(path, max_bytes));
     }
     let mut bytes = Vec::new();
@@ -243,12 +220,102 @@ pub(crate) fn is_regular_file_no_symlink(path: &Path) -> bool {
     })
 }
 
+/// Directory entry ordered by file name for deterministic bounded discovery.
+struct RetainedDirEntry {
+    key: std::ffi::OsString,
+    entry: fs::DirEntry,
+}
+
+impl PartialEq for RetainedDirEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl Eq for RetainedDirEntry {}
+
+impl Ord for RetainedDirEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key.cmp(&other.key)
+    }
+}
+
+impl PartialOrd for RetainedDirEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Lists directory entries without following symlinks, capped by [`MAX_DIR_FILES`].
+///
+/// Entries are ordered by file name. The cap keeps the lexicographically first
+/// entries even when the underlying directory iterator itself is unsorted, so
+/// discovery is deterministic and memory stays bounded.
 pub(crate) fn read_dir_entries_bounded(directory: &Path) -> Vec<fs::DirEntry> {
     let Ok(entries) = fs::read_dir(directory) else {
         return Vec::new();
     };
-    entries.flatten().take(MAX_DIR_FILES).collect()
+    let mut retained: BinaryHeap<RetainedDirEntry> = BinaryHeap::new();
+    for entry in entries.flatten() {
+        let candidate = RetainedDirEntry {
+            key: entry.file_name(),
+            entry,
+        };
+        if retained.len() < MAX_DIR_FILES {
+            retained.push(candidate);
+            continue;
+        }
+        let replace = retained
+            .peek()
+            .is_some_and(|largest| candidate.key < largest.key);
+        if replace {
+            let _ = retained.pop();
+            retained.push(candidate);
+        }
+    }
+    let mut selected = retained.into_vec();
+    selected.sort_by(|left, right| left.key.cmp(&right.key));
+    selected
+        .into_iter()
+        .map(|retained| retained.entry)
+        .collect()
+}
+
+/// Remove C0/C1 control characters that have no place in persisted text.
+///
+/// Tab, newline, and carriage return are retained so multi-line rubrics keep
+/// their shape; every other control code is dropped.
+pub(crate) fn strip_control_characters(text: &str) -> String {
+    text.chars()
+        .filter(|character| !is_disallowed_control(*character))
+        .collect()
+}
+
+/// Report whether a character is a control code removed from persisted text.
+fn is_disallowed_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0000}'..='\u{0008}'
+            | '\u{000b}'
+            | '\u{000c}'
+            | '\u{000e}'..='\u{001f}'
+            | '\u{007f}'..='\u{009f}'
+    )
+}
+
+/// Clamp split ratios into `[0, 1]` with train plus val at most one.
+pub(crate) fn clamp_split_ratios(train_ratio: f64, val_ratio: f64) -> (f64, f64) {
+    let train = if train_ratio.is_finite() {
+        train_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let val = if val_ratio.is_finite() {
+        val_ratio.clamp(0.0, 1.0 - train)
+    } else {
+        0.0
+    };
+    (train, val)
 }
 
 /// Reports whether `path` is inside `root` and no deeper than `max_depth`.

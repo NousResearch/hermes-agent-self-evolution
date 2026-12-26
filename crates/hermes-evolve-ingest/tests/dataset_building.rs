@@ -688,9 +688,17 @@ fn near_pairs_matches_exhaustive_jaccard() {
 
 #[test]
 fn near_pairs_caps_comparisons_and_results() {
-    assert_eq!(MAX_NEAR_PAIRS, 1_000);
+    assert_eq!(MAX_NEAR_PAIRS, 250_000);
     assert_eq!(MAX_NEAR_PAIR_COMPARISONS, 2_000_000);
-    let identical: Vec<BTreeSet<String>> = (0..50)
+    let cluster: Vec<BTreeSet<String>> = (0..46)
+        .map(|_| BTreeSet::from(["alpha".to_owned()]))
+        .collect();
+    assert_eq!(
+        near_pairs(&cluster, NEAR_DUPLICATE).unwrap().len(),
+        46 * 45 / 2
+    );
+
+    let identical: Vec<BTreeSet<String>> = (0..800)
         .map(|_| BTreeSet::from(["alpha".to_owned()]))
         .collect();
     let error = near_pairs(&identical, NEAR_DUPLICATE).unwrap_err();
@@ -1948,4 +1956,95 @@ fn eval_dataset_load_refuses_symlinked_split_and_ancestor_dir() {
     let loaded = EvalDataset::load(&real_dataset).unwrap();
     assert_eq!(loaded.train.len(), 1);
     assert_eq!(loaded.train[0].task_input, "x");
+}
+
+#[test]
+fn select_diverse_considers_the_whole_pool() {
+    let mut pool: Vec<EvalExample> = (0..MAX_DIVERSITY_ITEMS)
+        .map(|index| general_example(&format!("alpha{index}"), "golden").with_category("a"))
+        .collect();
+    pool.push(general_example("omega only", "golden").with_category("b"));
+    let selected = select_diverse(&pool, 2, 5);
+    let categories: BTreeSet<&str> = selected
+        .iter()
+        .map(|example| example.category.as_str())
+        .collect();
+    assert_eq!(
+        categories,
+        BTreeSet::from(["a", "b"]),
+        "selection must not silently drop entries past the diversity reporting cap"
+    );
+}
+
+#[test]
+fn synthetic_parse_redacts_pii_and_drops_secret_cases() {
+    let email = ["alice", "example.org"].join("@");
+    let second_email = ["bob", "example.net"].join("@");
+    let secret = concat!("sk-", "ant-api03-abcdefghijklmnopqrstuvwxyz");
+    let payload = json!([
+        {
+            "task_input": format!("Review /home/alice/project and mail {email}"),
+            "expected_behavior": format!("Reply to {second_email}\u{0007}"),
+            "difficulty": "easy",
+            "category": "review",
+        },
+        {
+            "task_input": format!("Use {secret} please"),
+            "expected_behavior": "never persisted",
+        }
+    ])
+    .to_string();
+    let examples = parse_synthetic_examples(&payload).unwrap();
+    assert_eq!(examples.len(), 1);
+    assert!(!examples[0].task_input.contains("alice"));
+    assert!(!examples[0].expected_behavior.contains("bob"));
+    assert!(examples[0].task_input.contains("<email>"));
+    assert!(examples[0].expected_behavior.contains("<email>"));
+    assert!(!examples[0].expected_behavior.contains('\u{0007}'));
+}
+
+#[cfg(unix)]
+#[test]
+fn provenance_write_refuses_symlink_targets() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = tempdir().unwrap();
+    let output = temporary.path().join("output");
+    fs::create_dir_all(&output).unwrap();
+    let outside = temporary.path().join("outside.jsonl");
+    fs::write(&outside, "unchanged\n").unwrap();
+    symlink(&outside, output.join("provenance.jsonl")).unwrap();
+    let dataset = EvalDataset {
+        train: vec![EvalExample::new("task", "b").with_group("g")],
+        ..EvalDataset::default()
+    };
+    let error = hermes_evolve_ingest::external_importers::write_provenance(&output, &dataset, None)
+        .unwrap_err();
+    assert!(error.to_string().contains("symlink"), "{error}");
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "unchanged\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn dataset_load_refuses_a_fifo_split_without_blocking() {
+    use std::process::Command;
+
+    let temporary = tempdir().unwrap();
+    let dataset_dir = temporary.path().join("dataset");
+    fs::create_dir_all(&dataset_dir).unwrap();
+    match Command::new("mkfifo")
+        .arg(dataset_dir.join("train.jsonl"))
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        _ => return,
+    }
+    let error = EvalDataset::load(&dataset_dir).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            IngestError::Io(io_error) if io_error.kind() == std::io::ErrorKind::InvalidInput
+        ),
+        "{error:?}"
+    );
 }
