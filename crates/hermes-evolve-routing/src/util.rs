@@ -256,8 +256,12 @@ pub(crate) fn is_word_byte(byte: u8) -> bool {
 }
 
 /// Opens a file and wraps it in a reader capped at `max_file_bytes + 1`.
+///
+/// The shared no-follow open refuses symlinked paths and non-regular files
+/// before any byte is read, and `O_NONBLOCK` on Unix keeps a hostile FIFO from
+/// blocking the open, so the byte cap is the only remaining bound to enforce.
 fn open_bounded(path: &Path, max_file_bytes: usize) -> Result<BufReader<Take<File>>> {
-    let file = File::open(path)?;
+    let file = hermes_evolve_core::fs::open_regular_readonly_no_follow(path)?;
     let metadata = file.metadata()?;
     let limit = u64::try_from(max_file_bytes).unwrap_or(u64::MAX);
     if metadata.len() > limit {

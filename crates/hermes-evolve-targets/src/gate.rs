@@ -706,6 +706,12 @@ pub fn gate(
 }
 
 /// Gate with one final candidate choice after alternatives have been scored.
+///
+/// The repick callback only names a text: whatever it returns is
+/// constraint-checked and scored here like any other contender, so outdated
+/// search scores can cost a promotion but never supply evidence. Every arm
+/// (baseline, alternatives, and the evolved text) is therefore scored fresh
+/// on validation inside this gate, mirroring the reference implementation.
 pub fn gate_with_repick<F>(
     suite: &Suite,
     splits: &Splits,

@@ -571,14 +571,31 @@ fn reflection_prompt(
     )
 }
 
-/// Extract the first `<text>...</text>` block, trimmed of surrounding whitespace.
+/// Opening delimiter of the proposal block in reflection exchanges.
+const TEXT_OPEN: &str = "<text>";
+/// Closing delimiter of the proposal block in reflection exchanges.
+const TEXT_CLOSE: &str = "</text>";
+
+/// Reports whether `text` contains a reflection-prompt delimiter marker.
+fn contains_text_markers(text: &str) -> bool {
+    text.contains(TEXT_OPEN) || text.contains(TEXT_CLOSE)
+}
+
+/// Extract the first `<text>...</text>` block, rejecting marker smuggling.
+///
+/// The content between the first opening and first closing delimiter must
+/// not contain any further marker: a model reply that embeds the delimiters
+/// cannot name its proposal unambiguously, so it is treated as a failed
+/// proposal, reported as a constraint violation, and retried.
 fn extract_tagged_text(source: &str) -> Option<String> {
-    const OPEN: &str = "<text>";
-    const CLOSE: &str = "</text>";
-    let open = source.find(OPEN)?;
-    let rest = &source[open + OPEN.len()..];
-    let close = rest.find(CLOSE)?;
-    Some(trim_py(&rest[..close]).to_owned())
+    let open = source.find(TEXT_OPEN)?;
+    let rest = &source[open + TEXT_OPEN.len()..];
+    let close = rest.find(TEXT_CLOSE)?;
+    let content = &rest[..close];
+    if contains_text_markers(content) {
+        return None;
+    }
+    Some(trim_py(content).to_owned())
 }
 
 /// Live proposer asking a reflection backend for one constrained revision.
@@ -626,7 +643,17 @@ impl LMProposer {
     }
 
     /// Ask the backend for a revision, retrying once with named violations.
+    ///
+    /// A current text that contains the prompt delimiters themselves is
+    /// refused before any request is sent: embedding it between `<text>` and
+    /// `</text>` would let the trailing content break out of the quoted
+    /// region and masquerade as instructions, so the proposal fails closed
+    /// and the parent text is kept.
     pub fn call(&mut self, current: &str, rows: &[FeedbackRow], suite: &Suite) -> Result<String> {
+        if contains_text_markers(current) {
+            self.rejected += 1;
+            return Ok(current.to_owned());
+        }
         let target = &suite.target;
         let limit = candidate_limit(target);
         let feedback = rows
@@ -1086,6 +1113,11 @@ fn warm_start_candidates(
     logger: &FileLogger,
     candidates: &mut Vec<Candidate>,
 ) -> Result<()> {
+    // The warm start is a Rust-port addition: the reference delegates the
+    // first candidate evaluation to the external optimizer. It runs only
+    // when one full train pass and one full validation pass still fit in the
+    // remaining budget; a tighter budget keeps every call for the seeded
+    // search loop instead of spending it on an unfinishable warm start.
     if train.is_empty() {
         return Ok(());
     }

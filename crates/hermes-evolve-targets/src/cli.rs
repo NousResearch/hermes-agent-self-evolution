@@ -538,6 +538,20 @@ fn validate_options(writer: &mut dyn Write, args: &CliArgs) -> Option<i32> {
             return Some(invalid(writer, "--out requires a non-empty path"));
         }
     }
+    if !args.request_timeout.is_finite() || args.request_timeout <= 0.0 {
+        return Some(invalid(
+            writer,
+            "--request-timeout requires a positive number of seconds",
+        ));
+    }
+    if let Some(limit) = args.max_wall_seconds
+        && (!limit.is_finite() || limit <= 0.0)
+    {
+        return Some(invalid(
+            writer,
+            "--max-wall-seconds requires a positive number of seconds",
+        ));
+    }
     for pin in [&args.served_task_model, &args.served_reflection_model] {
         if let Some(pin) = pin
             && (args.mode != Mode::Live || trim_py(pin).is_empty())
@@ -823,13 +837,16 @@ fn run_internal(argv: &[String], backend: Option<&dyn LiveBackend>, writer: &mut
             return INVALID;
         }
     };
+    // Options are validated before the suite is loaded or split, so an
+    // invalid flag combination can never trigger suite preparation or leave
+    // side effects behind.
+    if let Some(code) = validate_options(writer, &parsed) {
+        return code;
+    }
     let (suite, splits) = match prepare_suite(&parsed) {
         Ok(value) => value,
         Err(error) => return invalid(writer, &error.to_string()),
     };
-    if let Some(code) = validate_options(writer, &parsed) {
-        return code;
-    }
     let mut setup = if parsed.mode == Mode::Live {
         match setup_live(writer, &parsed, backend) {
             Ok(setup) => setup,
@@ -916,6 +933,21 @@ fn run_internal(argv: &[String], backend: Option<&dyn LiveBackend>, writer: &mut
 }
 
 /// Execute one command with output written to `writer`.
+///
+/// Exit codes follow the gate contract: `IMPROVED` (0) for a deployable
+/// improvement, `NO_IMPROVEMENT` (1) for a completed run without one, and
+/// `INVALID` (2) for help write failures, parse errors, invalid options,
+/// suite contract and symlink refusals, and incomplete evaluations. A
+/// symlinked suite is refused inside `prepare_suite` as a
+/// `TargetsError::Contract` "refusing symlink" error, serialized into the
+/// "invalid" report, and returned as code 2; the typed error itself does
+/// not cross the boundary, the integer code does. The outer `evolve
+/// targets` wrapper forwards that integer through its `from_i32` mapping,
+/// where 2 is the invalid/usage code, so the delegated path already exits
+/// 2. The wrapper still pre-checks symlinked inputs with its own plain
+/// message error, which currently exits 1; aligning that pre-check with
+/// this contract, and the contract tests that pin 1, belongs to the CLI
+/// lane that owns the wrapper.
 pub fn run_with_writer(argv: &[String], writer: &mut dyn Write) -> i32 {
     run_internal(argv, None, writer)
 }

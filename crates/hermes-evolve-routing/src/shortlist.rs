@@ -19,11 +19,23 @@ pub fn pool(lex: &LexicalSelector, query: &str, catalog: &SkillCatalog, k: usize
     if k == catalog.entries.len() {
         return catalog.clone();
     }
-    let names: Vec<String> = lex
-        .scores(query, catalog)
-        .into_iter()
+    pool_from_ranked(&lex.scores(query, catalog), catalog, k)
+}
+
+/// Builds a baseline pool from an existing lexical ranking.
+fn baseline_pool(ranked: &[(String, f64)], catalog: &SkillCatalog, k: usize) -> SkillCatalog {
+    if k == catalog.entries.len() {
+        return catalog.clone();
+    }
+    pool_from_ranked(ranked, catalog, k)
+}
+
+/// Restricts the catalog to the top `k` names of an existing ranking.
+fn pool_from_ranked(ranked: &[(String, f64)], catalog: &SkillCatalog, k: usize) -> SkillCatalog {
+    let names: Vec<String> = ranked
+        .iter()
         .take(k)
-        .map(|(name, _)| name)
+        .map(|(name, _)| name.clone())
         .collect();
     catalog.restrict(names)
 }
@@ -36,15 +48,25 @@ pub fn body_fill(
     catalog: &SkillCatalog,
     k: usize,
 ) -> Result<SkillCatalog> {
+    body_fill_from_ranked(&lex.scores(query, catalog), body, query, catalog, k)
+}
+
+/// Body fill over an existing lexical ranking.
+fn body_fill_from_ranked(
+    ranked: &[(String, f64)],
+    body: &LexicalSelector,
+    query: &str,
+    catalog: &SkillCatalog,
+    k: usize,
+) -> Result<SkillCatalog> {
     if k == 0 || k > catalog.entries.len() {
         return Err(RoutingError::Value("invalid shortlist width".to_owned()));
     }
-    let mut hits: Vec<String> = lex
-        .scores(query, catalog)
-        .into_iter()
+    let mut hits: Vec<String> = ranked
+        .iter()
         .take(k)
         .filter(|(_, score)| *score > 0.0)
-        .map(|(name, _)| name)
+        .map(|(name, _)| name.clone())
         .collect();
     if hits.len() < k {
         let seen: BTreeSet<String> = hits.iter().cloned().collect();
@@ -131,8 +153,11 @@ pub fn fill_audit(dataset: &RoutingDataset, catalog: &SkillCatalog, k: usize) ->
     let mut baseline_chars = 0usize;
     let mut filled_chars = 0usize;
     for example in &dataset.examples {
-        let filled = body_fill(&lex, &body, &example.query, catalog, k)?;
-        let base = pool(&lex, &example.query, catalog, k);
+        // One lexical ranking is shared by the baseline pool and the body
+        // fill, so each query is scored once instead of twice.
+        let ranked = lex.scores(&example.query, catalog);
+        let filled = body_fill_from_ranked(&ranked, &body, &example.query, catalog, k)?;
+        let base = baseline_pool(&ranked, catalog, k);
         changed += usize::from(base != filled);
         baseline_chars += base.listing().chars().count();
         filled_chars += filled.listing().chars().count();

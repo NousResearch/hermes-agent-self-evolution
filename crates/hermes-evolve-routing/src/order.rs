@@ -1,15 +1,14 @@
 //! Counterbalanced catalog-order stress test with same-order repeat controls.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::ops::Index;
 use std::path::Path;
+use std::rc::Rc;
 
 use hermes_evolve_core::PyRandom;
 use hermes_evolve_core::digest::sha256_str;
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::catalog::SkillCatalog;
 use crate::dataset::{RoutingDataset, RoutingExample};
@@ -18,7 +17,7 @@ use crate::evaluate::is_correct;
 use crate::selectors::{Decision, parse_selection, selection_prompt};
 use crate::shortlist::trace_model;
 use crate::surface::{Roster, SurfaceCoverage, coverage};
-use crate::util::{read_bounded_lines, split_lines, value_map};
+use crate::util::{parse_unique_json, read_bounded_lines, split_lines, value_map};
 
 /// Maximum order trace file size accepted from disk.
 pub const MAX_ORDER_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -28,7 +27,10 @@ pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ROWS: usize = 500_000;
 
 /// Planned request tuple: example, arm label, and visible catalog pool.
-pub type PlannedOrder = (RoutingExample, String, SkillCatalog);
+///
+/// Every row of one plan shares one of two reference-counted pools, so a
+/// large catalog is copied twice per plan instead of once per row.
+pub type PlannedOrder = (RoutingExample, String, Rc<SkillCatalog>);
 
 /// Summary of an order-stress replay.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -87,6 +89,7 @@ impl Index<&str> for OrderReport {
 ///
 /// Requests are shuffled with seed 401. Each request is repeated twice, with
 /// the original and reversed catalog order alternating on consecutive rows.
+/// The two pools are reference-counted and shared by every row.
 pub fn plan(dataset: &RoutingDataset, catalog: &SkillCatalog) -> Result<Vec<PlannedOrder>> {
     let mut examples = dataset.examples.clone();
     let ids: BTreeSet<&str> = examples.iter().map(|example| example.id.as_str()).collect();
@@ -98,11 +101,15 @@ pub fn plan(dataset: &RoutingDataset, catalog: &SkillCatalog) -> Result<Vec<Plan
     let mut rng = PyRandom::from_seed_i64(401);
     rng.shuffle(&mut examples);
     let reversed_entries: Vec<_> = catalog.entries.iter().rev().cloned().collect();
-    let reverse = SkillCatalog::new(reversed_entries)?;
+    let reverse = Rc::new(SkillCatalog::new(reversed_entries)?);
+    let original = Rc::new(catalog.clone());
     let mut planned = Vec::with_capacity(examples.len() * 4);
     for repeat in 0..2 {
         for (index, example) in examples.iter().enumerate() {
-            let mut pair = [("original", catalog.clone()), ("reverse", reverse.clone())];
+            let mut pair = [
+                ("original", Rc::clone(&original)),
+                ("reverse", Rc::clone(&reverse)),
+            ];
             if (index + repeat) % 2 == 1 {
                 pair.swap(0, 1);
             }
@@ -166,6 +173,19 @@ pub fn replay_with_prompt_and_roster(
         ));
     }
     let pin = dataset.digest();
+    // The plan alternates between exactly two shared pools; their digests are
+    // computed once instead of hashing the whole catalog on every row.
+    let first_pool = &planned[0].2;
+    let second_pool = &planned[1].2;
+    let first_digest = first_pool.digest();
+    let second_digest = second_pool.digest();
+    let pool_digest = |pool: &Rc<SkillCatalog>| -> &str {
+        if Rc::ptr_eq(pool, first_pool) {
+            first_digest.as_str()
+        } else {
+            second_digest.as_str()
+        }
+    };
     let mut bound = require_prompt;
     let mut first = true;
     let mut decisions: BTreeMap<String, BTreeMap<String, Decision>> = dataset
@@ -179,7 +199,7 @@ pub fn replay_with_prompt_and_roster(
         let same = row.as_object().is_some_and(|object| {
             object.get("id").and_then(Value::as_str) == Some(example.id.as_str())
                 && object.get("arm").and_then(Value::as_str) == Some(arm.as_str())
-                && object.get("catalog").and_then(Value::as_str) == Some(pool.digest().as_str())
+                && object.get("catalog").and_then(Value::as_str) == Some(pool_digest(pool))
                 && object.get("dataset").and_then(Value::as_str) == Some(pin.as_str())
         });
         if !same {
@@ -322,7 +342,7 @@ where
                 "order trace row count exceeds {MAX_ROWS}"
             )));
         }
-        rows.push(parse_unique_line(line.as_ref())?);
+        rows.push(parse_unique_json(line.as_ref())?);
     }
     Ok(rows)
 }
@@ -337,7 +357,7 @@ pub fn read_rows_from_path(path: &Path) -> Result<Vec<Value>> {
         MAX_ROWS,
         false,
         |_number, line| {
-            rows.push(parse_unique_line(line)?);
+            rows.push(parse_unique_json(line)?);
             Ok(())
         },
     )?;
@@ -347,101 +367,4 @@ pub fn read_rows_from_path(path: &Path) -> Result<Vec<Value>> {
 /// Parses JSONL rows from a text block, rejecting duplicate object keys.
 pub fn read_rows_text(text: &str) -> Result<Vec<Value>> {
     read_rows(split_lines(text))
-}
-
-/// Parses one JSON value while rejecting duplicate object keys.
-fn parse_unique_line(line: &str) -> Result<Value> {
-    match serde_json::from_str::<UniqueValue>(line) {
-        Ok(UniqueValue(value)) => Ok(value),
-        Err(error) => {
-            let message = error.to_string();
-            if message.starts_with("duplicate JSON key") {
-                Err(RoutingError::Value("duplicate JSON key".to_owned()))
-            } else {
-                Err(RoutingError::Json(error))
-            }
-        }
-    }
-}
-
-/// JSON value wrapper whose visitor rejects duplicate object keys.
-struct UniqueValue(Value);
-
-impl<'de> Deserialize<'de> for UniqueValue {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(UniqueVisitor)
-    }
-}
-
-/// Visitor that builds JSON values with unique object keys.
-struct UniqueVisitor;
-
-impl<'de> Visitor<'de> for UniqueVisitor {
-    type Value = UniqueValue;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON value with unique object keys")
-    }
-
-    fn visit_bool<E>(self, value: bool) -> std::result::Result<Self::Value, E> {
-        Ok(UniqueValue(Value::Bool(value)))
-    }
-
-    fn visit_i64<E>(self, value: i64) -> std::result::Result<Self::Value, E> {
-        Ok(UniqueValue(Value::Number(value.into())))
-    }
-
-    fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E> {
-        Ok(UniqueValue(Value::Number(value.into())))
-    }
-
-    fn visit_f64<E>(self, value: f64) -> std::result::Result<Self::Value, E> {
-        Ok(UniqueValue(
-            serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number),
-        ))
-    }
-
-    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        Ok(UniqueValue(Value::String(value.to_owned())))
-    }
-
-    fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E> {
-        Ok(UniqueValue(Value::String(value)))
-    }
-
-    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-        Ok(UniqueValue(Value::Null))
-    }
-
-    fn visit_seq<A>(self, mut sequence: A) -> std::result::Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        let mut values = Vec::new();
-        while let Some(UniqueValue(value)) = sequence.next_element::<UniqueValue>()? {
-            values.push(value);
-        }
-        Ok(UniqueValue(Value::Array(values)))
-    }
-
-    fn visit_map<A>(self, mut access: A) -> std::result::Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        let mut object = Map::new();
-        while let Some(key) = access.next_key::<String>()? {
-            if object.contains_key(&key) {
-                return Err(de::Error::custom("duplicate JSON key"));
-            }
-            let UniqueValue(value) = access.next_value::<UniqueValue>()?;
-            object.insert(key, value);
-        }
-        Ok(UniqueValue(Value::Object(object)))
-    }
 }
