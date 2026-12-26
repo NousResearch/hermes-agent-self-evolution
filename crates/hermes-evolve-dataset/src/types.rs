@@ -46,10 +46,12 @@ pub fn label_kind(expected_behavior: &str) -> LabelKind {
 
 /// Resolve a literal answer label to its comparison target.
 ///
+/// Leading whitespace is ignored so the label kind and resolved target agree.
 /// `exact:<answer>` returns the trimmed answer text. `json:<object>` returns a
 /// canonical compact JSON object with sorted keys, rejecting duplicate keys,
 /// non-integer numbers, and non-object roots. Any other text is rejected.
 pub fn exact_target(expected_behavior: &str) -> Result<String> {
+    let expected_behavior = expected_behavior.trim_start();
     if let Some(rest) = expected_behavior.strip_prefix("json:") {
         return hermes_evolve_core::digest::canonical_object(rest)
             .map_err(|error| DatasetError::Validation(error.to_string()));
@@ -367,6 +369,10 @@ pub const KIND_SHARED_GROUP: &str = "shared_group";
 pub const KIND_CASE_REFERENCE: &str = "case_reference";
 /// Finding kind for near-duplicate inputs, which is a warning.
 pub const KIND_NEAR_DUPLICATE: &str = "near_duplicate";
+/// Finding kind reported when an audit cannot complete.
+///
+/// This kind is a hard error: a report containing it never counts as clean.
+pub const KIND_AUDIT_ERROR: &str = "audit_error";
 
 /// One cross-split leakage finding.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -681,17 +687,26 @@ fn value_is_nonempty(value: Option<&Value>) -> bool {
     }
 }
 
+/// Normalize a `must_include` / `must_avoid` value into whole labels.
+///
+/// A JSON string is one label, never a sequence of single-character labels, so
+/// overlapping strings do not produce phantom contradictions.
 fn label_set(value: Option<&Value>) -> BTreeSet<String> {
     match value {
         Some(Value::Array(items)) => items
             .iter()
             .filter_map(Value::as_str)
             .map(|item| item.trim().to_lowercase())
+            .filter(|item| !item.is_empty())
             .collect(),
-        Some(Value::String(text)) => text
-            .chars()
-            .map(|ch| ch.to_string().trim().to_lowercase())
-            .collect(),
+        Some(Value::String(text)) => {
+            let label = text.trim().to_lowercase();
+            if label.is_empty() {
+                BTreeSet::new()
+            } else {
+                BTreeSet::from([label])
+            }
+        }
         _ => BTreeSet::new(),
     }
 }

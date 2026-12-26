@@ -14,21 +14,23 @@ use serde_json::{Value, json};
 use tempfile::tempdir;
 
 use hermes_evolve_dataset::audit::{
-    audit_dataset, audit_leakage_default, balance_summary, compare_sampling,
+    MAX_NEAR_COMPARISONS, MAX_NEAR_PAIRS, NEAR_DUPLICATE_THRESHOLD, audit_dataset, audit_leakage,
+    audit_leakage_default, audit_leakage_default_checked, balance_summary, compare_sampling,
     dedupe_near_duplicates_default, diversity_report, label_coverage, leakage_errors,
-    repeated_tasks, select_diverse, straddling_groups, task_vote_key, validate_dataset,
-    validate_exact_labels, validate_no_straddling_groups,
+    normalized_input, repeated_tasks, select_diverse, straddling_groups, task_vote_key,
+    validate_dataset, validate_exact_labels, validate_no_straddling_groups,
 };
 use hermes_evolve_dataset::error::DatasetError;
 use hermes_evolve_dataset::io::{
-    JsonlLoadOptions, JsonlWriteOptions, MAX_LINE_BYTES, load_dataset_dir,
+    JsonlLoadOptions, JsonlWriteOptions, MAX_BLANK_LINES, MAX_LINE_BYTES, load_dataset_dir,
     load_golden_dataset_with_history, load_jsonl, load_jsonl_with_options, load_split,
     load_split_named, require_complete_splits, save_dataset, write_jsonl, write_jsonl_with_options,
 };
-use hermes_evolve_dataset::split::link_related_default;
-use hermes_evolve_dataset::split::split_examples;
+use hermes_evolve_dataset::split::{
+    link_related_default, link_related_default_checked, split_examples, split_examples_checked,
+};
 use hermes_evolve_dataset::types::{
-    DatasetSplit, EvalExample, Split, SplitCounts, exact_target, normalize_case,
+    DatasetSplit, EvalExample, KIND_AUDIT_ERROR, Split, SplitCounts, exact_target, normalize_case,
 };
 
 fn sample(task: &str) -> EvalExample {
@@ -861,4 +863,222 @@ fn synthetic_invalid_group_is_not_silently_ungrouped() {
         .unwrap_err();
     assert!(matches!(&error, IngestError::SyntheticDataset(_)));
     assert!(error.to_string().contains("group must be a string"));
+}
+
+fn near_limit_dataset(rows: usize, shared_words: usize) -> DatasetSplit {
+    let base = (0..shared_words)
+        .map(|index| format!("w{index}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let train: Vec<EvalExample> = (0..rows / 2)
+        .map(|index| sample(&format!("{base} u{index}")))
+        .collect();
+    let holdout: Vec<EvalExample> = (rows / 2..rows)
+        .map(|index| sample(&format!("{base} u{index}")))
+        .collect();
+    DatasetSplit {
+        train,
+        holdout,
+        ..DatasetSplit::default()
+    }
+}
+
+fn assert_leakage_audit_fails_closed(dataset: &DatasetSplit, message: &str) {
+    let error = audit_leakage(dataset, NEAR_DUPLICATE_THRESHOLD).unwrap_err();
+    assert!(matches!(&error, DatasetError::LimitExceeded(_)));
+    assert!(
+        error.to_string().contains(message),
+        "unexpected audit error: {error}"
+    );
+
+    let findings = audit_leakage_default(dataset);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, KIND_AUDIT_ERROR);
+    assert_eq!(leakage_errors(&findings).len(), 1);
+}
+
+#[test]
+fn leakage_audit_fails_closed_when_near_pair_limit_is_exceeded() {
+    let rows = 710usize;
+    let comparisons = rows * (rows - 1) / 2;
+    assert!(comparisons > MAX_NEAR_PAIRS);
+    assert!(comparisons < MAX_NEAR_COMPARISONS);
+    let dataset = near_limit_dataset(rows, 20);
+
+    assert_leakage_audit_fails_closed(&dataset, "pair count");
+    assert!(audit_leakage_default_checked(&dataset).is_err());
+    assert!(!audit_dataset(&dataset).ok);
+}
+
+#[test]
+fn leakage_audit_fails_closed_when_near_comparison_limit_is_exceeded() {
+    let rows = 2002usize;
+    assert!(rows * (rows - 1) / 2 > MAX_NEAR_COMPARISONS);
+    // Nine shared tokens plus one unique token put two words in every prefix
+    // while keeping each pair below the 0.9 similarity threshold, so the
+    // comparison cap fires without any pair finding.
+    let dataset = near_limit_dataset(rows, 9);
+
+    assert_leakage_audit_fails_closed(&dataset, "comparison count");
+}
+
+#[test]
+fn three_way_duplicate_reports_every_split_pair() {
+    let dataset = DatasetSplit {
+        train: vec![sample("shared task phrase")],
+        val: vec![sample("shared task phrase")],
+        holdout: vec![sample("shared task phrase")],
+    };
+    let findings = audit_leakage_default(&dataset);
+    assert_eq!(findings.len(), 3);
+    assert!(
+        findings
+            .iter()
+            .all(|finding| finding.kind == "duplicate_input")
+    );
+    let keys: Vec<&str> = findings
+        .iter()
+        .map(|finding| finding.key.as_str())
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            "train:1 / val:1",
+            "train:1 / holdout:1",
+            "val:1 / holdout:1"
+        ]
+    );
+    assert!(validate_dataset(&dataset).is_err());
+}
+
+#[test]
+fn normalized_inputs_share_the_case_fold() {
+    assert_eq!(
+        normalized_input("Straße im Bericht"),
+        normalized_input("STRASSE IM BERICHT")
+    );
+    let dataset = DatasetSplit {
+        train: vec![sample("Straße im Bericht")],
+        holdout: vec![sample("STRASSE IM BERICHT")],
+        ..DatasetSplit::default()
+    };
+    let findings = audit_leakage_default(&dataset);
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|finding| finding.kind == "duplicate_input")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn case_identifiers_link_related_examples() {
+    let mut first = sample("first unrelated task");
+    first.case_id = "case-7".to_owned();
+    let mut second = sample("second unrelated task");
+    second.case_id = "case-7".to_owned();
+    let linked = link_related_default_checked(&[first, second]).unwrap();
+    assert_eq!(linked[0].group, linked[1].group);
+    assert!(!linked[0].group.is_empty());
+    let split = split_examples(&linked, 0.5, 0.25, 0);
+    assert_eq!(split.train.len(), 2);
+}
+
+#[test]
+fn exact_target_and_label_sets_use_whole_strings() {
+    assert_eq!(exact_target("  exact:17").unwrap(), "17");
+    assert_eq!(
+        exact_target(" \t json:{\"limit\":17}").unwrap(),
+        "{\"limit\":17}"
+    );
+    let row = json!({
+        "task_input": "label task",
+        "expected": {"must_include": "free space", "must_avoid": "free"}
+    });
+    assert!(normalize_case(&row, "row:1").is_ok());
+    let conflict = json!({
+        "task_input": "label task",
+        "expected": {"must_include": "free space", "must_avoid": "free space"}
+    });
+    assert!(normalize_case(&conflict, "row:2").is_err());
+}
+
+#[test]
+fn checked_split_rejects_invalid_ratios() {
+    let rows: Vec<EvalExample> = (0..8)
+        .map(|index| sample(&format!("task {index}")))
+        .collect();
+    assert!(split_examples_checked(&rows, 0.5, 0.25, 0).is_ok());
+    assert!(split_examples_checked(&rows, f64::NAN, 0.25, 0).is_err());
+    assert!(split_examples_checked(&rows, -0.1, 0.25, 0).is_err());
+    assert!(split_examples_checked(&rows, 0.8, 0.5, 0).is_err());
+    let clamped = split_examples(&rows, f64::NAN, f64::INFINITY, 0);
+    assert_eq!(clamped.len(), rows.len());
+}
+
+#[cfg(unix)]
+#[test]
+fn jsonl_io_refuses_symlinks_and_fifos() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("target.jsonl");
+    let original = vec![sample("original task")];
+    write_jsonl(&target, &original).unwrap();
+    let before = fs::read_to_string(&target).unwrap();
+
+    let link = dir.path().join("link.jsonl");
+    symlink(&target, &link).unwrap();
+    assert!(matches!(
+        load_jsonl(&link),
+        Err(DatasetError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput
+    ));
+    assert!(write_jsonl(&link, &[sample("replacement task")]).is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), before);
+
+    let real_dir = dir.path().join("real-dir");
+    fs::create_dir(&real_dir).unwrap();
+    write_jsonl(&real_dir.join("golden.jsonl"), &original).unwrap();
+    let linked_dir = dir.path().join("linked-dir");
+    symlink(&real_dir, &linked_dir).unwrap();
+    assert!(load_dataset_dir(&linked_dir).is_err());
+
+    let fifo = dir.path().join("events.jsonl");
+    match Command::new("mkfifo").arg(&fifo).status() {
+        Ok(status) if status.success() => {}
+        _ => return,
+    }
+    assert!(matches!(
+        load_jsonl(&fifo),
+        Err(DatasetError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput
+    ));
+    assert!(write_jsonl(&fifo, &original).is_err());
+}
+
+#[test]
+fn jsonl_file_and_blank_line_bounds_fail_closed() {
+    let dir = tempdir().unwrap();
+    let oversized_file = dir.path().join("oversized-file.jsonl");
+    fs::write(&oversized_file, "x".repeat(100)).unwrap();
+    let options = JsonlLoadOptions {
+        allow_empty: true,
+        max_file_bytes: 32,
+        ..JsonlLoadOptions::default()
+    };
+    assert!(matches!(
+        load_jsonl_with_options(&oversized_file, &options),
+        Err(DatasetError::LimitExceeded(_))
+    ));
+
+    let blank = dir.path().join("blank.jsonl");
+    fs::write(&blank, "\n".repeat(MAX_BLANK_LINES + 1)).unwrap();
+    let options = JsonlLoadOptions {
+        allow_empty: true,
+        ..JsonlLoadOptions::default()
+    };
+    let error = load_jsonl_with_options(&blank, &options).unwrap_err();
+    assert!(matches!(&error, DatasetError::LimitExceeded(_)));
+    assert!(error.to_string().contains("blank line"));
 }

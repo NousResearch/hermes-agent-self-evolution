@@ -19,10 +19,12 @@ use serde_json::{Map, Value};
 
 use crate::error::{IngestError, Result};
 use crate::pyjson;
+use crate::session_import::{contains_extra_secret, contains_primary_secret, scrub_for_dataset};
 use crate::util::{
-    byte_prefix, char_count, count_to_f64, f64_to_count, is_word_or_hyphen, json_f64, json_usize,
-    next_after_toward_zero, read_bounded_string, read_regular_string_no_follow,
-    reject_symlink_components, round_decimals, u64_like,
+    byte_prefix, char_count, clamp_split_ratios, count_to_f64, f64_to_count, is_word_or_hyphen,
+    json_f64, json_usize, next_after_toward_zero, read_bounded_string,
+    read_regular_string_no_follow, reject_symlink_components, round_decimals,
+    strip_control_characters, u64_like,
 };
 
 /// Valid difficulty labels for an evaluation example.
@@ -41,7 +43,11 @@ pub const MAX_JSON_RETRY_ATTEMPTS: usize = 64;
 pub const MAX_NEAR_PAIR_COMPARISONS: usize = 2_000_000;
 
 /// Maximum near-duplicate pairs returned by [`near_pairs`].
-pub const MAX_NEAR_PAIRS: usize = 1_000;
+///
+/// Large enough for dense clusters (a 46-row cluster is 1,035 pairs) while
+/// staying bounded; comparison work is independently capped by
+/// [`MAX_NEAR_PAIR_COMPARISONS`].
+pub const MAX_NEAR_PAIRS: usize = 250_000;
 
 /// Maximum examples accepted by [`diversity_report`].
 pub const MAX_DIVERSITY_ITEMS: usize = 2_000;
@@ -342,12 +348,16 @@ impl EvalDataset {
 }
 
 /// Deterministic, group-aware train/val/holdout split.
+///
+/// Non-finite or out-of-range ratios are clamped to `[0, 1]`, and the
+/// validation share is capped so train plus val never exceeds one.
 pub fn split_examples(
     examples: &[EvalExample],
     train_ratio: f64,
     val_ratio: f64,
     seed: i64,
 ) -> EvalDataset {
+    let (train_ratio, val_ratio) = clamp_split_ratios(train_ratio, val_ratio);
     let mut groups: BTreeMap<String, Vec<EvalExample>> = BTreeMap::new();
     for (index, example) in examples.iter().enumerate() {
         let key = if example.group.is_empty() {
@@ -479,6 +489,19 @@ fn as_text(value: Option<&Value>) -> String {
     }
 }
 
+/// Redact home paths and e-mail addresses and drop control characters from
+/// generated text before it can be persisted.
+fn sanitize_generated_text(text: &str) -> String {
+    scrub_for_dataset(&strip_control_characters(text))
+        .trim()
+        .to_owned()
+}
+
+/// Report whether generated text still contains a credential after redaction.
+fn generated_text_has_secret(text: &str) -> bool {
+    contains_primary_secret(text) || contains_extra_secret(text)
+}
+
 /// Parses generated `test_cases` JSON into deduplicated synthetic examples.
 pub fn parse_synthetic_examples(output: &str) -> Result<Vec<EvalExample>> {
     let Some(cases) = extract_json_array(output) else {
@@ -491,9 +514,12 @@ pub fn parse_synthetic_examples(output: &str) -> Result<Vec<EvalExample>> {
         let Some(object) = case.as_object() else {
             continue;
         };
-        let task_input = as_text(object.get("task_input"));
-        let expected_behavior = as_text(object.get("expected_behavior"));
+        let task_input = sanitize_generated_text(&as_text(object.get("task_input")));
+        let expected_behavior = sanitize_generated_text(&as_text(object.get("expected_behavior")));
         if task_input.is_empty() || expected_behavior.is_empty() {
+            continue;
+        }
+        if generated_text_has_secret(&task_input) || generated_text_has_secret(&expected_behavior) {
             continue;
         }
         if matches!(
@@ -504,25 +530,30 @@ pub fn parse_synthetic_examples(output: &str) -> Result<Vec<EvalExample>> {
                 "Synthetic case group must be a string".to_owned(),
             ));
         }
-        let difficulty_raw = as_text(object.get("difficulty")).to_lowercase();
+        let difficulty_raw =
+            sanitize_generated_text(&as_text(object.get("difficulty"))).to_lowercase();
         let difficulty = if VALID_DIFFICULTIES.contains(&difficulty_raw.as_str()) {
             difficulty_raw
         } else {
             "medium".to_owned()
         };
-        let category_raw = as_text(object.get("category"));
+        let category_raw = sanitize_generated_text(&as_text(object.get("category")));
         let category = if category_raw.is_empty() {
             "general".to_owned()
         } else {
             category_raw
         };
+        let group = sanitize_generated_text(&as_text(object.get("group")));
+        if generated_text_has_secret(&category) || generated_text_has_secret(&group) {
+            continue;
+        }
         examples.push(EvalExample {
             task_input,
             expected_behavior,
             difficulty,
             category,
             source: "synthetic".to_owned(),
-            group: as_text(object.get("group")),
+            group,
             ..EvalExample::default()
         });
     }
@@ -1782,11 +1813,13 @@ fn diversity_report_with_distance(
 }
 
 /// Seeded, category-stratified max-min selection of `k` examples.
+///
+/// Selection considers the whole pool. The `k`-bounded work is linear in the
+/// pool size per pick and never silently drops examples.
 pub fn select_diverse(examples: &[EvalExample], k: usize, seed: i64) -> Vec<EvalExample> {
     if k == 0 || examples.is_empty() {
         return Vec::new();
     }
-    let examples = &examples[..examples.len().min(MAX_DIVERSITY_ITEMS)];
     let mut distance = PairDistance::new(examples, false);
     select_diverse_with_distance(examples, k, seed, &mut distance)
 }

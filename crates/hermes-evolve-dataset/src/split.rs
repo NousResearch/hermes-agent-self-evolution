@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use hermes_evolve_core::pyrand::PyRandom;
 
 use crate::audit::{NEAR_DUPLICATE_THRESHOLD, case_references_in, normalized_input, tokenize};
-use crate::error::Result;
+use crate::error::{DatasetError, Result};
 use crate::types::{DatasetSplit, EvalExample};
 
 /// Default fraction of examples assigned to train.
@@ -21,7 +21,63 @@ pub const DEFAULT_VAL_RATIO: f64 = 0.25;
 /// seed train, val, and holdout so each is non-empty when at least three groups
 /// exist, and every remaining group goes to the split furthest below its target
 /// size. Ties prefer the earlier split in train, val, holdout order.
+///
+/// Non-finite or out-of-range ratios are clamped to `[0, 1]` and the
+/// validation split is capped so train plus val never exceeds one. Use
+/// [`split_examples_checked`] to reject invalid ratios instead.
 pub fn split_examples(
+    examples: &[EvalExample],
+    train_ratio: f64,
+    val_ratio: f64,
+    seed: i64,
+) -> DatasetSplit {
+    let (train_ratio, val_ratio) = clamp_ratios(train_ratio, val_ratio);
+    split_examples_inner(examples, train_ratio, val_ratio, seed)
+}
+
+/// Split examples after rejecting non-finite, out-of-range, or over-committed
+/// ratios.
+pub fn split_examples_checked(
+    examples: &[EvalExample],
+    train_ratio: f64,
+    val_ratio: f64,
+    seed: i64,
+) -> Result<DatasetSplit> {
+    validate_split_ratios(train_ratio, val_ratio)?;
+    Ok(split_examples_inner(examples, train_ratio, val_ratio, seed))
+}
+
+fn validate_split_ratios(train_ratio: f64, val_ratio: f64) -> Result<()> {
+    for (name, value) in [("train", train_ratio), ("val", val_ratio)] {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(DatasetError::Validation(format!(
+                "{name} ratio must be finite and in [0, 1]"
+            )));
+        }
+    }
+    if train_ratio + val_ratio > 1.0 + f64::EPSILON {
+        return Err(DatasetError::Validation(
+            "train and val ratios must not sum above one".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn clamp_ratios(train_ratio: f64, val_ratio: f64) -> (f64, f64) {
+    let train = if train_ratio.is_finite() {
+        train_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let val = if val_ratio.is_finite() {
+        val_ratio.clamp(0.0, 1.0 - train)
+    } else {
+        0.0
+    };
+    (train, val)
+}
+
+fn split_examples_inner(
     examples: &[EvalExample],
     train_ratio: f64,
     val_ratio: f64,
@@ -87,16 +143,24 @@ pub fn split_examples_default(examples: &[EvalExample], seed: i64) -> DatasetSpl
 
 /// Return copies whose `group` ties together cases that would leak.
 ///
-/// Cases are linked when they share an explicit group, have the same
-/// normalized input, are near-duplicates at `threshold`, or one case's input
-/// mentions another case identifier. Pass `None` to skip fuzzy near-duplicate
-/// links.
+/// Cases are linked when they share an explicit group or case identifier, have
+/// the same normalized input, are near-duplicates at `threshold`, or one case's
+/// input mentions another case identifier. Pass `None` to skip fuzzy
+/// near-duplicate links.
 pub fn link_related(examples: &[EvalExample], threshold: Option<f64>) -> Result<Vec<EvalExample>> {
     let mut parent: Vec<usize> = (0..examples.len()).collect();
     let mut first: BTreeMap<(char, String), usize> = BTreeMap::new();
     for (index, example) in examples.iter().enumerate() {
         if !example.group.is_empty() {
             let key = ('g', example.group.clone());
+            if let Some(&first_index) = first.get(&key) {
+                union(&mut parent, first_index, index);
+            } else {
+                first.insert(key, index);
+            }
+        }
+        if !example.case_id.is_empty() {
+            let key = ('c', example.case_id.clone());
             if let Some(&first_index) = first.get(&key) {
                 union(&mut parent, first_index, index);
             } else {
@@ -171,8 +235,18 @@ pub fn link_related(examples: &[EvalExample], threshold: Option<f64>) -> Result<
 }
 
 /// Link related examples using the default near-duplicate threshold.
+///
+/// The checked form propagates near-duplicate work-limit failures.
+pub fn link_related_default_checked(examples: &[EvalExample]) -> Result<Vec<EvalExample>> {
+    link_related(examples, Some(NEAR_DUPLICATE_THRESHOLD))
+}
+
+/// Link related examples using the default near-duplicate threshold.
+///
+/// This compatibility wrapper returns the input unchanged when linking fails;
+/// callers that must fail closed should use [`link_related_default_checked`].
 pub fn link_related_default(examples: &[EvalExample]) -> Vec<EvalExample> {
-    link_related(examples, Some(NEAR_DUPLICATE_THRESHOLD)).unwrap_or_else(|_| examples.to_vec())
+    link_related_default_checked(examples).unwrap_or_else(|_| examples.to_vec())
 }
 
 #[allow(clippy::cast_precision_loss)]

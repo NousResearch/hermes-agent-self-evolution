@@ -7,8 +7,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -31,7 +30,8 @@ use crate::session_import::contains_primary_secret;
 use crate::util::{
     MAX_FILE_BYTES, MAX_SKILL_BYTES, byte_prefix, char_count, char_prefix, is_directory_no_symlink,
     is_regular_file_no_symlink, is_truthy, json_usize, prefix_string, python_str_value,
-    read_bounded_bytes, read_bounded_string, read_dir_entries_bounded, within_depth,
+    read_bounded_bytes, read_bounded_string, read_dir_entries_bounded, strip_control_characters,
+    within_depth,
 };
 
 pub use crate::session_import::{
@@ -78,17 +78,22 @@ pub fn validate_eval_example(
     difficulty: Option<&str>,
     category: Option<&str>,
 ) -> Option<ValidatedEvalExample> {
-    let task_input = task_input?;
-    if task_input.trim().is_empty() {
+    let task_input = strip_control_characters(task_input?);
+    let task_trimmed = task_input.trim();
+    if task_trimmed.is_empty() {
         return None;
     }
-    let expected_behavior = expected_behavior?;
-    if expected_behavior.trim().is_empty() {
+    let expected_behavior = strip_control_characters(expected_behavior?);
+    let expected_trimmed = expected_behavior.trim();
+    if expected_trimmed.is_empty() {
+        return None;
+    }
+    if contains_secret(task_trimmed) || contains_secret(expected_trimmed) {
         return None;
     }
     let difficulty = match difficulty {
         Some(value) => {
-            let normalized = value.trim().to_lowercase();
+            let normalized = strip_control_characters(value).trim().to_lowercase();
             if VALID_DIFFICULTIES.contains(&normalized.as_str()) {
                 normalized
             } else {
@@ -97,17 +102,22 @@ pub fn validate_eval_example(
         }
         None => "medium".to_owned(),
     };
-    let category_trimmed = category.map_or_else(String::new, |value| value.trim().to_owned());
+    let category_trimmed = category.map_or_else(String::new, |value| {
+        strip_control_characters(value).trim().to_owned()
+    });
+    if contains_secret(&category_trimmed) {
+        return None;
+    }
     let category = if category_trimmed.is_empty() {
         "general".to_owned()
     } else {
         category_trimmed
     };
     Some(ValidatedEvalExample {
-        task_input: prefix_string(&scrub_for_dataset(task_input), 2000),
-        expected_behavior: expected_behavior.trim().to_owned(),
+        task_input: prefix_string(&scrub_for_dataset(task_trimmed), 2000),
+        expected_behavior: scrub_for_dataset(expected_trimmed),
         difficulty,
-        category,
+        category: scrub_for_dataset(&category),
     })
 }
 
@@ -391,6 +401,7 @@ impl CopilotImporter {
             }
             event_files.push(events_path);
         }
+        event_files.sort();
         let mut messages = Vec::new();
         for events_path in event_files {
             let parent = events_path.parent().unwrap_or(Path::new(""));
@@ -635,7 +646,9 @@ impl HermesSessionImporter {
     ) -> rusqlite::Result<Vec<SessionMessage>> {
         let conn = Connection::open_with_flags(
             db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         conn.busy_timeout(Duration::from_secs(10))?;
         conn.execute_batch("BEGIN")?;
@@ -716,6 +729,7 @@ impl HermesSessionImporter {
         let has_parent = session_columns.contains("parent_session_id");
         let mut roots: HashMap<String, String> = HashMap::new();
         let mut messages: Vec<SessionMessage> = Vec::new();
+        let mut message_statement = conn.prepare(&message_sql)?;
         for session_id in session_ids {
             if limit != 0 && messages.len() >= limit {
                 break;
@@ -728,8 +742,7 @@ impl HermesSessionImporter {
             };
             let mut pairer = TurnPairer::new(&session_key, remaining);
             {
-                let mut statement = conn.prepare(&message_sql)?;
-                let mapped = statement.query_map(
+                let mapped = message_statement.query_map(
                     rusqlite::params_from_iter(std::iter::once(session_id.clone())),
                     |row| {
                         let Some(role) = decode_role_ref(row.get_ref(0)?) else {
@@ -765,7 +778,7 @@ impl HermesSessionImporter {
             }
             let mut pairs = pairer.finish();
             if !pairs.is_empty() && has_parent {
-                let root = lineage_root(&conn, &session_key, &mut roots)?;
+                let root = lineage_root(&conn, &session_id, &mut roots)?;
                 if root != session_key {
                     for pair in &mut pairs {
                         pair.lineage_root = Some(root.clone());
@@ -812,7 +825,7 @@ impl HermesSessionImporter {
             };
             files.push((modified, path));
         }
-        files.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+        files.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
         let mut messages = Vec::new();
         for (_, session_file) in files {
             if !is_regular_file_no_symlink(&session_file) {
@@ -1184,28 +1197,29 @@ const MAX_SQLITE_LINEAGE_STEPS: usize = 1_024;
 
 fn lineage_root(
     conn: &Connection,
-    sid: &str,
+    sid: &SqlValue,
     roots: &mut HashMap<String, String>,
 ) -> rusqlite::Result<String> {
     let mut statement = conn.prepare("SELECT parent_session_id FROM sessions WHERE id = ?")?;
-    let mut current = sid.to_owned();
+    let mut current = sid.clone();
+    let mut current_key = sqlite_value_to_session_key(&current);
     let mut path: Vec<String> = Vec::new();
     let mut path_index: HashMap<String, usize> = HashMap::new();
-    while !roots.contains_key(&current) {
+    while !roots.contains_key(&current_key) {
         if path.len() >= MAX_SQLITE_LINEAGE_STEPS {
             break;
         }
-        if let Some(&start_index) = path_index.get(&current) {
+        if let Some(&start_index) = path_index.get(&current_key) {
             if let Some(minimum) = path[start_index..].iter().min() {
-                current.clone_from(minimum);
+                current_key.clone_from(minimum);
             }
             break;
         }
-        path_index.insert(current.clone(), path.len());
-        path.push(current.clone());
+        path_index.insert(current_key.clone(), path.len());
+        path.push(current_key.clone());
         let parent: Option<SqlValue> = statement
             .query_row(
-                rusqlite::params_from_iter(std::iter::once(SqlValue::Text(current.clone()))),
+                rusqlite::params_from_iter(std::iter::once(current.clone())),
                 |row| {
                     let value = row.get_ref(0)?;
                     Ok(value_ref_to_sql_bounded(value).unwrap_or(SqlValue::Null))
@@ -1215,10 +1229,13 @@ fn lineage_root(
         match parent {
             None | Some(SqlValue::Null) => break,
             Some(SqlValue::Text(text)) if text.is_empty() => break,
-            Some(other) => current = sqlite_value_to_session_key(&other),
+            Some(other) => {
+                current = other;
+                current_key = sqlite_value_to_session_key(&current);
+            }
         }
     }
-    let root = roots.get(&current).cloned().unwrap_or(current);
+    let root = roots.get(&current_key).cloned().unwrap_or(current_key);
     for key in path {
         roots.insert(key, root.clone());
     }
@@ -1802,6 +1819,22 @@ where
             _ => dataset.holdout.push(example.clone()),
         }
     }
+    let findings = crate::dataset_builder::audit_leakage(
+        &dataset,
+        Some(crate::dataset_builder::NEAR_DUPLICATE),
+    )?;
+    let errors = crate::dataset_builder::leakage_errors(&findings);
+    if !errors.is_empty() {
+        let preview: Vec<String> = errors
+            .iter()
+            .take(3)
+            .map(|finding| format!("{} {}", finding.kind, finding.key))
+            .collect();
+        return Err(IngestError::Validation(format!(
+            "external dataset leaks across splits: [{}]",
+            preview.join(", ")
+        )));
+    }
     dataset.save(options.output_path)?;
     if options.write_provenance {
         write_provenance(options.output_path, &dataset, Some(&filter.last_provenance))?;
@@ -1815,8 +1848,7 @@ pub fn write_provenance(
     dataset: &EvalDataset,
     provenance: Option<&BTreeMap<String, Value>>,
 ) -> Result<()> {
-    let file = File::create(output_path.join("provenance.jsonl"))?;
-    let mut writer = BufWriter::new(file);
+    let mut buffer = String::new();
     for split_name in ["train", "val", "holdout"] {
         let split = dataset.split(split_name).unwrap_or(&[]);
         for (index, example) in split.iter().enumerate() {
@@ -1836,11 +1868,27 @@ pub fn write_provenance(
                 map.insert("index".to_owned(), json_usize(index));
                 record = Value::Object(map);
             }
-            writeln!(writer, "{}", pyjson::dumps(&record, true, true))?;
+            buffer.push_str(&pyjson::dumps(&record, true, true));
+            buffer.push('\n');
         }
     }
-    writer.flush()?;
-    Ok(())
+    write_atomic_output(&output_path.join("provenance.jsonl"), buffer.as_bytes())
+}
+
+/// Map the shared atomic-write error contract into ingestion errors.
+fn write_atomic_output(path: &Path, bytes: &[u8]) -> Result<()> {
+    hermes_evolve_core::fs::write_atomic(path, bytes).map_err(|error| match error {
+        hermes_evolve_core::EvolutionError::Value(message)
+        | hermes_evolve_core::EvolutionError::InvalidSeed(message)
+        | hermes_evolve_core::EvolutionError::InvalidRange(message) => {
+            IngestError::Validation(message)
+        }
+        hermes_evolve_core::EvolutionError::FileNotFound(message) => {
+            IngestError::FileNotFound(message)
+        }
+        hermes_evolve_core::EvolutionError::Io(error) => IngestError::Io(error),
+        hermes_evolve_core::EvolutionError::Json(error) => IngestError::Json(error),
+    })
 }
 
 fn fallback_provenance(example: &EvalExample) -> Value {

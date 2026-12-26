@@ -19,7 +19,7 @@ use hermes_evolve_ingest::external_importers::{
     load_skill_text, message_text, pair_turns, parse_copilot_events, provenance_record,
     read_copilot_workspace,
 };
-use hermes_evolve_ingest::session_import::SessionMessage;
+use hermes_evolve_ingest::session_import::{MAX_LINE_BYTES, SessionMessage};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -96,6 +96,12 @@ fn primary_and_extra_secret_formats_are_detected() {
         concat!("-----BEGIN OPENSSH ", "PRIVATE ", "KEY-----"),
         concat!("api_", "k", "ey = ", "'abcd1234efgh5678ijkl'"),
         concat!("gl", "pat-abcdefghijklmnopqrst"),
+        concat!("AS", "IAABCDEFGHIJKLMNOP"),
+        concat!("gh", "s_abcdefghijklmnopqrstuvwx"),
+        concat!("xox", "c-1234567890-abcdef"),
+        concat!("xox", "e-1234567890-abcdef"),
+        concat!("-----BEGIN ", "PGP PRIVATE KEY BLOCK-----"),
+        concat!("api_key=", "YWJjZGVmZ2hpamtsbW5vcA=="),
     ];
     for text in positives {
         assert!(contains_secret(text), "expected secret in: {text}");
@@ -182,6 +188,17 @@ fn scrub_redacts_home_paths_and_emails() {
             "ers/dev/project/file"
         )),
         "~/project/file"
+    );
+    assert_eq!(
+        hermes_evolve_ingest::session_import::scrub_for_dataset(concat!(
+            "C:/Us",
+            "ers/dev/project/file"
+        )),
+        "~/project/file"
+    );
+    assert_eq!(
+        hermes_evolve_ingest::session_import::scrub_for_dataset(concat!("C:/Us", "ers/dev")),
+        "~"
     );
     assert!(!contains_secret(sample));
 }
@@ -1516,4 +1533,138 @@ fn copilot_legacy_skills_and_transcripts_refuse_symlinks() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn skill_category_discovery_is_lexicographically_deterministic() {
+    let temporary = tempdir().unwrap();
+    let skills = temporary.path().join("skills");
+    fs::create_dir_all(skills.join("z-category").join("shared-skill")).unwrap();
+    fs::write(
+        skills
+            .join("z-category")
+            .join("shared-skill")
+            .join("SKILL.md"),
+        "z body",
+    )
+    .unwrap();
+    fs::create_dir_all(skills.join("a-category").join("shared-skill")).unwrap();
+    fs::write(
+        skills
+            .join("a-category")
+            .join("shared-skill")
+            .join("SKILL.md"),
+        "a body",
+    )
+    .unwrap();
+
+    let (name, text) = load_skill_text("shared-skill", Some(&skills)).unwrap();
+    assert_eq!(name, "shared-skill");
+    assert_eq!(text, "a body");
+}
+
+#[test]
+fn oversized_transcript_line_closes_the_open_turn() {
+    let temporary = tempdir().unwrap();
+    let session = temporary.path().join("session.jsonl");
+    let mut body = String::new();
+    for value in [
+        claude_rec("user", json!("Please inspect the report"), "S1"),
+        claude_rec(
+            "assistant",
+            json!([{"type": "text", "text": "first reply"}]),
+            "S1",
+        ),
+    ] {
+        body.push_str(&value.to_string());
+        body.push('\n');
+    }
+    body.push_str(&"x".repeat(MAX_LINE_BYTES + 1));
+    body.push('\n');
+    body.push_str(
+        &claude_rec(
+            "assistant",
+            json!([{"type": "text", "text": "second reply"}]),
+            "S1",
+        )
+        .to_string(),
+    );
+    body.push('\n');
+    fs::write(&session, body).unwrap();
+
+    let is_secret = |text: &str| contains_secret(text);
+    let pairs = hermes_evolve_ingest::external_importers::parse_claude_project_session(
+        &session, "p", &is_secret,
+    );
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].task_input, "Please inspect the report");
+    assert_eq!(pairs[0].assistant_response.as_deref(), Some("first reply"));
+}
+
+#[cfg(unix)]
+#[test]
+fn state_db_symlink_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = tempdir().unwrap();
+    let real = temporary.path().join("state.db");
+    fs::write(&real, "not a database").unwrap();
+    let linked = temporary.path().join("linked.db");
+    symlink(&real, &linked).unwrap();
+    let importer = HermesSessionImporter::new().with_state_db(&linked);
+    assert!(importer.extract_messages(0).is_empty());
+    assert!(importer.extract_from_state_db(&linked, 0).is_empty());
+}
+
+#[test]
+fn integer_session_ids_resolve_lineage_roots() {
+    let temporary = tempdir().unwrap();
+    let db_path = temporary.path().join("state.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE sessions (id INTEGER PRIMARY KEY, parent_session_id INTEGER);
+         CREATE TABLE messages (
+             id INTEGER PRIMARY KEY,
+             session_id INTEGER,
+             role TEXT,
+             content TEXT,
+             tool_calls TEXT
+         );",
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions(id, parent_session_id) VALUES (1, NULL);
+         INSERT INTO sessions(id, parent_session_id) VALUES (2, 1);",
+    )
+    .unwrap();
+    for (session, prompt, reply) in [
+        (1_i64, "Please inspect the root report", "Root reply"),
+        (2_i64, "Please inspect the child report", "Child reply"),
+    ] {
+        conn.execute(
+            "INSERT INTO messages(session_id, role, content, tool_calls) VALUES (?1, 'user', ?2, '[]')",
+            rusqlite::params![session, prompt],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(session_id, role, content, tool_calls) VALUES (?1, 'assistant', ?2, '[]')",
+            rusqlite::params![session, reply],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let importer = HermesSessionImporter::new().with_state_db(&db_path);
+    let messages = importer.extract_from_state_db(&db_path, 0);
+    assert_eq!(messages.len(), 2);
+    let child = messages
+        .iter()
+        .find(|message| message.session_id.as_deref() == Some("2"))
+        .unwrap();
+    let root = messages
+        .iter()
+        .find(|message| message.session_id.as_deref() == Some("1"))
+        .unwrap();
+    assert_eq!(child.lineage_root.as_deref(), Some("1"));
+    assert_eq!(group_key(child), group_key(root));
 }
