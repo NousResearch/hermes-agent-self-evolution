@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::frontmatter::{
-    collapse_whitespace, frontmatter_field_text, parse_frontmatter, parse_frontmatter_strict,
-    split_frontmatter, split_lines,
+    collapse_whitespace, frontmatter_field_text, parse_frontmatter_strict, split_frontmatter,
+    split_lines,
 };
 
 /// Identifier of the size budget check.
@@ -128,7 +128,8 @@ impl ConstraintValidator {
 
     /// Runs every constraint that applies to `artifact_type`, in reference
     /// order: size, growth and content retention (when a baseline is
-    /// supplied), non-empty, then skill structure.
+    /// supplied), non-empty including invisible-Unicode rejection, then skill
+    /// structure.
     ///
     /// A baseline is only considered when it is non-empty.
     pub fn validate_all(
@@ -148,7 +149,12 @@ impl ConstraintValidator {
                 ));
             }
         }
-        results.push(check_non_empty(artifact_text));
+        let non_empty = check_non_empty(artifact_text);
+        if non_empty.passed {
+            results.push(check_invisible_unicode(artifact_text));
+        } else {
+            results.push(non_empty);
+        }
         if artifact_type == ArtifactType::Skill {
             results.push(check_skill_structure(artifact_text));
         }
@@ -652,6 +658,67 @@ pub fn check_non_empty(text: &str) -> ConstraintResult {
         return ConstraintResult::fail(NON_EMPTY, "Artifact is empty");
     }
     ConstraintResult::pass(NON_EMPTY, "Artifact is non-empty")
+}
+
+/// Checks for invisible Unicode formatting controls in the non-empty result.
+///
+/// The text is scanned as written, and YAML frontmatter is parsed so its
+/// decoded keys and string values are scanned too: a double-quoted escape is
+/// printable in the source yet decodes to a control.
+fn check_invisible_unicode(text: &str) -> ConstraintResult {
+    if text.chars().any(is_invisible_unicode_control)
+        || decoded_frontmatter_has_invisible_unicode(text)
+    {
+        return ConstraintResult::fail(
+            NON_EMPTY,
+            "Artifact contains invisible Unicode Tag or bidirectional formatting controls",
+        );
+    }
+    ConstraintResult::pass(NON_EMPTY, "Artifact is non-empty")
+}
+
+/// Reports whether a character is an invisible Unicode formatting control.
+///
+/// Every character with the Unicode `Bidi_Control` property is rejected: the
+/// Arabic letter mark, the left-to-right and right-to-left marks, the
+/// directional embeddings, overrides, and pop, and the four directional
+/// isolates. Every Unicode Tag character is rejected as well.
+fn is_invisible_unicode_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+/// Reports whether the YAML frontmatter of `text` decodes to an invisible
+/// Unicode formatting control in any mapping key or string value, at any
+/// nesting depth.
+///
+/// Frontmatter that is absent or does not parse to a mapping has nothing to
+/// scan; its text was already scanned as written.
+fn decoded_frontmatter_has_invisible_unicode(text: &str) -> bool {
+    let (frontmatter, _) = split_frontmatter(text);
+    !frontmatter.is_empty()
+        && parse_frontmatter_strict(&frontmatter)
+            .is_ok_and(|value| decoded_value_has_invisible_unicode(&value))
+}
+
+/// Reports whether a decoded frontmatter value, or any key or string inside
+/// it, carries an invisible Unicode formatting control.
+fn decoded_value_has_invisible_unicode(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.chars().any(is_invisible_unicode_control),
+        Value::Array(items) => items.iter().any(decoded_value_has_invisible_unicode),
+        Value::Object(entries) => entries.iter().any(|(key, child)| {
+            key.chars().any(is_invisible_unicode_control)
+                || decoded_value_has_invisible_unicode(child)
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
 }
 
 fn rule_is_space(character: char) -> bool {
@@ -1415,33 +1482,58 @@ pub fn prose_retention_failure(body: &str, original: &str) -> Option<ConstraintR
 /// block at the very start of the body. Adjacent delimiter windows overlap so
 /// an unrelated block before a nested skill block cannot hide it.
 pub fn has_nested_frontmatter(body: &str) -> bool {
-    let fenced = fenced_ranges(body);
+    let lines = split_lines(body);
     let mut candidate_start: Option<usize> = None;
-    let mut fence_idx = 0;
-    let mut cursor = 0;
-    while let Some(line) = next_line(body, cursor) {
-        cursor = line.next;
-        while fence_idx < fenced.len() && fenced[fence_idx].1 <= line.start {
-            fence_idx += 1;
-        }
-        if fenced
-            .get(fence_idx)
-            .is_some_and(|&(start, end)| line.start >= start && line.start < end)
-        {
+    let mut code_fence: Option<usize> = None;
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(fence_len) = code_fence {
+            if closing_fence_len(line, fence_len).is_some() {
+                code_fence = None;
+            }
             continue;
         }
-        let content = &body[line.start..line.end];
-        if content.trim() == "---" {
-            if let Some(open_end) = candidate_start {
-                let metadata = parse_frontmatter(&body[open_end..line.start]);
-                if metadata.get("name").is_some() || metadata.get("description").is_some() {
+        if let Some(fence_len) = opening_fence_len(line) {
+            code_fence = Some(fence_len);
+            continue;
+        }
+        if line.trim() == "---" {
+            if let Some(start) = candidate_start {
+                let frontmatter = lines[start..index].join("\n");
+                if nested_frontmatter_has_skill_fields(&frontmatter) {
                     return true;
                 }
             }
-            candidate_start = Some(line.end);
+            candidate_start = Some(index + 1);
         }
     }
     false
+}
+
+fn nested_frontmatter_has_skill_fields(frontmatter: &str) -> bool {
+    match parse_frontmatter_strict(frontmatter) {
+        Ok(metadata) => metadata.get("name").is_some() || metadata.get("description").is_some(),
+        Err(_) => split_lines(frontmatter).iter().any(|line| {
+            let line = line.trim_start();
+            ["name", "description"]
+                .iter()
+                .any(|key| nested_field_key(line, key))
+        }),
+    }
+}
+
+fn nested_field_key(line: &str, key: &str) -> bool {
+    let double_quoted = line
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_prefix(key))
+        .and_then(|rest| rest.strip_prefix('"'));
+    let single_quoted = line
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_prefix(key))
+        .and_then(|rest| rest.strip_prefix('\''));
+    [line.strip_prefix(key), double_quoted, single_quoted]
+        .into_iter()
+        .flatten()
+        .any(|rest| rest.trim_start().starts_with(':'))
 }
 
 /// Checks that a skill document keeps its concrete content.

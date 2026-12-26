@@ -15,9 +15,8 @@
 //!
 //! - Scalars follow the YAML 1.2 core schema, so `yes` and `on` stay text and
 //!   timestamps stay text instead of becoming YAML 1.1 booleans and dates.
-//! - Anchors and aliases are resolved by the YAML parser, which applies its
-//!   own expansion limits. Merge keys (`<<`) are expanded here with PyYAML's
-//!   precedence: explicit keys win, and earlier entries of a merge list win.
+//! - Anchors, aliases, and merge keys (`<<`) are rejected before the YAML
+//!   parser runs, preventing recursive expansion and ambiguous mappings.
 //! - Duplicate keys are left to the YAML parser; a parser error makes the
 //!   block invalid, otherwise the last value is kept.
 //!
@@ -42,6 +41,8 @@ const MAX_DEPTH: usize = 128;
 const MAX_NODES: usize = 100_000;
 /// Maximum directory depth visited when collecting `SKILL.md` files.
 const MAX_DIRECTORY_DEPTH: usize = 64;
+/// Maximum catalog entries collected from one search root.
+const MAX_SKILL_FILES: usize = 10_000;
 /// Name of the document that defines a skill directory.
 const SKILL_FILE: &str = "SKILL.md";
 
@@ -1058,7 +1059,7 @@ fn read_regular_skill_bounded(path: &Path) -> Result<String> {
         )
         .into());
     }
-    let file = std::fs::File::open(path)?;
+    let file = hermes_evolve_core::fs::open_regular_readonly_no_follow(path)?;
     let fd_meta = file.metadata()?;
     if !fd_meta.file_type().is_file() {
         return Err(io::Error::new(
@@ -1102,8 +1103,8 @@ fn read_regular_skill_bounded(path: &Path) -> Result<String> {
 /// macOS exposes `/var`, `/tmp`, and `/etc` as root-owned symlinks into
 /// `/private`, so every system temporary directory under `/var/folders` and
 /// every `/tmp` path traverses one of them. This is a local mirror of the
-/// canonical helper in `hermes-evolve-core`, kept because this crate does not
-/// depend on it; both tables must stay identical.
+/// canonical helper in `hermes-evolve-core`, kept for skill-specific path
+/// resolution; both tables must stay identical.
 #[cfg(any(target_os = "macos", test))]
 const TRUSTED_MACOS_OS_SYMLINKS: [(&str, [&str; 2]); 3] = [
     ("/var", ["private/var", "/private/var"]),
@@ -1443,7 +1444,7 @@ fn collect_skill_files(
     canonical_root: &Path,
     files: &mut Vec<PathBuf>,
 ) {
-    if depth > MAX_DIRECTORY_DEPTH {
+    if depth > MAX_DIRECTORY_DEPTH || files.len() >= MAX_SKILL_FILES {
         return;
     }
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -1452,6 +1453,9 @@ fn collect_skill_files(
     let mut entries: Vec<std::fs::DirEntry> = entries.filter_map(std::result::Result::ok).collect();
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in &entries {
+        if files.len() >= MAX_SKILL_FILES {
+            return;
+        }
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -1594,6 +1598,14 @@ mod tests {
         split_lines,
     };
     use serde_json::json;
+
+    #[test]
+    fn skill_collection_stops_at_the_total_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut files = vec![temp.path().join("placeholder"); super::MAX_SKILL_FILES];
+        super::collect_skill_files(temp.path(), 0, temp.path(), &mut files);
+        assert_eq!(files.len(), super::MAX_SKILL_FILES);
+    }
 
     #[test]
     fn trusted_macos_table_matches_the_shared_contract() {

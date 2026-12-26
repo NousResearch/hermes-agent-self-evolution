@@ -15,6 +15,9 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
+
 use crate::EvolutionError;
 
 /// A structured failure from an atomic file write.
@@ -208,21 +211,102 @@ fn apply_no_follow_and_nonblocking(options: &mut OpenOptions) -> std::io::Result
     Ok(())
 }
 
+/// Open a regular file for reading without following a leaf symbolic link.
+///
+/// Every existing ancestor is checked for symbolic links before opening. Unix
+/// opens use `O_NOFOLLOW | O_NONBLOCK` so leaf links are refused and FIFOs
+/// cannot block the open; Windows opens the reparse point itself and refuses
+/// it when the opened handle reports the reparse-point attribute, whatever
+/// the reparse tag. Metadata from the opened handle must still describe a
+/// regular file.
+pub fn open_regular_readonly_no_follow(path: &Path) -> io::Result<File> {
+    ensure_no_symlink_components(path).map_err(|error| match error {
+        WriteAtomicError::Io(error) => error,
+        _ => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path must not traverse a symbolic link",
+        ),
+    })?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    apply_no_follow_and_nonblocking(&mut options)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is a reparse point",
+            ));
+        }
+    }
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Read at most `max_bytes` from a regular file without following links.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let file = open_regular_readonly_no_follow(path)?;
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if file.metadata()?.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "regular file exceeds the read limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "regular file exceeds the read limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Read a bounded UTF-8 regular file without following links.
+pub fn read_regular_string_bounded(path: &Path, max_bytes: usize) -> io::Result<String> {
+    String::from_utf8(read_regular_file_bounded(path, max_bytes)?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Fill `dest` from the operating system cryptographic random source.
+///
+/// Any operating-system failure is returned; no predictable fallback is used.
+pub fn fill_random_bytes(dest: &mut [u8]) -> io::Result<()> {
+    getrandom::fill(dest).map_err(io::Error::other)
+}
+
+/// Return `num_bytes` operating-system random bytes as lowercase hexadecimal.
+pub fn random_hex(num_bytes: usize) -> io::Result<String> {
+    let mut bytes = vec![0_u8; num_bytes];
+    fill_random_bytes(&mut bytes)?;
+    Ok(hex::encode(bytes))
+}
+
 /// Read a bounded UTF-8 API key from an owner-only regular file.
 ///
 /// Trailing CR/LF characters are removed. Every other whitespace or control
 /// character is rejected, and errors never include the file contents.
 pub fn read_api_key_file(path: &Path) -> crate::Result<String> {
-    ensure_no_symlink_components(path).map_err(into_evolution_error)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    apply_no_follow_and_nonblocking(&mut options)?;
-    let file = options.open(path)?;
+    let file = open_regular_readonly_no_follow(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(into_evolution_error(not_regular_file(path)));
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -237,16 +321,20 @@ pub fn read_api_key_file(path: &Path) -> crate::Result<String> {
         return Err(invalid_api_key_file(path, "file exceeds 4096 bytes"));
     }
 
-    let mut bytes = Vec::new();
+    // Preallocate the whole bounded read so `read_to_end` never grows the
+    // buffer and frees an un-zeroized copy of the contents: one byte over the
+    // limit proves an over-limit file is over it, and one spare byte keeps
+    // the buffer from ever being full, the only state in which it grows.
+    let capacity = usize::try_from(MAX_API_KEY_FILE_BYTES + 2).unwrap_or_default();
+    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
     file.take(MAX_API_KEY_FILE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_API_KEY_FILE_BYTES {
         return Err(invalid_api_key_file(path, "file exceeds 4096 bytes"));
     }
-    let mut key = String::from_utf8(bytes)
-        .map_err(|_| invalid_api_key_file(path, "contents must be valid UTF-8"))?;
-    let key_len = key.trim_end_matches(&['\r', '\n'][..]).len();
-    key.truncate(key_len);
+    let key = std::str::from_utf8(bytes.as_slice())
+        .map_err(|_| invalid_api_key_file(path, "contents must be valid UTF-8"))?
+        .trim_end_matches(&['\r', '\n'][..]);
     if key.is_empty()
         || key
             .chars()
@@ -257,7 +345,7 @@ pub fn read_api_key_file(path: &Path) -> crate::Result<String> {
             "key must be non-empty and contain no whitespace or control characters",
         ));
     }
-    Ok(key)
+    Ok(key.to_owned())
 }
 
 /// Build an API key validation error without exposing file contents.
@@ -567,6 +655,11 @@ pub fn write_atomic_detailed(path: &Path, bytes: &[u8]) -> Result<()> {
         return Err(WriteAtomicError::MissingFileName(path.to_path_buf()));
     };
     let base_name = file_name.to_string_lossy().into_owned();
+    let base_name = if base_name.len() > 192 {
+        hex::encode(Sha256::digest(base_name.as_bytes()))
+    } else {
+        base_name
+    };
     let process = std::process::id();
     let mut last_error: Option<std::io::Error> = None;
     for _ in 0..100 {
@@ -638,7 +731,7 @@ fn existing_target_mode(path: &Path) -> Result<Option<u32>> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                Ok(Some(metadata.permissions().mode() & 0o7777))
+                Ok(Some(metadata.permissions().mode() & 0o777))
             }
             #[cfg(not(unix))]
             {
@@ -1177,5 +1270,89 @@ mod tests {
         let mode = fs::metadata(&target).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o604);
         assert_no_temp_files(temp.path(), "artifact.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_drops_special_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("artifact.txt");
+        fs::write(&target, b"first").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o6754)).unwrap();
+        write_atomic(&target, b"second").unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o754);
+    }
+
+    #[test]
+    fn write_atomic_hashes_long_temporary_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("x".repeat(250));
+        write_atomic(&target, b"payload").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+        let temporary_left = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!temporary_left);
+    }
+
+    #[test]
+    fn random_hex_uses_requested_byte_lengths() {
+        let first = super::random_hex(16).unwrap();
+        let second = super::random_hex(16).unwrap();
+        assert_eq!(first.len(), 32);
+        assert_eq!(second.len(), 32);
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(second.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+        assert_eq!(super::random_hex(0).unwrap(), "");
+    }
+
+    #[test]
+    fn bounded_regular_reads_enforce_the_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("artifact.txt");
+        fs::write(&path, b"four").unwrap();
+        assert_eq!(
+            super::read_regular_string_bounded(&path, 4).unwrap(),
+            "four"
+        );
+        assert!(super::read_regular_file_bounded(&path, 3).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_read_refuses_leaf_and_ancestor_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let actual = temp.path().join("actual");
+        fs::create_dir(&actual).unwrap();
+        let target = actual.join("artifact.txt");
+        fs::write(&target, b"payload").unwrap();
+        let leaf = temp.path().join("leaf");
+        std::os::unix::fs::symlink(&target, &leaf).unwrap();
+        assert!(super::open_regular_readonly_no_follow(&leaf).is_err());
+        let ancestor = temp.path().join("ancestor");
+        std::os::unix::fs::symlink(&actual, &ancestor).unwrap();
+        assert!(super::open_regular_readonly_no_follow(&ancestor.join("artifact.txt")).is_err());
+        assert_eq!(
+            super::read_regular_string_bounded(&target, 7).unwrap(),
+            "payload"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_read_refuses_fifo_without_blocking() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("pipeline");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(super::open_regular_readonly_no_follow(&path).is_err());
     }
 }

@@ -1514,6 +1514,35 @@ fn is_env_var_name(name: &str) -> bool {
     saw_alphanumeric
 }
 
+/// IPv6 cloud instance-metadata endpoint used by some providers.
+pub const IPV6_CLOUD_METADATA: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
+/// Report whether `host` is a localhost name that must resolve only to loopback.
+pub fn is_loopback_only_hostname(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(host.as_str(), "localhost" | "localhost.localdomain") || host.ends_with(".localhost")
+}
+
+/// Report whether `host` uses a non-canonical IPv4-literal spelling.
+///
+/// Canonical dotted-quad literals remain available for endpoint locality
+/// classification. Integer, hexadecimal, octal, and shorthand forms are
+/// rejected, as are names whose final label is entirely numeric or `0x` hex.
+pub fn is_non_canonical_ipv4_literal(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.parse::<Ipv4Addr>().is_ok() || host.parse::<Ipv6Addr>().is_ok() {
+        return false;
+    }
+    let final_label = host.rsplit('.').next().unwrap_or_default();
+    if final_label
+        .strip_prefix("0x")
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return true;
+    }
+    !final_label.is_empty() && final_label.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Validate one `--allow-private-host` entry.
 ///
 /// Entries must be exact lowercase ASCII hostnames: no wildcards, ports,
@@ -1545,7 +1574,10 @@ fn validate_private_host(host: &str) -> Result<()> {
             return Err(invalid());
         }
     }
-    if host.parse::<Ipv4Addr>().is_ok() || host.parse::<Ipv6Addr>().is_ok() {
+    if host.parse::<Ipv4Addr>().is_ok()
+        || host.parse::<Ipv6Addr>().is_ok()
+        || is_non_canonical_ipv4_literal(host)
+    {
         return Err(invalid());
     }
     if is_local_host(host) {
@@ -1570,9 +1602,7 @@ fn is_local_host(host: &str) -> bool {
     if host.is_empty() || host.contains('%') {
         return false;
     }
-    if matches!(host.as_str(), "localhost" | "localhost.localdomain")
-        || host.ends_with(".localhost")
-    {
+    if is_loopback_only_hostname(&host) {
         return true;
     }
     if let Ok(address) = host.parse::<Ipv4Addr>() {
@@ -1588,6 +1618,9 @@ fn is_forbidden_special_host(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() || host.contains('%') {
         return false;
+    }
+    if is_non_canonical_ipv4_literal(&host) {
+        return true;
     }
     if let Ok(address) = host.parse::<Ipv4Addr>() {
         return ipv4_is_forbidden(address);
@@ -1609,7 +1642,7 @@ fn ipv4_is_local(address: Ipv4Addr) -> bool {
 
 fn ipv6_is_forbidden(address: Ipv6Addr) -> bool {
     let octets = address.octets();
-    if address.is_unspecified() {
+    if address == IPV6_CLOUD_METADATA || address.is_unspecified() {
         return true;
     }
     if octets[..12].iter().all(|byte| *byte == 0) && !address.is_loopback() {
@@ -1630,6 +1663,23 @@ fn ipv6_is_forbidden(address: Ipv6Addr) -> bool {
     if octets[..12] == [0u8, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0] {
         return true;
     }
+    if octets[0] == 0
+        && octets[1] == 0x64
+        && octets[2] == 0xff
+        && octets[3] == 0x9b
+        && octets[4] == 0
+        && octets[5] == 1
+    {
+        return true;
+    }
+    if octets[..8].iter().all(|byte| *byte == 0)
+        && octets[8] == 0xff
+        && octets[9] == 0xff
+        && octets[10] == 0
+        && octets[11] == 0
+    {
+        return true;
+    }
     let mapped_v4 =
         octets[..10].iter().all(|byte| *byte == 0) && octets[10] == 0xff && octets[11] == 0xff;
     if mapped_v4 {
@@ -1643,6 +1693,9 @@ fn ipv6_is_local(address: Ipv6Addr) -> bool {
     let octets = address.octets();
     if address.is_loopback() {
         return true;
+    }
+    if address == IPV6_CLOUD_METADATA {
+        return false;
     }
     if (octets[0] & 0xfe) == 0xfc {
         return true;
@@ -1672,6 +1725,72 @@ mod tests {
 
     fn guard() -> BudgetGuard {
         BudgetGuard::new(CallBudget::unbounded(), None).expect("guard")
+    }
+
+    #[test]
+    fn ipv6_cloud_metadata_is_forbidden_and_never_local() {
+        assert!(ipv6_is_forbidden(IPV6_CLOUD_METADATA));
+        assert!(!ipv6_is_local(IPV6_CLOUD_METADATA));
+        assert!(!is_local_host("fd00:ec2::254"));
+        assert!(is_forbidden_special_host("fd00:ec2::254"));
+        for (scheme, allow_remote) in [
+            ("http", false),
+            ("http", true),
+            ("https", false),
+            ("https", true),
+        ] {
+            let api_base = api_base_url("fd00:ec2::254", scheme);
+            assert!(
+                validate_api_base(&api_base, allow_remote).is_err(),
+                "{api_base} allow_remote={allow_remote}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_canonical_ipv4_literals_fail_closed() {
+        for host in [
+            "167772161",
+            "0x0a000001",
+            "012.0.0.1",
+            "10.1",
+            "example.123",
+            "example.0x7f",
+        ] {
+            assert!(is_non_canonical_ipv4_literal(host), "{host}");
+            assert!(is_forbidden_special_host(host), "{host}");
+            assert!(validate_private_host(host).is_err(), "{host}");
+        }
+        assert!(!is_non_canonical_ipv4_literal("10.0.0.1"));
+        assert!(!is_non_canonical_ipv4_literal("api.example.com"));
+        assert!(validate_private_host("api.example.com").is_ok());
+    }
+
+    #[test]
+    fn ipv6_translation_and_nat64_local_ranges_are_forbidden() {
+        for host in [
+            "64:ff9b:1::1",
+            "64:ff9b:1:abcd::1",
+            "::ffff:0:0:0",
+            "::ffff:0:0:1",
+        ] {
+            assert!(is_forbidden_special_host(host), "{host}");
+            assert!(!is_local_host(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn localhost_name_classification_handles_trailing_dots_and_subdomains() {
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "localhost.localdomain",
+            "worker.localhost",
+            "worker.localhost.",
+        ] {
+            assert!(is_loopback_only_hostname(host), "{host}");
+        }
+        assert!(!is_loopback_only_hostname("localhost.example.com"));
     }
 
     #[test]

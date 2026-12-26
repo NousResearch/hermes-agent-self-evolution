@@ -2,37 +2,44 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Read as _;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::io::{self, Read, Write as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hermes_evolve_continuation::error::ContinuationError;
 use hermes_evolve_continuation::transport::{
     HttpBodyFraming, HttpRequest, HttpResponse, HttpTransport, MAX_HTTP_RESPONSE_BYTES,
-    MAX_REQUEST_BYTES,
+    MAX_REQUEST_BYTES, parse_http_response,
 };
-use ureq::tls::TlsConfig;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
-use crate::{build_agent, is_public_ip, native_tls_config};
+use crate::is_public_ip;
 
 const MAX_TIMEOUT_SECONDS: f64 = 300.0;
 /// Read buffer size used while assembling the response body.
 const READ_BUFFER_BYTES: usize = 8192;
+/// Additional encoded response space for headers, chunk frames, and trailers.
+const MAX_RESPONSE_ENVELOPE_BYTES: usize = 1024 * 1024;
+const MAX_RAW_RESPONSE_BYTES: usize = MAX_HTTP_RESPONSE_BYTES + MAX_RESPONSE_ENVELOPE_BYTES;
+
+type TlsStream = StreamOwned<ClientConnection, TcpStream>;
 
 /// A direct HTTPS transport with bounded request and response bodies.
 #[derive(Clone)]
 pub struct HttpsTransport {
-    tls_config: TlsConfig,
+    tls_config: Arc<ClientConfig>,
 }
 
 impl HttpsTransport {
     /// Load platform trust roots for subsequent HTTPS requests.
     pub fn new() -> hermes_evolve_continuation::Result<Self> {
-        let tls_config = native_tls_config().map_err(|_| {
+        let tls_config = native_rustls_config().map_err(|_| {
             ContinuationError::Runtime("could not load platform trust roots".to_owned())
         })?;
-        Ok(Self { tls_config })
+        Ok(Self {
+            tls_config: Arc::new(tls_config),
+        })
     }
 
     fn send_request(
@@ -41,72 +48,214 @@ impl HttpsTransport {
         target: &RequestTarget,
     ) -> hermes_evolve_continuation::Result<HttpResponse> {
         let timeout = request_timeout(request.timeout_seconds)?;
-        // The continuation transport is public-internet only: no hostname is
-        // ever allowlisted to resolve to private addresses.
-        let agent = build_agent(&self.tls_config, timeout, true, true, Arc::from(Vec::new()));
-        let mut builder = agent.post(target.url.as_str());
-        for (name, value) in request.headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        let mut response = builder.send(request.body).map_err(|_| {
-            ContinuationError::Runtime(format!(
-                "request to {} failed because of a transport error",
-                target.host
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| ContinuationError::Value("request timeout is too large".to_owned()))?;
+        let mut stream = connect_tls(&self.tls_config, target, request.port, deadline)?;
+        let head = build_request_head(request, target);
+        stream
+            .sock
+            .set_write_timeout(Some(
+                remaining(deadline).map_err(|_| transport_failed(&target.host))?,
             ))
-        })?;
-        let framing = response_framing(response.headers());
-        let status = response.status().as_u16();
-        // The byte cap is enforced locally: the config limit would surface as
-        // an opaque read error, which stays reserved for bodies cut midway.
-        // Reading in bounded slices keeps the bytes that did arrive when the
-        // stream breaks, so observed usage can still be billed.
-        let mut reader = response.body_mut().with_config().reader();
-        let mut body = Vec::new();
-        let mut buffer = [0_u8; READ_BUFFER_BYTES];
-        let mut truncated = false;
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    body.extend_from_slice(&buffer[..count]);
-                    if body.len() > MAX_HTTP_RESPONSE_BYTES {
-                        return Err(ContinuationError::FileTooLarge(format!(
-                            "HTTP response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
-                        )));
-                    }
-                }
-                Err(_) => {
-                    truncated = true;
-                    break;
-                }
-            }
+            .map_err(|_| transport_failed(&target.host))?;
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.write_all(request.body))
+            .and_then(|()| stream.flush())
+            .map_err(|_| transport_failed(&target.host))?;
+        let mut reader = DeadlineReader {
+            stream: &mut stream,
+            deadline,
+        };
+        match read_response_bytes(&mut reader) {
+            ResponseRead::Complete(bytes) => parse_transport_response(&bytes, true),
+            ResponseRead::Truncated(bytes) => parse_transport_response(&bytes, false),
+            ResponseRead::TooLarge => Err(response_too_large()),
         }
-        if truncated {
-            // A body that did not arrive whole keeps its observed bytes: the
-            // truncated framing lets the caller bill usage while refusing
-            // the reply.
-            return Ok(HttpResponse {
-                status,
-                body,
-                framing: HttpBodyFraming::Truncated,
-            });
-        }
-        Ok(HttpResponse {
-            status,
-            body,
-            framing,
-        })
     }
 }
 
+fn native_rustls_config() -> io::Result<ClientConfig> {
+    let loaded = rustls_native_certs::load_native_certs();
+    if loaded.certs.is_empty() {
+        return Err(io::Error::other("the platform trust store is empty"));
+    }
+    let mut roots = RootCertStore::empty();
+    for certificate in loaded.certs {
+        roots.add(certificate).map_err(io::Error::other)?;
+    }
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    Ok(ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
+fn transport_failed(host: &str) -> ContinuationError {
+    ContinuationError::Runtime(format!(
+        "request to {host} failed because of a transport error"
+    ))
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "HTTPS request deadline exceeded",
+        ));
+    }
+    Ok(remaining)
+}
+
+fn connect_tls(
+    config: &Arc<ClientConfig>,
+    target: &RequestTarget,
+    port: u16,
+    deadline: Instant,
+) -> hermes_evolve_continuation::Result<TlsStream> {
+    let addresses = (target.connect_host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|_| transport_failed(&target.host))?;
+    let addresses: Vec<SocketAddr> = addresses
+        .filter(|address| is_public_ip(address.ip()))
+        .take(32)
+        .collect();
+    if addresses.is_empty() {
+        return Err(transport_failed(&target.host));
+    }
+    let server_name = rustls::pki_types::ServerName::try_from(target.connect_host.clone())
+        .map_err(|_| invalid_target())?;
+    let mut socket = None;
+    for address in addresses {
+        let timeout = remaining(deadline).map_err(|_| transport_failed(&target.host))?;
+        if let Ok(stream) = TcpStream::connect_timeout(&address, timeout) {
+            socket = Some(stream);
+            break;
+        }
+    }
+    let Some(socket) = socket else {
+        return Err(transport_failed(&target.host));
+    };
+    let read_timeout = remaining(deadline).map_err(|_| transport_failed(&target.host))?;
+    let write_timeout = remaining(deadline).map_err(|_| transport_failed(&target.host))?;
+    socket
+        .set_read_timeout(Some(read_timeout))
+        .and_then(|()| socket.set_write_timeout(Some(write_timeout)))
+        .map_err(|_| transport_failed(&target.host))?;
+    let connection = ClientConnection::new(config.clone(), server_name)
+        .map_err(|_| transport_failed(&target.host))?;
+    let mut stream = StreamOwned::new(connection, socket);
+    while stream.conn.is_handshaking() {
+        stream
+            .sock
+            .set_read_timeout(Some(
+                remaining(deadline).map_err(|_| transport_failed(&target.host))?,
+            ))
+            .map_err(|_| transport_failed(&target.host))?;
+        stream
+            .conn
+            .complete_io(&mut stream.sock)
+            .map_err(|_| transport_failed(&target.host))?;
+    }
+    Ok(stream)
+}
+
+fn build_request_head(request: &HttpRequest<'_>, target: &RequestTarget) -> String {
+    let mut head = String::new();
+    head.push_str("POST ");
+    head.push_str(request.path);
+    head.push_str(" HTTP/1.1\r\nHost: ");
+    head.push_str(&target.authority);
+    head.push(':');
+    head.push_str(&request.port.to_string());
+    head.push_str("\r\nConnection: close\r\nContent-Length: ");
+    head.push_str(&request.body.len().to_string());
+    head.push_str("\r\n");
+    for (name, value) in request.headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    head
+}
+
+struct DeadlineReader<'a> {
+    stream: &'a mut TlsStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream
+            .sock
+            .set_read_timeout(Some(remaining(self.deadline)?))?;
+        self.stream.read(buffer)
+    }
+}
+
+enum ResponseRead {
+    Complete(Vec<u8>),
+    Truncated(Vec<u8>),
+    TooLarge,
+}
+
+fn read_response_bytes<R: Read>(reader: &mut R) -> ResponseRead {
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; READ_BUFFER_BYTES];
+    loop {
+        let available = MAX_RAW_RESPONSE_BYTES
+            .saturating_add(1)
+            .saturating_sub(bytes.len())
+            .min(buffer.len());
+        if available == 0 {
+            return ResponseRead::TooLarge;
+        }
+        match reader.read(&mut buffer[..available]) {
+            Ok(0) => return ResponseRead::Complete(bytes),
+            Ok(count) => {
+                bytes.extend_from_slice(&buffer[..count]);
+                if bytes.len() > MAX_RAW_RESPONSE_BYTES {
+                    return ResponseRead::TooLarge;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return ResponseRead::Truncated(bytes),
+        }
+    }
+}
+
+fn parse_transport_response(
+    bytes: &[u8],
+    stream_complete: bool,
+) -> hermes_evolve_continuation::Result<HttpResponse> {
+    let mut response = parse_http_response(bytes)?;
+    if !stream_complete {
+        response.framing = HttpBodyFraming::Truncated;
+    } else if let HttpBodyFraming::ContentLength { declared } = response.framing
+        && response.body.len() != declared
+    {
+        response.framing = HttpBodyFraming::Truncated;
+    }
+    if response.body.len() > MAX_HTTP_RESPONSE_BYTES {
+        return Err(response_too_large());
+    }
+    Ok(response)
+}
+
+fn response_too_large() -> ContinuationError {
+    ContinuationError::FileTooLarge(format!(
+        "HTTP response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
+    ))
+}
+
 /// Recover declared framing from the HTTPS response headers.
-///
-/// The client library already de-chunks the body. This metadata lets a lesson
-/// smoke prove that a declared length or chunked framing was complete rather
-/// than inferring it from an EOF-terminated read. Repeated headers are
-/// refused: at most one `Transfer-Encoding` (exactly `chunked`) is usable,
-/// and every `Content-Length` must be one textually identical valid
-/// nonnegative integer.
+#[cfg(test)]
 fn response_framing(headers: &ureq::http::HeaderMap) -> HttpBodyFraming {
     let transfer_encodings = header_values(headers, "transfer-encoding");
     let content_lengths = header_values(headers, "content-length");
@@ -138,8 +287,7 @@ fn response_framing(headers: &ureq::http::HeaderMap) -> HttpBodyFraming {
 }
 
 /// Collect every value of one header, trimmed of optional framing whitespace.
-///
-/// A value that is not valid UTF-8 stays empty, which no framing rule accepts.
+#[cfg(test)]
 fn header_values(headers: &ureq::http::HeaderMap, name: &str) -> Vec<String> {
     headers
         .get_all(name)
@@ -183,7 +331,8 @@ impl HttpTransport for HttpsTransport {
 }
 
 struct RequestTarget {
-    url: String,
+    authority: String,
+    connect_host: String,
     host: String,
 }
 
@@ -206,7 +355,16 @@ impl RequestTarget {
         if uri.scheme_str() != Some("https") {
             return Err(invalid_target());
         }
-        Ok(Self { url, host })
+        let connect_host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(&host)
+            .to_owned();
+        Ok(Self {
+            authority,
+            connect_host,
+            host,
+        })
     }
 }
 
@@ -247,7 +405,9 @@ fn validated_authority(host: &str) -> hermes_evolve_continuation::Result<String>
         }
         return Ok(address.to_string());
     }
-    if is_internal_hostname(&normalized) {
+    if hermes_evolve_lm::roles::is_non_canonical_ipv4_literal(&normalized)
+        || is_internal_hostname(&normalized)
+    {
         return Err(invalid_target());
     }
     Ok(normalized)
@@ -389,6 +549,7 @@ fn invalid_header() -> ContinuationError {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -566,5 +727,87 @@ mod tests {
         );
         let headers = ureq::http::HeaderMap::new();
         assert_eq!(response_framing(&headers), HttpBodyFraming::Eof);
+    }
+
+    #[test]
+    fn request_target_rejects_non_canonical_ipv4_literals() {
+        for host in [
+            "167772161",
+            "0x0a000001",
+            "012.0.0.1",
+            "10.1",
+            "example.123",
+            "example.0x7f",
+        ] {
+            assert!(validated_authority(host).is_err(), "{host}");
+        }
+        assert!(validated_authority("8.8.8.8").is_ok());
+        assert!(validated_authority("api.example.com").is_ok());
+    }
+
+    #[test]
+    fn strict_chunked_parser_requires_the_final_trailer_terminator() {
+        let truncated = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n";
+        let response = parse_transport_response(truncated, true)
+            .expect("a cut trailer retains the decoded body");
+        assert_eq!(response.body, b"Wiki");
+        assert_eq!(response.framing, HttpBodyFraming::Truncated);
+
+        let complete =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n\r\n";
+        let response = parse_transport_response(complete, true).expect("complete chunked body");
+        assert_eq!(response.body, b"Wiki");
+        assert_eq!(response.framing, HttpBodyFraming::Chunked);
+    }
+
+    #[test]
+    fn declared_length_mismatch_is_truncated() {
+        let bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc";
+        let response = parse_transport_response(bytes, true).expect("partial declared body");
+        assert_eq!(response.body, b"abc");
+        assert_eq!(response.framing, HttpBodyFraming::Truncated);
+    }
+
+    struct InterruptOnce<'a> {
+        bytes: &'a [u8],
+        position: usize,
+        interrupted: bool,
+    }
+
+    impl std::io::Read for InterruptOnce<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "test interruption",
+                ));
+            }
+            if self.position == self.bytes.len() {
+                return Ok(0);
+            }
+            let count = (self.bytes.len() - self.position).min(buffer.len()).min(3);
+            buffer[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
+            self.position += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn response_reads_retry_after_interruption() {
+        let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n\r\n";
+        let mut reader = InterruptOnce {
+            bytes: wire,
+            position: 0,
+            interrupted: false,
+        };
+        let read = read_response_bytes(&mut reader);
+        let ResponseRead::Complete(bytes) = read else {
+            panic!("an interrupted response read must be retried");
+        };
+        let response = parse_transport_response(&bytes, true).expect("complete response");
+        assert_eq!(response.body, b"Wiki");
+        assert_eq!(response.framing, HttpBodyFraming::Chunked);
+        assert!(reader.interrupted);
     }
 }

@@ -6,9 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use hermes_evolve_text::constraints::{
-    ArtifactType, ConstraintLimits, ConstraintValidator, char_count, check_content_retention,
-    check_growth, check_non_empty, check_size, check_skill_constraints, check_skill_structure,
-    code_span_retention, extract_code_spans, has_nested_frontmatter,
+    ArtifactType, ConstraintLimits, ConstraintResult, ConstraintValidator, char_count,
+    check_content_retention, check_growth, check_non_empty, check_size, check_skill_constraints,
+    check_skill_structure, code_span_retention, extract_code_spans, has_nested_frontmatter,
 };
 use hermes_evolve_text::frontmatter::{
     collapse_whitespace, find_skill_in, frontmatter_field_text, load_skill, parse_frontmatter,
@@ -1312,4 +1312,166 @@ fn fenced_ranges_edge_cases() {
         extract_code_spans(longer_close),
         vec!["cargo fmt --all".to_owned(), "inline span".to_owned()]
     );
+}
+
+#[test]
+fn nested_frontmatter_recognizes_unicode_line_boundaries() {
+    for boundary in ['\u{0085}', '\u{2028}', '\u{2029}'] {
+        let body = format!("---{boundary}name: injected{boundary}---{boundary}Body");
+        assert!(has_nested_frontmatter(&body), "{boundary:?}");
+    }
+}
+
+#[test]
+fn nested_frontmatter_survives_yaml_alias_rejection() {
+    assert!(has_nested_frontmatter(
+        "---\nname: &inner injected\n---\nBody"
+    ));
+    assert!(has_nested_frontmatter(
+        "---\n\"description\": *inner\n---\nBody"
+    ));
+    assert!(!has_nested_frontmatter(
+        "---\nmetadata: &inner value\n---\nBody"
+    ));
+}
+
+#[test]
+fn validator_rejects_invisible_tag_and_bidi_controls() {
+    let validator = ConstraintValidator::default();
+    for character in [
+        '\u{061c}',
+        '\u{202a}',
+        '\u{202e}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{e0001}',
+        '\u{e007f}',
+    ] {
+        let text = format!("visible{character}text");
+        let results = validator.check_tool_description(&text);
+        assert_eq!(results.len(), 2);
+        assert!(!results[1].passed, "{character:?}");
+    }
+    let results = validator.check_tool_description("Résumé — 中文");
+    assert!(results.iter().all(|result| result.passed));
+}
+
+/// Returns the result of the non-empty check, which also reports invisible controls.
+fn non_empty_result(results: &[ConstraintResult]) -> &ConstraintResult {
+    results
+        .iter()
+        .find(|result| result.constraint_name == "non_empty")
+        .expect("non-empty result")
+}
+
+#[test]
+fn validator_rejects_every_bidi_control_character() {
+    let validator = ConstraintValidator::default();
+    for character in [
+        '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+        '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    ] {
+        let description = format!("visible{character}text");
+        let results = validator.check_tool_description(&description);
+        assert!(!non_empty_result(&results).passed, "{character:?}");
+
+        let frontmatter = format!("name: demo\ndescription: reversed{character}");
+        let document = skill_document(&frontmatter, "Body");
+        let results = validator.validate_all(&document, ArtifactType::Skill, None);
+        assert!(!non_empty_result(&results).passed, "{character:?}");
+    }
+}
+
+#[test]
+fn validator_rejects_controls_hidden_in_yaml_escaped_frontmatter() {
+    let validator = ConstraintValidator::default();
+    for frontmatter in [
+        "name: demo\ndescription: \"\\u202e reversed\"",
+        "name: demo\ndescription: \"\\U000E0001 tagged\"",
+        "name: demo\ndescription: \"\\u200e left-to-right mark\"",
+        "name: demo\ndescription: \"\\u200f right-to-left mark\"",
+        "\"\\u202ename\": demo\ndescription: Demo",
+        "name: demo\ndescription: Demo\nmetadata:\n  label: \"\\u202e nested\"",
+        concat!(
+            "name: demo\n",
+            "description: Demo\n",
+            "metadata:\n",
+            "  labels:\n",
+            "    - plain\n",
+            "    - \"\\u2066 isolated\""
+        ),
+        concat!(
+            "name: demo\n",
+            "description: Demo\n",
+            "metadata:\n",
+            "  entries:\n",
+            "    - label: \"\\u2066 isolated\""
+        ),
+        "name: demo\ndescription: Demo\nmetadata: {label: \"\\u202e flow\"}",
+        "name: demo\ndescription: Demo\nmetadata: [\"\\u202e flow\"]",
+    ] {
+        let document = skill_document(frontmatter, "Body");
+        // The source holds printable escape text only, so the raw scan alone
+        // cannot reject it.
+        assert!(document.is_ascii(), "{frontmatter}");
+        let results = validator.validate_all(&document, ArtifactType::Skill, None);
+        let non_empty = non_empty_result(&results);
+        assert!(!non_empty.passed, "{frontmatter}");
+        assert_eq!(
+            non_empty.message,
+            "Artifact contains invisible Unicode Tag or bidirectional formatting controls",
+            "{frontmatter}"
+        );
+    }
+
+    // The escapes do decode into real control characters.
+    let reversed = format!("{} reversed", '\u{202e}');
+    let document = skill_document("name: demo\ndescription: \"\\u202e reversed\"", "Body");
+    let parsed = parse_frontmatter_strict(&split_frontmatter(&document).0).unwrap();
+    assert_eq!(parsed["description"].as_str(), Some(reversed.as_str()));
+    let tagged = format!("{} tagged", '\u{e0001}');
+    let document = skill_document("name: demo\ndescription: \"\\U000E0001 tagged\"", "Body");
+    let parsed = parse_frontmatter_strict(&split_frontmatter(&document).0).unwrap();
+    assert_eq!(parsed["description"].as_str(), Some(tagged.as_str()));
+}
+
+#[test]
+fn validator_keeps_legitimate_unicode_in_frontmatter() {
+    let validator = ConstraintValidator::default();
+    for frontmatter in [
+        "name: demo\ndescription: Résumé — 中文",
+        "name: demo\ndescription: \"R\\u00e9sum\\u00e9 \\u2014 \\u4e2d\\u6587\"",
+        concat!(
+            "name: demo\n",
+            "description: Demo\n",
+            "metadata:\n",
+            "  label: Résumé — 中文\n",
+            "  labels:\n",
+            "    - Résumé — 中文"
+        ),
+    ] {
+        let document = skill_document(frontmatter, "Résumé — 中文");
+        let results = validator.validate_all(&document, ArtifactType::Skill, None);
+        assert!(results.iter().all(|result| result.passed), "{frontmatter}");
+    }
+
+    // Legitimate escapes decode to the same legitimate text.
+    let frontmatter = "name: demo\ndescription: \"R\\u00e9sum\\u00e9 \\u2014 \\u4e2d\\u6587\"";
+    let document = skill_document(frontmatter, "Body");
+    let parsed = parse_frontmatter_strict(&split_frontmatter(&document).0).unwrap();
+    assert_eq!(parsed["description"].as_str(), Some("Résumé — 中文"));
+}
+
+#[cfg(unix)]
+#[test]
+fn skill_loader_refuses_fifo_leaf() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("fifo").join("SKILL.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(load_skill(&path).is_err());
 }

@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use hermes_evolve_lm::budget::{MAX_NUM_RETRIES, UsageSnapshot, validate_timeout_seconds};
 use hermes_evolve_lm::client::{ChatMessage, LlmClient, LlmRequest, LlmResponse};
-use hermes_evolve_lm::roles::{Endpoint, LOCAL_PLACEHOLDER_KEY, RoleBinding};
+use hermes_evolve_lm::roles::{
+    Endpoint, LOCAL_PLACEHOLDER_KEY, RoleBinding, is_loopback_only_hostname,
+};
 use hermes_evolve_lm::{LmError, Result};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -101,6 +103,7 @@ impl HttpLlmClient {
                 https_only,
                 require_public_ip,
                 Arc::from(endpoint.allow_private_hosts().to_vec()),
+                is_loopback_only_hostname(&host),
             ),
             url,
             host,

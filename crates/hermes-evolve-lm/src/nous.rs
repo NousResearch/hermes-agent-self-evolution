@@ -228,13 +228,21 @@ pub fn resolve_nous_key() -> Result<SecretKey> {
 }
 
 /// Build request headers for one authenticated call.
+///
+/// The returned map retains ownership of the credential for the downstream
+/// transport contract; its scoped construction adds no plain formatted copy.
 pub fn request_headers(key: &SecretKey) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::new();
     headers.insert("Content-Type".to_owned(), "application/json".to_owned());
     headers.insert("User-Agent".to_owned(), USER_AGENT.to_owned());
+    let mut authorization = zeroize::Zeroizing::new(String::with_capacity(
+        "Bearer ".len().saturating_add(key.expose().len()),
+    ));
+    authorization.push_str("Bearer ");
+    authorization.push_str(key.expose());
     headers.insert(
         "Authorization".to_owned(),
-        format!("Bearer {}", key.expose()),
+        std::mem::take(&mut *authorization),
     );
     headers
 }

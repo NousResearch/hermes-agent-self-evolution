@@ -379,6 +379,7 @@ dependencies = [
 name = "hermes-evolve-core"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.4",
  "hex",
  "num-bigint",
  "num-integer",
@@ -389,6 +390,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]
@@ -600,6 +602,7 @@ dependencies = [
 name = "hermes-evolve-text"
 version = "0.1.0"
 dependencies = [
+ "hermes-evolve-core",
  "serde",
  "serde_json",
  "serde_yaml_ng",

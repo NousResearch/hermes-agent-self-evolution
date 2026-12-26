@@ -175,10 +175,7 @@ fn init_long_key(key: &[u32]) -> Mt {
 }
 
 fn index_to_u32(index: usize) -> u32 {
-    match u32::try_from(index) {
-        Ok(value) => value,
-        Err(_) => unreachable!("MT19937 state indices fit in u32"),
-    }
+    u32::try_from(index & 0xffff_ffff).unwrap_or(0)
 }
 
 fn temper(mut value: u32) -> u32 {

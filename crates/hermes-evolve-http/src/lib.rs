@@ -15,6 +15,8 @@ use ureq::tls::{TlsConfig, TlsProvider};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
+use hermes_evolve_lm::roles::{IPV6_CLOUD_METADATA, is_loopback_only_hostname};
+
 pub mod llm;
 pub mod transport;
 
@@ -49,6 +51,7 @@ pub(crate) fn build_agent(
     https_only: bool,
     require_public_ip: bool,
     allow_private_hosts: Arc<[String]>,
+    loopback_only: bool,
 ) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .tls_config(tls_config.clone())
@@ -67,6 +70,7 @@ pub(crate) fn build_agent(
         FilteringResolver {
             require_public_ip,
             allow_private_hosts,
+            loopback_only,
             inner: DefaultResolver::default(),
         },
     )
@@ -148,6 +152,9 @@ fn is_local_endpoint_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(address) => address.is_loopback() || address.is_private(),
         IpAddr::V6(address) => {
+            if address == IPV6_CLOUD_METADATA {
+                return false;
+            }
             if let Some(mapped) = address.to_ipv4_mapped() {
                 return mapped.is_loopback() || mapped.is_private();
             }
@@ -155,9 +162,6 @@ fn is_local_endpoint_ip(ip: IpAddr) -> bool {
         }
     }
 }
-
-/// IPv6 cloud instance-metadata endpoint used by some providers.
-const IPV6_CLOUD_METADATA: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 
 /// Addresses an explicitly allowlisted private host may resolve to.
 ///
@@ -194,6 +198,7 @@ enum Resolution {
 struct FilteringResolver {
     require_public_ip: bool,
     allow_private_hosts: Arc<[String]>,
+    loopback_only: bool,
     inner: DefaultResolver,
 }
 
@@ -209,6 +214,17 @@ impl FilteringResolver {
     }
 
     fn permits(&self, host: &str, ip: IpAddr) -> bool {
+        if self.loopback_only || is_loopback_only_hostname(host) {
+            return match ip {
+                IpAddr::V4(address) => address.is_loopback(),
+                IpAddr::V6(address) => {
+                    address.is_loopback()
+                        || address
+                            .to_ipv4_mapped()
+                            .is_some_and(|mapped| mapped.is_loopback())
+                }
+            };
+        }
         let base = if self.require_public_ip {
             is_public_ip(ip)
         } else {
@@ -289,6 +305,7 @@ mod tests {
                     .map(|host| (*host).to_owned())
                     .collect::<Vec<_>>(),
             ),
+            loopback_only: false,
             inner: DefaultResolver::default(),
         }
     }
@@ -329,6 +346,9 @@ mod tests {
             "2001:10::1",
             "3fff::1",
             "64:ff9b::8.8.8.8",
+            "64:ff9b:1::1",
+            "::ffff:0:0:0",
+            "::ffff:0:0:1",
             "::ffff:169.254.169.254",
             "::127.0.0.1",
         ] {
@@ -367,17 +387,53 @@ mod tests {
 
     #[test]
     fn local_filter_allows_loopback_and_private_but_not_metadata_ranges() {
-        for raw in ["127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.0.1", "::1"] {
+        for raw in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.0.1",
+            "::1",
+            "fd12:3456:789a::1",
+        ] {
             assert!(is_local_endpoint_ip(ip(raw)), "{raw}");
         }
         for raw in [
             "169.254.169.254",
             "0.0.0.0",
             "8.8.8.8",
+            "fd00:ec2::254",
             "::ffff:169.254.169.254",
         ] {
             assert!(!is_local_endpoint_ip(ip(raw)), "{raw}");
         }
+    }
+
+    #[test]
+    fn localhost_names_accept_only_loopback_answers() {
+        let subject = resolver(false, &["worker.localhost"]);
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "localhost.localdomain",
+            "worker.localhost",
+        ] {
+            for raw in ["127.0.0.1", "127.0.0.8", "::1", "::ffff:127.0.0.1"] {
+                assert!(subject.permits(host, ip(raw)), "{host} at {raw}");
+            }
+            for raw in [
+                "10.0.0.1",
+                "192.168.0.1",
+                "8.8.8.8",
+                "fd12:3456:789a::1",
+                "fd00:ec2::254",
+            ] {
+                assert!(!subject.permits(host, ip(raw)), "{host} at {raw}");
+            }
+        }
+        assert_eq!(
+            subject.filter_addresses("worker.localhost", &[socket("10.0.0.1")]),
+            Resolution::Refused
+        );
     }
 
     #[test]
