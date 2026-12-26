@@ -2146,7 +2146,7 @@ mod tests {
 
     #[test]
     fn private_host_allowlist_accepts_exact_remote_hostnames() {
-        let host = "mad-router.mad-proxy.svc.cluster.local";
+        let host = "gateway.internal.example";
         let endpoint = Endpoint::with_private_hosts(
             format!("https://{host}/v1"),
             None,
@@ -2170,7 +2170,7 @@ mod tests {
 
     #[test]
     fn private_host_allowlist_is_https_only_for_listed_hosts() {
-        let host = "mad-router.mad-proxy.svc.cluster.local";
+        let host = "gateway.internal.example";
         // Plain HTTP for a listed host is refused: a listed host is never
         // local, so the remote-HTTPS rule applies.
         let error = Endpoint::with_private_hosts(
@@ -2200,15 +2200,15 @@ mod tests {
     #[test]
     fn private_host_allowlist_rejects_wildcards_and_non_hostnames() {
         for bad in [
-            "*.lan",
-            "mad-router.*",
+            "*.example",
+            "router.*",
             "",
-            "Mad-Router.internal",
-            "MAD-ROUTER.INTERNAL",
-            "mad router",
-            "mad-router.internal:443",
-            "https://mad-router.internal",
-            "mad-router.internal/",
+            "Router.internal.example",
+            "ROUTER.INTERNAL.EXAMPLE",
+            "router host",
+            "router.internal.example:443",
+            "https://router.internal.example",
+            "router.internal.example/",
             "10.96.0.10",
             "::1",
             "localhost",
@@ -2217,8 +2217,8 @@ mod tests {
             "-leading.example",
             "trailing-.example",
             "a..b",
-            ".mad-router.internal",
-            "mad-router.internal.",
+            ".router.internal.example",
+            "router.internal.example.",
         ] {
             let error = Endpoint::with_private_hosts(
                 "https://api.example.com/v1",
@@ -2234,7 +2234,7 @@ mod tests {
             "https://api.example.com/v1",
             None,
             true,
-            &["*.lan".to_owned()],
+            &["*.example".to_owned()],
         )
         .expect_err("wildcard entry");
         assert!(error.to_string().contains("without wildcards"), "{}", error);
@@ -2249,7 +2249,7 @@ mod tests {
             "http://127.0.0.1:8000/v1",
             None,
             true,
-            &["mad-router.mad-proxy.svc.cluster.local".to_owned()],
+            &["gateway.internal.example".to_owned()],
         )
         .expect("local http endpoint with allowlist");
         assert!(endpoint.is_local());

@@ -438,7 +438,7 @@ mod tests {
 
     #[test]
     fn allowlisted_host_resolves_private_but_not_loopback_or_metadata() {
-        let host = "mad-router.mad-proxy.svc.cluster.local";
+        let host = "gateway.internal.example";
         let listed = resolver(true, &[host]);
 
         // A listed host resolving to an RFC1918 address is allowed.
@@ -474,9 +474,9 @@ mod tests {
         // Matching is exact: suffix look-alikes of the listed host gain
         // nothing from the allowlist.
         for other in [
-            "evil.mad-proxy.svc.cluster.local",
-            "mad-router.mad-proxy.svc.cluster.loca",
-            "mad-router.mad-proxy.svc.cluster.local.",
+            "evil.internal.example",
+            "gateway.internal.exampl",
+            "gateway.internal.example.",
         ] {
             assert!(
                 !listed.permits(other, ip("10.96.0.10")),
@@ -485,7 +485,7 @@ mod tests {
         }
 
         // Unlisted hosts gain nothing from the allowlist.
-        let unlisted = resolver(true, &["other.internal"]);
+        let unlisted = resolver(true, &["other.internal.example"]);
         assert!(
             !unlisted.permits(host, ip("10.96.0.10")),
             "unlisted host at 10.96.0.10"
@@ -519,8 +519,8 @@ mod tests {
 
     #[test]
     fn refused_answers_surface_as_policy_not_host_not_found() {
-        let host = "mad-router.mad-proxy.svc.cluster.local";
-        let unlisted = resolver(true, &["other.internal"]);
+        let host = "gateway.internal.example";
+        let unlisted = resolver(true, &["other.internal.example"]);
 
         // An unlisted host at a private address is refused by policy.
         assert_eq!(
