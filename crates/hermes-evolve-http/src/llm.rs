@@ -598,7 +598,7 @@ mod tests {
     fn from_binding_carries_the_private_host_allowlist() {
         // The allowlist lives on the validated endpoint, so a client built
         // from the binding re-validates and keeps the same entries.
-        let host = "mad-router.mad-proxy.svc.cluster.local";
+        let host = "gateway.internal.example";
         let mut spec = binding(&format!("https://{host}/v1"), true);
         spec.endpoint = Some(
             Endpoint::with_private_hosts(

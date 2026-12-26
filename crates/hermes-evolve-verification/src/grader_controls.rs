@@ -11,6 +11,7 @@
 //! good one passed; 1 hold; 2 refused.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -26,7 +27,8 @@ use crate::error::{Result, VerificationError};
 use crate::harness::sha256;
 use crate::json::{dumps_default, is_sha256, parse_unique};
 use crate::util::{
-    MAX_DOCUMENT_BYTES, absolute_lexical, ensure_no_symlink_components, read_bounded,
+    MAX_DOCUMENT_BYTES, absolute_lexical, ensure_no_symlink_components, isolate_process_group,
+    read_bounded, sanitize_subprocess_env_from, terminate_process_group,
 };
 
 /// Limit of the claim supported by this report.
@@ -251,8 +253,18 @@ pub fn bad_answers(cell: &Value) -> Result<Vec<(String, String)>> {
     Ok(found)
 }
 
-/// Run one answer through the grader command and return whether it passed.
-fn grade(command: &[String], task: &str, variant: &str, answer: &str) -> Result<bool> {
+/// Build an isolated, environment-scrubbed command for one grader launch.
+fn grader_command_with_env<I, K, V>(
+    command: &[String],
+    task: &str,
+    variant: &str,
+    parent_env: I,
+) -> Result<Command>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
     let mut program = Command::new(
         command
             .first()
@@ -265,49 +277,15 @@ fn grade(command: &[String], task: &str, variant: &str, answer: &str) -> Result<
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        program.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        program.creation_flags(CREATE_NEW_PROCESS_GROUP);
-    }
+    sanitize_subprocess_env_from(&mut program, parent_env);
+    isolate_process_group(&mut program);
+    Ok(program)
+}
+
+/// Run one answer through the grader command and return whether it passed.
+fn grade(command: &[String], task: &str, variant: &str, answer: &str) -> Result<bool> {
+    let mut program = grader_command_with_env(command, task, variant, std::env::vars_os())?;
     grade_process(program.spawn()?, task, variant, answer)
-}
-
-/// Stop a grader that has not exited on its own.
-///
-/// Called only before the grader is reaped, while its process group still
-/// belongs to it. Killing the group also reaches a descendant that kept a
-/// pipe open, so the helper threads end on their own; one still blocked after
-/// that is held by a process outside the group, and nothing waits for it.
-#[cfg(unix)]
-fn terminate_grader(child: &mut Child) {
-    let group = child.id().to_string();
-    let _ = Command::new("/bin/kill")
-        .arg("-KILL")
-        .arg(format!("-{group}"))
-        .status();
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Stop a grader that has not exited on its own.
-///
-/// Called only before the grader is reaped, so its process ID cannot name
-/// another process. The tree kill also reaches a descendant that kept a pipe
-/// open, so the helper threads end on their own; nothing waits for them.
-#[cfg(windows)]
-fn terminate_grader(child: &mut Child) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &child.id().to_string(), "/T", "/F"])
-        .status();
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Collect both helper threads once each has reported, so neither join waits.
@@ -358,11 +336,11 @@ fn grade_process(mut child: Child, task: &str, variant: &str, answer: &str) -> R
     // one deadline and a thread is collected only after it reported.
     let deadline = Instant::now() + GRADE_TIMEOUT;
     let Ok(output) = receiver.recv_timeout(remaining(deadline)) else {
-        terminate_grader(&mut child);
+        terminate_process_group(&mut child);
         return Err(timeout());
     };
     if written_rx.recv_timeout(remaining(deadline)).is_err() {
-        terminate_grader(&mut child);
+        terminate_process_group(&mut child);
         return Err(timeout());
     }
     let status = loop {
@@ -377,7 +355,7 @@ fn grade_process(mut child: Child, task: &str, variant: &str, answer: &str) -> R
             }
         }
         if Instant::now() >= deadline {
-            terminate_grader(&mut child);
+            terminate_process_group(&mut child);
             return Err(timeout());
         }
         thread::sleep(GRADE_POLL);
@@ -808,4 +786,61 @@ pub fn main(args: &[String]) -> i32 {
     print!("{}", outcome.stdout);
     eprint!("{}", outcome.stderr);
     outcome.exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grader_command_scrubs_secret_env_vars() -> Result<()> {
+        let cmd = vec!["sh".to_owned(), "-c".to_owned(), "echo true".to_owned()];
+        let env = [
+            ("PATH", "/usr/bin:/bin"),
+            ("OPENAI_API_KEY", "redacted-openai-fixture"),
+            ("NOUS_API_KEY", "redacted-nous-fixture"),
+            ("GH_TOKEN", "redacted-gh-fixture"),
+            ("ANTHROPIC_API_KEY", "redacted-anthropic-fixture"),
+        ];
+        let program = grader_command_with_env(&cmd, "t0", "new", env)?;
+        let entries: Vec<(String, Option<String>)> = program
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(entries.contains(&("PATH".to_owned(), Some("/usr/bin:/bin".to_owned()))));
+        for secret in [
+            "OPENAI_API_KEY",
+            "NOUS_API_KEY",
+            "GH_TOKEN",
+            "ANTHROPIC_API_KEY",
+        ] {
+            assert!(
+                !entries.iter().any(|(key, _)| key == secret),
+                "{secret} must be stripped from grader command env"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grader_subprocess_cannot_read_scrubbed_secrets() -> Result<()> {
+        let script = r#"if [ -z "${OPENAI_API_KEY:-}${NOUS_API_KEY:-}${GH_TOKEN:-}" ]; then echo true; else echo false; fi"#;
+        let cmd = vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()];
+        let env = [
+            ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            ("OPENAI_API_KEY", "redacted-openai-fixture"),
+            ("NOUS_API_KEY", "redacted-nous-fixture"),
+            ("GH_TOKEN", "redacted-gh-fixture"),
+        ];
+        let mut program = grader_command_with_env(&cmd, "t0", "new", env)?;
+        let verdict = grade_process(program.spawn()?, "t0", "new", "answer")?;
+        assert!(verdict);
+        Ok(())
+    }
 }

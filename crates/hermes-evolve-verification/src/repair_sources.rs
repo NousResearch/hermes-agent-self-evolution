@@ -179,7 +179,7 @@ fn replace_pyc_suffix(relative: &Path, filename: &str) -> String {
     let replacement = if filename == ".pyc" {
         ".pyc.py".to_owned()
     } else {
-        format!("{}.py", &filename[..filename.len() - 4])
+        format!("{}.py", filename.strip_suffix(".pyc").unwrap_or(filename))
     };
     if directory.is_empty() {
         replacement
@@ -545,4 +545,20 @@ pub fn targets_value(targets: &[SourceTarget]) -> Value {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_pyc_suffix_handles_short_and_non_ascii_names() {
+        assert_eq!(
+            replace_pyc_suffix(Path::new("pkg/mod.pyc"), "mod.pyc"),
+            "pkg/mod.py"
+        );
+        assert_eq!(replace_pyc_suffix(Path::new(".pyc"), ".pyc"), ".pyc.py");
+        assert_eq!(replace_pyc_suffix(Path::new("x"), "x"), "x.py");
+        assert_eq!(replace_pyc_suffix(Path::new("pkg/é"), "é"), "pkg/é.py");
+    }
 }

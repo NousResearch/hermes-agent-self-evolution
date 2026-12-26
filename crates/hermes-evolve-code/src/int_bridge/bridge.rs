@@ -387,7 +387,7 @@ pub fn run_cpython_with(
             .arg(RUNNER)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .current_dir("/");
+            .current_dir(std::env::temp_dir());
         let output = run_command(&mut command, Some(job.as_bytes()), Duration::from_secs(60))?;
         let stderr = decode_utf8(&output.stderr, "cpython runner")?;
         if output.code != 0 {

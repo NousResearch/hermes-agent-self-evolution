@@ -7,10 +7,14 @@
 //! advisory whole-file locks on local Unix-style files.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
@@ -19,7 +23,8 @@ use crate::error::{Result, VerificationError};
 use crate::harness::sha256;
 use crate::json::{dumps_default, is_sha256, parse_unique};
 use crate::util::{
-    FileLock, MAX_DOCUMENT_BYTES, apply_no_follow, ensure_no_symlink_components, resolve_path,
+    FileLock, MAX_DOCUMENT_BYTES, apply_no_follow, ensure_no_symlink_components,
+    isolate_process_group, resolve_path, sanitize_subprocess_env_from, terminate_process_group,
 };
 
 /// One planned run cell: arm, task, variant, and repeat index.
@@ -33,6 +38,10 @@ const OUTCOME: [&str; 5] = [
     "requests",
     "passed",
 ];
+/// Longest one attempt command may run before termination releases the lock.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(600);
+/// How often a running attempt command is checked against its deadline.
+const ATTEMPT_POLL: Duration = Duration::from_millis(20);
 
 fn value_error(message: impl Into<String>) -> VerificationError {
     VerificationError::Value(message.into())
@@ -513,41 +522,107 @@ enum Launch {
     Unfinished(String),
 }
 
-fn bounded_output(program: &mut Command) -> std::io::Result<std::process::Output> {
+/// Build an isolated, environment-scrubbed command for one attempt launch.
+fn attempt_command_with_env<I, K, V>(
+    command: &[String],
+    run_id: &str,
+    parent_env: I,
+) -> Result<Command>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    let mut program = Command::new(
+        command
+            .first()
+            .ok_or_else(|| value_error("no command to launch"))?,
+    );
+    program
+        .args(command.iter().skip(1))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    sanitize_subprocess_env_from(&mut program, parent_env);
+    program.env("ATTEMPT_RUN", run_id);
+    isolate_process_group(&mut program);
+    Ok(program)
+}
+
+fn bounded_output_with_timeout(
+    program: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
     let mut child = program.spawn()?;
     let Some(stdout) = child.stdout.take() else {
+        terminate_process_group(&mut child);
         return Err(std::io::Error::other("missing child stdout"));
     };
-    let reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel::<std::io::Result<Vec<u8>>>();
+    let reader = thread::spawn(move || {
         let mut bytes = Vec::new();
-        stdout
+        let result = stdout
             .take(MAX_DOCUMENT_BYTES.saturating_add(1))
-            .read_to_end(&mut bytes)?;
-        Ok(bytes)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes);
+        let _ = sender.send(result);
     });
-    let status = match child.wait() {
-        Ok(status) => status,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
+    let deadline = Instant::now() + timeout;
+    let stdout = match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => {
+            terminate_process_group(&mut child);
             let _ = reader.join();
             return Err(error);
         }
-    };
-    let stdout = match reader.join() {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(error)) => return Err(error),
-        Err(_) => return Err(std::io::Error::other("stdout reader failed")),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            terminate_process_group(&mut child);
+            if receiver.recv_timeout(Duration::from_millis(200)).is_ok() {
+                let _ = reader.join();
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "command timed out",
+            ));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            terminate_process_group(&mut child);
+            let _ = reader.join();
+            return Err(std::io::Error::other("stdout reader failed"));
+        }
     };
     if u64::try_from(stdout.len())
         .ok()
         .is_none_or(|length| length > MAX_DOCUMENT_BYTES)
     {
+        terminate_process_group(&mut child);
+        let _ = reader.join();
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("command stdout exceeds {MAX_DOCUMENT_BYTES} bytes"),
         ));
     }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                let _ = reader.join();
+                return Err(error);
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            terminate_process_group(&mut child);
+            let _ = reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "command timed out",
+            ));
+        }
+        thread::sleep(ATTEMPT_POLL.min(remaining));
+    };
+    let _ = reader.join();
     Ok(std::process::Output {
         status,
         stdout,
@@ -564,6 +639,7 @@ fn record<F>(
     start: &Map<String, Value>,
     admit: F,
     command: &[String],
+    timeout: Duration,
 ) -> Result<(String, Launch)>
 where
     F: FnOnce(&Recorded) -> Result<()>,
@@ -580,17 +656,8 @@ where
         &Value::Object(start.clone()),
         admit,
     )?;
-    let mut program = Command::new(
-        command
-            .first()
-            .ok_or_else(|| value_error("no command to launch"))?,
-    );
-    program
-        .args(command.iter().skip(1))
-        .env("ATTEMPT_RUN", &name)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    let output = match bounded_output(&mut program) {
+    let mut program = attempt_command_with_env(command, &name, std::env::vars_os())?;
+    let output = match bounded_output_with_timeout(&mut program, timeout) {
         Ok(output) => output,
         Err(error) => return Ok((name, Launch::Unfinished(error.to_string()))),
     };
@@ -645,6 +712,31 @@ pub fn run_cell(
     variant: &str,
     repeat: i64,
     command: &[String],
+) -> Result<(String, Option<String>)> {
+    run_cell_with_timeout(
+        path,
+        plan,
+        plan_sha256,
+        arm,
+        task,
+        variant,
+        repeat,
+        command,
+        ATTEMPT_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cell_with_timeout(
+    path: &Path,
+    plan: &Value,
+    plan_sha256: &str,
+    arm: &str,
+    task: &str,
+    variant: &str,
+    repeat: i64,
+    command: &[String],
+    timeout: Duration,
 ) -> Result<(String, Option<String>)> {
     let placebo = check_placebo_plan(plan)?;
     if plan.get("attempt_ledger") != Some(&Value::Bool(true)) {
@@ -741,7 +833,7 @@ pub fn run_cell(
             return Err(VerificationError::Io(error));
         }
     }
-    let (run, launch) = record(path, plan, plan_sha256, &start, admit, command)?;
+    let (run, launch) = record(path, plan, plan_sha256, &start, admit, command, timeout)?;
     drop(lock);
     let unfinished = match launch {
         Launch::Saved => None,
@@ -935,4 +1027,86 @@ pub fn run(args: &[String]) -> i32 {
     print!("{}", outcome.stdout);
     eprint!("{}", outcome.stderr);
     outcome.exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attempt_command_scrubs_secret_env_and_preserves_attempt_run() -> Result<()> {
+        let cmd = vec!["sh".to_owned(), "-c".to_owned(), "true".to_owned()];
+        let env = [
+            ("PATH", "/usr/bin:/bin"),
+            ("OPENAI_API_KEY", "redacted-openai-fixture"),
+            ("NOUS_API_KEY", "redacted-nous-fixture"),
+            ("GH_TOKEN", "redacted-gh-fixture"),
+            ("AWS_SECRET_ACCESS_KEY", "redacted-aws-fixture"),
+        ];
+        let program = attempt_command_with_env(&cmd, "run-42", env)?;
+        let entries: Vec<(String, Option<String>)> = program
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(entries.contains(&("PATH".to_owned(), Some("/usr/bin:/bin".to_owned()))));
+        assert!(entries.contains(&("ATTEMPT_RUN".to_owned(), Some("run-42".to_owned()))));
+        for secret in [
+            "OPENAI_API_KEY",
+            "NOUS_API_KEY",
+            "GH_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert!(
+                !entries.iter().any(|(key, _)| key == secret),
+                "{secret} must be stripped from attempt command env"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attempt_subprocess_cannot_read_scrubbed_secrets() -> Result<()> {
+        let script = r#"printf '%s|%s|%s|%s' "${OPENAI_API_KEY:-}" "${NOUS_API_KEY:-}" "${GH_TOKEN:-}" "${ATTEMPT_RUN:-}""#;
+        let cmd = vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()];
+        let env = [
+            ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            ("OPENAI_API_KEY", "redacted-openai-fixture"),
+            ("NOUS_API_KEY", "redacted-nous-fixture"),
+            ("GH_TOKEN", "redacted-gh-fixture"),
+        ];
+        let mut program = attempt_command_with_env(&cmd, "run-77", env)?;
+        let output = bounded_output_with_timeout(&mut program, Duration::from_secs(5))?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"|||run-77");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_timeout_terminates_hung_process_group_promptly() -> Result<()> {
+        let cmd = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "sleep 30 & exec sleep 30".to_owned(),
+        ];
+        let mut program = attempt_command_with_env(&cmd, "run-hang", std::env::vars_os())?;
+        let started = Instant::now();
+        let outcome = bounded_output_with_timeout(&mut program, Duration::from_millis(150));
+        let elapsed = started.elapsed();
+        let Err(error) = outcome else {
+            return Err(value_error("hung attempt command must time out"));
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "process group kill took too long: {elapsed:?}"
+        );
+        Ok(())
+    }
 }
