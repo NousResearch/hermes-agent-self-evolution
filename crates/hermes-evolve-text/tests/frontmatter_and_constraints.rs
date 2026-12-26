@@ -1352,7 +1352,7 @@ fn validator_rejects_invisible_tag_and_bidi_controls() {
         assert_eq!(results.len(), 2);
         assert!(!results[1].passed, "{character:?}");
     }
-    let results = validator.check_tool_description("Résumé — 中文");
+    let results = validator.check_tool_description("Résumé \u{2014} 中文");
     assert!(results.iter().all(|result| result.passed));
 }
 
@@ -1439,18 +1439,18 @@ fn validator_rejects_controls_hidden_in_yaml_escaped_frontmatter() {
 fn validator_keeps_legitimate_unicode_in_frontmatter() {
     let validator = ConstraintValidator::default();
     for frontmatter in [
-        "name: demo\ndescription: Résumé — 中文",
+        "name: demo\ndescription: Résumé \u{2014} 中文",
         "name: demo\ndescription: \"R\\u00e9sum\\u00e9 \\u2014 \\u4e2d\\u6587\"",
         concat!(
             "name: demo\n",
             "description: Demo\n",
             "metadata:\n",
-            "  label: Résumé — 中文\n",
+            "  label: Résumé \u{2014} 中文\n",
             "  labels:\n",
-            "    - Résumé — 中文"
+            "    - Résumé \u{2014} 中文"
         ),
     ] {
-        let document = skill_document(frontmatter, "Résumé — 中文");
+        let document = skill_document(frontmatter, "Résumé \u{2014} 中文");
         let results = validator.validate_all(&document, ArtifactType::Skill, None);
         assert!(results.iter().all(|result| result.passed), "{frontmatter}");
     }
@@ -1459,7 +1459,7 @@ fn validator_keeps_legitimate_unicode_in_frontmatter() {
     let frontmatter = "name: demo\ndescription: \"R\\u00e9sum\\u00e9 \\u2014 \\u4e2d\\u6587\"";
     let document = skill_document(frontmatter, "Body");
     let parsed = parse_frontmatter_strict(&split_frontmatter(&document).0).unwrap();
-    assert_eq!(parsed["description"].as_str(), Some("Résumé — 中文"));
+    assert_eq!(parsed["description"].as_str(), Some("Résumé \u{2014} 中文"));
 }
 
 #[cfg(unix)]

@@ -1981,9 +1981,10 @@ fn synthetic_parse_redacts_pii_and_drops_secret_cases() {
     let email = ["alice", "example.org"].join("@");
     let second_email = ["bob", "example.net"].join("@");
     let secret = concat!("sk-", "ant-api03-abcdefghijklmnopqrstuvwxyz");
+    let home_path = ["", "home", "alice", "project"].join("/");
     let payload = json!([
         {
-            "task_input": format!("Review /home/alice/project and mail {email}"),
+            "task_input": format!("Review {home_path} and mail {email}"),
             "expected_behavior": format!("Reply to {second_email}\u{0007}"),
             "difficulty": "easy",
             "category": "review",
