@@ -4,36 +4,253 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: macOS runner image for the Rust (macos-latest) job
+        type: choice
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - macos-15-intel
+          - macos-26
+          - macos-15
 
+# Least privilege at the workflow level: every job inherits read-only contents
+# unless it explicitly needs more.
 permissions:
   contents: read
 
 concurrency:
   group: tests-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded pull-request runs, but never cancel a push run that is
+  # already recording results for main.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  pytest:
-    runs-on: ubuntu-latest
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.12", "3.14"]
+        os: [ubuntu-24.04, windows-2025]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: ${{ matrix.python-version }}
-          cache: pip
-      - name: Install
-        run: pip install -e ".[dev]"
-      - name: Test
-        # Unit tests make no LLM calls; HOME is isolated so importer tests
-        # can't pick up a runner's real session history.
-        env:
-          HOME: ${{ runner.temp }}/home
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+
+      - name: Restore cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (deny warnings)
+        # shell: bash keeps one script for both matrix legs; the runner
+        # images ship bash, grep, sed, head, and tee.
+        shell: bash
         run: |
-          mkdir -p "$HOME"
-          python -m pytest -q
+          # Stream the full log to the job output while capturing it, then
+          # surface up to 25 diagnostic lines as ::error:: annotations and
+          # re-exit with cargo's own status.
+          status=0
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings 2>&1 | tee clippy-output.log || status=$?
+          if [ "$status" -ne 0 ]; then
+              grep -E '^error(\[|:)' clippy-output.log | head -n 25 | sed -e 's/\r$//' -e 's/^/::error::/' || true
+          fi
+          exit "$status"
+
+      - name: Run workspace test suite
+        shell: bash
+        run: |
+          # Same capture-and-annotate contract as the Clippy step: up to 25
+          # failing-test and error lines become ::error:: annotations, then
+          # the step re-exits with cargo's own status.
+          status=0
+          cargo test --workspace --locked 2>&1 | tee test-output.log || status=$?
+          if [ "$status" -ne 0 ]; then
+              grep -E '^test .* FAILED|^error(\[|:)' test-output.log | head -n 25 | sed -e 's/\r$//' -e 's/^/::error::/' || true
+          fi
+          exit "$status"
+
+      - name: Check shell script syntax
+        if: matrix.os == 'ubuntu-24.04'
+        run: bash -n scripts/*.sh benchmarks/*.sh
+
+      - name: Verify stats, comparison histogram, and architecture
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          scripts/gen-stats.sh --check
+          scripts/gen-architecture.sh --check
+          benchmarks/bench_evolve.sh --self-test
+
+      - name: Check documentation
+        if: matrix.os == 'ubuntu-24.04'
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
+      - name: Build release binary
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo build --release --locked --bin evolve
+
+  # The arm64 macos-latest pool is chronically oversubscribed, so runs time out
+  # or get cancelled. The macOS leg therefore runs on an explicit image chosen
+  # by, in order: the workflow_dispatch macos_runner input, the MACOS_RUNNER
+  # repository variable, or macos-26-intel. The display name stays Rust (macos-latest)
+  # so required checks in branch protection keep matching.
+  rust-macos:
+    name: Rust (macos-latest)
+    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-26-intel' }}
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+
+      - name: Restore cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Scope the cache by OS and architecture so arm64 and Intel runner
+          # images never share build artifacts.
+          shared-key: ${{ runner.os }}-${{ runner.arch }}
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (deny warnings)
+        # Same capture-and-annotate contract as the matrix job's Clippy step:
+        # up to 25 diagnostic lines become ::error:: annotations on failure,
+        # and the step re-exits with cargo's own status.
+        shell: bash
+        run: |
+          status=0
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings 2>&1 | tee clippy-output.log || status=$?
+          if [ "$status" -ne 0 ]; then
+              grep -E '^error(\[|:)' clippy-output.log | head -n 25 | sed -e 's/\r$//' -e 's/^/::error::/' || true
+          fi
+          exit "$status"
+
+      - name: Run workspace test suite
+        shell: bash
+        run: |
+          status=0
+          cargo test --workspace --locked 2>&1 | tee test-output.log || status=$?
+          if [ "$status" -ne 0 ]; then
+              grep -E '^test .* FAILED|^error(\[|:)' test-output.log | head -n 25 | sed -e 's/\r$//' -e 's/^/::error::/' || true
+          fi
+          exit "$status"
+
+  security:
+    name: Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      # Prebuilt release binaries instead of a slow from-source compile.
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3
+
+      - name: Audit advisories
+        # Unmaintained advisories are warnings, so RUSTSEC-2024-0449 does not
+        # fail the gate; vulnerabilities and yanked crates still do.
+        run: cargo audit
+
+      - name: Check dependency policy
+        run: cargo deny check
+
+  secrets:
+    name: Secrets
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Digest-pinned gitleaks image: the Alpine image carries its own git and
+      # gitleaks, so nothing is downloaded or executed from the runner.
+      - name: Scan working tree for secrets
+        run: |
+          docker run --rm \
+            --volume "${PWD}:/repo" \
+            --workdir /repo \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            dir . --config .gitleaks.toml --no-banner --redact --exit-code 1
+
+      - name: Scan commit history for secrets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          zero="0000000000000000000000000000000000000000"
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE}" ] && [ -n "${PR_HEAD}" ]; then
+              range="${PR_BASE}..${PR_HEAD}"
+          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "${zero}" ] && [ -n "${PUSH_SHA}" ]; then
+              range="${PUSH_BEFORE}..${PUSH_SHA}"
+          else
+              # workflow_dispatch and initial branch pushes have no commit
+              # range to diff, so scan just the current commit instead of
+              # walking the entire history; the working tree is already
+              # scanned by the step above.
+              range="-1 HEAD"
+          fi
+          docker run --rm \
+            --volume "${PWD}:/repo" \
+            --workdir /repo \
+            --env GIT_CONFIG_COUNT=1 \
+            --env GIT_CONFIG_KEY_0=safe.directory \
+            --env GIT_CONFIG_VALUE_0=/repo \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git . --log-opts="${range}" --config .gitleaks.toml --no-banner --redact --exit-code 1
+
+  cpython-reference:
+    name: CPython reference
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Restore cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Verify CPython
+        run: python3 --version
+
+      - name: Reference-parity tests
+        run: cargo test -p hermes-evolve-code --features cpython-reference --locked

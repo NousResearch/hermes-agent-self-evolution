@@ -1,0 +1,50 @@
+name: CodeQL
+
+on:
+  schedule:
+    # Weekly, Tuesdays 06:00 UTC.
+    - cron: "0 6 * * 2"
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      security-events: write # Required to upload SARIF results to code scanning.
+      contents: read
+    strategy:
+      fail-fast: false
+      # Rust analysis is not enabled: CodeQL's Rust support needs a
+      # build-mode decision for this workspace. The Actions language is the
+      # only source this repository ships that CodeQL can analyze today.
+      matrix:
+        language: [actions]
+    steps:
+      # Same actions/checkout pin as tests.yml (the v7.0.1 tag commit).
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        with:
+          languages: ${{ matrix.language }}
+
+      # The Actions language is interpreted, so there is no build to run.
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        with:
+          category: /language:${{ matrix.language }}

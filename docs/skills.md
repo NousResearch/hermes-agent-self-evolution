@@ -2,7 +2,7 @@
 
 [Quick start](../README.md#evolve-a-skill) · [API example](../examples/README.md) · [Provider configuration](models.md)
 
-Run `python -m evolution.skills.evolve_skill --help` for the full option list. Paths below are relative to the checkout root.
+Run `evolve skill --help` for the full option list. Paths below are relative to the checkout root.
 
 `--skill` takes a skill name (searched in the hermes-agent `skills/` and
 `optional-skills/` trees, then `$HERMES_HOME/skills`) or a path to a
@@ -18,14 +18,14 @@ Run `python -m evolution.skills.evolve_skill --help` for the full option list. P
   declare no family; other non-string values fail generation. A model can omit
   or mislabel relationships. Inspect saved groups before claiming transfer:
   a clean overlap audit alone cannot establish independent examples.
-- `--eval-source sessiondb --allow-session-data` can expose session text to providers and write local artifacts. Use only approved data. [Session sources, ranking and provenance](import.md). The separate external importer requires `--model` for scoring.
+- `--eval-source sessiondb --allow-session-data` can expose session text to providers and write local artifacts. Use only approved data. [Session sources, ranking and provenance](import.md). Relevance scoring uses the evaluation model.
 
-Use `--eval-model` for the task and `--optimizer-model` for reflection. Use provider-qualified [LiteLLM model strings](https://docs.litellm.ai/docs/providers). For an explicit endpoint, pass the key **variable name** with `--api-key-env`, never a secret on the command line. See [routing, served model checks and cache controls](models.md).
+Use `--eval-model` for the task and `--optimizer-model` for reflection. Use model IDs accepted by your OpenAI-compatible endpoint and set `--api-base` explicitly. For an explicit endpoint, pass the key **variable name** with `--api-key-env`, never a secret on the command line. See [routing, served model checks and cache controls](models.md) and the [Rust CLI reference](rust-cli.md).
 
 ## What a run does
 
 1. Builds a train/val/holdout dataset (`synthetic`, `sessiondb`, or `golden`).
-2. Installs the skill body as the instructions of a DSPy module and runs
+2. Installs the skill body as the instructions of the Rust prediction module and runs
    **GEPA** (default) or **MIPROv2** (`--optimizer mipro`) on it. Fitness is
    an LLM judge scoring each response against the example's rubric, and its
    written feedback is what GEPA reflects on (`--metric heuristic` is a free,
@@ -55,12 +55,12 @@ Use `--eval-model` for the task and `--optimizer-model` for reflection. Use prov
    returned message, even if its text parses. A heuristic run cannot `--apply`.
    Significant keyword gains record `proxy_gain` and exit 3, not `improved`:
    adding words like “decimal sum” can raise overlap while breaking a numeric-only
-   contract. A judge score is also not ground truth.
-5. Writes `baseline_skill.md`, `evolved_skill.md`, `skill.diff`, `metrics.json`
-   and the optimizer logs to `output/<skill>/<timestamp>/`. With
-   `--record-holdout` the run also writes `holdout_evidence.jsonl` there
-   (see [Holdout evidence and offline replay](#holdout-evidence-and-offline-replay)).
-   `--apply`
+   contract. A judge score is also not ground truth. Optionally,
+   [protected holdout rows](#protect-behavior-that-already-works) veto an edit
+   that breaks behavior the baseline already passed, without changing these
+   scores or the significance test.
+ 5. Writes `baseline_skill.md`, `evolved_skill.md`, `skill.diff`, `metrics.json`
+   and the optimizer logs to `output/<skill>/<timestamp>/`. `--apply`
    can overwrite the source `SKILL.md`, and only for an improved run.
    If evaluation fails or runs out of budget after a proposal exists,
    `evolved_skill.md` contains the baseline and `skill.diff` is empty.
@@ -84,8 +84,8 @@ Use a dedicated factory per concurrent run to keep the breakdown attributable.
 
 For GEPA, `--iterations N` allows at most `N × (train + val)` logical GEPA slots. With no
 validation rows it is `N × train`. GEPA stops early unless one whole iteration still
-fits: two minibatches of 3 plus a full validation. Merges fit in the same reserve. Up to
-one iteration may go unused; the limit is never raised for you.
+fits: two minibatches of 3 plus a full validation. Merge evaluations fit in the same
+reserve. Up to one iteration may go unused; the limit is never raised for you.
 
 The smallest useful limit is `2 × val + 6` (`2 × train + 6` without validation rows):
 validate the baseline, then test one edit. Below that the CLI exits 1 before
@@ -101,10 +101,11 @@ already been built and saved by then, so reuse it with `--eval-source golden`.
   GEPA scores each reflected case again for feedback, outside the limit.
 - `metric_calls.raised`: how many of those calls raised an error.
 
-The cap is not on physical attempts. DSPy can resubmit slow examples, so a single
-logical slot can start multiple tasks. Metric counts are snapshots at reporting time;
-late completions can add calls. None of these counters measures provider spending. Reflection, lesson probes and the holdout are also outside
-this limit; use `--max-lm-calls` to cap model calls. MIPROv2 ignores `--iterations`.
+The cap is not on physical attempts. Task execution can resubmit slow examples, so a
+single logical slot can start multiple physical attempts. Metric counts are snapshots at
+reporting time; late completions can add calls. None of these counters measures provider
+spending. Reflection, lesson probes and the holdout are also outside this limit; use
+`--max-lm-calls` to cap model calls. MIPROv2 ignores `--iterations`.
 
 By default DSPy may start a case a second time when it runs past 120 seconds, and both copies
 spend model calls. `--cap-task-starts` starts each search case once, waits for it, and adds
@@ -122,12 +123,12 @@ which can interrupt another evaluator in the same process even with progress dis
 | 4 | Skipped: need ≥2 train and ≥1 holdout row; `--apply` also needs ≥5 independent holdout votes at α=0.05; protected categories need their minimum units |
 | 5 | Model call or wall-time budget exhausted |
 
-`python -m evolution.core.dataset_builder audit PATH` exits nonzero for repeated
-skill tasks even within one split. `repeated_tasks` gives one-based positions
-in the loaded splits, not source line numbers. The optimizer ignores case and
-punctuation around words when identifying repeats. If different answers share
-one visible task, include the missing evidence or remove the ambiguity; changing
-case IDs alone cannot distinguish the inputs.
+`evolve dataset audit PATH` exits nonzero for repeated skill tasks even within
+one split. `repeated_tasks` gives one-based positions in the loaded splits, not
+source line numbers. The optimizer ignores case and punctuation around words
+when identifying repeats. If different answers share one visible task, include
+the missing evidence or remove the ambiguity; changing case IDs alone cannot
+distinguish the inputs.
 
 ### Protect behavior that already works
 
@@ -136,7 +137,7 @@ the edit breaks tasks the original skill handled. To refuse such edits, name the
 holdout categories that must not lose a passing row:
 
 ```bash
-python -m evolution.skills.evolve_skill --skill my-skill \
+evolve skill --skill my-skill \
   --eval-source golden --dataset-path datasets/skills/my-skill \
   --optimizer-model PROVIDER/MODEL --eval-model PROVIDER/MODEL --apply \
   --protect-category safety --protect-category billing \
@@ -144,11 +145,13 @@ python -m evolution.skills.evolve_skill --skill my-skill \
 ```
 
 All three options are required together. There are no defaults: choose the
-categories, threshold and minimum before seeing holdout results. The Python API
-takes `protected_categories`, `protected_pass_threshold` and
-`protected_min_units`. Categories match the rows' `category` exactly.
+categories, threshold and minimum before seeing holdout results. The Rust API
+uses the `protected_categories`, `protected_pass_threshold` and
+`protected_min_units` fields of `PipelineOptions`. Categories match each row's
+`category` exactly after the configured names are trimmed.
 
-- **Pass:** the row scores at or above the threshold.
+- **Pass:** the row scores at or above the threshold, compared as an exact
+  decimal against the same exact row scores used by the paired test.
 - **Veto:** any protected row passes before the edit and fails after it. Rows are
   checked one by one, so gains elsewhere in the same `group` cannot hide a loss.
 - **Coverage:** each category needs the minimum number of independent units
@@ -173,9 +176,10 @@ scores and p-value. `metrics.json` adds `protected_holdout`:
 | `rows` | Per protected row: content reference, one-based holdout position, category and pass/fail for each arm |
 
 A row reference excludes the group label because inferred labels can depend on
-row order. The dataset digest still covers grouping and order. The audit stores no task text, rubric or case ID, but plain hashes of
-short or guessable tasks can be matched by guessing. Category names are saved
-as given; do not put secrets in them.
+row order. The dataset digest still covers grouping, split membership and order.
+The audit stores no task text, rubric or case ID, but plain hashes of short or
+guessable tasks can be matched by guessing. Category names are saved as given;
+do not put secrets in them.
 
 `passed` means no loss was observed, not that none exists. With one draw per row,
 a noisy judge near the threshold can block a harmless edit or miss a real loss.
@@ -193,30 +197,59 @@ The first failed or refused holdout call ends scoring. `metrics.json` then adds
 | `case` | One-based position in the loaded holdout split, not a source line number |
 | `arm_position` | `1` if this arm ran first on the case, `2` if the other arm had already finished it |
 | `phase` | `response` (running the skill) or `grading` (scoring its answer) |
-| `timed_out` | Whether a timeout caused the error. `failure_type` alone cannot say: DSPy reports a read timeout and a refused connection as `LMTransportError` |
+| `timed_out` | Whether a timeout caused the error. `failure_type` alone cannot say: a read timeout and a refused connection can share one transport category |
 
 A budget stop records the same location with `timed_out: false`, including when
 `--max-wall-seconds` ran out. Calls that recovered on retry are not listed.
 The record holds no exception message, task text or case ID, and the raised
-`EvolutionError` does not chain the provider's exception. For provider detail,
-reproduce the case directly.
+error does not chain the provider's exception. For provider detail, reproduce
+the case directly.
 
 This locates one failure. It does not compare failure rates between arms: later
 cases never ran. Do not drop the case and score the rest, since an edit
 that makes responses slower can cause its own timeouts.
 
+### Holdout evidence and offline replay
+
+`--record-holdout` is explicit and default off. When enabled, a completed run
+writes `holdout_evidence.jsonl` beside `metrics.json` with one fixed header and
+two rows per holdout example: task text, response, exact score, model IDs, and
+judge dimensions or heuristic feedback. The file is local-only and created with
+owner-only permissions. Recording stops cleanly at the 8 MiB cap and marks the
+evidence `complete: false`; incomplete evidence never replays.
+
+The file is JSON Lines split on literal `\n` bytes. Unicode line separators such
+as U+2028 and U+0085 remain inside JSON strings. `metrics.json` pins the file's
+SHA-256, byte count, row count, seed, arm order, and verdict fields.
+
+Replay is offline and never calls a model:
+
+```bash
+evolve holdout-replay output/<skill>/<timestamp>/
+evolve holdout-replay output/<skill>/<timestamp>/ --json
+```
+
+It rebuilds conversation units and arm order from the record, recomputes exact
+scores, unit means, paired p-value, status, and any protected-row audit, then
+compares them with `metrics.json`. Exit `0` reproduces the verdict, exit `1`
+refuses missing, incomplete, or tampered evidence (including rewritten digests
+with altered scores, deleted rows, truncated responses, or missing verdict
+fields), and exit `3` reports intact evidence that recomputes a different
+verdict.
+
 ### Observed token usage
 
-`metrics.json` → `lm_budget.observed_usage` reports DSPy usage by role, including
-usage returned before a failure. `entries` counts nonempty usage records, not
-requests. Each token sum has its own coverage count: `cache_read_tokens: 0`
-with `cache_read_tokens_entries: 1` means one explicit zero. A missing field
-means no observation. Cache reads and writes are part of `prompt_tokens`.
+`metrics.json` → `lm_budget.observed_usage` reports model-response usage by role,
+including usage returned before a failure. `entries` counts nonempty usage
+records, not requests. Each token sum has its own coverage count:
+`cache_read_tokens: 0` with `cache_read_tokens_entries: 1` means one explicit
+zero. A missing field means no observation. Cache reads and writes are part of
+`prompt_tokens`.
 
 These are partial observations, **not a bill**. Replayed responses and fresh
-responses without usage can both have no entry. DSPy may combine several
-candidates into one entry, even when some lack usage. Do not infer request
-counts, complete coverage, or provider charges from these sums.
+responses without usage can both have no entry. A response may also contain
+incomplete usage. Do not infer request counts, complete coverage, or provider
+charges from these sums.
 
 ### Literal answers without a model judge
 
@@ -242,75 +275,17 @@ label. This is not a secrecy boundary: use only shareable training examples.
 `--apply` remains disabled for this mode. Check labels independently; passing
 one fixed dataset does not establish generalization.
 
-## Holdout evidence and offline replay
-
-`metrics.json` records per-example scores, unit ratios and p-values, but not
-the responses or judge feedback behind them. `--record-holdout` (default off)
-additionally writes `holdout_evidence.jsonl` next to `metrics.json` (owner-only
-on POSIX). Python callers must opt in by keyword with `record_holdout=True`.
-Replay reconstructs independent votes from conversation groups and rejects
-inconsistent vote assignments. The evidence contains one row
-per holdout example and arm with the task reference and text, the rubric, the
-full example fields (category, difficulty, source and any case ID), the
-full agent response, the judge dimensions and feedback (or the heuristic/exact
-score detail), the task/judge model IDs, the inference-unit ID and which arm
-ran first. A header row pins the schema version, fitness, seed, significance
-alpha, trial ID, skill hashes and the full model description, including any
-`--served-*-model` pins. When `--protect-category` is used, the header also
-pins the protected rule and the dataset digest the audit reports.
-
-**Data boundary:** responses and judge feedback can contain sensitive text,
-especially for session-derived tasks. The file is local-only; the pipeline
-never uploads it. Review it before sharing a run directory, and treat it like
-the session data it may quote. Recording is capped at 8 MiB per run; when the
-cap is hit, recording stops, the live verdict still stands, and
-`metrics.json` → `holdout_evidence.complete` is `false`.
-
-Replay a recorded run offline (no model calls, no API keys):
-
-```sh
-python -m evolution.skills.holdout_replay output/<skill>/<timestamp>/
-python -m evolution.skills.holdout_replay output/<skill>/<timestamp>/ --json
-```
-
-Replay recomputes every score through the same fitness code path as the live
-run (`make_skill_metric` and the shared holdout aggregation): judge dimensions
-are replayed from the record instead of re-asking a judge, while heuristic and
-exact scores are recomputed from the recorded responses. It then reproduces
-the per-example scores, unit means, averages, improvement, p-value, arm order
-and status, and compares them with `metrics.json`. For a run with protected
-categories, replay also re-derives the protected audit from the recorded rows
-and the recomputed exact scores — row references, pass flags, per-category
-counts and the verdict — and reproduces a `protected_veto` status; an audit
-that no longer matches the evidence is refused.
-
-| Exit code | Meaning |
-|-----------|---------|
-| 0 | The recorded verdict reproduces exactly from the evidence |
-| 1 | Refused: missing, incomplete, tampered or inconsistent evidence |
-| 3 | Intact evidence recomputes to a different verdict than `metrics.json` |
-
-Tamper checks: `metrics.json` stores the evidence file's SHA-256, byte count
-and row count; each row stores its response's SHA-256; replay re-draws the arm
-order from the recorded seed and re-scores every response. An altered score,
-a deleted row or a truncated response is refused even if the file digest is
-rewritten, because the recomputed score, row coverage or response hash no
-longer matches. Replay is an integrity check on the recorded verdict, not
-independent evidence that the judge was right: a fabricated but internally
-consistent record (responses, scores and digests rewritten together) cannot be
-detected without the original run.
-
 ## Before applying an edit
 
 The default skill limits are 15,000 characters and 20% growth. The checks protect at least 80% of tracked commands, flags, paths and code spans, at least half the body, and marked warning lines. For `Warning`, `Important`, `Caution`, `Incident` and `Never`, the guard follows wrapped text through the end of the warning sentence, including numbered list items. It tolerates rewrapping and equivalent bullet changes, but rejects deleting a warning or extending an unfinished rule with an exception. This literal check does not detect contradictions in a separate sentence. The candidate must have valid frontmatter, a nonempty body and no nested header. These checks cannot establish that the remaining prose still means the same thing.
 
-`--run-tests` runs the target repository tests with the evolved skill in a disposable clone of HEAD. The skill must match a tracked file. Only use trusted repositories: this is not a sandbox. Tests may never exercise the skill's meaning. See [lesson probes](probes.md) for behavioral checks.
+`--run-tests` and `--test-cmd` are recognized for upstream command-line compatibility, but the pure-Rust CLI always refuses them because it never spawns test subprocesses. See [lesson probes](probes.md) for behavioral checks.
 
 ## File-tool replication
 
 **Four demonstrations did not improve file argument accuracy on either modern
-route tested.** On the 12 existing `tests.skills.check_file_contract.transfer()`
-requests, the same `BASE` vs `DEMOS` comparison gave:
+route tested.** On the 12 requests in the historical upstream file-contract
+control, the same `BASE` vs `DEMOS` comparison gave:
 
 | Nous API model | JSON matches (base → demos) | Prompt tokens | Output tokens | Reported USD |
 | --- | --- | --- | --- | --- |
@@ -334,7 +309,7 @@ within each route, not vendors, native tool selection or end-to-end tasks.
 
 ## Historical judge calibration
 
-The historical `tests.skills.check_judge_calibration` control used 32 judgments through the DSPy judge with caching off. DSPy adapter fallbacks
+The historical upstream judge-calibration control used 32 judgments through the DSPy judge with caching off. DSPy adapter fallbacks
 can issue additional requests. On Qwen 2.5 3B Instruct, both the correct sum and
 an off-by-one answer received maximum correctness on all 16 inputs. Exact scoring
 accepted 16/16 correct strings and 0/16 distractors. Synthetic arithmetic only;

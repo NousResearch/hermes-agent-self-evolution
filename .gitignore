@@ -27,3 +27,5 @@ snapshots/
 
 # Evolution run artifacts
 output/
+target/
+core.[0-9]*

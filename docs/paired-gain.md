@@ -1,6 +1,8 @@
 # What does a development pilot say when some runs have no score?
 
-`python -m evolution.verification paired-gain verdict.json --plan plan.json --plan-sha256 DIGEST`
+```bash
+evolve verify paired-gain verdict.json --plan plan.json --plan-sha256 DIGEST
+```
 
 `verdict.json` is the output of the blinded pilot gate. Write `plan.json` and record its digest **before** the run. Never build it from the verdict:
 
@@ -19,4 +21,4 @@
 
 With pass/fail outcomes these are the tightest possible bounds without assumptions about why scores are missing. Refused edits and runs that hit a limit are failures, not missing. Exposure labels are checked but never filter pairs or move the bounds. Gate rows do not say which unscored arms were faults and which were wrong models.
 
-Exit 0 means a report was printed, not that anything passed. Exit 2 means the input was refused. Even a positive lower bound describes only this recorded panel: no sampling error, no order or carryover correction, and no claim about cause, the effect of reading the skill, or new tasks. The command trusts the gate's scores. It checks that the plan matches the given digest, but cannot tell when that digest was recorded.
+The command prints `plan_sha256` and `verdict_sha256` alongside the bounds, per-model breakdown, scope and run seal. Exit 0 means a report was printed, not that anything passed. Exit 2 means the input was refused. Even a positive lower bound describes only this recorded panel: no sampling error, no order or carryover correction, and no claim about cause, the effect of reading the skill, or new tasks. The command trusts the gate's scores. It checks that the plan matches the given digest, but cannot tell when that digest was recorded.

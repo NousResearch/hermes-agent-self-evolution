@@ -2,7 +2,9 @@
 
 A gate that refuses more bad repairs can still finish no more work: the next proposal may be wrong too, or the budget may run out first. This check replays two recorded gates over the same ordered queues and compares what each one ships.
 
-`python -m evolution.verification queue-outcome traces.json --labels labels.json --plan plan.json --plan-sha256 DIGEST`
+```text
+evolve verify queue-outcome traces.json --labels labels.json --plan plan.json --plan-sha256 DIGEST
+```
 
 Write `plan.json` and record its digest **before** collecting decisions:
 

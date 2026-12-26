@@ -1,12 +1,16 @@
 # Did the learned text help, or would any text do?
 
-`matched-baselines` can clear a skill that works only because it adds text, or because it points at a file one line could name. This optional follow-up compares four arms: the learned skill, an unrelated text of equal length, a one-line reminder, and no skill. It changes nothing in `evolve_skill` or `matched-baselines`.
+`matched-baselines` can clear a skill that works only because it adds text, or because it points at a file one line could name. This optional follow-up compares four arms: the learned skill, an unrelated text of equal length, a one-line reminder, and no skill. It changes nothing in the skill evolution command or `matched-baselines`.
+
+```bash
+evolve verify content-placebo results.json --plan plan.json --plan-sha256 DIGEST \
+    --texts texts.json --matched-plan matched-plan.json --matched matched.json
+```
 
 1. Run `matched-baselines` and save its output. The learned skill here must be its candidate.
 2. Write the two control texts in `texts.json` as `{"learned": "...", "unrelated": "...", "reminder": "..."}`, using stripped bodies.
 3. Choose fresh task families and write `plan.json`. Reusing a matched task ID or the matched task-set digest is refused. Use stable IDs across panels: renamed duplicates in a changed file and related families cannot be detected automatically. Record its SHA-256 before scoring.
 4. Run every arm on every task, variant and repeat from the same starting state. Shuffle the arm order. The command makes no model calls.
-5. `python -m evolution.verification content-placebo results.json --plan plan.json --plan-sha256 DIGEST --texts texts.json --matched-plan matched-plan.json --matched matched.json`
 
 ```json
 {"tasks_sha256": "<64 hex>", "grader_sha256": "<64 hex>", "settings_sha256": "<64 hex>",
@@ -44,22 +48,22 @@
 
 A results file written after the fact can leave out runs that crashed, were interrupted or failed before a retry. To have the producer record them, set `"attempt_ledger": true` in the plan before pinning its digest, then launch every run through the recorder:
 
-```
-python -m evolution.verification.attempt_ledger new attempts.jsonl --plan plan.json
-python -m evolution.verification.attempt_ledger run attempts.jsonl --plan plan.json \
+```bash
+evolve verify attempt-ledger new attempts.jsonl --plan plan.json
+evolve verify attempt-ledger run attempts.jsonl --plan plan.json \
     --arm learned --task rename-file --variant short --repeat 0 -- ./run-one.sh ...
-python -m evolution.verification.attempt_ledger results attempts.jsonl --plan plan.json > results.json
-python -m evolution.verification content-placebo results.json ... --attempts attempts.jsonl
+evolve verify attempt-ledger results attempts.jsonl --plan plan.json > results.json
+evolve verify content-placebo results.json ... --attempts attempts.jsonl
 ```
 
-The command prints one JSON object with the attempt fields above except `run`, and nothing else, on standard output. Send logs to standard error. A valid failure is final even on nonzero exit. A reported pass on nonzero exit is unscored but retains the request count. Recorder exit 0 means saved, not passed. Concurrent launches of the same cell are refused until the recorder exits. Keep the adjacent `.locks` directory intact during recording; use one ledger path and stop orphaned commands before resuming. The start line is on disk before the command launches, so a killed recorder, a crash or unusable output leaves an unfinished attempt (`{"run": "...", "passed": null}`). It counts as an unscored attempt: it uses up the attempt limit, and a retried row is counted against the learned text.
+The launched command prints one JSON object with the attempt fields above except `run`, and nothing else, on standard output. Send logs to standard error. A valid failure is final even on nonzero exit. A reported pass on nonzero exit is unscored but retains the request count. Recorder exit 0 means saved, not passed. Concurrent launches of the same cell are refused until the recorder exits. Keep the adjacent `.locks` directory intact during recording; use one ledger path and stop orphaned commands before resuming. The start line is on disk before the command launches, so a killed recorder, a crash or unusable output leaves an unfinished attempt (`{"run": "...", "passed": null}`). It counts as an unscored attempt: it uses up the attempt limit, and a retried row is counted against the learned text.
 
 - **Continue** an interrupted panel by running the remaining rows against the same ledger. `new` never overwrites one.
 - **Retry** only rows without a score. The recorder refuses a second run of a scored row, or one over the limit, before launch. Retries start again from the planned base state. Work resumed from a half-finished run must report its real starting state, which the scorer refuses.
 - The scorer refuses results that omit, add, move or change a recorded run, and a plan that asks for a ledger cannot be scored without it.
 - The requests of unfinished attempts are unknown. `requests` is then a lower bound; `unfinished_attempts` shows for which arms.
 
-This assumes every run goes through the recorder, one ledger is kept per plan, and the command reports honestly. A run launched outside it, a discarded ledger or an edited file with matching results is not detected. Local Unix files only (`flock`); no network drives.
+This assumes every run goes through the recorder, one ledger is kept per plan, and the command reports honestly. A run launched outside it, a discarded ledger or an edited file with matching results is not detected. Local Unix files only; no network drives.
 
 ## Choosing between several learned skills
 
@@ -72,11 +76,11 @@ Each rival needs its own `matched-baselines` report that cleared. Give each a fo
             {"name": "beta", "select_sha256": "<64 hex>", "confirm_sha256": "<64 hex>"}]}
 ```
 
-1. `python -m evolution.verification.rival_confirmation check DIR --campaign-sha256 DIGEST` refuses unsound plans before you spend anything.
-2. For every rival, create `DIR/NAME/select.jsonl` with `attempt_ledger new` and fill it with `attempt_ledger run`.
-3. `... rival_confirmation select DIR --campaign-sha256 DIGEST` writes `selection.json` and opens `DIR/WINNER/confirm.jsonl`.
-4. Fill that ledger with `attempt_ledger run`, using the winner's `confirm.json`.
-5. `... rival_confirmation confirm DIR --campaign-sha256 DIGEST` scores it with the rules and exit codes above.
+1. `evolve verify rival-confirmation check DIR --campaign-sha256 DIGEST` refuses unsound plans before you spend anything.
+2. For every rival, create `DIR/NAME/select.jsonl` with `attempt-ledger new` and fill it with `attempt-ledger run`.
+3. `... rival-confirmation select DIR --campaign-sha256 DIGEST` writes `selection.json` and opens `DIR/WINNER/confirm.jsonl`.
+4. Fill that ledger with `attempt-ledger run`, using the winner's `confirm.json`.
+5. `... rival-confirmation confirm DIR --campaign-sha256 DIGEST` scores it with the rules and exit codes above.
 
 - **Leader:** the rival with the largest worst-case gain over the three controls. Ties go to the one listed first. No minimum applies here; only confirmation supports a claim.
 - **Plans:** all rivals share each stage's families, settings, grader, starting state and limits. A rival's two plans may differ only in task set, families and repeats. The stages share no family, task or task-set digest.
@@ -108,9 +112,11 @@ The labels are taken as declared: a wrong label is not detected. The standalone 
 
 `check` accepts five independent origins, the fewest that can reach p < 0.05 in the sign-flip test. For a different question, take a fixed candidate and a valid deterministic 5% test of the mean. With a maximum loss of 100 points and five origins, that test cannot reject on a constant gain below 83 whole points. This cutoff is for identical gains, not uneven outcomes. To see the limit for a campaign with `origins`, before any run:
 
-`python -m evolution.verification.power_ceiling DIR --campaign-sha256 DIGEST --gain-points 10`
+```bash
+evolve verify power-ceiling DIR --campaign-sha256 DIGEST --gain-points 10
+```
 
-`--gain-points` sets a hypothetical upper bound on each origin’s expected gain over the strongest control. A pooled average alone is not that bound. The command counts confirmation origins as `confirm` does, so siblings count once. It reports two different questions:
+`--gain-points` sets a hypothetical upper bound on each origin's expected gain over the strongest control. A pooled average alone is not that bound. The command counts confirmation origins as `confirm` does, so siblings count once. It reports two different questions:
 
 | | `mean_null` | `flip_null` |
 |---|---|---|
@@ -150,24 +156,24 @@ The count is taken as declared, and earlier campaigns are not looked up. Confirm
 
 #### Applying the shared cutoff
 
-`power_ceiling` only plans. To have the cutoff applied, write `shared-confirmation.json` next to `campaign.json` and record its SHA-256 before the first selection run:
+`power-ceiling` only plans. To have the cutoff applied, write `shared-confirmation.json` next to `campaign.json` and record its SHA-256 before the first selection run:
 
 ```json
 {"campaign_sha256": "<64 hex>", "promotion_attempts": 20}
 ```
 
-Use `python -m evolution.verification.shared_confirmation` with `DIR --contract-sha256 DIGEST` for `check`, `new --rival NAME`, `run --rival NAME --stage STAGE --arm A --task T --variant V --repeat N -- CMD`, `select` and `confirm`. Record both stages with this `run`, not `attempt_ledger run`. `select` opens the confirmation ledger.
+Use `evolve verify shared-confirmation` with `DIR --contract-sha256 DIGEST` for `check`, `new --rival NAME`, `run --rival NAME --stage STAGE --arm A --task T --variant V --repeat N -- CMD`, `select` and `confirm`. Record both stages with this `run`, not `attempt_ledger run`. `select` opens the confirmation ledger.
 
 - **Test:** all three gains must reach the minimum with p strictly below 0.05 / attempts. If rows were retried, the check that counts them against the learned text uses the same cutoff; its p-values are in `against_if_retries_count_against`.
-- **Fixed early:** every ledger starts with a digest made from the contract. After the first ledger is opened, another count is refused, and `rival_confirmation confirm` refuses these ledgers, so a miss cannot be read again at 5%.
+- **Fixed early:** every ledger starts with a digest made from the contract. After the first ledger is opened, another count is refused, and `rival-confirmation confirm` refuses these ledgers, so a miss cannot be read again at 5%.
 - **Refused before any run:** a campaign without `origins`, or with too few to reach the cutoff even if every origin gains. Tied origins add no evidence, so plan spare ones.
-- **Not checked:** how many campaigns you run; `campaign_usage` below counts those you list. Give each one the same count, never run more than that, and count every hold. A deleted ledger or a rewritten first line is not detected. The test is still the sign-flip rule, not a test of the average gain.
+- **Not checked:** how many campaigns you run; `campaign-usage` below counts those you list. Give each one the same count, never run more than that, and count every hold. A deleted ledger or a rewritten first line is not detected. The test is still the sign-flip rule, not a test of the average gain.
 
 ### Count what the campaigns used
 
 To total the runs and requests of one or more campaigns, ordinary, learned-only or with a shared cutoff:
 
-`python -m evolution.verification.campaign_usage DIR DIGEST [DIR DIGEST ...]`
+`evolve verify campaign-usage DIR DIGEST [DIR DIGEST ...]`
 
 `DIGEST` is the one the campaign ran under: of `campaign.json`, `learned-selection.json` or `shared-confirmation.json`. The command only reads files and works before, during and after a campaign.
 
@@ -187,9 +193,9 @@ To total the runs and requests of one or more campaigns, ordinary, learned-only 
 
 After a confirmation reports `content_supported`, this shows how few wrong pass/fail labels would undo it:
 
-`python -m evolution.verification.label_sensitivity DIR DIGEST`
+`evolve verify label-sensitivity DIR DIGEST`
 
-`DIGEST` is the one the campaign ran under, as for `campaign_usage`. The command only reads files, and uses the campaign's own origins, retry rule and cutoff.
+`DIGEST` is the one the campaign ran under, as for `campaign-usage`. The command only reads files, and uses the campaign's own origins, retry rule and cutoff.
 
 - **`changes`:** the smallest number of confirmation labels, in any arm, that would undo the support. `1` means a single grading mistake could decide the result.
 - **`example`:** one such set, with the recorded labels. Other sets of the same size can exist.
@@ -202,9 +208,9 @@ Rechecking the example can show that a result is wrong, but not that it is right
 
 `confirm` pools all families. Seven that improve can outvote one that does worse than with no skill. After `content_supported`:
 
-`python -m evolution.verification.group_regressions DIR DIGEST`
+`evolve verify group-regressions DIR DIGEST`
 
-`DIGEST` is the one the campaign ran under, as for `campaign_usage`. The command only reads files.
+`DIGEST` is the one the campaign ran under, as for `campaign-usage`. The command only reads files.
 
 - **`worse_than_no_skill`:** families whose own gain over `absent` is below zero. The gain is computed as in `confirm`, one family at a time, even where `origins` joins families into one unit.
 - **`fewer_passes_than_no_skill`:** task variants that passed less often with the learned text. These are listed even if other tasks in the family make up for them; only a family below zero changes the exit code.
@@ -230,7 +236,9 @@ A grader that compares rows as a set passes an answer in the wrong order; one th
                            "bad": {"wrong size": "name,size\na,3\nb,9\n"}}}}
 ```
 
-`python -m evolution.verification.grader_controls controls.json --plan select.json --grader grade.py -- python grade.py > DIR/select-controls.json`
+```bash
+evolve verify grader-controls controls.json --plan select.json --grader grade.py -- python grade.py > DIR/select-controls.json
+```
 
 - **Grader:** `grader_sha256` in the plan must be the digest of the `--grader` file. The command gets `TASK VARIANT` as its last arguments and the answer on standard input, and prints `true` or `false`. A crash is refused, not counted as a failed answer.
 - **`notice`:** `rows` drops each row in turn; `order` swaps each pair of neighbouring rows. Edits start from the first good answer and skip the first `header` lines. Leave `order` out where any order is right. For a filter with no matches, use `"good": [""]`, `"notice": []` and an explicit `bad` example with an extra row. List every accepted answer in `good`, such as both orders of a tie: an edit equal to one of them is not tested.
@@ -250,7 +258,7 @@ If every rival uses the same unrelated text and the same reminder, you can rank 
 {"campaign_sha256": "<64 hex>", "estimator": "learned_mean"}
 ```
 
-Use `python -m evolution.verification.learned_selection` with `DIR --contract-sha256 DIGEST` for `check`, `new --rival NAME`, `run --rival NAME --task T --variant V --repeat N -- CMD`, `select` and `confirm`. Fill the winner's `confirm.jsonl` with `attempt_ledger run`, all four arms, as above.
+Use `evolve verify learned-selection` with `DIR --contract-sha256 DIGEST` for `check`, `new --rival NAME`, `run --rival NAME --task T --variant V --repeat N -- CMD`, `select` and `confirm`. Fill the winner's `confirm.jsonl` with `attempt-ledger run`, all four arms, as above.
 
 - **Another estimator:** it ranks rivals by the learned arm's pass rate, not by the smallest gain over separately run controls. On a noisy model the two can name different leaders. `learned_points` is not a gain and supports no claim.
 - **Refused:** rivals with different control texts, and ledgers started under the ordinary campaign or another contract. Panels, settings, origins and retries follow the rules above.

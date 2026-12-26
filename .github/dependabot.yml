@@ -1,17 +1,35 @@
+# Weekly dependency updates for the Rust workspace and the SHA-pinned GitHub
+# Actions. Minor and patch bumps are grouped into a single pull request per
+# ecosystem so the required checks review them in batches; major bumps stay
+# ungrouped. Every pull request Dependabot opens goes through the same
+# required checks as any other change.
 version: 2
 updates:
-  - package-ecosystem: pip
-    directory: /
+  # Rust workspace crates and Cargo.lock.
+  - package-ecosystem: cargo
+    directory: "/"
     schedule:
       interval: weekly
-    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
     groups:
-      compatible:
-        update-types: [minor, patch]
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  # SHA-pinned workflow actions; Dependabot rewrites the pins and keeps the
+  # version comments in place.
   - package-ecosystem: github-actions
-    directory: /
+    directory: "/"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
     groups:
-      actions:
-        patterns: ['*']
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
