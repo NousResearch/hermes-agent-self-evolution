@@ -346,7 +346,7 @@ mod tests {
                 if index == 0 {
                     -0.5
                 } else {
-                    index as f64 + 0.25
+                    f64::from(index) + 0.25
                 }
             })
             .collect::<Vec<_>>();

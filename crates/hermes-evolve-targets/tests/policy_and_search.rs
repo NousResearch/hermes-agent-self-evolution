@@ -1044,7 +1044,7 @@ fn lm_proposer_rejects_marker_smuggling_and_delimiter_breakout() {
         .unwrap();
     assert_eq!(outcome, hostile.target.text);
     assert_eq!(refusing.rejected, 1);
-    assert!(quiet.requests().is_empty());
+    assert_eq!(quiet.requests().len(), 0);
 }
 
 #[test]

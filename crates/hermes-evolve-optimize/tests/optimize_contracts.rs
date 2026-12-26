@@ -846,7 +846,7 @@ fn propose_component_keeps_the_baseline_as_the_retention_reference() {
     let eroded = "# Skill\nRun `one` then `two` then `three`.\n";
     let restored = baseline.trim();
     let mut proposer = SkillEditProposer::new(baseline, 500, 0.7).unwrap();
-    let issues = proposer.problems(eroded.as_str());
+    let issues = proposer.problems(eroded);
     assert!(
         issues.iter().any(|issue| issue.starts_with(
             "it dropped 2 commands/code snippets from the original skill (kept 60%, need 70%)"

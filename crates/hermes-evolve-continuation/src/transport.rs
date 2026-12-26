@@ -318,7 +318,7 @@ fn read_bounded_response(mut stream: TcpStream, timeout: Duration) -> Result<Vec
                     "HTTP response read deadline exceeded",
                 ));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error.into()),
         }
     }

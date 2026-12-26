@@ -1581,7 +1581,8 @@ impl RelevanceFilter {
         let mut provenance: BTreeMap<String, Value> = BTreeMap::new();
         for candidate in &candidates {
             let message = &candidate.message;
-            let scrubbed = scrub_for_dataset(&message.task_input);
+            let cleaned_input = strip_control_characters(&message.task_input);
+            let scrubbed = scrub_for_dataset(cleaned_input.trim());
             let view = if score_saved_task {
                 saved_task(&message.task_input)
             } else {

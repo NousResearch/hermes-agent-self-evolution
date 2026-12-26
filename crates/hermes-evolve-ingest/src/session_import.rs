@@ -19,7 +19,8 @@ use serde_json::{Map, Value};
 
 use crate::util::{
     SAVED_TASK_LIMIT, char_count, i64_to_f64, is_directory_no_symlink, json_f64, open_bounded_file,
-    prefix_string, read_dir_entries_bounded, round_decimals, u64_like, within_depth,
+    prefix_string, read_dir_entries_bounded, round_decimals, strip_control_characters, u64_like,
+    within_depth,
 };
 
 // ── Message representation ────────────────────────────────────────────────
@@ -306,9 +307,10 @@ pub fn provenance_record(msg: &SessionMessage, reason: &str, score: f64) -> Valu
     Value::Object(record)
 }
 
-/// Redacts a raw prompt, then truncates to the saved 2,000-code-point window.
+/// Normalizes and redacts a raw prompt, then truncates to the saved 2,000-code-point window.
 pub fn saved_task(text: &str) -> String {
-    prefix_string(&scrub_for_dataset(text), SAVED_TASK_LIMIT)
+    let cleaned = strip_control_characters(text);
+    prefix_string(&scrub_for_dataset(cleaned.trim()), SAVED_TASK_LIMIT)
 }
 
 // ── Ranking ───────────────────────────────────────────────────────────────

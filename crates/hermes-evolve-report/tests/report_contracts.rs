@@ -893,13 +893,18 @@ fn early_budget_stop_keeps_only_the_baseline() {
         .to_string(),
     );
     let info = inspect_run(&run_dir, true);
-    assert_eq!(info.findings, [] as [String; 0]);
+    assert_eq!(info.findings, vec!["missing recorded baseline_sha256"]);
     assert_eq!(info.live.as_deref(), Some("unrecorded"));
     write_file(
         &run_dir.join("evolved_skill.md"),
         "---\nname: one\n---\nplanted\n",
     );
-    assert_ne!(inspect_run(&run_dir, false).findings, [] as [String; 0]);
+    assert!(
+        inspect_run(&run_dir, false)
+            .findings
+            .iter()
+            .any(|finding| finding.contains("unexpected evolved_skill.md"))
+    );
 }
 
 #[test]

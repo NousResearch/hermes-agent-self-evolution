@@ -53,7 +53,7 @@ pub fn similarity(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f64 {
 /// Maximum number of near-duplicate pairs materialized by [`near_pairs`].
 pub const MAX_NEAR_PAIRS: usize = 250_000;
 
-/// Maximum token-set similarity comparisons performed by [`visit_near_pairs`].
+/// Maximum token-set similarity comparisons performed by `visit_near_pairs`.
 pub const MAX_NEAR_COMPARISONS: usize = 2_000_000;
 
 /// Maximum case-reference pairs collected for one corpus.

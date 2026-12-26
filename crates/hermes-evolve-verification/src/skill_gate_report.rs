@@ -624,7 +624,7 @@ mod tests {
 
     use super::*;
 
-    fn scores(p_value: Value) -> Map<String, Value> {
+    fn scores(p_value: &Value) -> Map<String, Value> {
         json!({
             "holdout_examples": 6,
             "holdout_units": 6,
@@ -646,7 +646,7 @@ mod tests {
 
     #[test]
     fn significance_uses_the_exact_recomputed_p_value() {
-        assert!(check_scores(&scores(json!(1.0 / 64.0))).is_ok());
-        assert!(check_scores(&scores(json!(0.062_500_000_000_000_01))).is_err());
+        assert!(check_scores(&scores(&json!(1.0 / 64.0))).is_ok());
+        assert!(check_scores(&scores(&json!(0.062_500_000_000_000_01))).is_err());
     }
 }

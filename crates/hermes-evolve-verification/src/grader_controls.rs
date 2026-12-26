@@ -357,12 +357,9 @@ fn grade_process(mut child: Child, task: &str, variant: &str, answer: &str) -> R
     // Each thread reports once it is done, so every wait is bounded by the
     // one deadline and a thread is collected only after it reported.
     let deadline = Instant::now() + GRADE_TIMEOUT;
-    let output = match receiver.recv_timeout(remaining(deadline)) {
-        Ok(output) => output,
-        Err(_) => {
-            terminate_grader(&mut child);
-            return Err(timeout());
-        }
+    let Ok(output) = receiver.recv_timeout(remaining(deadline)) else {
+        terminate_grader(&mut child);
+        return Err(timeout());
     };
     if written_rx.recv_timeout(remaining(deadline)).is_err() {
         terminate_grader(&mut child);

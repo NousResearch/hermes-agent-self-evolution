@@ -539,7 +539,10 @@ fn bounded_output(program: &mut Command) -> std::io::Result<std::process::Output
         Ok(Err(error)) => return Err(error),
         Err(_) => return Err(std::io::Error::other("stdout reader failed")),
     };
-    if u64::try_from(stdout.len()).is_none_or(|length| length > MAX_DOCUMENT_BYTES) {
+    if u64::try_from(stdout.len())
+        .ok()
+        .is_none_or(|length| length > MAX_DOCUMENT_BYTES)
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("command stdout exceeds {MAX_DOCUMENT_BYTES} bytes"),

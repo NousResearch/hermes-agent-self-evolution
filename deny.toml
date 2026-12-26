@@ -4,6 +4,10 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# Flag unmaintained advisories on direct workspace crates while tolerating the
+# known reviewed transitive advisory RUSTSEC-2024-0449 (unsafe-libyaml via
+# serde_yaml_ng 0.10.0).
+unmaintained = "workspace"
 
 [licenses]
 version = 2

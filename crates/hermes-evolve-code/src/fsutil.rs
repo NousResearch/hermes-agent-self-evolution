@@ -123,14 +123,6 @@ pub(crate) fn absolute_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Resolve symlinks when possible, falling back to an absolute path.
-pub(crate) fn resolve_or_absolute(path: &Path) -> PathBuf {
-    match fs::canonicalize(path) {
-        Ok(resolved) => resolved,
-        Err(_) => absolute_path(path),
-    }
-}
-
 /// Report whether a path names an executable regular file.
 fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = fs::metadata(path) else {

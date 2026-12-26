@@ -1838,7 +1838,7 @@ fn apply_refuses_a_self_generated_synthetic_dataset_before_any_work() {
         0,
         "no test case may be generated for an apply run"
     );
-    assert!(optimizer.requests().is_empty());
+    assert_eq!(optimizer.requests(), []);
     assert!(!save_dir.exists());
     assert!(!root.join("out").exists());
     assert_eq!(fs::read_to_string(&skill).unwrap(), original);
@@ -1912,7 +1912,7 @@ fn apply_refuses_golden_rows_that_declare_a_synthetic_origin() {
         let outcome = evolve(
             &options,
             PipelineDependencies::new(&predictor, &GoldenDatasetProvider, &mut optimizer)
-                .with_judge(Arc::clone(&judge))
+                .with_judge(Arc::clone(&judge) as Arc<dyn hermes_evolve_gates::RubricJudge>)
                 .with_timestamp(TIMESTAMP),
         );
 
@@ -1929,7 +1929,7 @@ fn apply_refuses_golden_rows_that_declare_a_synthetic_origin() {
                     .to_string()
                     .contains("self-generated synthetic examples")
             );
-            assert!(optimizer.requests().is_empty());
+            assert_eq!(optimizer.requests(), []);
             assert!(!root.join("out").exists());
             assert_eq!(fs::read_to_string(&skill).unwrap(), original);
         }
@@ -1942,7 +1942,7 @@ struct CountingGenerator {
     calls: Rc<Cell<usize>>,
 }
 
-impl SyntheticGenerator for CountingGenerator {
+impl hermes_evolve_pipeline::dataset::SyntheticGenerator for CountingGenerator {
     fn generate(
         &self,
         _artifact_text: &str,

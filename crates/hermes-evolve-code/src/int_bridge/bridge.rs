@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "cpython-reference")]
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;

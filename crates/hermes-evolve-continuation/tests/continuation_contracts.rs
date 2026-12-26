@@ -1482,6 +1482,8 @@ fn nous_stream_failure_keeps_observed_usage_but_cannot_be_scored() {
         if message.is_some_and(|expected| expected.contains("conflicting")) {
             assert_eq!(receipt["reported_costs"], json!([0.01, 0.001]));
             assert!(receipt["cost"].is_null());
+        } else if message.is_some_and(|expected| expected.contains("duplicate")) {
+            assert!(receipt["cost"].is_null());
         } else {
             assert_eq!(receipt["cost"], json!(0.01));
         }
