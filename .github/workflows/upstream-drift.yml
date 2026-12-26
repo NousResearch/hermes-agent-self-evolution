@@ -3,9 +3,8 @@ name: Upstream drift
 # Read-only daily drift report against the upstream repository recorded in
 # SYNC_STATE (SYNC_STATE.toml takes precedence once it exists). This workflow
 # never writes issues, comments, or any repository state: opening issues would
-# require the issues: write permission, which stays opt-in through the
-# owner-actions register (TODO(owner):upstream-drift-issues) and is
-# deliberately not granted here. Drift is reported, not escalated.
+# require the issues: write permission, which is deliberately not granted
+# here. Drift is reported in the workflow summary, not escalated to issues.
 
 on:
   schedule:
@@ -19,6 +18,10 @@ permissions:
 concurrency:
   group: upstream-drift
   cancel-in-progress: false
+
+env:
+  GIT_TERMINAL_PROMPT: "0"
+  LC_ALL: C
 
 jobs:
   drift:
@@ -123,7 +126,7 @@ jobs:
 
           # --- Compute and report drift -----------------------------------
           commit_count="$(git --git-dir="${work_dir}/upstream.git" rev-list --count "${pinned_commit}..${upstream_head}")"
-          changed_paths="$(git --git-dir="${work_dir}/upstream.git" diff --name-only "${pinned_commit}" "${upstream_head}")"
+          changed_paths="$(git --git-dir="${work_dir}/upstream.git" diff --name-only --no-renames "${pinned_commit}" "${upstream_head}")"
           changed_count="$(printf '%s\n' "${changed_paths}" | grep -c . || true)"
 
           echo "Upstream ${upstream_branch} is ${commit_count} commits ahead of the pinned merge-base (${changed_count} changed paths)."
@@ -145,5 +148,5 @@ jobs:
                   echo '```'
               fi
               echo
-              echo "This workflow is read-only: it never opens issues and never mutates the repository. Escalating drift to issues is an owner-gated opt-in (TODO(owner):upstream-drift-issues in docs/OWNER_ACTIONS.md)."
+              echo "This workflow is read-only: it never opens issues and never mutates the repository. Drift is reported in the job summary only."
           } >> "${summary}"
