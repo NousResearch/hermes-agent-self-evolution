@@ -89,6 +89,20 @@ def test_offline_gepa_and_gate_reproduce_a_real_win():
     assert found["best_text"].startswith(s.target.text)
 
 
+def test_run_gepa_rejects_checkpoint_from_another_split(tmp_path):
+    suite = parse_suite(raw())
+
+    def search(seed, budget=None):
+        suite.seed = seed
+        sp = make_splits(suite)
+        return run_gepa(suite, LexicalPolicy(), TermFeedbackProposer(), sp.train, sp.val,
+                        max_metric_calls=budget or len(sp.val), seed=seed, run_dir=tmp_path)
+
+    assert search(0, 200)["num_candidates"] > 1
+    with pytest.raises(ContractError, match="fresh run_dir"):
+        search(1)
+
+
 def test_negative_control_shuffled_labels_never_ships():
     r = raw()
     golds = [e["gold"] for e in r["examples"]]

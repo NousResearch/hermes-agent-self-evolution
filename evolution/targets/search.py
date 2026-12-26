@@ -304,7 +304,11 @@ def _search(suite, policy, proposer, train, val, *, max_metric_calls, seed, run_
     import gepa
 
     if run_dir:
-        Path(run_dir).mkdir(parents=True, exist_ok=True)
+        run_dir = Path(run_dir)
+        # GEPA silently resumes old candidates and scores, even for a different split.
+        if (run_dir / "gepa_state.bin").exists():
+            raise ContractError(f"GEPA checkpoint already exists in {run_dir}; use a fresh run_dir")
+        run_dir.mkdir(parents=True, exist_ok=True)
     if type(max_metric_calls) is not int or max_metric_calls < len(val):
         raise ContractError(f"search needs at least {len(val)} calls for baseline validation")
     adapter = TargetAdapter(suite, policy, proposer, max_metric_calls)
@@ -328,7 +332,7 @@ def _search(suite, policy, proposer, train, val, *, max_metric_calls, seed, run_
         skip_perfect_score=True,
         seed=seed,
         run_dir=str(run_dir) if run_dir else None,
-        logger=_FileLogger(Path(run_dir) / "gepa.log" if run_dir else None),
+        logger=_FileLogger(run_dir / "gepa.log" if run_dir else None),
         raise_on_exception=True,
         display_progress_bar=False,
     )
