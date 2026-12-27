@@ -13,7 +13,7 @@
 
 | Aspect | mad-hermes-agent-self-evolution | Upstream (`f2f35d5e4248`) | Scope and notes |
 |---|---:|---:|---|
-| Workspace shape | 21 acyclic crates (1 binary + 20 libs) | Python package tree | Edition 2024, Rust `1.100.1`, MSRV `1.100`; 19 libs linked via `hermes-evolve-cli`; standalone `hermes-evolve-code` isolated behind opt-in, test-only `cpython-reference` |
+| Workspace shape | 21 acyclic crates (1 binary + 20 libs) | Python package tree | Edition 2024, Rust `1.101.0`, MSRV `1.100`; 19 libs linked via `hermes-evolve-cli`; standalone `hermes-evolve-code` isolated behind opt-in, test-only `cpython-reference` |
 | Tracked `.py` files | 0 | 375 | `-100.0%`; enforced by `manifest_contracts::no_python_sources_exist_anywhere` |
 | Runtime `evolution/` `.py` files | 0 | 176 | `-100.0%` |
 | Python source lines | 0 | 51,327 | `-100.0%` |

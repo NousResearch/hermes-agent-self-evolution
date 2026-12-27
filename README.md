@@ -14,7 +14,7 @@
 [![Scorecard](https://github.com/madronis/mad-hermes-agent-self-evolution/actions/workflows/scorecard.yml/badge.svg?branch=main)](https://github.com/madronis/mad-hermes-agent-self-evolution/actions/workflows/scorecard.yml)
 [![CodeQL](https://github.com/madronis/mad-hermes-agent-self-evolution/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/madronis/mad-hermes-agent-self-evolution/actions/workflows/codeql.yml)
 
-![Rust 1.100.1 / Edition 2024](https://img.shields.io/badge/Rust-1.100.1%20%2F%20Edition%202024-4C1D95?style=flat-square&logo=rust&logoColor=white)
+![Rust 1.101.0 / Edition 2024](https://img.shields.io/badge/Rust-1.101.0%20%2F%20Edition%202024-4C1D95?style=flat-square&logo=rust&logoColor=white)
 ![Unsafe Code: forbidden](https://img.shields.io/badge/Unsafe%20Code-forbidden-6D28D9?style=flat-square)
 ![21-Crate Acyclic Workspace](https://img.shields.io/badge/Workspace-21%20Acyclic%20Crates-6D28D9?style=flat-square)
 ![Tracked Python: 0 files](https://img.shields.io/badge/Tracked%20Python-0%20files-3B0764?style=flat-square)
@@ -31,7 +31,7 @@ credential-isolation, and shared call/wall-clock budget boundaries.
 
 ## Quickstart
 
-`evolve` requires Rust `1.100+` (Edition 2024; the repository pins `1.100.1` via
+`evolve` requires Rust `1.100+` (Edition 2024; the repository pins `1.101.0` via
 `rust-toolchain.toml`). Run the commands below from the repository root.
 
 ### Build and verify

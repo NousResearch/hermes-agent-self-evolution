@@ -371,15 +371,12 @@ fn load_golden_dataset_with_mode(
     strict: bool,
     require_complete: bool,
 ) -> Result<DatasetSplit> {
-    let use_splits = if path.is_dir() {
-        if require_complete {
+    let use_splits = path.is_dir()
+        && if require_complete {
             require_complete_splits(path)?
         } else {
             std::fs::symlink_metadata(path.join("train.jsonl")).is_ok()
-        }
-    } else {
-        false
-    };
+        };
     if use_splits {
         let mut dataset = DatasetSplit::default();
         for split in Split::ALL {

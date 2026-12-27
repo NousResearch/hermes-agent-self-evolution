@@ -49,7 +49,7 @@ GitHub Security Advisory channel.
 
 Mad Hermes Self-Evolution is a 21-crate, acyclic, Edition 2024 pure-Rust
 workspace: the root `hermes-evolve` binary package (`evolve`) plus 20 library
-crates. The toolchain is pinned to Rust `1.100.1` by `rust-toolchain.toml`, and
+crates. The toolchain is pinned to Rust `1.101.0` by `rust-toolchain.toml`, and
 `#![forbid(unsafe_code)]` is enforced across all 21 workspace crates. Workspace
 lints enable `clippy::pedantic` and guard `unwrap_used` and `expect_used`, with
 warnings denied in CI.

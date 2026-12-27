@@ -1035,7 +1035,7 @@ fn run_queue_outcome(transport: &dyn CliTransport, args: &Args) -> Result<CliOut
     let plan = parse(&plan_raw)?;
     let traces = parse(&traces_raw)?;
     let labels = parse(&labels_raw)?;
-    let order_weights = order_weights_raw.as_deref().map(&parse).transpose()?;
+    let order_weights = order_weights_raw.as_deref().map(parse).transpose()?;
     let mut result = crate::queue_outcome::evaluate(&plan, &traces, &labels)?;
     let labels_sha256 = sha256(&labels_raw);
     if plan.get("labels_sha256").and_then(Value::as_str) != Some(labels_sha256.as_str()) {
