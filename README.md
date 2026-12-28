@@ -73,6 +73,7 @@ By default the source stays untouched. `--apply` can replace the local skill aft
 
 | Question | Where to start |
 | --- | --- |
+| Can example positions predict which items get selected? | [Offline order audit](scripts/selection_order.py) — run `python scripts/selection_order.py --help` for the panel format. |
 | Can Hermes find the right skill among similar descriptions? | [Routing](docs/routing.md) · [Offline catalog search](docs/catalog-search.md) |
 | Does a lesson change behavior when it matters? | [Lesson probes](docs/probes.md) · [Edit effect](docs/edit-effect.md) · [Run monitoring](docs/monitors.md) |
 | Can a shorter tool description or prompt improve a decision? | [Target search](docs/targets.md) · [Demonstration selection](docs/demo-selection.md) |
