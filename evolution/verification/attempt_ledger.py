@@ -119,7 +119,7 @@ def run(path, plan, plan_sha256, cell, command):
     # Check the new start as a reader would before it is written.
     header = json.dumps({"n": 0, "plan_sha256": plan_sha256}) + "\n" + json.dumps({"n": 1, **start}) + "\n"
     read(header.encode(), plan, plan_sha256)
-    # A start without an end is retryable only after the prior recorder exits.
+    # Share the lock with the command so losing the recorder alone cannot release it.
     # Keep lock files: unlinking one could split contenders across two inodes.
     key = json.dumps([cell[k] for k in CELL]).encode()
     folder = Path(str(Path(path).resolve()) + ".locks")
@@ -129,14 +129,15 @@ def run(path, plan, plan_sha256, cell, command):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError("this cell is already running") from exc
-        return _record(path, plan, plan_sha256, start, admit, command)
+        return _record(path, plan, plan_sha256, start, admit, command, lock.fileno())
 
 
-def _record(path, plan, plan_sha256, start, admit, command):
+def _record(path, plan, plan_sha256, start, admit, command, lock_fd):
     name = start["start"]
     _append(path, plan, plan_sha256, start, admit)
     try:
-        done = subprocess.run(command, stdout=subprocess.PIPE, env={**os.environ, "ATTEMPT_RUN": name})
+        done = subprocess.run(command, stdout=subprocess.PIPE, pass_fds=(lock_fd,),
+                              env={**os.environ, "ATTEMPT_RUN": name})
         outcome = _outcome(json.loads(done.stdout, object_pairs_hook=_unique))
         if done.returncode and outcome["passed"] is True:
             # Preserve usage but do not credit a pass contradicted by the exit status.
