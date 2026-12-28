@@ -18,9 +18,12 @@ scope to **loop-free int/bool functions** so every accepted claim is a closed ke
    kernel-checked non-vacuity witness, and the theorem `opt_fn x.. = ref_fn x..`. Equality over
    `Except PyErr _` also covers ZeroDivision/Assertion behaviour. Closed tactic templates are tried in order. A
    user tactic file is optional; it is screened and the statement cannot be changed.
-5. **Gate.** `lean --json` must exit 0 with no error messages. Exactly one information message must sit at the
-   pinned line of our trailing `#print axioms opt_equiv`, and its axioms must be ⊆ {propext, Classical.choice,
-   Quot.sound}. A statement-pin `example … := opt_equiv …` confirms the constant's type.
+5. **Gate.** The frozen specification (`Spec.lean`, including `def opt_equiv_stmt : Prop`) and each proof
+   attempt (`ProofN.lean`) are compiled separately with `lean --json --trust=0 -o`. After checking that
+   `Spec.olean`'s SHA-256 did not change and compilation exited 0 with no errors, a separate `Audit.lean`
+   process loads `ProofN.olean` at `trustLevel := 0`, confirms `opt_equiv` is a theorem in `ProofN` with no
+   universe params whose kernel type equals `Spec.opt_equiv_stmt`, and checks `Lean.collectAxioms` ⊆
+   {propext, Classical.choice, Quot.sound}.
 
 Trusted: the Lean kernel, the bridge (~450 LoC), and the prelude models. `//` and `%` use `Int.fdiv`/`Int.fmod`
 with an explicit zero check. For a positive literal divisor they use Euclidean `/`/`%`, justified by the
@@ -40,8 +43,9 @@ kernel-proved `Py.floordiv_lit`/`Py.mod_lit`. Everything is `#guard`-checked aga
 | Hermes `pty_bridge._clamp_dimension` | UNSUPPORTED | `try`/`int()` coercion rejected |
 
 Tamper tests: the screen rejects `sorry`, `native_decide`, command injection (`axiom`, `#print`), `set_option`
-and `run_tac`. With the screen bypassed, the pinned axiom gate still refuses `sorry` and a spoofed
-`logInfo "'opt_equiv' depends on axioms: [propext]"`. A corrupted prelude model is caught as
+and `run_tac`. With the screen bypassed, the separate-module `.olean` kernel audit still refuses `sorry`,
+a spoofed `logInfo "'opt_equiv' depends on axioms: [propext]"` (including with `-- #print axioms opt_equiv`),
+and command/macro breakouts overriding `#print axioms`. A corrupted prelude model is caught as
 BRIDGE_MISMATCH by the differential run, or as BRIDGE_ERROR by the kernel-checked lemma.
 
 ## Limits
