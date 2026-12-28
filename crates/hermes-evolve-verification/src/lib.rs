@@ -105,6 +105,8 @@ pub mod rival_confirmation;
 pub mod scope_evidence;
 /// Exact rational selection bounds and suggestions.
 pub mod selection_bounds;
+/// Selection benchmark position and order-shortcut audit.
+pub mod selection_order;
 /// Selector ceiling screening with cost and time feasibility.
 pub mod selector_ceiling;
 /// Shared promotion cutoff applied across a rival campaign's ledgers.

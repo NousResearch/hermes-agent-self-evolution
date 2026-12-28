@@ -26,8 +26,11 @@ pub const MAX_DIR_ENTRIES: usize = 10_000;
 /// Maximum total bytes inspected during workspace walks.
 pub const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 
-/// A file lock released explicitly before its descriptor is closed.
-pub(crate) struct FileLock(File);
+/// A file lock released explicitly on drop unless its handle is closed without unlocking.
+pub(crate) struct FileLock {
+    file: File,
+    unlock_on_drop: bool,
+}
 
 #[cfg(unix)]
 const SAFE_SUBPROCESS_ENV: [&str; 6] = ["PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
@@ -149,23 +152,34 @@ pub(crate) fn terminate_process_group(child: &mut Child) {
 impl FileLock {
     /// Take ownership of a file handle whose lock will be released on drop; the caller acquires the lock.
     pub(crate) fn new(file: File) -> Self {
-        Self(file)
+        Self {
+            file,
+            unlock_on_drop: true,
+        }
     }
 
     /// Borrow the locked file.
     pub(crate) fn file(&self) -> &File {
-        &self.0
+        &self.file
     }
 
     /// Borrow the locked file mutably.
     pub(crate) fn file_mut(&mut self) -> &mut File {
-        &mut self.0
+        &mut self.file
+    }
+
+    /// Close the file without explicitly unlocking it, leaving any duplicated descriptors locked.
+    #[cfg(unix)]
+    pub(crate) fn close_without_unlock(mut self) {
+        self.unlock_on_drop = false;
     }
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        if self.unlock_on_drop {
+            let _ = self.file.unlock();
+        }
     }
 }
 

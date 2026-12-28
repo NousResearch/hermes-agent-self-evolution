@@ -4,7 +4,9 @@
 //! `run` saves a start line, launches the command once, and saves the outcome
 //! the command prints. Exit codes: 0 done, 1 the run left no usable outcome,
 //! 2 refused before launch or a broken ledger. Concurrency is guarded by
-//! advisory whole-file locks on local Unix-style files.
+//! advisory whole-file locks on local Unix-style files. On Unix the launched
+//! command inherits the cell lock, so an interrupted recorder leaves its cell
+//! locked for as long as its command runs.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -549,6 +551,26 @@ where
     Ok(program)
 }
 
+/// The standard input of a launched command.
+///
+/// On Unix the command inherits the cell lock's open file description as its
+/// standard input. The lock then stays held for as long as the command, or a
+/// descendant that keeps the descriptor, runs, so losing the recorder alone
+/// cannot release it. The lock file is empty and readable, so reading standard
+/// input meets end of file at once, as the null device does. Elsewhere the
+/// lock ends with the recorder and the command reads the null device.
+#[cfg(unix)]
+fn inherited_lock(lock: &File) -> Result<Stdio> {
+    Ok(Stdio::from(lock.try_clone()?))
+}
+
+/// The null standard input of a launched command where it cannot inherit the
+/// cell lock.
+#[cfg(not(unix))]
+fn inherited_lock(_lock: &File) -> Result<Stdio> {
+    Ok(Stdio::null())
+}
+
 fn bounded_output_with_timeout(
     program: &mut Command,
     timeout: Duration,
@@ -631,7 +653,9 @@ fn bounded_output_with_timeout(
 }
 
 /// Launch one run of a cell: append the start line, run the command, and
-/// append its printed outcome.
+/// append its printed outcome. The command inherits `lock` as its standard
+/// input and holds it until the command and any descendants keeping that
+/// descriptor exit.
 fn record<F>(
     path: &Path,
     plan: &Value,
@@ -640,6 +664,7 @@ fn record<F>(
     admit: F,
     command: &[String],
     timeout: Duration,
+    lock: &File,
 ) -> Result<(String, Launch)>
 where
     F: FnOnce(&Recorded) -> Result<()>,
@@ -657,6 +682,7 @@ where
         admit,
     )?;
     let mut program = attempt_command_with_env(command, &name, std::env::vars_os())?;
+    program.stdin(inherited_lock(lock)?);
     let output = match bounded_output_with_timeout(&mut program, timeout) {
         Ok(output) => output,
         Err(error) => return Ok((name, Launch::Unfinished(error.to_string()))),
@@ -694,9 +720,11 @@ where
 /// left no usable outcome, the reason.
 ///
 /// The start line is on disk before the command launches. A concurrent
-/// launch of the same cell is refused until the recorder exits. A ledger
-/// path that is a symbolic link, or that reaches its folder through one,
-/// is refused before anything is opened or created.
+/// launch of the same cell is refused until the cell lock is released, and
+/// on Unix the command inherits that lock, so an interrupted recorder leaves
+/// its cell locked while its command still runs. A ledger path that is a
+/// symbolic link, or that reaches its folder through one, is refused before
+/// anything is opened or created.
 ///
 /// # Errors
 ///
@@ -798,9 +826,9 @@ fn run_cell_with_timeout(
         dumps_default(&Value::Object(first))?
     );
     read(header_text.as_bytes(), plan, plan_sha256)?;
-    // A start without an end is retryable only after the prior recorder
-    // exits. Keep lock files: unlinking one could split contenders across
-    // two inodes.
+    // Share the lock with the command so losing the recorder alone cannot
+    // release it. Keep lock files: unlinking one could split contenders
+    // across two inodes.
     let key = dumps_default(&Value::Array(vec![
         Value::from(arm),
         Value::from(task),
@@ -820,8 +848,10 @@ fn run_cell_with_timeout(
     }
     let lock_path = folder.join(sha256(key.as_bytes()));
     refuse_linked_file(&lock_path)?;
+    // The command inherits this description as its standard input, so the
+    // file must be readable: it stays empty, and reading it meets end of file.
     let mut options = OpenOptions::new();
-    options.append(true).create(true);
+    options.read(true).append(true).create(true);
     apply_no_follow(&mut options)?;
     let lock = FileLock::new(options.open(&lock_path)?);
     match lock.file().try_lock() {
@@ -833,8 +863,22 @@ fn run_cell_with_timeout(
             return Err(VerificationError::Io(error));
         }
     }
-    let (run, launch) = record(path, plan, plan_sha256, &start, admit, command, timeout)?;
+    let recorded = record(
+        path,
+        plan,
+        plan_sha256,
+        &start,
+        admit,
+        command,
+        timeout,
+        lock.file(),
+    );
+    // An explicit unlock would also release the lock inherited by live descendants.
+    #[cfg(unix)]
+    lock.close_without_unlock();
+    #[cfg(not(unix))]
     drop(lock);
+    let (run, launch) = recorded?;
     let unfinished = match launch {
         Launch::Saved => None,
         Launch::Unfinished(reason) => Some(reason),
