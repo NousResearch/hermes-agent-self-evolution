@@ -1,4 +1,6 @@
 import json
+import select
+import subprocess
 import sys
 from hashlib import sha256
 
@@ -67,6 +69,27 @@ def panel(tmp_path, capsys):
     p = Panel()
     assert p.do("new") == 0
     return p
+
+
+def test_retry_waits_for_command_after_recorder_exit(panel):
+    child = "import sys; print('ready', file=sys.stderr, flush=True); sys.stdin.read(1)"
+    cmd = [sys.executable, "-m", "evolution.verification.attempt_ledger", "run", str(panel.ledger),
+           "--plan", str(panel.plan), "--arm", "absent", "--task", "t0", "--variant", "new", "--repeat", "0",
+           "--", sys.executable, "-Ic", child]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as recorder:
+        try:
+            assert select.select([recorder.stderr], [], [], 10)[0]
+            assert recorder.stderr.readline().strip() == b"ready"
+            recorder.terminate()
+            recorder.wait(timeout=10)
+            assert panel.launch("absent", 0) == 2
+        finally:
+            recorder.stdin.close()
+        assert select.select([recorder.stderr], [], [], 10)[0]
+        assert recorder.stderr.read() == b""
+    assert panel.launch("absent", 0, passed=True) == 0
+    attempts = panel.results()["rows"][0]["attempts"]
+    assert [a["passed"] for a in attempts] == [None, True]
 
 
 def test_overlapping_retry_cannot_displace_a_live_attempt(panel, monkeypatch):
