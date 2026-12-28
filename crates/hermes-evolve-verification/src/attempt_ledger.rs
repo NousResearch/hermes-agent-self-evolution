@@ -567,6 +567,7 @@ fn inherited_lock(lock: &File) -> Result<Stdio> {
 /// The null standard input of a launched command where it cannot inherit the
 /// cell lock.
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
 fn inherited_lock(_lock: &File) -> Result<Stdio> {
     Ok(Stdio::null())
 }
