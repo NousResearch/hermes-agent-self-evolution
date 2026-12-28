@@ -28,7 +28,7 @@
   "py_lines_reduction_pct": 100.0,
   "rust_tracked_files": 489,
   "rust_tracked_lines": 250537,
-  "rust_tracked_bytes": 9424236,
+  "rust_tracked_bytes": 9424364,
   "rust_code_lines": 238089,
   "forbid_unsafe_crates": 21,
   "forbid_unsafe_files": 24,

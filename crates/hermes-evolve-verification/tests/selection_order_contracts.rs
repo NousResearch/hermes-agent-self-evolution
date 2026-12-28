@@ -425,11 +425,11 @@ fn expected_hits_sum_already_rounded_chances_exactly_once() -> TestResult {
 fn cli_prints_expected_hits_with_their_last_bit_intact() -> TestResult {
     // `math.fsum([t, s, t])` for the two chances above.
     let panel = json!({
-        "examples": [wide_case("wide", 57, 25)],
+        "examples": [wide_case("wide_a", 57, 25), wide_case("wide_b", 1075, 537)],
         "evaluations": [
-            wide_case("wide", 57, 25),
-            wide_case("wide", 1075, 537),
-            wide_case("wide", 57, 25)
+            wide_case("wide_a", 57, 25),
+            wide_case("wide_b", 1075, 537),
+            wide_case("wide_a", 57, 25)
         ]
     });
     let outcome = execute_panel(&panel)?;
