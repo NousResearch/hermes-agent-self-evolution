@@ -47,9 +47,14 @@ when they:
 `split_examples` never splits a group, so linked cases always end up in the same split.
 
 `audit_leakage(dataset)` reports cross-split `duplicate_id`, `shared_group`,
-`case_reference` and `duplicate_input` as errors, and `near_duplicate` as a warning.
-Each finding’s `key` locates the two cases by split and one-based example number
-(e.g. `train:2 / holdout:1`), not by task text, ID or group value. Blank lines
+`case_reference` and `duplicate_input` as errors, and `near_duplicate`,
+`duplicate_expected_behavior` and `near_duplicate_expected_behavior` as
+warnings. Expected-behavior checks compare normalized rubrics with at least 4
+distinct tokens (ignoring short boilerplate or labels such as `exact:yes`) so
+shared grading rubrics across reworded inputs are surfaced without echoing
+rubric text. Each finding’s `key` locates the two cases by split and one-based
+example number (e.g. `train:2 / holdout:1`), not by task text, rubric text, ID
+or group value. Blank lines
 do not count as examples. Case references are literal, case-sensitive IDs of at least four characters in
 input text, bounded by characters other than word characters and hyphens or by
 string edges. This cannot detect paraphrases or references to missing records.
@@ -108,7 +113,10 @@ python -m evolution.core.dataset_builder compare-sampling golden/intel-bot --k 9
 ```
 
 `audit` prints the split sizes, the number of linked groups, diversity metrics and
-leakage findings. It exits 1 on a validation error or a hard leak.
+leakage findings. It exits 1 on a validation error or a hard leak. Pass
+`--expected-threshold` (default `0.9`) and `--min-expected-tokens` (default `4`)
+to tune cross-split `expected_behavior` overlap warnings, or
+`--fail-on-expected-leak` to exit 1 when rubric overlap is reported.
 
 ### Check a rebuilt holdout against an earlier run
 

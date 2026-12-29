@@ -511,3 +511,241 @@ def test_golden_contract_cannot_be_rendered_as_judge_prose(key, label):
         assert normalize_case(dict(row, judge=empty)).expected_behavior == label
     with pytest.raises(GoldenCaseError, match="cases:7: .*judge"):
         normalize_case(dict(row, judge={"criteria": ["Use prose"]}), "cases:7")
+
+
+# --- #601: cross-split expected_behavior leakage -----------------------------
+
+def test_issue_601_exact_expected_behavior_leak_with_reworded_inputs(tmp_path):
+    rubric = "Call out permanent failures, bounded retries and backoff."
+    ds = EvalDataset(
+        train=[EvalExample(
+            task_input="Review this change: A retry loop retries every HTTP status indefinitely.",
+            expected_behavior=rubric,
+        )],
+        holdout=[EvalExample(
+            task_input="Review this change: the client reattempts failed calls forever regardless of response code.",
+            expected_behavior=rubric,
+        )],
+    )
+    findings = audit_leakage(ds)
+    assert findings == [{
+        "kind": "duplicate_expected_behavior",
+        "key": "train:1 / holdout:1",
+        "splits": ["holdout", "train"],
+        "similarity": 1.0,
+    }]
+    assert leakage_errors(findings) == []
+    assert leakage_errors(findings, fail_on_expected=True) == findings
+
+    ds.save(tmp_path)
+    warn_run = _cli("audit", str(tmp_path))
+    assert warn_run.returncode == 0 and not warn_run.stderr
+    warn_report = json.loads(warn_run.stdout)
+    assert warn_report["ok"] is True
+    assert warn_report["leakage"] == findings
+    assert "backoff" not in warn_run.stdout.lower()
+
+    strict_run = _cli("audit", str(tmp_path), "--fail-on-expected-leak")
+    assert strict_run.returncode == 1 and not strict_run.stderr
+    strict_report = json.loads(strict_run.stdout)
+    assert strict_report["ok"] is False
+    assert strict_report["leakage"] == findings
+    assert "backoff" not in strict_run.stdout.lower()
+
+
+def test_expected_behavior_normalization_handles_case_punctuation_unicode_and_structures(tmp_path):
+    ds = EvalDataset(
+        train=[
+            EvalExample("alpha question", "Call out permanent failures, bounded retries and backoff."),
+            EvalExample("beta question", "Prüfe Straße für permanente Fehler und Backoff."),
+            EvalExample("gamma question", {"must_include": ["permanent failures", "bounded retries"], "severity": "high"}),
+            EvalExample("delta question", ["check permanent failures", "enforce bounded retries", "add backoff"]),
+        ],
+        holdout=[
+            EvalExample("reworded alpha", "  CALL   OUT: permanent failures; bounded retries, and backoff! "),
+            EvalExample("reworded beta", "prüfe STRASSE für permanente fehler und backoff"),
+            EvalExample("reworded gamma", {"severity": "high", "must_include": ["permanent failures", "bounded retries"]}),
+            EvalExample("reworded delta", ["check permanent failures", "enforce bounded retries", "add backoff"]),
+        ],
+    )
+    findings = audit_leakage(ds)
+    assert [(f["kind"], f["key"], f["similarity"]) for f in findings] == [
+        ("duplicate_expected_behavior", "train:1 / holdout:1", 1.0),
+        ("duplicate_expected_behavior", "train:2 / holdout:2", 1.0),
+        ("duplicate_expected_behavior", "train:3 / holdout:3", 1.0),
+        ("duplicate_expected_behavior", "train:4 / holdout:4", 1.0),
+    ]
+
+    # Curated structured golden rows with identical rendered rubric across splits.
+    row_a = {"id": "c1", "input": "Review retry loop",
+             "expected": {"severity": "high", "must_include": ["permanent failures", "bounded retries", "backoff"]}}
+    row_b = {"id": "c2", "input": "Inspect HTTP client loop",
+             "expected": {"must_include": ["permanent failures", "bounded retries", "backoff"], "severity": "high"}}
+    (tmp_path / "train.jsonl").write_text(json.dumps(row_a) + "\n", encoding="utf-8")
+    (tmp_path / "holdout.jsonl").write_text(json.dumps(row_b) + "\n", encoding="utf-8")
+    loaded = GoldenDatasetLoader.load(tmp_path)
+    structured_findings = audit_leakage(loaded)
+    assert len(structured_findings) == 1
+    assert structured_findings[0]["kind"] == "near_duplicate_expected_behavior"
+    assert structured_findings[0]["similarity"] == 1.0
+
+
+def test_expected_behavior_near_duplicate_and_threshold_controls(tmp_path):
+    rubric_a = "Call out permanent HTTP failures, bounded retries, exponential backoff, jitter, and idempotency keys."
+    rubric_b = "Call out permanent HTTP failures, bounded retries, exponential backoff, jitter, and idempotency."
+    rubric_c = "Call out permanent HTTP failures, bounded retries, exponential backoff, and circuit breakers."
+    ds = EvalDataset(
+        train=[EvalExample("review retry handler implementation", rubric_a)],
+        val=[EvalExample("inspect client network fallback", rubric_c)],
+        holdout=[EvalExample("check upstream timeout recovery", rubric_b)],
+    )
+    # Default threshold 0.9 catches rubric_a vs rubric_b (12/13 = 0.923), not rubric_c.
+    default_findings = audit_leakage(ds)
+    assert default_findings == [{
+        "kind": "near_duplicate_expected_behavior",
+        "key": "train:1 / holdout:1",
+        "splits": ["holdout", "train"],
+        "similarity": 0.923,
+    }]
+
+    # Lower custom threshold catches train/val and val/holdout near-duplicates too.
+    relaxed = audit_leakage(ds, expected_threshold=0.65)
+    assert len(relaxed) == 3
+    assert all(f["kind"] == "near_duplicate_expected_behavior" for f in relaxed)
+
+    # Disabling expected_threshold skips rubric checks while preserving input checks.
+    assert audit_leakage(ds, expected_threshold=None) == []
+    # threshold=None returns hard errors only; explicit expected_threshold still runs rubric checks.
+    assert audit_leakage(ds, threshold=None) == []
+    assert audit_leakage(ds, threshold=None, expected_threshold=0.9) == default_findings
+
+    ds.save(tmp_path)
+    cli_relaxed = _cli("audit", str(tmp_path), "--expected-threshold", "0.65", "--fail-on-expected-leak")
+    assert cli_relaxed.returncode == 1 and not cli_relaxed.stderr
+    assert len(json.loads(cli_relaxed.stdout)["leakage"]) == 3
+
+
+def test_expected_behavior_false_positive_guards_and_empty_values(tmp_path):
+    ds = EvalDataset(
+        train=[
+            EvalExample("t1", "The response should clearly explain how to configure retry backoff for transient errors."),
+            EvalExample("t2", "return valid json"),
+            EvalExample("t3", "exact:yes"),
+            EvalExample("t4", "ok ok ok ok"),
+            EvalExample("t5", ""),
+            EvalExample("t6", "   --- !!!   "),
+            EvalExample("t7", None),
+            EvalExample("t8", {}),
+            EvalExample("t9", []),
+        ],
+        holdout=[
+            EvalExample("h1", "The response should clearly explain how to validate webhook signatures before processing."),
+            EvalExample("h2", "return valid json"),
+            EvalExample("h3", "exact:yes"),
+            EvalExample("h4", "ok ok ok ok"),
+            EvalExample("h5", ""),
+            EvalExample("h6", "   --- !!!   "),
+            EvalExample("h7", None),
+            EvalExample("h8", {}),
+            EvalExample("h9", []),
+        ],
+    )
+    assert audit_leakage(ds) == []
+
+    # Even with min_expected_tokens=1, empty/punctuation-only/None/empty-container rubrics never match.
+    low_min = audit_leakage(ds, min_expected_tokens=1)
+    assert [f["key"] for f in low_min] == [
+        "train:2 / holdout:2",
+        "train:3 / holdout:3",
+        "train:4 / holdout:4",
+    ]
+
+    short_ds = EvalDataset(
+        train=[EvalExample("t1", "return valid json")],
+        holdout=[EvalExample("h1", "return valid json")],
+    )
+    short_ds.save(tmp_path)
+    assert json.loads(_cli("audit", str(tmp_path)).stdout)["leakage"] == []
+    custom = _cli("audit", str(tmp_path), "--min-expected-tokens", "3", "--fail-on-expected-leak")
+    assert custom.returncode == 1
+    assert json.loads(custom.stdout)["leakage"] == [{
+        "kind": "duplicate_expected_behavior",
+        "key": "train:1 / holdout:1",
+        "splits": ["holdout", "train"],
+        "similarity": 1.0,
+    }]
+
+
+def test_expected_behavior_same_split_vs_multi_split_and_dedup_scaling():
+    rubric = "Call out permanent failures, bounded retries and backoff."
+    # Same-split duplicates are not cross-split leaks.
+    same_split = EvalDataset(
+        train=[EvalExample("first prompt", rubric), EvalExample("second prompt", rubric)],
+        holdout=[EvalExample("third prompt", "Explain SQL index selectivity and composite key ordering clearly.")],
+    )
+    assert audit_leakage(same_split) == []
+
+    # Multi-split: train + val + holdout plus val/holdout-only pair.
+    val_holdout_rubric = "Verify webhook HMAC signatures using constant-time comparison."
+    multi = EvalDataset(
+        train=[EvalExample("t1", rubric), EvalExample("t2", rubric)],
+        val=[EvalExample("v1", rubric), EvalExample("v2", val_holdout_rubric)],
+        holdout=[EvalExample("h1", rubric), EvalExample("h2", val_holdout_rubric)],
+    )
+    findings = audit_leakage(multi)
+    assert findings == [
+        {"kind": "duplicate_expected_behavior", "key": "train:1 / val:1", "splits": ["train", "val"], "similarity": 1.0},
+        {"kind": "duplicate_expected_behavior", "key": "train:1 / holdout:1", "splits": ["holdout", "train"], "similarity": 1.0},
+        {"kind": "duplicate_expected_behavior", "key": "val:2 / holdout:2", "splits": ["holdout", "val"], "similarity": 1.0},
+    ]
+
+    # Many rows sharing one exact boilerplate rubric deduplicate before the prefix join.
+    many = EvalDataset(
+        train=[EvalExample(f"train case {i}", rubric) for i in range(400)],
+        holdout=[EvalExample("holdout case 0", rubric)],
+    )
+    assert audit_leakage(many) == [{
+        "kind": "duplicate_expected_behavior",
+        "key": "train:1 / holdout:1",
+        "splits": ["holdout", "train"],
+        "similarity": 1.0,
+    }]
+
+
+@pytest.mark.parametrize("bad_kwargs", [
+    {"expected_threshold": -0.1},
+    {"expected_threshold": 1.1},
+    {"expected_threshold": float("nan")},
+    {"expected_threshold": True},
+    {"min_expected_tokens": 0},
+    {"min_expected_tokens": -2},
+    {"min_expected_tokens": False},
+])
+def test_expected_behavior_invalid_parameters_rejected(bad_kwargs):
+    with pytest.raises(ValueError):
+        audit_leakage(EvalDataset(), **bad_kwargs)
+
+
+def test_cli_audit_rejects_invalid_expected_flags(tmp_path):
+    EvalDataset(train=[_g("one")], holdout=[_g("two")]).save(tmp_path)
+    for extra in (["--expected-threshold", "1.5"], ["--expected-threshold", "nan"], ["--min-expected-tokens", "0"]):
+        res = _cli("audit", str(tmp_path), *extra)
+        assert res.returncode == 1 and not res.stderr
+        payload = json.loads(res.stdout)
+        assert payload["ok"] is False and payload["error"]
+
+
+def test_offline_audit_with_expected_behavior_flags_needs_no_site_packages(tmp_path):
+    rubric = "Call out permanent failures, bounded retries and backoff."
+    EvalDataset(
+        train=[EvalExample("first case", rubric)],
+        holdout=[EvalExample("second case", rubric)],
+    ).save(tmp_path)
+    result = subprocess.run(
+        [sys.executable, "-S", "-m", "evolution.core.dataset_builder", "audit", str(tmp_path), "--fail-on-expected-leak"],
+        cwd=REPO, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert result.returncode == 1 and not result.stderr
+    report = json.loads(result.stdout)
+    assert report["ok"] is False
+    assert report["leakage"][0]["kind"] == "duplicate_expected_behavior"
