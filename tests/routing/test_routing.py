@@ -429,6 +429,22 @@ def test_edited_request_under_the_same_id_is_refused_or_reported(tmp_path):
         "dataset_bound": False, "catalog_bound": False, "arm": None, "model": None}
 
 
+@pytest.mark.parametrize("line", [
+    '{"id":"a","output":"maps","output":"github"}',
+    '{"query":"tell me a joke","output":"NONE","model":"old","model":"current"}',
+    '{"id":"b","id":"a","output":"github"}',
+])
+def test_eval_refuses_duplicate_fields_within_a_prediction(tmp_path, capsys, line):
+    data, path = tmp_path / "requests.jsonl", tmp_path / "predictions.jsonl"
+    DS.save(data)
+    path.write_text(line + "\n", encoding="utf-8")
+    args = ["eval", "--skills-dir", str(_skills(tmp_path)), "--dataset", str(data),
+            "--predictions", str(path)]
+    assert main(args) == 2
+    captured = capsys.readouterr()
+    assert "duplicate" in captured.err and not captured.out
+
+
 def test_replay_rejects_conflicting_keys_and_preserves_query_lookup(tmp_path):
     path = tmp_path / "pred.jsonl"
     row = json.dumps({"query": DS.examples[0].query, "output": "github"})

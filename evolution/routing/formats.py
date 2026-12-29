@@ -9,7 +9,7 @@ from evolution.routing.catalog import SkillCatalog
 from evolution.routing.cli import DEFAULT_DATASET
 from evolution.routing.dataset import RoutingDataset
 from evolution.routing.evaluate import is_correct, mcnemar_p, score
-from evolution.routing.selectors import Decision, parse_selection, text_selector
+from evolution.routing.selectors import Decision, parse_prediction_row, parse_selection, text_selector
 from evolution.routing.shortlist import _complete, trace_model
 
 ARMS = {'format': ('name', 'index', 'enum'), 'intent': ('name', 'example', 'cue'),
@@ -83,7 +83,7 @@ def main():
     if args.collect:
         local_probe_model()  # refuse before creating the trace
         collect(args.trace, arms, catalog, data, ds.split('train'))
-    rows = [json.loads(line) for line in args.trace.read_text(encoding='utf-8').splitlines()]
+    rows = [parse_prediction_row(line) for line in args.trace.read_text(encoding='utf-8').splitlines()]
     index = {(r['arm'], r['id']): r for r in rows}
     if len(rows) != len(index) or set(index) != {(a, e.id) for a in arms for e in data.examples}:
         parser.error('duplicate, missing or extra predictions')

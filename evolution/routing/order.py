@@ -8,7 +8,7 @@ from pathlib import Path
 
 from evolution.routing import RoutingDataset, SkillCatalog, is_correct, parse_selection, text_selector
 from evolution.routing.cli import DEFAULT_DATASET
-from evolution.routing.selectors import selection_prompt
+from evolution.routing.selectors import parse_prediction_row, selection_prompt
 from evolution.routing.shortlist import _complete, trace_model
 from evolution.routing.surface import coverage, load_roster
 
@@ -76,14 +76,8 @@ def replay(dataset, catalog, rows, *, require_prompt=False, roster=None):
 
 
 def _read_rows(stream):
-    def unique(pairs):
-        obj = dict(pairs)
-        if len(obj) != len(pairs):
-            raise ValueError('duplicate JSON key')
-        return obj
-
     for line in stream:
-        yield json.loads(line, object_pairs_hook=unique)
+        yield parse_prediction_row(line)
 
 
 def main():

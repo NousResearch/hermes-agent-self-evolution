@@ -12,7 +12,7 @@ from evolution.routing.catalog import SkillCatalog
 from evolution.routing.cli import DEFAULT_DATASET
 from evolution.routing.dataset import RoutingDataset
 from evolution.routing.evaluate import is_correct, mcnemar_p
-from evolution.routing.selectors import LexicalSelector, parse_selection, text_selector
+from evolution.routing.selectors import LexicalSelector, parse_prediction_row, parse_selection, text_selector
 
 
 def _pool(lex, query, catalog, k):
@@ -247,7 +247,7 @@ def main():
                 select = text_selector(lambda prompt: _complete(prompt, row))
                 select(ex.query, _pool(lex, ex.query, catalog, width))
                 print(json.dumps(row), file=out, flush=True)
-    rows = [json.loads(line) for line in args.trace.read_text(encoding='utf-8').splitlines()]
+    rows = [parse_prediction_row(line) for line in args.trace.read_text(encoding='utf-8').splitlines()]
     print(json.dumps(summarize(dataset, catalog, rows, 8), indent=2))
 
 
