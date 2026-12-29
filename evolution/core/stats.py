@@ -42,7 +42,14 @@ def paired_permutation_pvalue(
         raise ValueError("baseline and evolved must be the same length")
     if not all(math.isfinite(v) for v in itertools.chain(baseline, evolved)):
         raise ValueError("paired scores must be finite")
-    diffs = [e - b for b, e in zip(baseline, evolved) if e != b]
+    # Widen fixed-width integer scalars before subtracting. An unsigned
+    # 1 -> 0 loss would otherwise wrap to a large positive change.
+    diffs = []
+    for b, e in zip(baseline, evolved):
+        if isinstance(b, Integral) and isinstance(e, Integral):
+            b, e = int(b), int(e)
+        if e != b:
+            diffs.append(e - b)
     if not diffs:
         return 1.0
     if not math.isfinite(sum(map(abs, diffs))):

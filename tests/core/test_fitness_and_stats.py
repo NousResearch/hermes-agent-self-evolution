@@ -3,6 +3,7 @@
 import math
 
 import dspy
+import numpy as np
 import pytest
 
 from evolution.core.fitness import _parse_score, make_skill_metric
@@ -60,6 +61,17 @@ def test_pvalue_is_exact_and_honest():
     assert paired_permutation_pvalue([0.5] * 5, [0.6] * 5) == pytest.approx(1 / 32)
     assert paired_permutation_pvalue([0.5] * 3, [0.9] * 3) == pytest.approx(1 / 8)  # can't reach 0.05
     assert paired_permutation_pvalue([0.4, 0.6], [0.4, 0.6]) == 1.0  # identical => no evidence
+
+
+@pytest.mark.parametrize("dtype, before, after", [
+    (np.uint8, [1] * 5, [0] * 5),
+    (np.int8, [127] * 5, [-128] * 5),
+    (np.uint8, [0, 0, 2], [1, 1, 0]),
+])
+def test_paired_integer_arrays_match_python_scores(dtype, before, after):
+    expected = paired_permutation_pvalue(before, after)
+    with np.errstate(over="raise"):
+        assert paired_permutation_pvalue(np.array(before, dtype), np.array(after, dtype)) == expected
 
 
 def test_equal_family_effects_keep_the_same_exact_tail_at_half_scale():
