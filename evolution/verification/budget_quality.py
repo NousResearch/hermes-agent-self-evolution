@@ -80,10 +80,12 @@ def _load(plan, results):
     ledger = {}
     for one in _bills(results["receipts"], CELL[1:]):
         need(one["id"] not in ledger, "a receipt is charged twice")
+        need(type(one["repeat"]) is int, "receipt repeat must be an integer")
         need(plan["models"].get(one["model"]) == one["provider"], "receipt uses another provider or model")
         ledger[one["id"]] = one
     need(results["setup"], "setup must list the requests that made the candidate")
-    need(not {one["id"] for one in _bills(results["setup"])} & ledger.keys(), "a receipt is charged twice")
+    setup_ids = {one["id"] for one in _bills(results["setup"])}
+    need(len(setup_ids) == len(results["setup"]) and not setup_ids & ledger.keys(), "a receipt is charged twice")
     cells, claimed = {}, set()
     for row in results["rows"]:
         need(isinstance(row, dict) and set(row) == ROW, "row has missing or extra fields")
