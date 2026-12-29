@@ -33,7 +33,8 @@ def split_frontmatter(raw: str) -> tuple[str, str]:
     is exactly ``---`` closes it, so ``---`` horizontal rules or YAML values
     containing dashes inside the body/frontmatter don't split the file.
     """
-    lines = raw.splitlines()
+    # Match the runtime loader: Windows editors can prefix UTF-8 skill files with a BOM.
+    lines = raw.removeprefix("\ufeff").splitlines()
     # Skip leading blank lines before the opening fence.
     start = 0
     while start < len(lines) and not lines[start].strip():

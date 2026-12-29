@@ -440,3 +440,13 @@ def test_replay_rejects_conflicting_keys_and_preserves_query_lookup(tmp_path):
         path.write_text(invalid)
         with pytest.raises(ValueError):
             PredictionsSelector.load(path, DS.examples)
+
+
+def test_catalog_preserves_skills_with_utf8_bom(tmp_path):
+    root = _skills(tmp_path)
+    original = SkillCatalog.from_skills_dir(root)
+    skill = root / 'dev' / 'github' / 'SKILL.md'
+    skill.write_bytes(b'\xef\xbb\xbf' + skill.read_bytes())
+    loaded = SkillCatalog.from_skills_dir(root)
+    assert loaded == original
+    assert loaded.digest() == original.digest()
