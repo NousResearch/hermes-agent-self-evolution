@@ -34,6 +34,9 @@ Exit codes: `0` ok/accepted, `1` gate rejected, `2` integrity/usage error.
   100% "rejection" on no-skill queries (benchmark control below reproduces it).
   `parse_selection` accepts exact name, quoted/backticked, `/name`, unambiguous
   case-fold; empty, bare `/`, multi-name and unknown names are UNKNOWN.
+  Custom selectors must return exactly one outcome. Evaluation counts an
+  unlisted skill, a missing decision or a simultaneous pick and abstention
+  as UNKNOWN.
 * **Metric vector:** accuracy (+Wilson 95% CI), positive_accuracy,
   abstention_recall/precision, false_load_rate, missed_rate,
   decoy_capture_rate (hard negatives), family_confusion_rate, unknown_rate,

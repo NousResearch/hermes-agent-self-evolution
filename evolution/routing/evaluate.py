@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Iterable, Optional
 
 from evolution.routing.catalog import SkillCatalog, validate_candidate
@@ -56,10 +56,26 @@ class RoutingMetrics:
         return asdict(self)
 
 
+def _checked_decision(d: Decision, names: frozenset[str]) -> Decision:
+    """Custom selectors may construct a Decision without using parse_selection."""
+    if d.selected is None:
+        if d.abstained is True and d.unknown is None:
+            return d
+        if d.abstained is False and isinstance(d.unknown, str):
+            return d
+    elif (isinstance(d.selected, str) and d.selected in names
+          and d.abstained is False and d.unknown is None):
+        return d
+    # Preserve scores and the replay marker while excluding invalid picks from hits and loads.
+    raw = d.selected if isinstance(d.selected, str) else "<invalid decision>"
+    return replace(d, selected=None, abstained=False, unknown=raw)
+
+
 def run(dataset: RoutingDataset, catalog: SkillCatalog, selector: Selector) -> list[Decision]:
     if isinstance(selector, PredictionsSelector):
         return selector.replay(dataset.examples, catalog)
-    return [selector(ex.query, catalog) for ex in dataset.examples]
+    names = catalog.names
+    return [_checked_decision(selector(ex.query, catalog), names) for ex in dataset.examples]
 
 
 def score(dataset: RoutingDataset, catalog: SkillCatalog, decisions: list[Decision]) -> RoutingMetrics:
