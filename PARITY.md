@@ -4,13 +4,20 @@
 
 | verified | ported | todo | diverged | audited rows |
 |---:|---:|---:|---:|---:|
-| 92 | 0 | 0 | 1 | 93 |
+| 93 | 0 | 0 | 1 | 94 |
 
-Scope: PAR-01 through PAR-93.
+Scope: PAR-01 through PAR-94.
 
-Upstream reference: `f2f35d5e4248` (`f2f35d5e4248820b092d25c17641792577e57f65`).
+Upstream reference: `576d6645291` (`576d66452913de22a5fae50978bd38a80ae03bd8`).
 
-Current delta: `e121778b..f2f35d5e4248` is **verified** with PR #589:
+Current delta: `dd4883ff7ce4..576d6645291` is **verified** with 5 upstream commits:
+reference edit boundaries, required JSON field omission controls, temporary
+report placement, and interrupted-grading protection notes (`PAR-94`).
+Previous delta `f2f35d5e4248..dd4883ff7ce4` (`3f009d0`, `dd4883f`) is
+**verified**: order-only shortcut detection in selection benchmarks and keeping
+an interrupted experiment locked while its command or background descendants
+still run.
+Previous delta `e121778b..f2f35d5e4248` is **verified** with PR #589:
 prioritizing pytest failures from changed lines without dropping selected tests
 (`PAR-93`).
 Previous delta `da63a240..e121778b6f94` is **verified** with PR #588:
@@ -377,3 +384,4 @@ Evidence cells name the implementing module and its dedicated regression coverag
 | PAR-91 | verification | paired held-out budget and quality gate across models with receipt replay | verified | PR #587 (`0cfd6b0`, `da63a24021cf`); `hermes-evolve-verification::budget_quality` and `evolve verify budget-quality` validate digest-pinned plans, bounded model/family/cell rosters (`MAX_MODELS`), unique settled receipt IDs, eager finite settled-cost checks before `unknown`, exact `BigRational` saving ratios, median and leave-one-family-out savings, exact binomial-tail `loss_bound`, decimal-marker provenance checks on both CLI (`parse_decimal`) and direct `compare` callers, and `--replay` pinning; `util::read_bounded` rejects leaf and ancestor symlinks and Windows reparse points; `docs/budget-quality.md` records rules and limits, and `budget_quality_contracts` covers all 21 contract cases |
 | PAR-92 | verification | compare skill edits with repeat baseline and unrelated no-op edit | verified | PR #588 (`57387fa`, `e121778b6f94`); `hermes-evolve-verification::edit_effect` and `evolve verify edit-effect` validate digest-pinned four-arm plans and text bundles, enforce pre-allocation streaming word/byte/cardinality/node bounds (`MAX_TEXT_BYTES`, `MAX_TERM_BYTES`, `MAX_TEXT_WORDS`, `MAX_TERM_WORDS`, `MAX_ROWS`, `MAX_DIFF_CELLS`), match Python `str.casefold()` and `re` `\w` via `hermes_evolve_instruments::{push_python_casefold, is_python_word}` and `SequenceMatcher` (`autojunk=False`) word diffs, reject giveaway/copied no-ops and decimal-marker spoofing, compute exact `BigInt`/`BigRational` sign-test and loss-bound decisions with `--replay` pinning, document rules in `docs/edit-effect.md`, and cover all 29 contract cases in `edit_effect_contracts` |
 | PAR-93 | verification | prioritize pytest failures from changed lines without dropping selected tests | verified | PR #589 (`f2f35d5e4248`, `f2f35d5e4248820b092d25c17641792577e57f65`); `hermes-evolve-instruments::changed_first` ports `evolution/verification/changed_first.py`, keeping exact Python `PurePosixPath` normalization, `crate::pyjson::python_str_repr` quoting, bounded 16 MiB symlink-refusing `read_bounded_bytes` line-map loading, and stable changed-line tier ordering that keeps every collected node, including repeats, with file-name fallback when no usable map lists a collected test; `docs/gates.md` records the ordering and limits, and all 33 contract tests in `instruments_contracts` cover the plugin behavior |
+| PAR-94 | verification | reference edit boundaries and required JSON field omission controls | verified | Upstream commits `6b95c4bca75`, `1e68e909c78`, `a7160a75f16`, `b273dac43cb`, and `576d6645291`; `verification::reference_scope` distinguishes reference violations, collateral candidate edits, and target mismatches using type-sensitive complete snapshots; `verification::grader_controls` generates byte-preserving top-level field omissions with semantic accepted-object filtering and specific invalid-input refusals; 5 `reference_scope_contracts` and 6 `grader_field_controls_contracts` cases plus an end-to-end grader control case cover the behavior; `docs/gates.md` records temporary report placement and interrupted-run protection while the Python-only checkout runner remains N/A in this pure-Rust workspace |

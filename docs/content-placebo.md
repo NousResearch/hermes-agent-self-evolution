@@ -246,6 +246,15 @@ evolve verify grader-controls controls.json --plan select.json --grader grade.py
 - **Helpers:** if the grader imports your own modules or reads an answer key, name each with `--helper FILE` (before `--`). The report then records the digest of each one and of the grader, and every campaign command refuses if any has changed or moved. Any edit counts, even a comment: put the old file back, or start a new campaign.
 - **Result:** exit 0 if every bad answer failed and every good one passed; exit 1 lists what was `missed` or `rejected`; exit 2 is refused.
 
+For a JSON object with required top-level fields, set `"header": 0` and
+`"notice": ["fields"]`. This removes each field in turn from the first good
+answer without converting numbers or changing the remaining values. Only use
+this for fixed inventories: list valid omissions in `good` or supply explicit
+`bad` examples instead. The check skips omissions matching a listed object
+regardless of key order or spacing. It rejects duplicate keys and nonstandard
+JSON numbers. It does not test nested omissions or incorrect values. Each
+omission adds a grader run, so check representative objects before scaling up.
+
 Do the same for `confirm.json`, then add `"grader_controls": {"select": "<64 hex>", "confirm": "<64 hex>"}` (digests of `DIR/select-controls.json` and `DIR/confirm-controls.json`) to `campaign.json` before recording its digest. Every command then refuses the campaign if a report is held, incomplete or about another grader or task set. Without this field nothing is checked. Without `--helper`, neither edits to the grader file after its controls ran nor edits to modules it imports are detected. Helpers you did not name, installed packages, and how your runner calls the grader are never checked. `attempt_ledger run` does not look at these files, so run the campaign's `check` before each batch; a file changed and put back between two commands is not seen.
 
 The selection stage runs all four arms for every rival, so its cost grows with the number of rivals; confirmation costs one panel. A deleted ledger, a renamed or related family that `origins` does not reveal, runs made outside the recorder, and a second campaign on the same confirmation families are not detected. A `hold` uses up those families for this purpose.

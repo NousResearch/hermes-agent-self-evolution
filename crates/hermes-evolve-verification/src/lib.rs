@@ -79,6 +79,8 @@ pub mod queue_order;
 pub mod queue_outcome;
 /// Ratchet comparison of required check sets.
 pub mod ratchet;
+/// Preflight checks for reference edits outside a declared task boundary.
+pub mod reference_scope;
 /// Destination and declared user-split checks for text relay packets.
 pub mod relay;
 /// Content-addressed repair checkpoints and speculative grading.
