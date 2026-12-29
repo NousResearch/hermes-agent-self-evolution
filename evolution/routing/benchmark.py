@@ -48,6 +48,9 @@ def run_benchmark(catalog: SkillCatalog, dataset: RoutingDataset, broaden_skill:
     if not integrity.ok:
         return {"integrity": integrity.as_dict(), "error": "integrity failed; refusing to benchmark"}
     dev, test = dataset.split("dev"), dataset.split("test")
+    for name, split in (("dev", dev), ("test", test)):
+        if not split.examples:
+            return {"integrity": integrity.as_dict(), "error": f"benchmark requires a nonempty {name} split"}
     out: dict = {"integrity": integrity.as_dict(), "catalog": {"skills": len(catalog.entries),
                  "digest": catalog.digest(), "tokens": catalog.token_cost},
                  "test_digest": test.digest(), "ablations": {}}

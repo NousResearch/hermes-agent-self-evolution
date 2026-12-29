@@ -105,8 +105,9 @@ def main(argv=None) -> int:
         _emit({"error": "dataset integrity failed", **rep.as_dict()}, args.output)
         return 2
     if args.cmd == "benchmark":
-        _emit(run_benchmark(catalog, dataset, args.broaden_skill), args.output)
-        return 0
+        report = run_benchmark(catalog, dataset, args.broaden_skill)
+        _emit(report, args.output)
+        return 2 if "error" in report else 0
 
     if args.cmd == 'compare' and (args.predictions or args.split != 'test' or not args.pin):
         print('compare requires --pin and test; a single prediction file cannot represent both arms', file=sys.stderr)

@@ -264,6 +264,22 @@ def test_cli_end_to_end(tmp_path, capsys):
     assert main(["catalog", "--skills-dir", str(tmp_path / "empty_missing")]) == 2
 
 
+@pytest.mark.parametrize("missing", ["dev", "test"])
+def test_benchmark_requires_both_calibration_and_scoring_data(tmp_path, capsys, missing):
+    data = tmp_path / "requests.jsonl"
+    args = ["benchmark", "--skills-dir", str(_skills(tmp_path)), "--dataset", str(data)]
+    RoutingDataset([e for e in DS.examples if e.split != missing]).save(data)
+    assert main(args) == 2
+    refused = json.loads(capsys.readouterr().out)
+    assert missing in refused["error"] and "ablations" not in refused
+
+    DS.save(data)
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["test_digest"] == DS.split("test").digest()
+    assert report["ablations"]["router view, abstention disabled"]["accuracy"] == 1.0
+
+
 def test_bundled_public_dataset_is_well_formed():
     data = Path(__file__).resolve().parents[2] / "evolution" / "routing" / "data" / "hermes_public_v1.jsonl"
     ds = RoutingDataset.load(data)
