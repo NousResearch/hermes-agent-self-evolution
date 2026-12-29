@@ -91,6 +91,36 @@ def test_stream_failure_keeps_observed_usage_but_cannot_be_scored(tmp_path, monk
     assert client._read(interrupted([]), time.monotonic(), "a" * 64)["text"] == "private"
 
 
+def test_stream_never_joins_distinct_choices_into_one_action(tmp_path, monkeypatch):
+    import json
+    import time
+    import pytest
+    from evolution.continuation import nous
+
+    monkeypatch.setenv("NOUS_API_KEY", "offline-fixture")
+    model = nous.MODELS[0]
+    path = tmp_path / "attempts.jsonl"
+    client = nous.Nous(model, 1536, path)
+    client.action_position = 0
+
+    def chunk(*choices):
+        return b"data: " + json.dumps(dict(model=model, choices=choices)).encode()
+
+    first = dict(index=0, delta={"content": "ACTION: "})
+    last = dict(index=0, delta={"content": "inspect"}, finish_reason="stop")
+    trailer = b'data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":3,"cost":0.01}}'
+    for bad in [chunk(first, last), chunk(dict(last, index=False)), chunk(dict(last, index=0.0))]:
+        with pytest.raises(ValueError, match="choice"):
+            client._read([bad, trailer], time.monotonic(), "a" * 64)
+        receipt = json.loads(path.read_text())
+        assert receipt["stream_failed"] and receipt["cost"] == 0.01
+        assert "action_link" not in receipt and client.action_position == 0
+        path.unlink()
+
+    result = client._read([chunk(first), chunk(last), trailer], time.monotonic(), "a" * 64)
+    assert result["text"] == "ACTION: inspect" and client.action_position == 1
+
+
 def test_nous_replay_reconciles_receipts_with_each_episode(tmp_path):
     import json
     import pytest
