@@ -6,7 +6,7 @@ The current recorded upstream snapshot is
 
 ## Recorded delta
 
-- `dd4883ff7ce4..576d6645291` is **ported** (`576d66452913de22a5fae50978bd38a80ae03bd8`; 5 upstream commits: 3 carry Rust contract coverage, `a7160a7` is N/A in Rust because it changes upstream's Python checkout runner, and `576d664` is docs-only; pending execution checks):
+- `dd4883ff7ce4..576d6645291` is **verified** (`576d66452913de22a5fae50978bd38a80ae03bd8`; 5 upstream commits: 3 carry Rust contract coverage, `a7160a7` is N/A in Rust because it changes upstream's Python checkout runner, and `576d664` is docs-only):
   - `6b95c4b`: detect reference edits outside a declared task boundary (`hermes-evolve-verification::reference_scope`, type-sensitive flat-scalar comparisons, hold precedence and count-only reports, 5 contract tests in `reference_scope_contracts`, and `docs/gates.md` updated).
   - `1e68e90` and `b273dac`: probe required top-level JSON field omissions (`hermes-evolve-verification::grader_controls`, exact source-preserving omissions, semantic good-object matching, specific invalid-input refusals, 6 cross-platform contract tests in `grader_field_controls_contracts`, one end-to-end case in `grader_controls_contracts`, and `docs/content-placebo.md` updated).
   - `a7160a7`: keep temporary grading reports under the plugin directory and preserve checkout-root evidence files in the documented checkout runner. The Python-only script remains absent from this pure-Rust workspace; `repair_outcome` consumes already collected receipts.
