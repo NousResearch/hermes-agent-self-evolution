@@ -108,23 +108,31 @@ def cache_digest(cache):
     return sha256(canonical(cache))
 
 
-def replay_cache(cache, contract, oracle):
+def replay_cache(cache, contract, oracle, *, stages=None):
     """Re-run each cached rejection and require the identical obligation.
 
     ``oracle(source, case)`` returns None or a named reason. A cached entry
-    must still fail, with the same reason, under the same contract. Returns
+    must still fail, with the same reason, under the same contract. When
+    ``stages`` is given, each entry's case must belong to that stage. Returns
     the number of reproduced rejections; raises on any mismatch.
     """
     if not isinstance(cache, dict):
         raise ValueError("cache must be a mapping")
+    allowed = (
+        {name: {canonical(c) for c in cases} for name, cases in stages.items()}
+        if stages is not None else None
+    )
     for key, entry in cache.items():
         patch, _, bound = key.partition(":")
         if bound != contract:
             raise ValueError("cache entry belongs to a different contract")
         if not isinstance(entry, dict) or sha256(entry["source"].encode()) != patch:
             raise ValueError("cache entry source does not match its key")
-        if entry.get("stage") not in ("visible", "selection"):
+        stage = entry.get("stage")
+        if stage not in ("visible", "selection"):
             raise ValueError("cache entry has an unknown stage")
+        if allowed is not None and canonical(entry["case"]) not in allowed.get(stage, ()):
+            raise ValueError("cache entry case does not belong to its stage")
         reason = oracle(entry["source"], entry["case"])
         if reason is None or reason != entry.get("reason"):
             raise ValueError("cached rejection does not reproduce")

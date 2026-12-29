@@ -14,7 +14,7 @@ import pytest
 from evolution.code import repair_fixture as fixture
 from evolution.code import verified_search as vs
 from evolution.code.repair_trace import (
-    cache_digest, cache_key, canonical, head, read_source, replay_cache,
+    append, cache_digest, cache_key, canonical, head, read_source, replay_cache,
     replay_patches, sha256, verify,
 )
 
@@ -371,3 +371,112 @@ def test_trace_head_is_order_sensitive(env):
     assert head(reordered) != report["trace_sha256"]
     with pytest.raises(ValueError):
         verify(reordered, report["trace_sha256"])
+
+
+def _forged(env, source, events, cache=None, winner_id="general"):
+    contract = vs._contract(env["manifest"])
+    winner = {"id": winner_id, "sha256": sha256(source.encode()), "source": source}
+    return vs._report("candidate", winner, 1, events, {} if cache is None else cache,
+                      [], contract, env["manifest"])
+
+
+def _apply_revert(events, candidate_id, source):
+    orig_sha = sha256(fixture.BUGGY_SOURCE.encode())
+    patch_sha = sha256(source.encode())
+    events = append(events, "apply", candidate=candidate_id, patch_sha256=patch_sha,
+                    before_sha256=orig_sha, after_sha256=patch_sha, source=source)
+    return append(events, "revert", before_sha256=patch_sha, after_sha256=orig_sha)
+
+
+def test_confirm_requires_prefix_rejections_and_applied_winner(env):
+    _, memorizer = _overfit_roster(env)
+    contract = vs._contract(env["manifest"])
+    general = {"id": "general", "source": fixture.GENERAL_SOURCE}
+    mem_key = cache_key(sha256(memorizer["source"].encode()), contract)
+    gen_key = cache_key(sha256(fixture.GENERAL_SOURCE.encode()), contract)
+    cases = [
+        ([memorizer, general], _apply_revert(append([], "cache_hit", candidate="memorizer", key=mem_key),
+                                             "general", fixture.GENERAL_SOURCE), "cached rejection"),
+        ([memorizer, general], _apply_revert(_apply_revert([], "memorizer", memorizer["source"]),
+                                             "general", fixture.GENERAL_SOURCE), "cached rejection"),
+        ([general], append([], "cache_hit", candidate="general", key=gen_key), "roster"),
+    ]
+    for roster, events, match in cases:
+        report = _forged(env, fixture.GENERAL_SOURCE, events)
+        frozen = vs.freeze(env["manifest"], env["sealed"], report, env["workspace"])
+        with pytest.raises(ValueError, match=match):
+            vs.confirm(env["manifest"], env["sealed"], frozen, report, env["workspace"],
+                       roster, store=env["store"])
+        assert not vs._receipt_path(env["store"], frozen).exists()
+
+
+def test_confirm_rejects_winner_failing_selection(env):
+    sel, _ = vs._open(env["manifest"], env["sealed"])
+    t, w, s = sel[0]["total"], sel[0]["width"], sel[0]["start"]
+    bad_src = (
+        "def window(total: int, width: int, start: int) -> tuple:\n"
+        f"    if (total, width, start) == ({t}, {w}, {s}):\n"
+        "        return (-1, -1)\n"
+        "    lo = max(0, min(start, total - width))\n"
+        "    return (lo, min(total, lo + width))\n"
+    )
+    roster = [{"id": "fails_sel", "source": bad_src}]
+    assert _search(env, roster)["status"] == "no_solution"
+    report = _forged(env, bad_src, _apply_revert([], "fails_sel", bad_src), winner_id="fails_sel")
+    frozen = vs.freeze(env["manifest"], env["sealed"], report, env["workspace"])
+    with pytest.raises(ValueError, match="selection"):
+        vs.confirm(env["manifest"], env["sealed"], frozen, report, env["workspace"],
+                   roster, store=env["store"])
+    assert not vs._receipt_path(env["store"], frozen).exists()
+
+
+def test_replay_cache_and_confirm_bind_cases_to_stage(env):
+    sel, _ = vs._open(env["manifest"], env["sealed"])
+    _, memorizer = _overfit_roster(env)
+    contract = vs._contract(env["manifest"])
+    stages = {"visible": env["manifest"]["visible"], "selection": sel}
+    fake_case = fixture.make_case(100, 1, 99)
+    fake_cache = {cache_key(sha256(memorizer["source"].encode()), contract): {
+        "stage": "selection", "case": fake_case,
+        "reason": fixture.check(memorizer["source"], fake_case),
+        "source": memorizer["source"],
+    }}
+    vis_case = env["manifest"]["visible"][0]
+    wrong_stage = {cache_key(sha256(fixture.BUGGY_SOURCE.encode()), contract): {
+        "stage": "selection", "case": vis_case,
+        "reason": fixture.check(fixture.BUGGY_SOURCE, vis_case),
+        "source": fixture.BUGGY_SOURCE,
+    }}
+    for bad in (fake_cache, wrong_stage):
+        with pytest.raises(ValueError, match="stage"):
+            replay_cache(bad, contract, fixture.check, stages=stages)
+    roster = [memorizer, {"id": "general", "source": fixture.GENERAL_SOURCE}]
+    events = _apply_revert(_apply_revert([], "memorizer", memorizer["source"]),
+                           "general", fixture.GENERAL_SOURCE)
+    report = _forged(env, fixture.GENERAL_SOURCE, events, fake_cache)
+    frozen = vs.freeze(env["manifest"], env["sealed"], report, env["workspace"])
+    with pytest.raises(ValueError, match="stage"):
+        vs.confirm(env["manifest"], env["sealed"], frozen, report, env["workspace"],
+                   roster, store=env["store"])
+    assert not vs._receipt_path(env["store"], frozen).exists()
+
+
+def test_confirm_accepts_prewarmed_cache_hit(env):
+    sel, _ = vs._open(env["manifest"], env["sealed"])
+    contract = vs._contract(env["manifest"])
+    edge_case = next(c for c in sel if fixture.check(fixture.EDGE_ONLY_SOURCE, c) is not None)
+    edge_key = cache_key(sha256(fixture.EDGE_ONLY_SOURCE.encode()), contract)
+    cache = {edge_key: {
+        "stage": "selection", "case": edge_case,
+        "reason": fixture.check(fixture.EDGE_ONLY_SOURCE, edge_case),
+        "source": fixture.EDGE_ONLY_SOURCE,
+    }}
+    roster = [{"id": "edge_only", "source": fixture.EDGE_ONLY_SOURCE},
+              {"id": "general", "source": fixture.GENERAL_SOURCE}]
+    events = _apply_revert(append([], "cache_hit", candidate="edge_only", key=edge_key),
+                           "general", fixture.GENERAL_SOURCE)
+    report = _forged(env, fixture.GENERAL_SOURCE, events, cache)
+    frozen, verdict = _freeze_confirm(env, report, roster)
+    assert verdict["decision"] == "accept"
+    assert vs.replay(verdict, env["manifest"], env["sealed"], frozen, report,
+                     env["workspace"], roster, store=env["store"]) == verdict
