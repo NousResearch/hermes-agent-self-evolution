@@ -76,6 +76,32 @@ def test_constraints_reject_bloat_protected_loss_and_code_loss():
     assert any("code spans" in p for p in target_problems(s.target.text.replace("`rg -n PATTERN`", "rg"), s))
 
 
+def test_decimal_growth_limit_matches_the_reflection_prompt():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from evolution.targets.search import LMProposer
+
+    r = raw()
+    r["target"].update(text="a" * 100, max_growth=0.15, protected=[])
+    suite = parse_suite(r)
+    candidate = "b" * 115
+    assert target_problems(candidate, suite) == []
+    assert target_problems(candidate + "x", suite) == ["116 chars exceeds limit 115"]
+    lm = Mock(model="example", return_value=SimpleNamespace(text=f"<text>{candidate}</text>"))
+    assert LMProposer(lm)(suite.target.text, [], suite) == candidate
+    assert "At most 115 characters" in lm.call_args.args[0].messages[0].parts[0].text
+    suite.target.max_chars = 110
+    assert target_problems(candidate, suite) == ["115 chars exceeds limit 110"]
+
+
+@pytest.mark.parametrize("growth", [float("nan"), float("inf"), -float("inf")])
+def test_nonfinite_growth_is_rejected_before_search(growth):
+    r = raw()
+    r["target"]["max_growth"] = growth
+    with pytest.raises(ContractError, match="max_growth"):
+        parse_suite(r)
+
+
 def test_offline_gepa_and_gate_reproduce_a_real_win():
     s = parse_suite(raw())
     s.seed = 0
