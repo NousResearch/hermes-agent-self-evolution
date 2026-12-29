@@ -26,7 +26,8 @@ use crate::harness::sha256;
 use crate::json::{dumps_default, is_sha256, parse_unique};
 use crate::util::{
     FileLock, MAX_DOCUMENT_BYTES, apply_no_follow, ensure_no_symlink_components,
-    isolate_process_group, resolve_path, sanitize_subprocess_env_from, terminate_process_group,
+    isolate_process_group, resolve_path, sanitize_subprocess_env_from, spawn_with_transient_retry,
+    terminate_process_group,
 };
 
 /// One planned run cell: arm, task, variant, and repeat index.
@@ -577,7 +578,7 @@ fn bounded_output_with_timeout(
     program: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
-    let child = program.spawn()?;
+    let child = spawn_with_transient_retry(program)?;
     bounded_output_of_child(child, timeout)
 }
 
@@ -690,30 +691,16 @@ where
         &Value::Object(start.clone()),
         admit,
     )?;
-    let mut remaining = 5_u32;
-    let output = loop {
-        let mut program = attempt_command_with_env(command, &name, std::env::vars_os())?;
-        program.stdin(inherited_lock(lock)?);
-        let child = match program.spawn() {
-            Ok(child) => child,
-            Err(error)
-                if remaining > 1
-                    && matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) =>
-            {
-                remaining -= 1;
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            Err(error) => return Ok((name, Launch::Unfinished(error.to_string()))),
-        };
-        drop(program);
-        match bounded_output_of_child(child, timeout) {
-            Ok(output) => break output,
-            Err(error) => return Ok((name, Launch::Unfinished(error.to_string()))),
-        }
+    let mut program = attempt_command_with_env(command, &name, std::env::vars_os())?;
+    program.stdin(inherited_lock(lock)?);
+    let child = match spawn_with_transient_retry(&mut program) {
+        Ok(child) => child,
+        Err(error) => return Ok((name, Launch::Unfinished(error.to_string()))),
+    };
+    drop(program);
+    let output = match bounded_output_of_child(child, timeout) {
+        Ok(output) => output,
+        Err(error) => return Ok((name, Launch::Unfinished(error.to_string()))),
     };
     let outcome = (|| -> Result<Map<String, Value>> {
         let text = std::str::from_utf8(&output.stdout)

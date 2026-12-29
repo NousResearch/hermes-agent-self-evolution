@@ -92,6 +92,59 @@ where
     let _ = saw_path;
 }
 
+/// Spawn a subprocess, retrying transient OS errors with bounded exponential backoff.
+///
+/// Up to seven attempts run, waiting 10, 20, 40, 80, 160, and 320 milliseconds
+/// between attempts when the OS reports a transient `WouldBlock` or `Interrupted`
+/// spawn failure.
+pub(crate) fn spawn_with_transient_retry(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    const DELAYS_MS: [u64; 6] = [10, 20, 40, 80, 160, 320];
+    let mut attempt = 0usize;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if attempt < DELAYS_MS.len()
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Maximum time allowed for a helper process to exit before it is killed.
+#[cfg(any(unix, windows))]
+const HELPER_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Spawn a command and wait for its exit status within a bounded deadline.
+#[cfg(any(unix, windows))]
+fn spawn_and_wait(command: &mut Command) -> std::io::Result<std::process::ExitStatus> {
+    let mut helper = spawn_with_transient_retry(command)?;
+    let deadline = std::time::Instant::now() + HELPER_WAIT_LIMIT;
+    loop {
+        if let Some(status) = helper.try_wait()? {
+            return Ok(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = helper.kill();
+            let _ = helper.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "helper process timed out",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Place a child command in its own process group so timeout termination
 /// reaches descendants holding pipes open.
 pub(crate) fn isolate_process_group(command: &mut Command) {
@@ -119,31 +172,32 @@ pub(crate) fn terminate_process_group(child: &mut Child) {
     {
         use std::process::Stdio;
         let target = format!("-{}", child.id());
-        let sent = Command::new("/bin/kill")
+        let mut primary = Command::new("/bin/kill");
+        primary
             .args(["-KILL", &target])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok();
-        if !sent {
-            let _ = Command::new("kill")
+            .stderr(Stdio::null());
+        if spawn_and_wait(&mut primary).is_err() {
+            let mut fallback = Command::new("kill");
+            fallback
                 .args(["-KILL", &target])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+                .stderr(Stdio::null());
+            let _ = spawn_and_wait(&mut fallback);
         }
     }
     #[cfg(windows)]
     {
         use std::process::Stdio;
-        let _ = Command::new("taskkill")
+        let mut command = Command::new("taskkill");
+        command
             .args(["/PID", &child.id().to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        let _ = spawn_and_wait(&mut command);
     }
     let _ = child.kill();
     let _ = child.wait();

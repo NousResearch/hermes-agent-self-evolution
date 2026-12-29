@@ -28,7 +28,8 @@ use crate::harness::sha256;
 use crate::json::{dumps_default, is_sha256, parse_unique};
 use crate::util::{
     MAX_DOCUMENT_BYTES, absolute_lexical, ensure_no_symlink_components, isolate_process_group,
-    read_bounded, sanitize_subprocess_env_from, terminate_process_group,
+    read_bounded, sanitize_subprocess_env_from, spawn_with_transient_retry,
+    terminate_process_group,
 };
 
 /// Limit of the claim supported by this report.
@@ -285,7 +286,12 @@ where
 /// Run one answer through the grader command and return whether it passed.
 fn grade(command: &[String], task: &str, variant: &str, answer: &str) -> Result<bool> {
     let mut program = grader_command_with_env(command, task, variant, std::env::vars_os())?;
-    grade_process(program.spawn()?, task, variant, answer)
+    grade_process(
+        spawn_with_transient_retry(&mut program)?,
+        task,
+        variant,
+        answer,
+    )
 }
 
 /// Collect both helper threads once each has reported, so neither join waits.
@@ -839,7 +845,12 @@ mod tests {
             ("GH_TOKEN", "redacted-gh-fixture"),
         ];
         let mut program = grader_command_with_env(&cmd, "t0", "new", env)?;
-        let verdict = grade_process(program.spawn()?, "t0", "new", "answer")?;
+        let verdict = grade_process(
+            spawn_with_transient_retry(&mut program)?,
+            "t0",
+            "new",
+            "answer",
+        )?;
         assert!(verdict);
         Ok(())
     }
