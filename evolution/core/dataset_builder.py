@@ -327,6 +327,13 @@ def _read_jsonl(path: Path) -> list[tuple[int, object]]:
 
 _TOKEN = re.compile(r"\w+", re.UNICODE)
 NEAR_DUPLICATE = 0.9
+EXPECTED_BEHAVIOR_MIN_TOKENS = 4
+LEAKAGE_WARNING_KINDS = frozenset({
+    "near_duplicate",
+    "duplicate_expected_behavior",
+    "near_duplicate_expected_behavior",
+})
+_UNSET = object()
 
 
 def task_vote_key(text: str) -> str:
@@ -467,12 +474,67 @@ def split_overlap_counts(dataset: EvalDataset) -> dict[str, int]:
     return counts
 
 
-def audit_leakage(dataset: EvalDataset, threshold: Optional[float] = NEAR_DUPLICATE) -> list[dict]:
-    """List cross-split leaks: shared ids/groups, identical or near-identical inputs.
+def _expected_behavior_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    return str(value)
+
+
+def _norm_expected(value) -> str:
+    return " ".join(_TOKEN.findall(_expected_behavior_text(value).casefold()))
+
+
+def _cross_split_expected_matches(named, threshold: float, min_tokens: int):
+    """Yield exact and near-duplicate cross-split expected_behavior matches."""
+    if isinstance(min_tokens, bool) or not isinstance(min_tokens, int) or min_tokens < 1:
+        raise ValueError("min_expected_tokens must be a positive integer")
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 <= threshold <= 1:
+        raise ValueError("expected similarity threshold must be in [0, 1]")
+
+    groups: dict[str, list[int]] = {}
+    for idx, (_, ex) in enumerate(named):
+        norm = _norm_expected(ex.expected_behavior)
+        if len(frozenset(norm.split())) < min_tokens:
+            continue
+        groups.setdefault(norm, []).append(idx)
+
+    for idxs in groups.values():
+        first = idxs[0]
+        first_split = named[first][0]
+        for idx in idxs[1:]:
+            if named[idx][0] != first_split:
+                yield "duplicate_expected_behavior", first, idx, 1.0
+
+    unique_norms = list(groups)
+    unique_toks = [frozenset(norm.split()) for norm in unique_norms]
+    near_matches = []
+    for u, v, sim in _near_pairs(unique_toks, threshold):
+        for i in groups[unique_norms[u]]:
+            for j in groups[unique_norms[v]]:
+                if named[i][0] != named[j][0]:
+                    lo, hi = (i, j) if i < j else (j, i)
+                    near_matches.append((lo, hi, sim))
+    for i, j, sim in sorted(near_matches):
+        yield "near_duplicate_expected_behavior", i, j, sim
+
+
+def audit_leakage(
+    dataset: EvalDataset,
+    threshold: Optional[float] = NEAR_DUPLICATE,
+    *,
+    expected_threshold: Optional[float] = _UNSET,
+    min_expected_tokens: int = EXPECTED_BEHAVIOR_MIN_TOKENS,
+) -> list[dict]:
+    """List cross-split leaks: shared ids/groups, inputs, and expected_behavior rubrics.
 
     ``kind`` is one of duplicate_id, shared_group, duplicate_input, case_reference (errors)
-    or near_duplicate (a warning: lexical overlap is not proof of leakage).
-    Pass threshold=None for hard errors only, without running the similarity join.
+    or near_duplicate, duplicate_expected_behavior, near_duplicate_expected_behavior
+    (warnings: shared rubrics or lexical overlap are not proof of leakage on their own).
+    Pass threshold=None for hard errors only, without running similarity or rubric checks.
     """
     named = [(s, ex) for s in ("train", "val", "holdout") for ex in getattr(dataset, s)]
     # Keep match values local: the CLI prints findings even on validation failure.
@@ -500,16 +562,23 @@ def audit_leakage(dataset: EvalDataset, threshold: Optional[float] = NEAR_DUPLIC
         if named[i][0] != named[j][0]:
             findings.append({"kind": "case_reference", "key": f"{location(i)} / {location(j)}",
                              "splits": sorted((named[i][0], named[j][0]))})
-    if threshold is None:
-        return findings
-    for i, j, sim in _cross_split_matches(named, threshold):
-        findings.append({"kind": "near_duplicate", "key": f"{location(i)} / {location(j)}",
-                         "splits": sorted({named[i][0], named[j][0]}), "similarity": round(sim, 3)})
+    if threshold is not None:
+        for i, j, sim in _cross_split_matches(named, threshold):
+            findings.append({"kind": "near_duplicate", "key": f"{location(i)} / {location(j)}",
+                             "splits": sorted({named[i][0], named[j][0]}), "similarity": round(sim, 3)})
+    resolved_expected = threshold if expected_threshold is _UNSET else expected_threshold
+    if resolved_expected is not None:
+        for kind, i, j, sim in _cross_split_expected_matches(named, resolved_expected, min_expected_tokens):
+            findings.append({"kind": kind, "key": f"{location(i)} / {location(j)}",
+                             "splits": sorted({named[i][0], named[j][0]}), "similarity": round(sim, 3)})
     return findings
 
 
-def leakage_errors(findings: list[dict]) -> list[dict]:
-    return [f for f in findings if f["kind"] != "near_duplicate"]
+def leakage_errors(findings: list[dict], *, fail_on_expected: bool = False) -> list[dict]:
+    warnings = LEAKAGE_WARNING_KINDS
+    if fail_on_expected:
+        warnings = warnings - {"duplicate_expected_behavior", "near_duplicate_expected_behavior"}
+    return [f for f in findings if f["kind"] not in warnings]
 
 
 def dedupe_near_duplicates(examples: list[EvalExample], threshold: float = NEAR_DUPLICATE) -> list[EvalExample]:
@@ -724,6 +793,23 @@ def _main(argv: Optional[list[str]] = None) -> int:
     a.add_argument("--skill")
     a.add_argument("--previous", type=Path, action="append", help="check holdout against a saved train/val directory")
     a.add_argument("--seed", type=int, default=0)
+    a.add_argument(
+        "--expected-threshold",
+        type=float,
+        default=NEAR_DUPLICATE,
+        help="Jaccard threshold for cross-split expected_behavior overlap (default: 0.9)",
+    )
+    a.add_argument(
+        "--min-expected-tokens",
+        type=int,
+        default=EXPECTED_BEHAVIOR_MIN_TOKENS,
+        help="minimum distinct tokens in expected_behavior to check for cross-split overlap (default: 4)",
+    )
+    a.add_argument(
+        "--fail-on-expected-leak",
+        action="store_true",
+        help="exit nonzero when cross-split expected_behavior overlap is found",
+    )
     c = sub.add_parser("compare-sampling", help="seeded diverse selection vs random baseline")
     c.add_argument("path", type=Path)
     c.add_argument("--k", type=int, default=12)
@@ -739,16 +825,21 @@ def _main(argv: Optional[list[str]] = None) -> int:
                                            require_complete_splits=bool(histories))
         if histories:
             exposure = _previous_exposure(dataset, histories[0], args.skill)
-    except (GoldenCaseError, OSError) as e:
+        if args.cmd == "audit":
+            findings = audit_leakage(
+                dataset,
+                expected_threshold=args.expected_threshold,
+                min_expected_tokens=args.min_expected_tokens,
+            )
+    except (GoldenCaseError, ValueError, OSError) as e:
         print(json.dumps({"ok": False, "error": str(e)}))
         return 1
     if args.cmd == "compare-sampling":
         print(json.dumps(compare_sampling(dataset.all_examples, args.k, args.trials), indent=2))
         return 0
-    findings = audit_leakage(dataset)
     repeats = _repeated_tasks(dataset)
     report = {
-        "ok": not leakage_errors(findings) and not repeats,
+        "ok": not leakage_errors(findings, fail_on_expected=args.fail_on_expected_leak) and not repeats,
         "repeated_tasks": repeats,
         "splits": {s: len(getattr(dataset, s)) for s in ("train", "val", "holdout")},
         "linked_groups": len({ex.group for ex in dataset.all_examples if ex.group}),
