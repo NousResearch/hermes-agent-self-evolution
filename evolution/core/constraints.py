@@ -217,7 +217,9 @@ class ConstraintValidator:
             repo = repo.resolve()
             relative = source.resolve().relative_to(repo)
             with tempfile.TemporaryDirectory() as tmp:
-                tree = Path(tmp) / "checkout"
+                # Resolve aliases in the temporary root only. The skill path
+                # inside the checkout must still be free of symlinks.
+                tree = Path(tmp).resolve() / "checkout"
                 subprocess.run(["git", "clone", "--quiet", "--local", "--shared", "--", str(repo), str(tree)],
                                check=True, capture_output=True, timeout=90)
                 target = tree / relative
