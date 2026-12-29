@@ -384,7 +384,7 @@ class Nous:
         models, text, finishes = set(), [], []
         usage = {}
         costs = []
-        partial = event_error = False
+        partial = event_error = choice_error = False
         complete = False
         try:
             if getattr(self, "require_done", False):
@@ -426,18 +426,26 @@ class Nous:
                     if not isinstance(event["model"], str):
                         raise ValueError("invalid Nous model")
                     models.add(event["model"])
-                for choice in event.get("choices", []):
-                    if choice.get("index") != 0:
-                        raise ValueError("expected one completion")
-                    content = choice.get("delta", {}).get("content")
-                    if content is not None:
-                        if not isinstance(content, str):
-                            raise TypeError("invalid Nous content")
-                        text.append(content)
-                    if choice.get("finish_reason"):
-                        finishes.append(choice["finish_reason"])
+                choices = event.get("choices", [])
+                if choice_error or choices == []:
+                    continue
+                if (not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict)
+                        or type(choices[0].get("index")) is not int or choices[0]["index"] != 0):
+                    # Keep reading usage trailers, but never combine distinct choices into an action.
+                    choice_error = True
+                    continue
+                choice = choices[0]
+                content = choice.get("delta", {}).get("content")
+                if content is not None:
+                    if not isinstance(content, str):
+                        raise TypeError("invalid Nous content")
+                    text.append(content)
+                if choice.get("finish_reason"):
+                    finishes.append(choice["finish_reason"])
             if event_error:
                 raise ValueError("Nous stream reported an error")
+            if choice_error:
+                raise ValueError("expected a single index-0 choice per Nous chunk")
             if len(costs) > 1:
                 raise ValueError("conflicting Nous charges; reconcile billing before retrying")
             if partial:
