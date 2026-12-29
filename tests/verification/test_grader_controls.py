@@ -314,3 +314,9 @@ def test_helper_edited_while_the_controls_run_is_refused(check, tmp_path, monkey
     monkeypatch.setitem(globals(), "GRADER", GRADER + f"open({str(helper)!r}, 'a').write('#')\n")
     code, err = check("strict", helpers=[helper])
     assert code == 2 and "while the controls ran" in err
+
+
+def test_standalone_grader_edited_while_the_controls_run_is_refused(check, monkeypatch):
+    monkeypatch.setitem(globals(), "GRADER", GRADER + "open(__file__, 'a').write('#')\n")
+    code, err = check("strict")
+    assert code == 2 and "while the controls ran" in err

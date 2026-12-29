@@ -166,11 +166,11 @@ def main(argv=None):
         controls = json.loads(raw, object_pairs_hook=_unique)
         check_placebo_plan(plan)
         need(a.grader in a.command, "the command does not run the grader file")
-        need(sha256(Path(a.grader).read_bytes()).hexdigest() == plan["grader_sha256"], "grader is not the planned one")
-        files = file_digests([a.grader, *a.helper]) if a.helper else {}
+        files = file_digests([a.grader, *a.helper])
+        need(files[str(Path(a.grader).absolute())] == plan["grader_sha256"], "grader is not the planned one")
         report = {**run(plan, controls, a.command), "controls_sha256": sha256(raw).hexdigest()}
-        if files:
-            need(file_digests(files) == files, "a grader file changed while the controls ran")
+        need(file_digests(files) == files, "a grader file changed while the controls ran")
+        if a.helper:
             report["files"] = files
         print(json.dumps(report, sort_keys=True))
         return int(report["decision"] == "hold")
