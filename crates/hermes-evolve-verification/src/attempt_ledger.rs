@@ -26,8 +26,8 @@ use crate::harness::sha256;
 use crate::json::{dumps_default, is_sha256, parse_unique};
 use crate::util::{
     FileLock, MAX_DOCUMENT_BYTES, apply_no_follow, ensure_no_symlink_components,
-    isolate_process_group, resolve_path, sanitize_subprocess_env_from, spawn_with_transient_retry,
-    terminate_process_group,
+    isolate_process_group, resolve_path, sanitize_subprocess_env_from,
+    spawn_thread_with_transient_retry, spawn_with_transient_retry, terminate_process_group,
 };
 
 /// One planned run cell: arm, task, variant, and repeat index.
@@ -591,14 +591,20 @@ fn bounded_output_of_child(
         return Err(std::io::Error::other("missing child stdout"));
     };
     let (sender, receiver) = mpsc::channel::<std::io::Result<Vec<u8>>>();
-    let reader = thread::spawn(move || {
+    let reader = match spawn_thread_with_transient_retry("attempt-stdout", move || {
         let mut bytes = Vec::new();
         let result = stdout
             .take(MAX_DOCUMENT_BYTES.saturating_add(1))
             .read_to_end(&mut bytes)
             .map(|_| bytes);
         let _ = sender.send(result);
-    });
+    }) {
+        Ok(reader) => reader,
+        Err(error) => {
+            terminate_process_group(&mut child);
+            return Err(error);
+        }
+    };
     let deadline = Instant::now() + timeout;
     let stdout = match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(bytes)) => bytes,
