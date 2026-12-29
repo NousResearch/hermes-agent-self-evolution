@@ -28,8 +28,8 @@ use crate::harness::sha256;
 use crate::json::{dumps_default, is_sha256, parse_unique};
 use crate::util::{
     MAX_DOCUMENT_BYTES, absolute_lexical, ensure_no_symlink_components, isolate_process_group,
-    read_bounded, sanitize_subprocess_env_from, spawn_with_transient_retry,
-    terminate_process_group,
+    read_bounded, sanitize_subprocess_env_from, spawn_thread_with_transient_retry,
+    spawn_with_transient_retry, terminate_process_group,
 };
 
 /// Limit of the claim supported by this report.
@@ -317,19 +317,25 @@ fn grade_process(mut child: Child, task: &str, variant: &str, answer: &str) -> R
     let answer_bytes = answer.as_bytes().to_owned();
     let stdin = child.stdin.take();
     let (written, written_rx) = mpsc::channel::<()>();
-    let writer = thread::spawn(move || {
+    let writer = match spawn_thread_with_transient_retry("grader-stdin", move || {
         if let Some(mut pipe) = stdin {
             let _ = pipe.write_all(&answer_bytes);
         }
         let _ = written.send(());
-    });
+    }) {
+        Ok(writer) => writer,
+        Err(error) => {
+            terminate_process_group(&mut child);
+            return Err(VerificationError::Io(error));
+        }
+    };
     // Read the verdict from its own thread so a chatty grader cannot fill
     // the pipe and block. The read is capped, so a chatty grader cannot
     // exhaust memory either: one byte past the cap marks the output
     // unusable.
     let stdout = child.stdout.take();
     let (sender, receiver) = mpsc::channel::<Vec<u8>>();
-    let reader = thread::spawn(move || {
+    let reader = match spawn_thread_with_transient_retry("grader-stdout", move || {
         let mut buffer = Vec::new();
         if let Some(pipe) = stdout {
             let _ = pipe
@@ -337,7 +343,14 @@ fn grade_process(mut child: Child, task: &str, variant: &str, answer: &str) -> R
                 .read_to_end(&mut buffer);
         }
         let _ = sender.send(buffer);
-    });
+    }) {
+        Ok(reader) => reader,
+        Err(error) => {
+            terminate_process_group(&mut child);
+            let _ = writer.join();
+            return Err(VerificationError::Io(error));
+        }
+    };
     // Each thread reports once it is done, so every wait is bounded by the
     // one deadline and a thread is collected only after it reported.
     let deadline = Instant::now() + GRADE_TIMEOUT;

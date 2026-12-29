@@ -92,19 +92,17 @@ where
     let _ = saw_path;
 }
 
-/// Spawn a subprocess, retrying transient OS errors with bounded exponential backoff.
+/// Retry transient OS errors with bounded exponential backoff.
 ///
 /// Up to seven attempts run, waiting 10, 20, 40, 80, 160, and 320 milliseconds
 /// between attempts when the OS reports a transient `WouldBlock` or `Interrupted`
-/// spawn failure.
-pub(crate) fn spawn_with_transient_retry(
-    command: &mut std::process::Command,
-) -> std::io::Result<std::process::Child> {
+/// failure.
+pub(crate) fn retry_transient<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     const DELAYS_MS: [u64; 6] = [10, 20, 40, 80, 160, 320];
     let mut attempt = 0usize;
     loop {
-        match command.spawn() {
-            Ok(child) => return Ok(child),
+        match op() {
+            Ok(value) => return Ok(value),
             Err(error)
                 if attempt < DELAYS_MS.len()
                     && matches!(
@@ -118,6 +116,40 @@ pub(crate) fn spawn_with_transient_retry(
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Spawn a subprocess, retrying transient OS errors with bounded exponential backoff.
+pub(crate) fn spawn_with_transient_retry(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    retry_transient(|| command.spawn())
+}
+
+/// Spawn a named thread, retaining its one-shot closure across transient spawn failures.
+pub(crate) fn spawn_thread_with_transient_retry<F, T>(
+    name: &str,
+    f: F,
+) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(f)));
+    retry_transient(|| {
+        let slot = std::sync::Arc::clone(&slot);
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let task = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                match task {
+                    Some(task) => task(),
+                    None => unreachable!("started thread lost its closure"),
+                }
+            })
+    })
 }
 
 /// Maximum time allowed for a helper process to exit before it is killed.
