@@ -30,8 +30,13 @@ def measure(root):
     def record(frame, event, result):
         if event == "return" and frame.f_code is dispatch_sandbox_call.__code__:
             args = frame.f_locals["tool_args"]
-            data = json.loads(result)
-            payload = None if data.get("error") else digest(data["text"])
+            try:
+                data = json.loads(result)
+            except (TypeError, ValueError):
+                data = {"error": True}
+            if not isinstance(data, dict):
+                data = {"error": True}
+            payload = None if data.get("error") or "text" not in data else digest(data["text"])
             reads.append([ids[args["path"]], args["offset"], payload])
 
     if kernel._KERNELS or threading.getprofile() is not None:
