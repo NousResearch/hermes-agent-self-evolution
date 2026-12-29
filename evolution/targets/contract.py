@@ -21,8 +21,10 @@ train / val / test are asserted disjoint by group *and* normalized request.
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 
 from evolution.core.dataset_builder import EvalExample, split_examples
@@ -60,6 +62,12 @@ class Target:
     max_chars: int = 600
     max_growth: float = 1.0  # candidate may be at most (1 + max_growth) x baseline
     protected: list[str] = field(default_factory=list)  # regexes that must still match
+
+    @property
+    def char_limit(self) -> int:
+        # Preserve decimal boundaries, e.g. 100 characters plus 15% permits 115.
+        growth = Fraction(str(self.max_growth))
+        return min(self.max_chars, int(len(self.text) * (1 + growth)))
 
 
 @dataclass
@@ -182,6 +190,8 @@ def validate_suite(suite: Suite) -> None:
         raise ContractError("need at least two labels for a decision")
     if not t.text.strip():
         raise ContractError("baseline target text is empty")
+    if not math.isfinite(t.max_growth):
+        raise ContractError("target.max_growth must be finite")
     for pat in t.protected:
         if not isinstance(pat, str) or not pat or pat not in t.text:
             raise ContractError(f"protected pattern {pat!r} does not match the baseline")

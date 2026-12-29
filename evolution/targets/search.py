@@ -42,7 +42,7 @@ def target_problems(text: str, suite: Suite) -> list[str]:
     found = []
     if not text.strip():
         found.append("text is empty")
-    limit = min(t.max_chars, int(len(t.text) * (1 + t.max_growth)))
+    limit = t.char_limit
     if len(text) > limit:
         found.append(f"{len(text)} chars exceeds limit {limit}")
     for pat in t.protected:
@@ -218,7 +218,7 @@ class LMProposer:
 
     def __call__(self, current: str, rows: list[dict[str, Any]], suite: Suite) -> str:
         t = suite.target
-        limit = min(t.max_chars, int(len(t.text) * (1 + t.max_growth)))
+        limit = t.char_limit
         fb = "\n".join(f"- request: {r['Inputs']!r} -> {r['Feedback']}" for r in rows[:12])
         issues = ""
         for _ in range(self.max_attempts):
