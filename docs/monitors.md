@@ -39,6 +39,8 @@ python -m evolution.monitor.library skills --root path/a --root path/b --json
 * **Snapshots**: keyed by `(root, rel_path)`, so two skills with the same
   name never merge into one entry. The diff reports `added`, `removed`,
   `changed`, `moved` (same body at a new path), and `dataset_readiness_lost`.
+  Readiness loss requires a ready dataset in the saved snapshot and a failed
+  readiness check in the current scan. Use `--datasets-root` for both scans.
   `--write-snapshot` writes atomically, refuses any path inside a skill root,
   and refuses a symlinked target.
 * **Symlinks**: symlinked directories are never descended, which also

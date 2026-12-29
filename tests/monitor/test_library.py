@@ -176,6 +176,31 @@ def test_snapshot_roundtrip_keys_by_path_not_name(tmp_path):
         lib.compare_snapshot(snap1, {"schema": "other"})
 
 
+def test_snapshot_readiness_loss_requires_a_new_dataset_check(tmp_path, capsys):
+    root, datasets = tmp_path / "skills", tmp_path / "datasets"
+    skill = _skill(root, "demo", "demo", "instructions")
+    data = datasets / "demo"
+    data.mkdir(parents=True)
+    for split, count in (("train", 2), ("holdout", 1)):
+        (data / f"{split}.jsonl").write_text("".join(
+            json.dumps({"task_input": f"{split} {i}", "expected_behavior": "ok"}) + "\n"
+            for i in range(count)
+        ), encoding="utf-8")
+    snapshot = tmp_path / "before.json"
+    args = ["skills", "--root", str(root), "--json", "--fail-on-findings"]
+    check = ["--datasets-root", str(datasets)]
+    assert lib.main(args + check + ["--write-snapshot", str(snapshot)]) == 0
+    assert json.loads(capsys.readouterr().out)["dataset_ready"] == [str(skill)]
+
+    compare = args + ["--snapshot", str(snapshot)]
+    assert lib.main(compare) == 0
+    assert json.loads(capsys.readouterr().out)["snapshot_diff"]["dataset_readiness_lost"] == []
+
+    (data / "holdout.jsonl").unlink()
+    assert lib.main(compare + check) == 1
+    assert json.loads(capsys.readouterr().out)["snapshot_diff"]["dataset_readiness_lost"] == [str(skill)]
+
+
 def test_write_snapshot_refuses_skill_root_and_symlink(tmp_path):
     root = tmp_path / "s"
     _skill(root, "a", "a", "b")
