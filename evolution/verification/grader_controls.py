@@ -9,6 +9,8 @@ and every good one passed; 1 hold; 2 refused.
 """
 import argparse
 import json
+import re
+from decimal import Decimal
 import subprocess
 import sys
 from hashlib import sha256
@@ -20,7 +22,50 @@ from .matched_baselines import need
 
 SCOPE = "listed answers and single-row edits only; not proof that the grader is right"
 CELL = {"good", "header", "notice", "bad"}
-EDITS = ("rows", "order")
+FIELD_SCOPE = "listed answers and selected row or field edits only; not proof that the grader is right"
+EDITS = ("rows", "order", "fields")
+
+
+def _invalid_number(_):
+    raise ValueError("expected standard JSON numbers")
+
+
+def _equal_json(a, b):
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_equal_json(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_equal_json(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _field_edits(good):
+    decoder = json.JSONDecoder(object_pairs_hook=_unique, parse_float=Decimal, parse_constant=_invalid_number)
+    accepted = [decoder.decode(answer) for answer in good]
+    need(all(isinstance(obj, dict) for obj in accepted), "fields requires JSON objects")
+    source = good[0]
+    # Decode the full object first. At this point the delimiters are known to be
+    # valid; scan only to preserve literal values, escapes and numeric precision.
+    start = source.index("{") + 1
+    spans = []
+    space = re.compile(r"\s*")
+    for i in range(len(accepted[0])):
+        if i:
+            start = source.index(",", spans[-1][1]) + 1
+        _, colon = decoder.raw_decode(source, space.match(source, start).end())
+        value = source.index(":", colon) + 1
+        _, end = decoder.raw_decode(source, space.match(source, value).end())
+        spans.append((start, end))
+    for i, (start, end) in enumerate(spans):
+        if i:
+            start = spans[i - 1][1]
+        elif len(spans) > 1:
+            end = spans[1][0]
+        changed = source[:start] + source[end:]
+        parsed = decoder.decode(changed)
+        if not any(_equal_json(parsed, obj) for obj in accepted):
+            yield f"field {i + 1} missing", changed
 
 
 def edits(answer, header, notice):
@@ -50,7 +95,11 @@ def bad_answers(cell):
     need(not set(cell["bad"].values()) & set(cell["good"]), "one answer is listed as both good and bad")
     found = {f"listed: {k}": v for k, v in cell["bad"].items()}
     for kind in cell["notice"]:
-        new = {k: v for k, v in edits(cell["good"][0], cell["header"], [kind]) if v not in cell["good"]}
+        if kind == "fields":
+            need(cell["header"] == 0, "fields requires header 0")
+            new = dict(_field_edits(good))
+        else:
+            new = {k: v for k, v in edits(good[0], cell["header"], [kind]) if v not in good}
         need(new, f"no {kind} edit can be made from the first good answer")
         found.update(new)
     need(found, "a control needs at least one bad answer")
@@ -78,7 +127,8 @@ def run(plan, controls, command, timeout=60):
                 rejected.append([task, variant, f"good {n}"])
         missed += [[task, variant, label] for label, answer in bad.items() if grade(command, task, variant, answer, timeout)]
         runs += len(cell["good"]) + len(bad)
-    return {"scope": SCOPE, "decision": "hold" if missed or rejected else "sees_listed_faults", "grader_runs": runs,
+    scope = FIELD_SCOPE if any("fields" in c["notice"] for _, _, c, _ in cells) else SCOPE
+    return {"scope": scope, "decision": "hold" if missed or rejected else "sees_listed_faults", "grader_runs": runs,
             "missed": missed, "rejected": rejected, "covered": {t: sorted(vs) for t, vs in tasks.items()},
             **{k: plan[k] for k in ("tasks_sha256", "grader_sha256")}}
 
@@ -89,7 +139,7 @@ def file_digests(paths):
 
 def check_report(report, plan):
     """Refuse a stage whose grader was not shown to work on every planned task and variant."""
-    need(isinstance(report, dict) and report.get("scope") == SCOPE, "not a grader control report")
+    need(isinstance(report, dict) and report.get("scope") in (SCOPE, FIELD_SCOPE), "not a grader control report")
     need(all(report.get(k) == plan[k] for k in ("tasks_sha256", "grader_sha256")),
          "grader controls used another task set or grader")
     need(report.get("covered") == {t: sorted(vs) for t, vs in check_placebo_plan(plan).items()},

@@ -28,6 +28,21 @@ print(json.dumps(dict(loaded=[digest] if digest else [], base_sha256="e" * 64, s
 '''
 
 
+def test_json_fields_probe_valid_single_omissions_without_reformatting():
+    source = '{"label":"a,b}","precision":1.234567890123456789,"note":null}'
+    result = bad_answers(cell(header=0, notice=["fields"], good=[source, '{"note":null,"label":"a,b}"}']))
+    assert list(result.values()) == ['{"precision":1.234567890123456789,"note":null}',
+                                    '{"label":"a,b}","precision":1.234567890123456789}']
+    assert all("label" not in key for key in result)
+    assert list(bad_answers(cell(header=0, notice=["fields"], good=['{"only":1}'])).values()) == ['{}']
+
+
+def test_json_fields_refuse_ambiguous_or_vacuous_controls():
+    for source in ['{"x":1,"x":2}', '{}', '[]', '{"x":NaN}', 'not json']:
+        with pytest.raises(ValueError):
+            bad_answers(cell(header=0, notice=["fields"], good=[source]))
+
+
 def cell(**change):
     return {"good": [GOOD], "header": 1, "notice": ["rows", "order"], "bad": {}, **change}
 
