@@ -28,7 +28,10 @@ class EvolutionConfig:
     judge_model: str = ""  # Rubric scoring and synthetic dataset generation
 
     # Constraints
-    max_skill_size: int = 15_000  # 15KB default
+    # 15KB default; EVO_MAX_SKILL_SIZE overrides it (e.g. a skill sitting at
+    # 14.5k/15k leaves the proposer a ~220-char budget and every proposal is
+    # rejected by the size check before it can be evaluated).
+    max_skill_size: int = field(default_factory=lambda: int(os.environ.get("EVO_MAX_SKILL_SIZE", "15000")))
     max_tool_desc_size: int = 500  # chars
     max_param_desc_size: int = 200  # chars
     max_prompt_growth: float = 0.2  # 20% max growth over baseline
