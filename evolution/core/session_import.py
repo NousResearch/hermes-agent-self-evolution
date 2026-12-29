@@ -229,7 +229,7 @@ def iter_claude_project_files(projects_dir: Path) -> Iterator[Path]:
 
 
 def _user_prompt(message: dict) -> Optional[str]:
-    """Text of a real user prompt, or None for tool results/non-text records."""
+    """Return None only for tool results. Even an empty prompt ends a turn."""
     content = message.get("content")
     if isinstance(content, str):
         return content
@@ -238,9 +238,8 @@ def _user_prompt(message: dict) -> Optional[str]:
             return None
         parts = [b.get("text", "") for b in content
                  if isinstance(b, dict) and b.get("type") == "text"]
-        text = "\n".join(p for p in parts if isinstance(p, str) and p)
-        return text or None
-    return None
+        return "\n".join(p for p in parts if isinstance(p, str) and p)
+    return ""
 
 
 def parse_claude_project_session(
@@ -275,11 +274,16 @@ def parse_claude_project_session(
     try:
         with open(path, "rb") as f:
             for raw in f:
-                if len(raw) > MAX_LINE_BYTES or not raw.strip():
+                # An unreadable record could be the start of another turn.
+                if len(raw) > MAX_LINE_BYTES:
+                    flush()
+                    continue
+                if not raw.strip():
                     continue
                 try:
                     rec = json.loads(raw)
-                except (json.JSONDecodeError, UnicodeDecodeError):
+                except (ValueError, RecursionError):
+                    flush()
                     continue
                 if not isinstance(rec, dict) or rec.get("isSidechain") or rec.get("isMeta"):
                     continue
@@ -292,6 +296,8 @@ def parse_claude_project_session(
                     flush()
                 message = rec.get("message")
                 if not isinstance(message, dict):
+                    if kind == "user":
+                        flush()
                     continue
                 if kind == "user":
                     text = _user_prompt(message)

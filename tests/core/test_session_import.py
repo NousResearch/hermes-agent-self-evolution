@@ -241,6 +241,30 @@ def test_short_or_secret_prompt_never_inherits_previous_reply(tmp_path):
     assert [(x["task_input"], x["assistant_response"]) for x in pairs] == [("Third real question here", "reply three")]
 
 
+@pytest.mark.parametrize("interruption", [
+    _rec("user", [{"type": "image", "source": {}}]),
+    _rec("user", [{"type": "text", "text": ""}]),
+    _rec("user", "oversized prompt " * 50),
+    json.dumps({"type": "user", "message": None}),
+    '{"type": "user", "message":',
+])
+def test_unreadable_prompt_ends_previous_turn(tmp_path, monkeypatch, interruption):
+    monkeypatch.setattr("evolution.core.session_import.MAX_LINE_BYTES", 512)
+    path = _write_session(tmp_path, "chat", [
+        _rec("user", "First review request"),
+        _rec("assistant", "First review"),
+        interruption,
+        _rec("assistant", "Reply to a different request"),
+        _rec("user", "Last review request"),
+        _rec("assistant", "Last review"),
+    ])
+    pairs = parse_claude_project_session(path, "proj", _contains_secret)
+    assert [(p["task_input"], p["assistant_response"]) for p in pairs] == [
+        ("First review request", "First review"),
+        ("Last review request", "Last review"),
+    ]
+
+
 def test_session_change_sidechain_meta_and_garbage(tmp_path):
     p = _write_session(tmp_path / "proj", "file", [
         "not json", "5", "[]", json.dumps({"type": "user", "message": "str"}),
