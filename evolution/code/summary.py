@@ -83,7 +83,11 @@ def certify(program, lean, cases):
     lines = result.stdout.splitlines()
     if not lines or lines[0] != "'summaryBudget' depends on axioms: [propext, Quot.sound]":
         raise ValueError("unexpected proof diagnostics or axioms")
-    if [run(program, case) for case in cases] != list(map(int, lines[1:])):
+    try:
+        actual = list(map(int, lines[1:]))
+    except ValueError as exc:
+        raise ValueError(f"unexpected non-integer Lean output: {exc}") from exc
+    if [run(program, case) for case in cases] != actual:
         raise ValueError("Python/Lean disagreement")
     return lines[0]
 
