@@ -40,3 +40,22 @@ def test_invalid_controls_and_partial_or_inconsistent_reports_are_not_evidence()
                        (broken, report("b", "a")), (broken, dict(fixed, covered=["b", "c"]))]:
         with pytest.raises(ValueError):
             compare(red, green, red, green)
+
+
+@pytest.mark.parametrize("field, error", [
+    ("environment_reads", "environment variables"),
+    ("runtime_imports", "local modules"),
+])
+def test_fixed_only_fixture_reads_must_agree_across_orders(field, error):
+    from evolution.verification.order_equivalence import compare
+
+    key, old, new = "c" * 64, "d" * 64, "e" * 64
+    common = dict(conftest_sha256="f" * 64, imports_sha256="0" * 64, imports={})
+    # The failing code returns before reading the variable or importing the helper.
+    broken = dict(report("a", "a"), **common, environment_reads={},
+                  runtime_imports={}, unbound_runtime_imports=0)
+    fixed = dict(report("b", ""), **common, environment_reads={key: old},
+                 runtime_imports={key: old}, unbound_runtime_imports=1)
+    assert compare(broken, fixed, broken, fixed)["equivalent"]
+    with pytest.raises(ValueError, match=error):
+        compare(broken, fixed, broken, {**fixed, field: {key: new}})

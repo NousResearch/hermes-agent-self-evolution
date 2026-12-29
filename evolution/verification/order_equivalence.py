@@ -1,6 +1,7 @@
 """Screen a pytest ordering on both broken and corrected historical sources."""
 
 import re
+from itertools import combinations
 
 
 SKIPPED = [["setup", "skipped"]]
@@ -106,9 +107,10 @@ def _digest_map(value):
 
 def _check_inventory(full, *others):
     # Single-report callers (notably freshness) handle late imports separately.
-    for other in others:
-        _check_fixtures(full, other)
     rows = (full, *others)
+    # A dependency shared by two later runs may be absent from the first.
+    for before, after in combinations(rows, 2):
+        _check_fixtures(before, after)
     if any("inputs_sha256" in row for row in rows):
         digest = full.get("inputs_sha256")
         if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
