@@ -1,5 +1,29 @@
 # Verification gates (`evolution.verification`)
 
+## Before scoring edits: can the reference itself pass the preservation rule?
+
+For a fixed field inventory, declare the allowed edits from the task **before**
+examining the answer. Use this optional host-side check on each recorded case:
+
+```python
+from evolution.verification.reference_scope import audit
+
+before = {"label": "bin-7", "stock": 2}
+reference = {"label": "7", "stock": 3}
+candidate = {"label": "7", "stock": 2}
+assert audit(before, reference, candidate, editable=["label"])["decision"] == "hold"
+```
+
+Here the reference also changes stock. Keep the case in the ledger and review
+its contract; neither copying the answer nor ignoring that field earns credit.
+`different` means a candidate missed a target or edited protected data against
+a consistent reference. `match` covers only the supplied snapshot, not general
+correctness. Provide complete, flat dictionaries of finite JSON scalars with
+identical keys. Comparisons include types; normalize consistently upstream if
+the contract requires it. Missing keys are invalid, not blanks. The result
+contains only counts and the decision. This does not change existing graders.
+
+
 Objective, fail-closed comparison of a frozen control against a frozen
 candidate on a sealed hidden set. The reference task is arXiv retrieval.
 Grading is regex and normalization only: no model calls, no network, and no
