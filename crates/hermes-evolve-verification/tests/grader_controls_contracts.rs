@@ -76,6 +76,11 @@ case "MODEWORD" in
   empty)
     if [ -z "$answer" ]; then echo true; else echo false; fi
     ;;
+  json_fields)
+    if printf '%s' "$answer" | grep -q '"label"' \
+      && printf '%s' "$answer" | grep -q '"precision"' \
+      && printf '%s' "$answer" | grep -q '"note"'; then echo true; else echo false; fi
+    ;;
 esac
 "#
     .replace("MODEWORD", mode);
@@ -320,6 +325,31 @@ fn a_watchful_grader_passes() -> TestResult {
         covered.insert(format!("t{index}"), json!(["new", "old"]));
     }
     assert_eq!(got["covered"], Value::Object(covered));
+    Ok(())
+}
+
+#[test]
+fn a_json_field_control_runs_every_omission_and_marks_its_scope() -> TestResult {
+    let source = r#"{"label":"a,b}","precision":1.234567890123456789,"note":null}"#;
+    let other_order = r#"{"note":null,"precision":1.234567890123456789,"label":"a,b}"}"#;
+    let cell = json!({
+        "good": [source, other_order],
+        "header": 0,
+        "notice": ["fields"],
+        "bad": {},
+    });
+    let dir = TempDir::new()?;
+    let (code, got) = check_cell(dir.path(), "json_fields", &cell)?;
+    let got = got.map_err(failure)?;
+    assert_eq!(code, 0, "{got}");
+    assert_eq!(got["decision"], json!("sees_listed_faults"));
+    assert_eq!(
+        got["scope"],
+        json!(
+            "listed answers and selected row or field edits only; not proof that the grader is right"
+        )
+    );
+    assert_eq!(got["grader_runs"], json!(6 * 2 * (2 + 3)));
     Ok(())
 }
 

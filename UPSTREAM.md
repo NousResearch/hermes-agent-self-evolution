@@ -1,10 +1,16 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`dd4883ff7ce4` (2026-12-28). The previous recorded snapshot was
-`f2f35d5e4248`.
+`576d6645291` (2026-12-29). The previous recorded snapshot was
+`dd4883ff7ce4`.
 
 ## Recorded delta
+
+- `dd4883ff7ce4..576d6645291` is **verified** (`576d66452913de22a5fae50978bd38a80ae03bd8`; 5 upstream commits: 3 carry Rust contract coverage, `a7160a7` is N/A in Rust because it changes upstream's Python checkout runner, and `576d664` is docs-only):
+  - `6b95c4b`: detect reference edits outside a declared task boundary (`hermes-evolve-verification::reference_scope`, type-sensitive flat-scalar comparisons, hold precedence and count-only reports, 5 contract tests in `reference_scope_contracts`, and `docs/gates.md` updated).
+  - `1e68e90` and `b273dac`: probe required top-level JSON field omissions (`hermes-evolve-verification::grader_controls`, exact source-preserving omissions, semantic good-object matching, specific invalid-input refusals, 6 cross-platform contract tests in `grader_field_controls_contracts`, one end-to-end case in `grader_controls_contracts`, and `docs/content-placebo.md` updated).
+  - `a7160a7`: keep temporary grading reports under the plugin directory and preserve checkout-root evidence files in the documented checkout runner. The Python-only script remains absent from this pure-Rust workspace; `repair_outcome` consumes already collected receipts.
+  - `576d664`: document restoration limits after interrupted grading and the disposable-checkout procedure in `docs/gates.md`.
 
 - `f2f35d5e4248..dd4883ff7ce4` is **verified** (`dd4883ff7ce44082244befda8897108f16343e2f`; 2 upstream commits, fully ported in pure Rust):
   - `3f009d0`: detect order-only shortcuts in selection benchmarks (`hermes-evolve-verification::selection_order`, positional hit, reversed-hit, trivial/nontrivial counts, and exact-rational expected shuffled hits via `BigRational` + `fsum`, 13 contract tests in `selection_order_contracts`, 6 unit tests in `selection_order`, and `docs/content-placebo.md` updated).

@@ -1,5 +1,5 @@
 //! Opt-in, before any paid run: can this grader fail an answer with a missing
-//! row or two rows swapped?
+//! row, two rows swapped, or a required top-level JSON field removed?
 //!
 //! `controls.json --plan plan.json --grader FILE -- CMD...` checks the
 //! grader whose digest the plan pins against every declared good and bad
@@ -23,22 +23,26 @@ use serde_json::{Map, Value};
 
 use crate::attempt_ledger::LedgerOutcome;
 use crate::content_placebo::{check_placebo_plan, is_name_list};
+use crate::decimal::Decimal;
 use crate::error::{Result, VerificationError};
 use crate::harness::sha256;
-use crate::json::{dumps_default, is_sha256, parse_unique};
+use crate::json::{decimal_lexeme, dumps_default, is_sha256, parse_decimal, parse_unique};
 use crate::util::{
     MAX_DOCUMENT_BYTES, absolute_lexical, ensure_no_symlink_components, isolate_process_group,
     read_bounded, sanitize_subprocess_env_from, spawn_thread_with_transient_retry,
     spawn_with_transient_retry, terminate_process_group,
 };
 
-/// Limit of the claim supported by this report.
+/// Limit of the claim supported by a row-edit control report.
 pub const SCOPE: &str =
     "listed answers and single-row edits only; not proof that the grader is right";
+/// Limit of the claim supported when field omissions are also exercised.
+pub const FIELD_SCOPE: &str =
+    "listed answers and selected row or field edits only; not proof that the grader is right";
 /// The fields one control cell must hold, and no others.
 const CELL: [&str; 4] = ["good", "header", "notice", "bad"];
-/// The row edits a control may ask the grader to notice.
-pub const EDITS: [&str; 2] = ["rows", "order"];
+/// The edits a control may ask the grader to notice.
+pub const EDITS: [&str; 3] = ["rows", "order", "fields"];
 /// Longest one grader answer may take.
 const GRADE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often a running grader is checked against the deadline.
@@ -108,6 +112,235 @@ fn strip_python_whitespace(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
+/// Return whether two preserved decimal values have the same Python JSON type.
+fn same_decimal_kind(left: &str, right: &str) -> bool {
+    let decimal = |text: &str| text.bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E'));
+    decimal(left) == decimal(right)
+}
+
+/// Compare decoded JSON without conflating booleans, integers and decimals.
+fn equal_json(left: &Value, right: &Value) -> bool {
+    match (decimal_lexeme(left), decimal_lexeme(right)) {
+        (Some(left_text), Some(right_text)) => {
+            if !same_decimal_kind(left_text, right_text) {
+                return false;
+            }
+            return match (Decimal::parse(left_text), Decimal::parse(right_text)) {
+                (Some(left), Some(right)) => left == right,
+                _ => left_text == right_text,
+            };
+        }
+        (Some(_), None) | (None, Some(_)) => return false,
+        (None, None) => {}
+    }
+    match (left, right) {
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, left_value)| {
+                    right
+                        .get(key)
+                        .is_some_and(|right_value| equal_json(left_value, right_value))
+                })
+        }
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| equal_json(left, right))
+        }
+        _ => left == right,
+    }
+}
+
+/// Skip JSON insignificant whitespace in a document already strictly parsed.
+fn skip_json_whitespace(bytes: &[u8], position: &mut usize) {
+    while bytes
+        .get(*position)
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        *position += 1;
+    }
+}
+
+/// Find the first byte after a JSON string in an already validated document.
+fn json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut position = start + 1;
+    while let Some(byte) = bytes.get(position) {
+        match byte {
+            b'"' => return Some(position + 1),
+            b'\\' => position += 2,
+            _ => position += 1,
+        }
+    }
+    None
+}
+
+/// Find the first byte after any JSON value in a validated document.
+fn json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+    match bytes.get(start) {
+        Some(b'"') => json_string_end(bytes, start),
+        Some(b'{' | b'[') => {
+            let mut depth = 0_usize;
+            let mut position = start;
+            while let Some(byte) = bytes.get(position) {
+                match byte {
+                    b'"' => {
+                        position = json_string_end(bytes, position)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        if depth == 0 {
+                            return Some(position + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                position += 1;
+            }
+            None
+        }
+        Some(_) => {
+            let mut position = start;
+            while bytes.get(position).is_some_and(|byte| {
+                !matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']')
+            }) {
+                position += 1;
+            }
+            Some(position)
+        }
+        None => None,
+    }
+}
+
+/// Locate each top-level key/value entry without reformatting its contents.
+fn json_field_spans(source: &str, count: usize) -> Result<Vec<(usize, usize)>> {
+    let bytes = source.as_bytes();
+    let invalid = || value_error("expected a validated JSON object");
+    let open = bytes
+        .iter()
+        .position(|byte| *byte == b'{')
+        .ok_or_else(invalid)?;
+    let mut start = open + 1;
+    let mut spans = Vec::with_capacity(count);
+    for index in 0..count {
+        let mut position = start;
+        skip_json_whitespace(bytes, &mut position);
+        position = json_string_end(bytes, position).ok_or_else(invalid)?;
+        skip_json_whitespace(bytes, &mut position);
+        if bytes.get(position) != Some(&b':') {
+            return Err(invalid());
+        }
+        position += 1;
+        skip_json_whitespace(bytes, &mut position);
+        let end = json_value_end(bytes, position).ok_or_else(invalid)?;
+        spans.push((start, end));
+        if index + 1 < count {
+            position = end;
+            skip_json_whitespace(bytes, &mut position);
+            if bytes.get(position) != Some(&b',') {
+                return Err(invalid());
+            }
+            start = position + 1;
+        }
+    }
+    Ok(spans)
+}
+
+/// Reject Python's nonstandard NaN and infinity constants before strict parsing.
+fn has_nonstandard_json_number(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut position = 0_usize;
+    while position < bytes.len() {
+        if !source.is_char_boundary(position) {
+            position += 1;
+            continue;
+        }
+        if bytes.get(position) == Some(&b'"') {
+            let Some(end) = json_string_end(bytes, position) else {
+                break;
+            };
+            position = end;
+            continue;
+        }
+        for constant in ["NaN", "Infinity", "-Infinity"] {
+            if !source[position..].starts_with(constant) {
+                continue;
+            }
+            let previous = source[..position].trim_end().chars().next_back();
+            let after = position + constant.len();
+            let next = source[after..].chars().next();
+            if previous.is_none_or(|character| matches!(character, '{' | '[' | ',' | ':'))
+                && next.is_none_or(|character| {
+                    character.is_whitespace() || matches!(character, ',' | '}' | ']')
+                })
+            {
+                return true;
+            }
+        }
+        position += 1;
+    }
+    false
+}
+
+/// Remove each required top-level field while retaining every other byte.
+fn field_edits(good: &[&str], budget: &mut EditBudget) -> Result<Vec<(String, String)>> {
+    let mut accepted = Vec::with_capacity(good.len());
+    for answer in good {
+        if has_nonstandard_json_number(answer) {
+            return Err(value_error("expected standard JSON numbers"));
+        }
+        let parsed = parse_decimal(answer)?;
+        if !parsed.is_object() {
+            return Err(value_error("fields requires JSON objects"));
+        }
+        accepted.push(parsed);
+    }
+    let source = good
+        .first()
+        .copied()
+        .ok_or_else(|| value_error("fields requires JSON objects"))?;
+    let count = accepted
+        .first()
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    let spans = json_field_spans(source, count)?;
+    let mut found = Vec::with_capacity(spans.len());
+    for (index, (start, end)) in spans.iter().copied().enumerate() {
+        let start = if index == 0 {
+            start
+        } else {
+            spans[index - 1].1
+        };
+        let end = if index == 0 && spans.len() > 1 {
+            spans[1].0
+        } else {
+            end
+        };
+        let removed = end.checked_sub(start).ok_or_else(invalid_field_span)?;
+        let length = source
+            .len()
+            .checked_sub(removed)
+            .ok_or_else(invalid_field_span)?;
+        budget.charge(length)?;
+        let changed = format!("{}{}", &source[..start], &source[end..]);
+        let parsed = parse_decimal(&changed)?;
+        if !accepted.iter().any(|answer| equal_json(&parsed, answer)) {
+            found.push((format!("field {} missing", index + 1), changed));
+        }
+    }
+    Ok(found)
+}
+
+fn invalid_field_span() -> VerificationError {
+    value_error("expected a validated JSON object")
+}
+
 /// Drop each row once and swap each pair of neighbouring rows once. Blank
 /// and header lines stay. Every edit is charged to `budget` before it is
 /// allocated, so no unbounded run of copies is ever built.
@@ -153,8 +386,8 @@ fn edits(
 }
 
 /// The faulty answers of one task variant, one pair of label and answer for
-/// each listed fault and each single-row edit that is not itself a listed
-/// good answer.
+/// each listed fault and each selected row or field edit that is not itself
+/// a listed good answer.
 ///
 /// # Errors
 ///
@@ -198,7 +431,9 @@ pub fn bad_answers(cell: &Value) -> Result<Vec<(String, String)>> {
                 .all(|kind| kind.as_str().is_some_and(|kind| EDITS.contains(&kind)))
         });
     if !named {
-        return Err(value_error("notice may only name ('rows', 'order')"));
+        return Err(value_error(
+            "notice may only name ('rows', 'order', 'fields')",
+        ));
     }
     let kinds: Vec<&str> = kinds
         .map_or(&[][..], Vec::as_slice)
@@ -231,16 +466,23 @@ pub fn bad_answers(cell: &Value) -> Result<Vec<(String, String)>> {
         .first()
         .copied()
         .ok_or_else(|| value_error("good must list distinct accepted answers"))?;
-    // One budget spans every kind, so the two edit kinds share the caps.
+    // One budget spans every kind, so all edit kinds share the caps.
     let mut budget = EditBudget {
         answers: MAX_GENERATED_EDITS_PER_CELL,
         bytes: MAX_GENERATED_BYTES_PER_CELL,
     };
     for kind in kinds {
-        let fresh: Vec<(String, String)> = edits(first, header, &[kind], &mut budget)?
-            .into_iter()
-            .filter(|(_, answer)| !good.contains(&answer.as_str()))
-            .collect();
+        let fresh = if kind == "fields" {
+            if header != 0 {
+                return Err(value_error("fields requires header 0"));
+            }
+            field_edits(&good, &mut budget)?
+        } else {
+            edits(first, header, &[kind], &mut budget)?
+                .into_iter()
+                .filter(|(_, answer)| !good.contains(&answer.as_str()))
+                .collect()
+        };
         if fresh.is_empty() {
             return Err(value_error(format!(
                 "no {kind} edit can be made from the first good answer"
@@ -458,6 +700,15 @@ pub fn run(plan: &Value, controls: &Value, command: &[String]) -> Result<Value> 
             planned.push((*task, *variant, cell));
         }
     }
+    let scope = if planned.iter().any(|(_, _, cell)| {
+        cell.get("notice")
+            .and_then(Value::as_array)
+            .is_some_and(|notice| notice.iter().any(|kind| kind.as_str() == Some("fields")))
+    }) {
+        FIELD_SCOPE
+    } else {
+        SCOPE
+    };
     // Grade one cell at a time, generating only its bad answers, so only
     // one bounded set of answers is ever held at once.
     let mut missed: Vec<Value> = Vec::new();
@@ -503,7 +754,7 @@ pub fn run(plan: &Value, controls: &Value, command: &[String]) -> Result<Value> 
         "hold"
     };
     let mut report = Map::new();
-    report.insert("scope".to_owned(), Value::from(SCOPE));
+    report.insert("scope".to_owned(), Value::from(scope));
     report.insert("decision".to_owned(), Value::from(decision));
     report.insert("grader_runs".to_owned(), Value::from(grader_runs));
     report.insert("missed".to_owned(), Value::Array(missed));
@@ -576,7 +827,10 @@ pub fn check_report(report: &Value, plan: &Value) -> Result<()> {
     let object = report
         .as_object()
         .filter(|object| {
-            object.get("scope").and_then(Value::as_str) == Some(SCOPE)
+            object
+                .get("scope")
+                .and_then(Value::as_str)
+                .is_some_and(|scope| [SCOPE, FIELD_SCOPE].contains(&scope))
                 && REQUIRED.iter().all(|field| object.contains_key(*field))
                 && object
                     .keys()

@@ -1,5 +1,36 @@
 # Verification gates (`evolution.verification`)
 
+## Before scoring edits: can the reference itself pass the preservation rule?
+
+For a fixed field inventory, declare the allowed edits from the task **before**
+examining the answer. Use this optional host-side check on each recorded case:
+
+```rust
+use hermes_evolve_verification::reference_scope::audit;
+use serde_json::json;
+
+fn check_reference_scope() -> Result<(), Box<dyn std::error::Error>> {
+    let before = json!({"label": "bin-7", "stock": 2});
+    let reference = json!({"label": "7", "stock": 3});
+    let candidate = json!({"label": "7", "stock": 2});
+    assert_eq!(
+        audit(&before, &reference, &candidate, &["label"])?["decision"],
+        "hold"
+    );
+    Ok(())
+}
+```
+
+Here the reference also changes stock. Keep the case in the ledger and review
+its contract; neither copying the answer nor ignoring that field earns credit.
+`different` means a candidate missed a target or edited protected data against
+a consistent reference. `match` covers only the supplied snapshot, not general
+correctness. Provide complete, flat JSON objects of finite scalar values with
+identical keys. Comparisons include types; normalize consistently upstream if
+the contract requires it. Missing keys are invalid, not blanks. The result
+contains only counts and the decision. This does not change existing graders.
+
+
 Objective, fail-closed comparison of a frozen control against a frozen
 candidate on a sealed hidden set. The reference task is arXiv retrieval.
 Grading is regex and normalization only: no model calls, no network, and no
@@ -2707,7 +2738,11 @@ run. Read both before treating a credited fix as full-suite evidence. To make th
 condition for critical tests, repeat `--require-observed NODEID` with exact pytest node IDs: the
 report lists skipped ones in `unobserved` and does not credit the fix. An ID missing from any run's
 collection (a typo, or a whole module that skipped itself, which `skipped` cannot count) exits 2.
-SOURCE, `--also` files and any `--overlay REL=FILE` are restored byte for byte.
+SOURCE, `--also` files and any `--overlay REL=FILE` are restored byte for byte
+on return or handled errors, not if the process is killed.
+For upstream's Python checkout runner (N/A in this pure-Rust workspace),
+temporary pytest reports stay under `.evidence-plugin/`; existing
+`.evidence-*.json` files at the checkout root are left alone.
 For these files and their tracked symlink aliases, local cached
 bytecode (`__pycache__/<name>.*.pyc`) is deleted before each run and at the end,
 so a subprocess cannot run another version of the file; Python rebuilds it on the
@@ -2717,6 +2752,28 @@ gets an `env -i`-style environment (PATH, HOME, LANG, TERM), like Hermes's
 `scripts/run_tests.sh`, and the plugin is copied into `<checkout>/.evidence-plugin`
 for the run so suites with a home I/O guard can read it. It executes the
 checkout's tests: use it only on code you would run anyway.
+
+**Use a disposable checkout for timed runs.** The grader swaps files in place.
+An external timeout can leave the broken version or the comment control on disk.
+Do not treat that copy as your candidate or trust partial reports. Start fresh.
+
+For example, from the repository root with a committed base available by SHA,
+a modified implementation, a modified tracked test and one new test (GNU cp):
+
+```bash
+set -eu
+root=$(mktemp -d)  # outside the repository
+git clone -q --no-local . "$root/copy"
+cp --parents -- evolution/verification/grader_controls.py \
+  tests/verification/test_grader_controls.py test_field_contract.py "$root/copy/"
+```
+
+Replace the three example paths with **all** local inputs. A clone alone omits
+uncommitted edits. This example assumes regular files, no deletions or renames,
+and a complete local history. Verify the copy against the intended inputs before
+running with `--checkout "$root/copy"`, an absolute `--python` path and a fresh
+`--out` outside the copy. Remove the temporary directory once all child processes
+have exited and you have saved the evidence. A copy is not a sandbox.
 
 A fix that edits several files names the others with `--also REL`. They are
 swapped with SOURCE in every run and passed to the plugin as
