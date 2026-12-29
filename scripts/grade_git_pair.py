@@ -5,7 +5,8 @@ Runs the checkout's own pytest three times under evidence collection:
   fixed    = SOURCE as currently checked out,
   control  = the --base bytes plus a trailing comment (must repeat broken's outcomes exactly).
 Then grades fixed and control against broken. SOURCE and every --overlay are
-restored byte for byte afterwards, even on error.
+restored byte for byte on normal return and handled errors. Use a disposable
+checkout: termination can leave the base or control in place (see docs/gates.md).
 
 The child runs with an `env -i`-style environment (PATH, HOME, TERM) plus the
 deterministic TZ=UTC, LANG=C.UTF-8, PYTHONHASHSEED=0 that Hermes's
