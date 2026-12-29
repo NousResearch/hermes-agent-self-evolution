@@ -14,7 +14,7 @@ from evolution.code.summary import CASES, PROGRAMS, check, contract, run
 
 def _verified_program(report):
     # Recompute the pinned winner once per replay, not once per share. No Lean invocation.
-    pinned = Path(__file__).with_name('challenge.sha256').read_text().strip()
+    pinned = Path(__file__).with_name('challenge.sha256').read_text(encoding="utf-8").strip()
     if (not isinstance(report, dict) or report.get('status') != 'model_proved_python_sampled'
             or report.get('challenge') != pinned or not isinstance(report.get('program'), (list, tuple))):
         raise ValueError('expected a matching verified search report')
