@@ -313,7 +313,8 @@ def compare_snapshot(current: dict, previous: dict) -> dict:
     ]
     readiness_lost = sorted(
         "/".join(k) for k in set(cur) & set(prev)
-        if prev[k].get("dataset", {}).get("ready") and not cur[k].get("dataset", {}).get("ready")
+        if prev[k].get("dataset", {}).get("ready") is True
+        and cur[k].get("dataset", {}).get("ready") is False
     )
     return {
         "added": ["/".join(k) for k in added],
