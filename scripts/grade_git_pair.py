@@ -45,10 +45,12 @@ def _run(checkout, python, source, tests, tag, out, also=(), extra_env=None):
     env.update(DETERMINISTIC, **(extra_env or {}))
     # Installed plugins load as they do in the checkout's own runner: without pytest-asyncio
     # every async test fails. The evidence plugin still refuses retries and odd outcomes.
-    env.update(PYTHONPATH=str(checkout / ".evidence-plugin"))
-    local = checkout / f".evidence-{tag}.json"
+    # Only clean up reports inside the private directory created by grade().
+    plugin_dir = checkout / ".evidence-plugin"
+    env.update(PYTHONPATH=str(plugin_dir))
+    local = plugin_dir / f"{tag}.json"
     proc = subprocess.run([python, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "pytest_evidence",
-                           "--evidence-source", source, "--evidence-out", local.name,
+                           "--evidence-source", source, "--evidence-out", str(local.relative_to(checkout)),
                            *(f"--evidence-co-source={rel}" for rel in also), *tests],
                           cwd=checkout, env=env, capture_output=True, text=True, timeout=1800)
     try:

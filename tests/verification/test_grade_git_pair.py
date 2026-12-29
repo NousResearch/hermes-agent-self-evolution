@@ -47,6 +47,20 @@ def test_grades_a_one_file_fix_and_restores_the_checkout(tmp_path, fixed, credit
                           text=True).stdout.strip() == "M subject.py"
 
 
+def test_checkout_evidence_files_are_not_the_graders_to_remove(tmp_path):
+    checkout = tmp_path / "wt"
+    checkout.mkdir()
+    _repo(checkout, "def clamp(x):\n    return max(x, 0)\n")
+    saved = {checkout / f".evidence-{tag}.json": tag.encode() for tag in ("broken", "fixed", "control")}
+    for path, contents in saved.items():
+        path.write_bytes(contents)
+    result = grade_git_pair.grade(checkout, "subject.py", ["test_subject.py"], "HEAD", sys.executable,
+                                  out=tmp_path / "out")
+    assert result["credited"]
+    assert {path: path.read_bytes() for path in saved} == saved
+    assert not (checkout / ".evidence-plugin").exists()
+
+
 def test_multi_file_fix_needs_every_changed_file_declared(tmp_path):
     def git(*args):
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=tmp_path, check=True,

@@ -2733,6 +2733,8 @@ condition for critical tests, repeat `--require-observed NODEID` with exact pyte
 report lists skipped ones in `unobserved` and does not credit the fix. An ID missing from any run's
 collection (a typo, or a whole module that skipped itself, which `skipped` cannot count) exits 2.
 SOURCE, `--also` files and any `--overlay REL=FILE` are restored byte for byte.
+Temporary pytest reports stay under `.evidence-plugin/`; existing
+`.evidence-*.json` files at the checkout root are left alone.
 For these files and their tracked symlink aliases, local cached
 bytecode (`__pycache__/<name>.*.pyc`) is deleted before each run and at the end,
 so a subprocess cannot run another version of the file; Python rebuilds it on the
