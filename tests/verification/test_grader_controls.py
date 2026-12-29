@@ -38,9 +38,17 @@ def test_json_fields_probe_valid_single_omissions_without_reformatting():
 
 
 def test_json_fields_refuse_ambiguous_or_vacuous_controls():
-    for source in ['{"x":1,"x":2}', '{}', '[]', '{"x":NaN}', 'not json']:
-        with pytest.raises(ValueError):
+    cases = [
+        ('{"x":1,"x":2}', 'duplicate JSON key'),
+        ('{}', 'no fields edit'),
+        ('[]', 'fields requires JSON objects'),
+        ('{"x":NaN}', 'expected standard JSON numbers'),
+    ]
+    for source, reason in cases:
+        with pytest.raises(ValueError, match=reason):
             bad_answers(cell(header=0, notice=["fields"], good=[source]))
+    with pytest.raises(json.JSONDecodeError):
+        bad_answers(cell(header=0, notice=["fields"], good=['not json']))
 
 
 def cell(**change):
