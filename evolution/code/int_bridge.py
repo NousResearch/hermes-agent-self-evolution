@@ -412,7 +412,13 @@ def run_cpython(units: dict[str, tuple[Unit, dict]], cases: list[list]) -> dict[
                        capture_output=True, timeout=60, env={"PATH": "/usr/bin:/bin"}, cwd="/")
     if r.returncode != 0:
         raise RuntimeError(f"cpython runner failed: {r.stderr[-500:]}")
-    return json.loads(r.stdout)
+    try:
+        data = json.loads(r.stdout)
+    except ValueError as exc:
+        raise RuntimeError(f"cpython runner returned invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("cpython runner returned non-object JSON")
+    return data
 
 
 def _lean_lit(v, ty: str) -> str:
