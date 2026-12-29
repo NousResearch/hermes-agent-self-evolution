@@ -200,6 +200,20 @@ class LexicalSelector:
         return Decision(best, scores=top)
 
 
+def parse_prediction_row(line: str) -> dict:
+    """Reject conflicting fields before JSON decoding can discard evidence."""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON key in prediction")
+        return obj
+
+    row = json.loads(line, object_pairs_hook=unique)
+    if not isinstance(row, dict):
+        raise ValueError("expected a JSON object per prediction")
+    return row
+
+
 class PredictionsSelector:
     """Replay recorded raw outputs (JSONL: {"id"| "query", "output"}) offline.
 
@@ -224,7 +238,7 @@ class PredictionsSelector:
         for line in Path(path).read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
-            d = json.loads(line)
+            d = parse_prediction_row(line)
             if "id" in d:
                 query = by_id[d["id"]]
                 outputs = replay._id_outputs.setdefault(query, {})
