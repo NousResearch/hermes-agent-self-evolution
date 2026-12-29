@@ -214,6 +214,17 @@ def test_parse_action_grammar():
     assert env.apply(None).status == ERROR and env.apply(["inspect"]).status == OK
 
 
+def test_action_marker_is_not_a_suffix_of_another_word():
+    assert parse_action("no_action: audit") is None
+    assert parse_action("TRANSACTION: inspect\nNext action: audit") == ["audit"]
+
+    spec = tasks.generate("ledger", 0)
+    steps = iter(spec["reference"])
+    actor = ScriptedAgent("narrator", lambda _: f"TRANSACTION: {next(steps, 'inspect')}")
+    ep = run_episode(spec, "full", actor, CallBudget(spec["budget"]))
+    assert not ep.success and ep.parse_errors == ep.calls == spec["budget"]
+
+
 def test_local_client_rejects_redirect(monkeypatch):
     import http.client
 

@@ -23,7 +23,7 @@ from typing import Any
 
 OK, ERROR, VIOLATION = "ok", "error", "violation"
 
-_ACTION_RE = re.compile(r"ACTION:\s*(.+)", re.IGNORECASE)
+_ACTION_RE = re.compile(r"\bACTION:\s*(.+)", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-]{1,24}$")
 
 
