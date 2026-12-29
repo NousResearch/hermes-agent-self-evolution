@@ -1,6 +1,9 @@
 import copy
 import json
 import random
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
+from multiprocessing import get_context
 from pathlib import Path
 
 import pytest
@@ -87,6 +90,45 @@ def test_offline_gepa_and_gate_reproduce_a_real_win():
     assert rep.test["evolved"] > max(v for k, v in rep.test.items() if k != "evolved")
     assert rep.p_vs_baseline < 0.05
     assert found["best_text"].startswith(s.target.text)
+
+
+def test_run_gepa_rejects_checkpoint_from_another_split(tmp_path):
+    suite = parse_suite(raw())
+
+    def search(seed, budget=None):
+        suite.seed = seed
+        sp = make_splits(suite)
+        return run_gepa(suite, LexicalPolicy(), TermFeedbackProposer(), sp.train, sp.val,
+                        max_metric_calls=budget or len(sp.val), seed=seed, run_dir=tmp_path)
+
+    assert search(0, 200)["num_candidates"] > 1
+    with pytest.raises(ContractError, match="fresh run_dir"):
+        search(1)
+
+
+def test_run_gepa_rejects_concurrent_search_before_first_checkpoint(tmp_path):
+    suite = parse_suite(raw())
+    sp = make_splits(suite)
+    search = partial(run_gepa, suite, proposer=TermFeedbackProposer(), train=sp.train, val=sp.val,
+                     max_metric_calls=len(sp.val), seed=suite.seed, run_dir=tmp_path)
+
+    class OverlappingSearch(LexicalPolicy):
+        checked = False
+
+        def decide(self, cards, request):
+            # Start the other process during baseline scoring, before GEPA saves state.
+            if not self.checked:
+                assert not (tmp_path / "gepa_state.bin").exists()
+                with pytest.raises(ContractError, match="already running"):
+                    pool.submit(search, LexicalPolicy()).result(timeout=30)
+                self.checked = True
+            return super().decide(cards, request)
+
+    policy = OverlappingSearch()
+    with ProcessPoolExecutor(1, mp_context=get_context("spawn")) as pool:
+        search(policy)
+    assert policy.checked
+    assert (tmp_path / "gepa_state.bin").is_file()
 
 
 def test_negative_control_shuffled_labels_never_ships():

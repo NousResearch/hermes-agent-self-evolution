@@ -21,12 +21,14 @@ from __future__ import annotations
 import re
 from threading import Lock
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from statistics import mean
 from typing import Any
 
+from filelock import FileLock, Timeout
 from gepa.core.adapter import EvaluationBatch
 
 from evolution.core.constraints import code_span_retention
@@ -298,13 +300,29 @@ def run_gepa(
                    seed=seed, run_dir=run_dir, minibatch=minibatch)[0]
 
 
+@contextmanager
+def _claim_run_dir(run_dir):
+    if not run_dir:
+        yield None
+        return
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        lock = FileLock(run_dir / ".gepa.lock").acquire(timeout=0)
+    except Timeout as exc:
+        raise ContractError(f"GEPA search already running in {run_dir}; use a fresh run_dir") from exc
+    with lock:
+        # GEPA silently resumes old candidates and scores, even for a different split.
+        if (run_dir / "gepa_state.bin").exists():
+            raise ContractError(f"GEPA checkpoint already exists in {run_dir}; use a fresh run_dir")
+        yield run_dir
+
+
 def _search(suite, policy, proposer, train, val, *, max_metric_calls, seed, run_dir,
             minibatch=DEFAULT_MINIBATCH) -> tuple[dict, Any]:
     """``run_gepa`` plus GEPA's own result, which the CLI needs to choose again in the gate."""
     import gepa
 
-    if run_dir:
-        Path(run_dir).mkdir(parents=True, exist_ok=True)
     if type(max_metric_calls) is not int or max_metric_calls < len(val):
         raise ContractError(f"search needs at least {len(val)} calls for baseline validation")
     adapter = TargetAdapter(suite, policy, proposer, max_metric_calls)
@@ -315,23 +333,24 @@ def _search(suite, policy, proposer, train, val, *, max_metric_calls, seed, run_
     def stop_before_overrun(state):
         return adapter.failure is not None or adapter.calls + reserve > max_metric_calls
 
-    result = gepa.optimize(
-        seed_candidate={COMPONENT: suite.target.text},
-        trainset=train,
-        valset=val,
-        adapter=adapter,
-        max_metric_calls=max_metric_calls,
-        reflection_minibatch_size=batch_size,
-        stop_callbacks=[stop_before_overrun],
-        use_merge=False,
-        candidate_selection_strategy="pareto",
-        skip_perfect_score=True,
-        seed=seed,
-        run_dir=str(run_dir) if run_dir else None,
-        logger=_FileLogger(Path(run_dir) / "gepa.log" if run_dir else None),
-        raise_on_exception=True,
-        display_progress_bar=False,
-    )
+    with _claim_run_dir(run_dir) as path:
+        result = gepa.optimize(
+            seed_candidate={COMPONENT: suite.target.text},
+            trainset=train,
+            valset=val,
+            adapter=adapter,
+            max_metric_calls=max_metric_calls,
+            reflection_minibatch_size=batch_size,
+            stop_callbacks=[stop_before_overrun],
+            use_merge=False,
+            candidate_selection_strategy="pareto",
+            skip_perfect_score=True,
+            seed=seed,
+            run_dir=str(path) if path else None,
+            logger=_FileLogger(path / "gepa.log" if path else None),
+            raise_on_exception=True,
+            display_progress_bar=False,
+        )
     if adapter.failure:
         raise adapter.failure
     best_idx, extra = result.best_idx, {}
