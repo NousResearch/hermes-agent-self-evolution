@@ -396,3 +396,22 @@ def test_response_at_length_cap_is_scored(run):
     out[task["id"]] = "x" * harness.MAX_RESPONSE_CHARS
     verdict = _eval(run)
     assert any(row["task"] == task["id"] for row in verdict["candidate_feedback"])
+
+
+def test_visible_titles_cannot_reveal_a_hidden_title_with_accents(papers):
+    from dataclasses import replace
+
+    split = split_by_paper(papers[:3], seed=11)
+    hidden = replace(split["hidden"][0], title="Café Robotics")
+    visible = replace(split["train"][0], title="A reply to Café Robotics")
+    with pytest.raises(VerificationError, match="leaked into manifest"):
+        harness.seal([hidden, visible, *split["val"]], seed=11)
+
+
+def test_reopening_checks_the_decoded_public_manifest(run):
+    title = next(t["answer"] for t in run["sealed"]["tasks"] if t["kind"] == "title")
+    # Visible metadata spells the hidden title with a diacritic ignored by the grader.
+    run["manifest"]["notes"] = title[0] + "\u0301" + title[1:]
+    _resign(run)
+    with pytest.raises(VerificationError, match="leaked into manifest"):
+        harness.hidden_questions(run["manifest"], run["sealed"])

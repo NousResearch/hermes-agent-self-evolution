@@ -73,7 +73,7 @@ def seal(papers, *, seed: int, hidden_fraction: float = 1 / 3,
         "val": tasks_for(split["val"]),
         "hidden": {"count": len(hidden), "commitment": commitment(salt, hidden)},
     }
-    _scan_leaks(canonical(manifest).decode(), split["hidden"], "manifest")
+    _scan_manifest(manifest, split["hidden"])
     sealed = {"schema": SCHEMA, "salt": salt, "tasks": hidden,
               "papers": papers_json(papers),
               "manifest_sha256": sha256(canonical(manifest))}
@@ -117,12 +117,18 @@ def _open(manifest: dict, sealed: dict):
     groups["hidden"] = [t["paper"] for t in hidden]
     assert_disjoint(groups)
     hidden_papers = [by_id[i] for i in sorted(set(groups["hidden"]))]
-    _scan_leaks(canonical(manifest).decode(), hidden_papers, "manifest")
+    _scan_manifest(manifest, hidden_papers)
     return hidden, universe
 
 
 def _task_key(t: dict) -> str:
     return sha256(canonical(t))
+
+
+def _scan_manifest(manifest: dict, hidden_papers: list[Paper]) -> None:
+    # JSON escapes for accented letters change title_key. Scan the visible
+    # spelling while keeping canonical bytes unchanged for the commitment.
+    _scan_leaks(json.dumps(manifest, sort_keys=True, ensure_ascii=False), hidden_papers, "manifest")
 
 
 def _scan_leaks(text: str, hidden_papers: list[Paper], where: str) -> None:
