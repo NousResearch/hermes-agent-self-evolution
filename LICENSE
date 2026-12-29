@@ -1,6 +1,21 @@
 MIT License
 
+Copyright (c) 2026 Madronis
 Copyright (c) 2026 Nous Research
+
+The Rust workspace (Cargo.toml, src/, crates/, tests/parity/,
+assets/MANIFEST.sha256), container packaging (Containerfile), automation,
+benchmark, and CI tooling (scripts/, benchmarks/, .github/), and port
+documentation (README.md, NOTICE, UPSTREAM_ATTRIBUTION.md, PARITY.md,
+UPSTREAM.md, docs/ARCHITECTURE.md, docs/BENCHMARKS.md, docs/rust-cli.md) in
+this repository are original Rust reimplementations and works authored by
+Madronis (Copyright (c) 2026 Madronis) under the MIT License below.
+
+Mirrored and adapted upstream research guides, datasets, examples, and frozen
+benchmark fixtures (PLAN.md, docs/, evolution/, examples/, golden/, datasets/,
+reports/, tests/fixtures/, tests/verification/) preserve the verbatim upstream
+notice above (Copyright (c) 2026 Nous Research) under the MIT License; see
+NOTICE and UPSTREAM_ATTRIBUTION.md for provenance.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

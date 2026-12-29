@@ -1,0 +1,3 @@
+# Preserve exact LF bytes on Windows checkouts so SHA-256 fixture and manifest
+# verification matches across Linux, macOS, and Windows.
+* text=auto eol=lf

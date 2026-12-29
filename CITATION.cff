@@ -1,0 +1,28 @@
+cff-version: '1.2.0'
+message: 'If you use this software, please cite it using the metadata below.'
+type: 'software'
+title: 'mad-hermes-agent-self-evolution'
+abstract: 'Independent, MIT-licensed pure-Rust port of Hermes Agent Self-Evolution providing a single Edition 2024 binary for skill evolution, target search, offline verification instruments, paired confirmation gates, continuation benchmarks, routing evaluation, and dataset audits.'
+license: 'MIT'
+repository-code: 'https://github.com/madronis/mad-hermes-agent-self-evolution'
+url: 'https://github.com/madronis/mad-hermes-agent-self-evolution'
+keywords:
+  - 'rust'
+  - 'ai-agent'
+  - 'self-evolution'
+  - 'hermes-agent'
+  - 'dspy'
+  - 'gepa'
+  - 'verification'
+  - 'security'
+  - 'cli'
+authors:
+  - name: 'Madronis'
+references:
+  - type: 'software'
+    title: 'Hermes Agent Self-Evolution'
+    authors:
+      - name: 'Nous Research'
+    license: 'MIT'
+    repository-code: 'https://github.com/NousResearch/hermes-agent-self-evolution'
+    url: 'https://github.com/NousResearch/hermes-agent-self-evolution'

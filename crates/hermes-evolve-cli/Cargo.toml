@@ -1,0 +1,37 @@
+[package]
+name = "hermes-evolve-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+hermes-evolve-continuation.workspace = true
+hermes-evolve-core.workspace = true
+hermes-evolve-dataset.workspace = true
+hermes-evolve-factory.workspace = true
+hermes-evolve-gates.workspace = true
+hermes-evolve-http.workspace = true
+hermes-evolve-ingest.workspace = true
+hermes-evolve-lm.workspace = true
+hermes-evolve-optimize.workspace = true
+hermes-evolve-pipeline.workspace = true
+hermes-evolve-report.workspace = true
+hermes-evolve-routing.workspace = true
+hermes-evolve-stats.workspace = true
+hermes-evolve-targets.workspace = true
+hermes-evolve-verification.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

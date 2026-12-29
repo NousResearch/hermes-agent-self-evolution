@@ -136,13 +136,15 @@ catches, with no more calls: in the e86/noise audit, label changes were never ah
 5–45 reruns for 95% detection, against 1–15 for pooled samples. That audit used a synthetic responder.
 
 Every report now records an `identity`: digests of the baseline, the candidate and the parsed probes, plus
-`samples`, `diagnose_dead`, `identical`, and the CLI responder label. `evolve_skill` binds the configured
-model, expected served model, sampling settings and endpoint via a digest. This is not a verified service receipt.
-Direct `run_probes` callers must supply a stable `responder_id` to pool reports. Unlabelled runs, errors and
-incomplete diagnostic arms are not comparable; pooling refuses them.
-`lesson_probes.pool_repeats(reports)` and `python -m evolution.skills.lesson_probes pool R1.json R2.json …
-[--report P.json]` pool saved `lesson_probes.json` reports. They make no model calls. For each probe and arm
-they report one of these states:
+the ordered lesson roster, `samples`, `diagnose_dead`, `identical`, and, when bound, the responder label.
+`evolve_skill` binds the configured task model, expected served model, sampling settings and endpoint via a
+digest. This is not a verified service receipt. In the Rust pipeline the default predictor responder receives
+that task-route label; a custom responder injected with `with_probe_responder` is arbitrary and is never
+stamped with it, so that report stays unlabelled and cannot be pooled with a task-route run. Direct callers
+pass a stable `responder_id` to `run_probes_with_identity`, or use `gate_with_responder_id` in the Rust port.
+Unlabelled runs, errors and incomplete diagnostic arms are not comparable; pooling refuses them.
+`lesson_probes::pool_repeats(reports)` and `lesson_probes::pool_main` pool saved `lesson_probes.json`
+reports. They make no inference calls. For each probe and arm they report one of these states:
 
 * `mixed`: pooled samples contain both a pass and a fail, so the arm is unstable. `mixed_within_a_repeat`
   tells whether a single run already saw the disagreement.
@@ -154,10 +156,13 @@ they report one of these states:
 
 `statuses` and `status_changed` compare the raw probe status, not the candidate verdict. A change from
 kept to regressed on a discriminating probe keeps that status but mixes its candidate samples. Pooling
-checks the ordered lesson IDs, required flags, all arm outcomes and derived verdicts. It checks consistency
-of trusted files, not authenticity: rewriting all inputs and their identity can fabricate an observation.
-Verdicts are listed as recorded, and
-`pool_repeats` never changes a status, a verdict or a default.
+checks the complete ordered lesson roster (exact length and required flag at every position), all arm
+outcomes, the recorded pass and regression flags (`baseline_passed`, `lesion_passed`, `candidate_passed`,
+`regressed`, `inconclusive`, `lost_behavior`), the report `passed`, `verdict`, `summary`, `lost_behaviors`,
+`uncovered_required` and `call_budget`, and `responder_calls` against the number of raw samples actually
+drawn. It checks consistency of trusted files, not authenticity: rewriting all inputs and their identity
+can fabricate an observation. Verdicts are listed as recorded, and `pool_repeats` never changes a status,
+a verdict or a default.
 
 Every execution also records a random `run_id`, which stays with the saved report. Pooling requires a
 different one in each report and lists them as `run_ids`, in the same order as `verdicts`. Three cases need care:
@@ -165,7 +170,8 @@ different one in each report and lists them as `run_ids`, in the same order as `
 * **Copied reports** are refused, even if renamed or edited elsewhere. Equal results alone are not a
   duplicate: a stable responder gives equal results on every real repeat.
 * **Replayed answers** are not a new run. When a responder replays saved answers, pass the original id with
-  `run_probes(..., run_id=...)`. Without it the replay gets a new id and pooling cannot detect the reuse.
+  `run_probes_with_run_id` or `run_probes_with_identity_and_run_id`. Without it the replay gets a new id and
+  pooling cannot detect the reuse.
 * **Reports saved before `run_id` existed** are refused, even alone. Rerun the gate to pool them; do not add ids
   by hand. The gate itself, its verdicts and the saved files are unaffected.
 
@@ -173,16 +179,24 @@ A `run_id` separates executions. It does not show that their samples are statist
 
 Pooling refuses `IncompatibleEvidence`, and the CLI prints `REFUSED` and exits 2, when:
 
-* a report is missing its identity (a legacy report) or carries a sidecar error;
+* a report is missing its identity (a legacy report), or carries no responder label, or carries a sidecar error;
 * the identities differ in any field, including responder;
 * a report has no valid `run_id`, or two reports share one;
-* the probe roster or order differs;
+* the outcome-derived roster differs from `identity.roster` in length or at any position, or the probe order
+  differs between reports;
 * an arm holds anything other than exactly `samples` booleans;
+* `responder_calls` is missing, is not an integer, or does not equal the total number of raw samples drawn
+  across the reported outcomes;
 * the recorded status, the set of arms or `candidate_passed` disagrees with what `run_probes` would derive
   from the raw samples. For example, candidate samples injected into an identical-text run are refused.
 
+In the Rust port, the offline pool reader caps each saved report at 32 MiB and all reports together at
+128 MiB. An oversized file is reported on stderr and exits 1 before JSON parsing, so a large adversarial
+file cannot exhaust memory.
+
 The responder is identified only by the label the caller supplies. A model route that drifts under the same
-label cannot be detected from the reports.
+label cannot be detected from the reports. A custom responder that never receives a stable label remains
+unpoolable, including when it produced otherwise valid outcomes.
 
 ## Fail-closed sidecar rules
 
@@ -241,8 +255,12 @@ case. Use an independent execution check for code, not just a required spelling.
 * `python -m evolution.skills.lesson_probes --baseline A/SKILL.md --candidate B.md [--probes F] [--report R.json]
   [--responder extractive|model:<id>]` exits 0 on pass and 2 on fail. `extractive` is an offline,
   deterministic stand-in agent: it returns the two skill paragraphs that share the most words with the scenario.
-  With no sidecar nothing runs and no report is written: it exits 0, or 2 if `--report` already exists. That
-  file is from an earlier run and is left unchanged.
+* `evolve lesson-probes --baseline A/SKILL.md --candidate B.md [--probes F] [--report R.json]
+  [--responder extractive]` runs the offline extractive check, prints one `  unguarded: <passage>`
+  line per unprotected baseline passage before the `PASS`/`FAIL` summary, and exits 0 on pass and
+  2 on fail. With no probe sidecar, nothing runs and no report is written. The command then exits
+  0, or 2 if `--report` already exists, leaving that earlier report unchanged. If `--report`
+  metadata cannot be inspected (a non-`NotFound` error), the command fails closed with exit `1`.
 
 ## Offline efficacy (deterministic, no inference)
 

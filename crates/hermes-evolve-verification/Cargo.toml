@@ -1,0 +1,31 @@
+[package]
+name = "hermes-evolve-verification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+hermes-evolve-core.workspace = true
+hermes-evolve-factory = { path = "../hermes-evolve-factory" }
+hermes-evolve-instruments = { path = "../hermes-evolve-instruments" }
+hermes-evolve-stats.workspace = true
+hex.workspace = true
+num-bigint.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hermes-evolve-gates.workspace = true
+hermes-evolve-pipeline.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

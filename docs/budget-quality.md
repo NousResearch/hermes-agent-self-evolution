@@ -1,6 +1,8 @@
 # Does an edit save money without solving fewer tasks?
 
-`python -m evolution.verification.budget_quality results.json --plan plan.json --plan-sha256 DIGEST`
+```bash
+evolve verify budget-quality results.json --plan plan.json --plan-sha256 DIGEST
+```
 
 This compares recorded runs of a control and a candidate on held-out tasks. It runs no model. Write `plan.json` and record its SHA-256 **before** the first run:
 

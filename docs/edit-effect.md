@@ -1,6 +1,6 @@
 # Did an edit cause the change it was meant to make?
 
-`python -m evolution.verification.edit_effect results.json --plan plan.json --texts texts.json --plan-sha256 DIGEST`
+`evolve verify edit-effect results.json --plan plan.json --texts texts.json --plan-sha256 DIGEST`
 
 A higher score can hide a lost behavior, an old rule that still applies, or a gain any edit would have produced. This checks recorded answers from four arms. It runs no model.
 

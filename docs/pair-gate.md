@@ -10,12 +10,12 @@ Use this **after** selection, on fresh matched workloads with one lower-is-bette
 ```
 
 ```sh
-python -m evolution.core.pair_gate request.json > plan.json
+evolve pair-gate request.json > plan.json
 # Publish the commitment before collecting data. Score only scheduled prefixes.
-python -m evolution.core.pair_gate plan.json rows.json --commitment "$PIN"
+evolve pair-gate plan.json rows.json --commitment "$PIN"
 ```
 
-Rows are a JSON array in frozen order. Each has `commitment` (the pinned digest), `case`, `cluster`, positive numeric `baseline` and `candidate`, and `equivalent: true` from an independent correctness check. Missing or failed pairs invalidate the experiment, not just that pair. Never drop timeouts; do not reuse this sample for a retry. Status `continue` permits only the next scheduled look, `inconclusive` ends the experiment. Both exit 3. A pass exits 0 but never authorizes deployment. Inspect the worst slowdown, memory and correctness separately. The runner is trusted: hashes detect mismatches, not fabricated observations or unreported looks.
+Rows are a JSON array in frozen order. Each has `commitment` (the pinned digest), `case` (also accepted as `case_id`), `cluster` (also accepted as `cluster_id`), positive numeric `baseline` and `candidate`, and `equivalent: true` from an independent correctness check. Missing or failed pairs invalidate the experiment, not just that pair. Never drop timeouts; do not reuse this sample for a retry. Status `continue` permits only the next scheduled look, `inconclusive` ends the experiment. Both exit 3. A pass exits 0 but never authorizes deployment. Inspect the worst slowdown, memory and correctness separately. The runner is trusted: hashes detect mismatches, not fabricated observations or unreported looks.
 
 ## Pin independent correctness checks before timing
 
@@ -34,15 +34,15 @@ For example, retrying a reported SDK error and retrying a proxy-wrapped error ar
 A commitment protects one plan. On its own it says nothing about a **new** plan, such as a revised candidate, that reuses cases whose results you have already seen. To check this, declare each earlier run when freezing **and** scoring:
 
 ```sh
-python -m evolution.core.pair_gate request.json --prior old-plan.json old-rows.json > plan.json
-python -m evolution.core.pair_gate plan.json rows.json --commitment "$PIN" --prior old-plan.json old-rows.json
+evolve pair-gate request.json --prior old-run.json > plan.json
+evolve pair-gate plan.json rows.json --commitment "$PIN" --prior old-run.json
 ```
 
-Repeat `--prior` for every earlier run. Freezing adds a `prior` list to the committed plan, holding each run's commitment and evidence digest (the same `evidence` value a scored report prints). Scoring replays those files and refuses missing, extra or edited ones. Both steps refuse any planned case ID or cluster ID that appears in the earlier rows. Every recorded row counts, including failed pairs and partial runs; scheduled cases that were never opened stay available. If an earlier plan declared its own prior runs, supply those too.
+Repeat `--prior` for every earlier run. A run can be one JSON document holding `plan` and `rows` (or `evidence`), a JSON array `[plan, rows]`, a JSONL file whose first line is the plan and whose remaining lines are rows, or two separate plan and evidence paths declared in that order. Freezing adds a `prior` list to the committed plan, holding each run's commitment and evidence digest (the same `evidence` value a scored report prints). Scoring replays those files and refuses missing, extra or edited ones. Both steps refuse any planned case ID or cluster ID that appears in the earlier rows. Identifiers are compared exactly after surrounding whitespace is removed, never by substring. Every recorded row counts, including failed pairs and partial runs; scheduled cases that were never opened stay available. If an earlier plan declared its own prior runs, supply those too.
+
+Every declared path must be a readable regular file: missing, unreadable, directory, symlink, oversized, blank, or malformed JSON/JSONL input fails the command before any plan is written or scored. Reads are bounded by both bytes and lines, and diagnostics escape control characters. Without `--prior`, plans, digests and scoring are unchanged, and **reuse is not detected**. The check cannot find an undeclared run, a row left out of the evidence before it was declared, or the same workload under new case and cluster IDs. Keep IDs stable and publish every commitment so omissions can be audited.
 
 Record a missing measurement as `null`: `NaN` cannot be digested. Candidates queued together before any result was seen are covered by `family` and are not prior runs of each other.
-
-Without `--prior`, plans, digests and scoring are unchanged, and **reuse is not detected**. The check cannot find an undeclared run, a row left out of the evidence before it was declared, or the same workload under new case and cluster IDs. Keep IDs stable and publish every commitment so omissions can be audited.
 
 ## Guarantee and limits
 
@@ -54,7 +54,7 @@ Set `"spending":"exact"` **before acquisition** in the request (maximum 1024 clu
 
 At look j of L with n clusters, count all 2^n fair sign paths. Extend paths that already crossed by both possible signs without counting them again. For surviving paths update the histogram by Pascal's rule. Remove the largest win counts first while total crossed paths divided by 2^n remains at most j/(20 × family × L). Thus the last crossing probability is at most .05/family. A crossing is monotone in the signs, so independent win probabilities at most half are dominated by fair signs. The same argument at the population median gives the simultaneous lower bound (the required-wins-th largest ratio). Union bound across candidates as before. Switching schedules after observing results voids this guarantee.
 
-`python -m tests.core.check_spending` independently enumerates all nonempty schedules through 10 clusters for family sizes 1, 2 and 4, and sums probabilities over all three-block outcomes for the following design. Four comparisons, looks at 10/20/30: legacy cutoffs 10/17/23 vs exact 10/16/22. Under independent Bernoulli signs:
+An independent spending enumeration covers all nonempty schedules through 10 clusters for family sizes 1, 2 and 4, and sums probabilities over all three-block outcomes for the following design. Four comparisons, looks at 10/20/30: legacy cutoffs 10/17/23 vs exact 10/16/22. Under independent Bernoulli signs:
 
 |Win probability|Legacy pass probability|Exact pass probability|Expected clusters, legacy → exact|
 |---|---:|---:|---:|

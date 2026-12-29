@@ -1,0 +1,1023 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: Hosted runner image that builds the macOS artifact
+        type: choice
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - macos-15-intel
+          - macos-26
+          - macos-15
+
+# Deny all permissions by default; each job below opts into the minimum it
+# needs. Publication runs only on pushed v* tags and fails closed if the tag
+# release or a draft for that tag already exists. Tag pushes serialize per ref,
+# while manual workflow_dispatch dry-runs remain independent by run ID.
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  ci-gate:
+    name: CI gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
+
+      - name: Verify required release documents (fail-closed)
+        run: |
+          set -euo pipefail
+          for doc in LICENSE NOTICE README.md SECURITY.md UPSTREAM_ATTRIBUTION.md Cargo.toml Cargo.lock rust-toolchain.toml; do
+            if [ ! -f "$doc" ]; then
+              echo "::error::required release document ${doc} is missing"
+              exit 1
+            fi
+          done
+
+      - name: Install Rust toolchain pinned by rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
+          if [ -z "$channel" ]; then
+            echo "::error::rust-toolchain.toml does not pin a channel"
+            exit 1
+          fi
+          echo "Installing pinned toolchain ${channel}"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy --no-self-update
+          rustc --version
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace --locked --no-fail-fast
+
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-apple-darwin
+            os: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-26-intel' }}
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+    env:
+      TARGET: ${{ matrix.target }}
+      METADATA_JSON: cargo-metadata.json
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
+
+      - name: Install Rust toolchain pinned by rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
+          if [ -z "$channel" ]; then
+            echo "::error::rust-toolchain.toml does not pin a channel"
+            exit 1
+          fi
+          echo "Installing pinned toolchain ${channel}"
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          rustup target add --toolchain "$channel" "$TARGET"
+          rustc --version
+
+      - name: Validate release tag binding and workspace version (fail-closed)
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "hermes-evolve") | .version')"
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$ ]]; then
+            echo "::error::unexpected workspace version '${version}'"
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="v${version}-dryrun"
+          else
+            tag="$GITHUB_REF_NAME"
+            if [ "$GITHUB_REF" != "refs/tags/${tag}" ]; then
+              echo "::error::GITHUB_REF '${GITHUB_REF}' is not 'refs/tags/${tag}'; real releases trigger only on pushed v* tags, while workflow_dispatch runs a non-publishing dry-run from github.sha"
+              exit 1
+            fi
+            if ! [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$ ]]; then
+              echo "::error::release tag '${tag}' is not a semantic version tag (vX.Y.Z)"
+              exit 1
+            fi
+            major="${BASH_REMATCH[1]}"
+            if [ "${#major}" -gt 4 ] || [ "$major" -ge 2000 ]; then
+              echo "::error::release tag '${tag}' has a calendar-style major version; refusing to publish an upstream mirror tag"
+              exit 1
+            fi
+            if ! git rev-parse -q --verify "refs/tags/${tag}^{commit}" >/dev/null; then
+              echo "::error::release tag '${tag}' does not exist in git"
+              exit 1
+            fi
+            tag_commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
+            if ! git cat-file -e "${GITHUB_SHA}" 2>/dev/null; then
+              echo "::error::commit ${GITHUB_SHA} that triggered this run is not present in the checkout"
+              exit 1
+            fi
+            run_commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
+            if [ "$tag_commit" != "$run_commit" ]; then
+              echo "::error::tag '${tag}' resolves to ${tag_commit}, but this run was triggered for ${GITHUB_SHA}"
+              exit 1
+            fi
+            if [ "v${version}" != "$tag" ]; then
+              echo "::error::release tag '${tag}' does not match Cargo workspace version ${version}"
+              exit 1
+            fi
+          fi
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          if ! [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]; then
+            echo "::error::could not determine a numeric SOURCE_DATE_EPOCH"
+            exit 1
+          fi
+          export SOURCE_DATE_EPOCH
+          {
+            printf 'VERSION=%s\n' "$version"
+            printf 'RELEASE_TAG=%s\n' "$tag"
+            printf 'SOURCE_DATE_EPOCH=%s\n' "$SOURCE_DATE_EPOCH"
+          } >> "$GITHUB_ENV"
+          echo "Release tag ${tag} is bound to commit $(git rev-parse "${GITHUB_SHA}^{commit}")."
+
+      - name: Install cross-compilation toolchain (aarch64-linux)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          printf 'CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc\n' >> "$GITHUB_ENV"
+          printf 'AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar\n' >> "$GITHUB_ENV"
+          printf 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc\n' >> "$GITHUB_ENV"
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin evolve --target "$TARGET"
+
+      - name: Generate deterministic CycloneDX 1.5 SBOM
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo metadata --format-version 1 --locked --filter-platform "$TARGET" > "${METADATA_JSON}"
+          cat > sbom.jq <<'JQ'
+          def reach($nodes; $frontier; $seen):
+            if ($frontier | length) == 0 then $seen
+            else
+              ($frontier | map(select(. as $id | ($seen[$id] // false) | not)) | unique) as $todo
+              | if ($todo | length) == 0 then $seen
+                else
+                  ($seen + ($todo | map({key: ., value: true}) | from_entries)) as $seen2
+                  | (($todo | map(. as $id | $nodes[$id].dependencies[]?)) | unique) as $next
+                  | reach($nodes; $next; $seen2)
+                end
+            end;
+          (.resolve.nodes | map({key: .id, value: .}) | from_entries) as $nodes
+          | (.packages[] | select(.name == "hermes-evolve") | .id) as $root
+          | reach($nodes; [$root]; {}) as $reachable
+          | {
+              bomFormat: "CycloneDX",
+              specVersion: "1.5",
+              version: 1,
+              metadata: {
+                component: {
+                  type: "application",
+                  "bom-ref": ("pkg:cargo/hermes-evolve@" + $version),
+                  name: "hermes-evolve",
+                  version: $version,
+                  licenses: [{license: {name: "MIT"}}],
+                  purl: ("pkg:cargo/hermes-evolve@" + $version)
+                },
+                properties: [{name: "target", value: $target}]
+              },
+              components: (
+                [.packages[]
+                  | select(.id as $id | ($reachable[$id] == true) and ($id != $root))
+                  | ("pkg:cargo/" + .name + "@" + .version) as $purl
+                  | (
+                      {
+                        type: "library",
+                        "bom-ref": $purl,
+                        name: .name,
+                        version: .version,
+                        purl: $purl
+                      }
+                      + (if (.license // "") != "" then {licenses: [{license: {name: .license}}]}
+                         elif (.license_file // "") != "" then {licenses: [{license: {name: .license_file}}]}
+                         else {}
+                         end)
+                      + (if (.description // "") != "" then {description: .description} else {} end)
+                    )
+                ] | sort_by([.name, .version])
+              )
+            }
+          JQ
+          jq --arg version "$VERSION" --arg target "$TARGET" -f sbom.jq "${METADATA_JSON}" > "dist/sbom-${TARGET}.cdx.json"
+
+      - name: Package release archive and per-target checksums
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == *-windows-* ]]; then
+            binary="target/${TARGET}/release/evolve.exe"
+            binary_name="evolve.exe"
+          else
+            binary="target/${TARGET}/release/evolve"
+            binary_name="evolve"
+          fi
+          if [ ! -f "$binary" ]; then
+            echo "::error::release binary not found at ${binary}"
+            exit 1
+          fi
+          if [ ! -f "dist/sbom-${TARGET}.cdx.json" ]; then
+            echo "::error::SBOM not found at dist/sbom-${TARGET}.cdx.json"
+            exit 1
+          fi
+          rm -rf stage
+          mkdir -p stage dist
+          cp "$binary" "stage/${binary_name}"
+          cp LICENSE NOTICE README.md SECURITY.md UPSTREAM_ATTRIBUTION.md stage/
+          if [[ "$TARGET" == *-windows-* ]]; then
+            archive_name="evolve-${VERSION}-${TARGET}.zip"
+            if command -v 7z >/dev/null 2>&1; then
+              (cd stage && 7z a -tzip -mx=9 "../dist/${archive_name}" evolve.exe LICENSE NOTICE README.md SECURITY.md UPSTREAM_ATTRIBUTION.md >/dev/null)
+            elif command -v python3 >/dev/null 2>&1; then
+              (cd stage && python3 -m zipfile -c "../dist/${archive_name}" evolve.exe LICENSE NOTICE README.md SECURITY.md UPSTREAM_ATTRIBUTION.md)
+            elif command -v python >/dev/null 2>&1; then
+              (cd stage && python -m zipfile -c "../dist/${archive_name}" evolve.exe LICENSE NOTICE README.md SECURITY.md UPSTREAM_ATTRIBUTION.md)
+            else
+              echo "::error::no zip tool found (expected 7z or python)"
+              exit 1
+            fi
+          else
+            archive_name="evolve-${VERSION}-${TARGET}.tar.gz"
+            tar_version="$(tar --version 2>/dev/null || true)"
+            case "$tar_version" in
+              *'GNU tar'*)
+                tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+                  -czf "dist/${archive_name}" -C stage \
+                  evolve LICENSE NOTICE README.md SECURITY.md UPSTREAM_ATTRIBUTION.md
+                ;;
+              *)
+                COPYFILE_DISABLE=1 tar -czf "dist/${archive_name}" -C stage \
+                  evolve LICENSE NOTICE README.md SECURITY.md UPSTREAM_ATTRIBUTION.md
+                ;;
+            esac
+          fi
+          sha256_of() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$1" | awk '{print $1}'
+            elif command -v shasum >/dev/null 2>&1; then
+              shasum -a 256 "$1" | awk '{print $1}'
+            else
+              echo "::error::no SHA-256 tool found" >&2
+              return 1
+            fi
+          }
+          (
+            cd dist
+            {
+              printf '%s  %s\n' "$(sha256_of "$archive_name")" "$archive_name"
+              printf '%s  %s\n' "$(sha256_of "sbom-${TARGET}.cdx.json")" "sbom-${TARGET}.cdx.json"
+            } > "SHA256SUMS-${TARGET}"
+          )
+
+      - name: Upload unsigned target artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: sign
+    needs: [ci-gate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # Mint keyless Sigstore certificates through GitHub OIDC.
+      attestations: write # Publish SLSA build-provenance attestations.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download all unsigned target artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: unsigned-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify target checksums before signing
+        run: |
+          set -euo pipefail
+          (cd dist && for sums in SHA256SUMS-*; do sha256sum -c "$sums"; done)
+
+      - name: Assemble and verify aggregate SHA256SUMS
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(dist/evolve-*)
+          sboms=(dist/sbom-*.cdx.json)
+          target_sums=(dist/SHA256SUMS-*)
+          if [ "${#archives[@]}" -ne 4 ] || [ "${#sboms[@]}" -ne 4 ] || [ "${#target_sums[@]}" -ne 4 ]; then
+            echo "::error::expected four archives, four SBOMs, and four per-target checksum files"
+            exit 1
+          fi
+          (cd dist && sha256sum evolve-* sbom-*.cdx.json SHA256SUMS-* > SHA256SUMS && sha256sum -c SHA256SUMS)
+
+      - name: Install cosign
+        # Installed on dry runs too, so a dry run exercises the pinned installer
+        # and cosign release.
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.1.6'
+
+      - name: Keyless-sign all release artifacts (Sigstore OIDC)
+        # Only a real tag push writes to the public Rekor transparency log;
+        # workflow_dispatch dry-runs package and aggregate without signing.
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/evolve-*.tar.gz dist/evolve-*.zip dist/sbom-*.cdx.json dist/SHA256SUMS-* dist/SHA256SUMS)
+          if [ "${#files[@]}" -ne 13 ]; then
+            echo "::error::expected 13 release artifacts, found ${#files[@]}"
+            exit 1
+          fi
+          for file in "${files[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "::error::missing artifact ${file}"
+              exit 1
+            fi
+            cosign sign-blob --yes --bundle "${file}.bundle" "$file"
+          done
+
+      - name: Attest SLSA build provenance
+        # Attestations are only minted for real tag pushes; workflow_dispatch
+        # dry-runs must not create public attestation records.
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/evolve-*.tar.gz
+            dist/evolve-*.zip
+            dist/sbom-*.cdx.json
+            dist/SHA256SUMS-x86_64-unknown-linux-gnu
+            dist/SHA256SUMS-aarch64-unknown-linux-gnu
+            dist/SHA256SUMS-aarch64-apple-darwin
+            dist/SHA256SUMS-x86_64-pc-windows-msvc
+            dist/SHA256SUMS
+
+      - name: Upload signed release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-signed
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    name: verify
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      attestations: read # Verify the SLSA build-provenance attestations.
+    env:
+      IDENTITY: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+      ISSUER: https://token.actions.githubusercontent.com
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
+
+      - name: Validate release tag binding (fail-closed)
+        if: github.event_name != 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if [ "$GITHUB_REF" != "refs/tags/${tag}" ]; then
+            echo "::error::GITHUB_REF '${GITHUB_REF}' is not 'refs/tags/${tag}'; real releases trigger only on pushed v* tags, while workflow_dispatch runs a non-publishing dry-run from github.sha"
+            exit 1
+          fi
+          if ! [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$ ]]; then
+            echo "::error::release tag '${tag}' is not a semantic version tag (vX.Y.Z)"
+            exit 1
+          fi
+          major="${BASH_REMATCH[1]}"
+          if [ "${#major}" -gt 4 ] || [ "$major" -ge 2000 ]; then
+            echo "::error::release tag '${tag}' has a calendar-style major version"
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${tag}^{commit}" >/dev/null; then
+            echo "::error::release tag '${tag}' does not exist in git"
+            exit 1
+          fi
+          tag_commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
+          if ! git cat-file -e "${GITHUB_SHA}" 2>/dev/null; then
+            echo "::error::commit ${GITHUB_SHA} that triggered this run is not present in the checkout"
+            exit 1
+          fi
+          run_commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          if [ "$tag_commit" != "$run_commit" ]; then
+            echo "::error::tag '${tag}' resolves to ${tag_commit}, but this run was triggered for ${GITHUB_SHA}"
+            exit 1
+          fi
+          echo "Release tag ${tag} is bound to commit ${run_commit}."
+
+      - name: Install Rust toolchain pinned by rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
+          if [ -z "$channel" ]; then
+            echo "::error::rust-toolchain.toml does not pin a channel"
+            exit 1
+          fi
+          echo "Installing pinned toolchain ${channel}"
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          rustc --version
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.1.6'
+
+      - name: Download signed release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signed
+          path: dist
+
+      - name: Read workspace version
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "hermes-evolve") | .version')"
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$ ]]; then
+            echo "::error::unexpected workspace version '${version}'"
+            exit 1
+          fi
+          tag="v${version}"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="${tag}-dryrun"
+          elif [ "$tag" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::release tag '${GITHUB_REF_NAME}' does not match Cargo workspace version ${version}"
+            exit 1
+          fi
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          if ! [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]; then
+            echo "::error::could not determine a numeric SOURCE_DATE_EPOCH"
+            exit 1
+          fi
+          {
+            printf 'VERSION=%s\n' "$version"
+            printf 'RELEASE_TAG=%s\n' "$tag"
+            printf 'SOURCE_DATE_EPOCH=%s\n' "$SOURCE_DATE_EPOCH"
+          } >> "$GITHUB_ENV"
+
+      - name: Assert complete artifact set (fail-closed)
+        run: |
+          set -euo pipefail
+          targets=(
+            x86_64-unknown-linux-gnu
+            aarch64-unknown-linux-gnu
+            aarch64-apple-darwin
+            x86_64-pc-windows-msvc
+          )
+          # Sigstore signature bundles are only produced for real tag pushes;
+          # workflow_dispatch dry-runs package without signing side effects.
+          bundle_suffixes=('.bundle')
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            bundle_suffixes=()
+          fi
+          for target in "${targets[@]}"; do
+            if [[ "$target" == *-msvc ]]; then
+              archive="evolve-${VERSION}-${target}.zip"
+            else
+              archive="evolve-${VERSION}-${target}.tar.gz"
+            fi
+            for file in "$archive" "sbom-${target}.cdx.json" "SHA256SUMS-${target}"; do
+              for suffix in '' "${bundle_suffixes[@]}"; do
+                if [ ! -f "dist/${file}${suffix}" ]; then
+                  echo "::error::missing dist/${file}${suffix}"
+                  exit 1
+                fi
+              done
+            done
+          done
+          for suffix in '' "${bundle_suffixes[@]}"; do
+            if [ ! -f "dist/SHA256SUMS${suffix}" ]; then
+              echo "::error::missing dist/SHA256SUMS${suffix}"
+              exit 1
+            fi
+          done
+          if [ "${#bundle_suffixes[@]}" -eq 0 ]; then
+            echo "All expected archives, SBOMs, per-target checksums, and aggregate SHA256SUMS are present (dry-run: no signature bundles)."
+          else
+            echo "All expected archives, SBOMs, checksums, aggregate SHA256SUMS, and signature bundles are present."
+          fi
+
+      - name: Assert every archive carries the binary and release documents (fail-closed)
+        run: |
+          set -euo pipefail
+          for archive in dist/evolve-*.tar.gz dist/evolve-*.zip; do
+            case "$archive" in
+              *.zip)
+                listing="$(unzip -Z1 "$archive")"
+                binary_member="evolve.exe"
+                ;;
+              *)
+                listing="$(tar -tzf "$archive")"
+                binary_member="evolve"
+                ;;
+            esac
+            for member in "$binary_member" LICENSE NOTICE README.md SECURITY.md UPSTREAM_ATTRIBUTION.md; do
+              if ! grep -qxF "$member" <<< "$listing"; then
+                echo "::error::${archive} does not contain ${member}"
+                exit 1
+              fi
+            done
+          done
+
+      - name: Validate CycloneDX SBOM structure (fail-closed)
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sboms=(dist/sbom-*.cdx.json)
+          if [ "${#sboms[@]}" -ne 4 ]; then
+            echo "::error::expected four CycloneDX SBOMs, found ${#sboms[@]}"
+            exit 1
+          fi
+          for sbom in "${sboms[@]}"; do
+            jq -e '
+              .bomFormat == "CycloneDX"
+              and .specVersion == "1.5"
+              and (.metadata.component.purl | type == "string")
+              and (.components | type == "array" and length > 0)
+              and all(.components[]; (.purl | type == "string" and startswith("pkg:cargo/")))
+            ' "$sbom" >/dev/null
+          done
+
+      - name: Verify Sigstore keyless signatures (cosign verify-blob)
+        # Signature bundles only exist for real tag pushes; dry-runs skip
+        # signature verification instead of failing on absent bundles.
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          primary=()
+          for entry in dist/*; do
+            case "$entry" in
+              *.bundle) ;;
+              *) primary+=("$entry") ;;
+            esac
+          done
+          if [ "${#primary[@]}" -ne 13 ]; then
+            echo "::error::expected 13 primary artifacts, found ${#primary[@]}"
+            exit 1
+          fi
+          for file in "${primary[@]}"; do
+            echo "Verifying ${file}"
+            cosign verify-blob \
+              --bundle "${file}.bundle" \
+              --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer "$ISSUER" \
+              "$file"
+          done
+
+      - name: Verify checksums offline (sha256sum -c)
+        run: |
+          set -euo pipefail
+          for sums in dist/SHA256SUMS-*; do
+            (cd dist && sha256sum -c "$(basename "$sums")")
+          done
+          (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Verify SLSA attestations (gh attestation verify)
+        # Attestations are only minted for real tag pushes; dry-runs have
+        # none to verify.
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for entry in dist/*; do
+            case "$entry" in
+              *.bundle) ;;
+              *)
+                echo "Verifying attestations for ${entry}"
+                gh attestation verify "$entry" \
+                  --repo "${GITHUB_REPOSITORY}" \
+                  --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+                  --source-ref "${GITHUB_REF}" \
+                  --source-digest "${GITHUB_SHA}"
+                ;;
+            esac
+          done
+
+      - name: Upload verified release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-verified
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish
+    needs: [sign, verify]
+    # workflow_dispatch runs are dry-runs: build and verify package, aggregate,
+    # and check archives, SBOMs, and checksums without producing signatures or
+    # attestations. No GitHub Release is created and repository state is not
+    # mutated. Only a pushed v*.*.* tag publishes, through a draft that is read
+    # back and verified by exact release ID before publication.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # Create the GitHub Release and upload verified assets.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
+
+      - name: Resolve and validate release tag (fail-closed)
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if [ "$GITHUB_REF" != "refs/tags/${tag}" ]; then
+            echo "::error::GITHUB_REF '${GITHUB_REF}' is not 'refs/tags/${tag}'; real releases trigger only on pushed v* tags"
+            exit 1
+          fi
+          if ! [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$ ]]; then
+            echo "::error::release tag '${tag}' is not a semantic version tag (vX.Y.Z)"
+            exit 1
+          fi
+          major="${BASH_REMATCH[1]}"
+          if [ "${#major}" -gt 4 ] || [ "$major" -ge 2000 ]; then
+            echo "::error::release tag '${tag}' has a calendar-style major version"
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${tag}^{commit}" >/dev/null; then
+            echo "::error::release tag '${tag}' does not exist in git"
+            exit 1
+          fi
+          tag_commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
+          if ! git cat-file -e "${GITHUB_SHA}" 2>/dev/null; then
+            echo "::error::commit ${GITHUB_SHA} that triggered this run is not present in the checkout"
+            exit 1
+          fi
+          run_commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          if [ "$tag_commit" != "$run_commit" ]; then
+            echo "::error::tag '${tag}' resolves to ${tag_commit}, but this run was triggered for ${GITHUB_SHA}"
+            exit 1
+          fi
+          printf 'TAG=%s\n' "$tag" >> "$GITHUB_ENV"
+          echo "Release tag ${tag} is bound to commit ${run_commit}."
+
+      - name: Download verified release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-verified
+          path: dist
+
+      - name: Preflight remote tag and release immutability (fail-closed)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          verify_remote_tag() {
+            local ref_json tag_json object_type object_sha depth=0
+            if ! ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}")"; then
+              echo "::error::could not read remote tag ref '${TAG}'"
+              exit 1
+            fi
+            object_type="$(printf '%s' "$ref_json" | jq -r '.object.type // ""')"
+            object_sha="$(printf '%s' "$ref_json" | jq -r '.object.sha // ""')"
+            if ! [[ "$object_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::remote tag '${TAG}' has no valid object SHA"
+              exit 1
+            fi
+            while :; do
+              case "$object_type" in
+                commit)
+                  if [ "$object_sha" != "$GITHUB_SHA" ]; then
+                    echo "::error::remote tag '${TAG}' resolves to commit ${object_sha}, expected ${GITHUB_SHA}"
+                    exit 1
+                  fi
+                  break
+                  ;;
+                tag)
+                  depth=$((depth + 1))
+                  if [ "$depth" -gt 10 ]; then
+                    echo "::error::remote tag '${TAG}' exceeded annotated-tag dereference depth"
+                    exit 1
+                  fi
+                  if ! tag_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${object_sha}")"; then
+                    echo "::error::could not dereference remote annotated tag object ${object_sha}"
+                    exit 1
+                  fi
+                  object_type="$(printf '%s' "$tag_json" | jq -r '.object.type // ""')"
+                  object_sha="$(printf '%s' "$tag_json" | jq -r '.object.sha // ""')"
+                  if ! [[ "$object_sha" =~ ^[0-9a-f]{40}$ ]]; then
+                    echo "::error::remote annotated tag object has no valid object SHA"
+                    exit 1
+                  fi
+                  ;;
+                *)
+                  echo "::error::remote tag '${TAG}' resolves to unsupported object type '${object_type}'"
+                  exit 1
+                  ;;
+              esac
+            done
+            echo "Remote tag ${TAG} resolves to ${object_sha}."
+          }
+          verify_remote_tag
+          response_file="$(mktemp)"
+          error_file="$(mktemp)"
+          trap 'rm -f "$response_file" "$error_file"' EXIT
+          api_status=0
+          if gh api -i "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" > "$response_file" 2> "$error_file"; then
+            api_status=0
+          else
+            api_status=$?
+          fi
+          http_status="$(awk 'toupper($1) ~ /^HTTP\// {code=$2} END {gsub(/\r/, "", code); print code}' "$response_file")"
+          if [ "$http_status" = "404" ]; then
+            echo "No existing release found for ${TAG} (HTTP 404)."
+          elif [ "$http_status" = "200" ]; then
+            echo "::error::release ${TAG} already exists (HTTP 200); releases are immutable. Delete it explicitly before re-publishing."
+            exit 1
+          else
+            echo "::error::release immutability preflight for ${TAG} failed closed (gh exit ${api_status}, HTTP status '${http_status:-unknown}')"
+            if [ -s "$error_file" ]; then
+              sed -n '1,5p' "$error_file" >&2
+            fi
+            exit 1
+          fi
+          if ! releases_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20")"; then
+            echo "::error::could not list releases to check for an existing draft of ${TAG}"
+            exit 1
+          fi
+          draft_count="$(printf '%s' "$releases_json" | jq --arg tag "$TAG" '[.[] | select(.draft == true and .tag_name == $tag)] | length')"
+          if ! [[ "$draft_count" =~ ^[0-9]+$ ]]; then
+            echo "::error::could not count existing drafts for ${TAG}"
+            exit 1
+          fi
+          if [ "$draft_count" -ne 0 ]; then
+            echo "::error::a draft release for ${TAG} already exists; delete it explicitly before re-publishing."
+            exit 1
+          fi
+
+      - name: Create draft GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*)
+          if [ "${#files[@]}" -ne 26 ]; then
+            echo "::error::expected exactly 26 verified release assets in dist/, found ${#files[@]}"
+            exit 1
+          fi
+          notes="$(mktemp)"
+          trap 'rm -f "$notes"' EXIT
+          {
+            printf 'evolve %s\n\n' "$TAG"
+            printf 'Release artifacts per target: archive, CycloneDX SBOM, SHA256SUMS,\n'
+            printf 'Sigstore keyless signature bundles (.bundle), and SLSA\n'
+            printf 'build-provenance attestations.\n\n'
+            printf 'Verification instructions: SECURITY.md, "Release Artifact Verification".\n'
+          } > "$notes"
+          # Hyphenated tags are pre-releases (for example vX.Y.Z-rc.1) and must
+          # never be promoted to the GitHub "latest" release pointer.
+          extra_args=()
+          case "$TAG" in
+            *-*) extra_args=(--prerelease --latest=false) ;;
+            *) extra_args=() ;;
+          esac
+          gh release create "$TAG" dist/* \
+            --draft \
+            --verify-tag \
+            --target "$GITHUB_SHA" \
+            --title "evolve ${TAG}" \
+            --notes-file "$notes" \
+            "${extra_args[@]}"
+
+      - name: Resolve draft release ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! releases_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20")"; then
+            echo "::error::could not list releases to resolve the draft for ${TAG}"
+            exit 1
+          fi
+          draft_count="$(printf '%s' "$releases_json" | jq --arg tag "$TAG" '[.[] | select(.draft == true and .tag_name == $tag)] | length')"
+          if ! [[ "$draft_count" =~ ^[0-9]+$ ]] || [ "$draft_count" -ne 1 ]; then
+            echo "::error::expected exactly one draft release for ${TAG}, found '${draft_count}'"
+            exit 1
+          fi
+          RELEASE_ID="$(printf '%s' "$releases_json" | jq -r --arg tag "$TAG" '[.[] | select(.draft == true and .tag_name == $tag)][0].id')"
+          if ! [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::draft release ID '${RELEASE_ID}' is not numeric"
+            exit 1
+          fi
+          printf 'RELEASE_ID=%s\n' "$RELEASE_ID" >> "$GITHUB_ENV"
+          echo "Resolved draft release ${TAG} as release ID ${RELEASE_ID}."
+
+      - name: Read back draft assets and verify exact local set (fail-closed)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${RELEASE_ID:-}" =~ ^[0-9]+$ ]]; then
+            echo "::error::draft release ID '${RELEASE_ID:-}' is missing or not numeric"
+            exit 1
+          fi
+          shopt -s nullglob
+          local_files=(dist/*)
+          if [ "${#local_files[@]}" -ne 26 ]; then
+            echo "::error::expected exactly 26 local release assets in dist/, found ${#local_files[@]}"
+            exit 1
+          fi
+          expected_manifest="$(mktemp)"
+          actual_manifest="$(mktemp)"
+          release_json="$(mktemp)"
+          trap 'rm -f "$expected_manifest" "$actual_manifest" "$release_json"' EXIT
+          primary_count=0
+          bundle_count=0
+          for path in "${local_files[@]}"; do
+            if [ ! -f "$path" ] || [ -L "$path" ]; then
+              echo "::error::release asset ${path} is not a regular file"
+              exit 1
+            fi
+            name="${path#dist/}"
+            case "$name" in
+              *.bundle) bundle_count=$((bundle_count + 1)) ;;
+              *) primary_count=$((primary_count + 1)) ;;
+            esac
+            size="$(stat -c %s "$path")"
+            digest="$(sha256sum "$path" | awk '{print $1}')"
+            if ! [[ "$size" =~ ^[0-9]+$ ]] || ! [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::could not compute size and SHA-256 for ${path}"
+              exit 1
+            fi
+            printf '%s\t%s\tsha256:%s\n' "$name" "$size" "$digest" >> "$expected_manifest"
+          done
+          if [ "$primary_count" -ne 13 ] || [ "$bundle_count" -ne 13 ]; then
+            echo "::error::expected 13 primary artifacts and 13 .bundle files, found ${primary_count} primary and ${bundle_count} bundles"
+            exit 1
+          fi
+          LC_ALL=C sort -o "$expected_manifest" "$expected_manifest"
+          verified=0
+          for attempt in {1..12}; do
+            echo "Read-back attempt ${attempt}/12 for release ID ${RELEASE_ID}."
+            if ! gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" > "$release_json"; then
+              echo "GitHub release read-back failed on attempt ${attempt}/12."
+            else
+              metadata_ok=0
+              if jq -e --arg release_id "$RELEASE_ID" --arg tag "$TAG" --arg commit "$GITHUB_SHA" \
+                '.id == ($release_id | tonumber) and .draft == true and .tag_name == $tag and .target_commitish == $commit' \
+                "$release_json" >/dev/null; then
+                metadata_ok=1
+              fi
+              assets_ok=0
+              if [ "$metadata_ok" -eq 1 ] && jq -e '.assets | type == "array"' "$release_json" >/dev/null; then
+                remote_count="$(jq '.assets | length' "$release_json")"
+                remote_unique="$(jq '[.assets[].name] | unique | length' "$release_json")"
+                uploaded_count="$(jq '[.assets[] | select(.state == "uploaded")] | length' "$release_json")"
+                if [ "$remote_count" -eq 26 ] && [ "$remote_unique" -eq "$remote_count" ] && [ "$uploaded_count" -eq "$remote_count" ]; then
+                  jq -r '.assets[] | [.name, ((.size // "<null>") | tostring), (.digest // "<null>")] | @tsv' \
+                    "$release_json" | LC_ALL=C sort > "$actual_manifest"
+                  if diff -q "$expected_manifest" "$actual_manifest" >/dev/null; then
+                    assets_ok=1
+                  fi
+                fi
+              fi
+              if [ "$metadata_ok" -eq 1 ] && [ "$assets_ok" -eq 1 ]; then
+                verified=1
+                break
+              fi
+              echo "Draft release metadata or assets did not verify on attempt ${attempt}/12."
+            fi
+            if [ "$attempt" -lt 12 ]; then
+              sleep 5
+            fi
+          done
+          if [ "$verified" -ne 1 ]; then
+            echo "::error::draft release ${RELEASE_ID} did not verify the exact 26-asset set, sizes, uploaded state, and sha256 digests after 12 attempts; draft remains unpublished"
+            exit 1
+          fi
+          echo "Verified draft release ${RELEASE_ID} metadata and all 26 assets against local dist/ files."
+
+      - name: Publish verified draft release by exact ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${RELEASE_ID:-}" =~ ^[0-9]+$ ]]; then
+            echo "::error::verified draft release ID '${RELEASE_ID:-}' is missing or not numeric; leaving release ${TAG} unpublished"
+            exit 1
+          fi
+          verify_remote_tag() {
+            local ref_json tag_json object_type object_sha depth=0
+            if ! ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}")"; then
+              echo "::error::could not read remote tag ref '${TAG}' before publication"
+              exit 1
+            fi
+            object_type="$(printf '%s' "$ref_json" | jq -r '.object.type // ""')"
+            object_sha="$(printf '%s' "$ref_json" | jq -r '.object.sha // ""')"
+            if ! [[ "$object_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::remote tag '${TAG}' has no valid object SHA before publication"
+              exit 1
+            fi
+            while :; do
+              case "$object_type" in
+                commit)
+                  if [ "$object_sha" != "$GITHUB_SHA" ]; then
+                    echo "::error::remote tag '${TAG}' resolves to commit ${object_sha}, expected ${GITHUB_SHA} before publication"
+                    exit 1
+                  fi
+                  break
+                  ;;
+                tag)
+                  depth=$((depth + 1))
+                  if [ "$depth" -gt 10 ]; then
+                    echo "::error::remote tag '${TAG}' exceeded annotated-tag dereference depth before publication"
+                    exit 1
+                  fi
+                  if ! tag_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${object_sha}")"; then
+                    echo "::error::could not dereference remote annotated tag object ${object_sha} before publication"
+                    exit 1
+                  fi
+                  object_type="$(printf '%s' "$tag_json" | jq -r '.object.type // ""')"
+                  object_sha="$(printf '%s' "$tag_json" | jq -r '.object.sha // ""')"
+                  if ! [[ "$object_sha" =~ ^[0-9a-f]{40}$ ]]; then
+                    echo "::error::remote annotated tag object has no valid object SHA before publication"
+                    exit 1
+                  fi
+                  ;;
+                *)
+                  echo "::error::remote tag '${TAG}' resolves to unsupported object type '${object_type}' before publication"
+                  exit 1
+                  ;;
+              esac
+            done
+            echo "Remote tag ${TAG} still resolves to ${object_sha}."
+          }
+          verify_remote_tag
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" -F draft=false
+          echo "Published verified draft release ${TAG} as release ID ${RELEASE_ID}."

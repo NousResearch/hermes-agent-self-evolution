@@ -5,20 +5,27 @@
 For a fixed field inventory, declare the allowed edits from the task **before**
 examining the answer. Use this optional host-side check on each recorded case:
 
-```python
-from evolution.verification.reference_scope import audit
+```rust
+use hermes_evolve_verification::reference_scope::audit;
+use serde_json::json;
 
-before = {"label": "bin-7", "stock": 2}
-reference = {"label": "7", "stock": 3}
-candidate = {"label": "7", "stock": 2}
-assert audit(before, reference, candidate, editable=["label"])["decision"] == "hold"
+fn check_reference_scope() -> Result<(), Box<dyn std::error::Error>> {
+    let before = json!({"label": "bin-7", "stock": 2});
+    let reference = json!({"label": "7", "stock": 3});
+    let candidate = json!({"label": "7", "stock": 2});
+    assert_eq!(
+        audit(&before, &reference, &candidate, &["label"])?["decision"],
+        "hold"
+    );
+    Ok(())
+}
 ```
 
 Here the reference also changes stock. Keep the case in the ledger and review
 its contract; neither copying the answer nor ignoring that field earns credit.
 `different` means a candidate missed a target or edited protected data against
 a consistent reference. `match` covers only the supplied snapshot, not general
-correctness. Provide complete, flat dictionaries of finite JSON scalars with
+correctness. Provide complete, flat JSON objects of finite scalar values with
 identical keys. Comparisons include types; normalize consistently upstream if
 the contract requires it. Missing keys are invalid, not blanks. The result
 contains only counts and the decision. This does not change existing graders.
@@ -673,7 +680,7 @@ an incomplete panel or skipping independent validation.
 ## Which edits must be tested together?
 
 Before combining several edits, declare what each edit and requirement touches,
-then run `python -m evolution.verification interaction-plan edits.json`:
+then run `evolve verify interaction-plan edits.json`:
 
 ```json
 {"sites":["opening","closing","limit"],
@@ -708,8 +715,8 @@ the plan means the unedited base is enough.
   order, then check the named edit. No guard means no separate applicability
   check. `full_build_required` describes requirements, not whether edits apply.
 
-For single-line replacements in one file, `python -m evolution.verification
-replace-plan edits.json` derives conservative dependencies without editing disk:
+For single-line replacements in one file, `evolve verify replace-plan
+edits.json` derives conservative dependencies without editing disk:
 
 ```json
 {"filename":"example.txt","text":"alpha\nbeta\nnotes",
@@ -724,17 +731,17 @@ The plan includes both edits for line 2 and checks `revise` after `rename`.
 Line numbers are one-based strings. Supply the actual target `filename`.
 Only `.txt` and `.md` allow smaller builds: whole-file validation can reject
 otherwise independent edits, for example when TOML keys collide. For every
-other extension the plan requires all edits and checks each after its full prefix.
-If an anchor might disappear, looser
-matching could change other lines. That edit and subsequent edits are then
-unknown. Check the full build in that case. This command does not validate
-patches, handle `replace_all`, or prove that smaller builds will save time.
+other extension the plan requires all edits and checks each after its full
+prefix. If an anchor might disappear, looser matching could change other
+lines. That edit and subsequent edits are then unknown. Check the full build
+in that case. This command does not validate patches, handle `replace_all`,
+or prove that smaller builds will save time.
 
-For complete unguarded declarations, a build settles a requirement exactly when it
-contains every edit listed for it: leave one out and some edits with the same
-declarations give a different result. One full build therefore covers every
-requirement, and the plan never needs fewer builds than that. It helps when
-smaller builds have already been graded or are reused across combinations.
+For complete unguarded declarations, a build settles a requirement exactly
+when it contains every edit listed for it: leave one out and some edits with
+the same declarations give a different result. One full build therefore covers
+every requirement, and the plan never needs fewer builds than that. It helps
+when smaller builds have already been graded or are reused across combinations.
 
 The command reads declarations only. It cannot detect a missing site, does not
 apply edits or run tests, and always reports `plan_only`. Exit 0 means a plan
@@ -875,7 +882,7 @@ attempts with no terminal answer. Never publish raw arguments or trajectories.
 
 ## Verify skill delivery for one decision
 
-`python -m evolution.verification instruction-delivery ledger.json capture.json --sha256 DIGEST`
+`evolve verify instruction-delivery ledger.json capture.json --sha256 DIGEST`
 checks a prerequisite that `instruction-timing` deliberately leaves to its caller:
 was the approved skill result visible **at this decision**, not just fetched in
 some earlier batch? Use a separate check per dependent decision, including after
@@ -1250,7 +1257,7 @@ conditions before promotion. No live requests or automatic policy changes.
 Smaller requests reach the compaction trigger later, so a long cached history
 is resent for longer. Repricing stock's own requests misses that cost.
 
-`python -m evolution.verification compaction-cost plan.json RUNS.jsonl.gz ... --sha256 DIGEST`
+`evolve verify compaction-cost plan.json RUNS.jsonl.gz ... --sha256 DIGEST`
 
 ```json
 {"stock":"raw","candidate":"packed","minimum_saving":0.05,
@@ -1286,7 +1293,8 @@ with exit 0. The exit code does not test this.
 Requests start with a cold cache and cannot read more than the previous request
 held. This is a price model over saved ledgers, not a provider bill or a
 confidence interval. Output is not priced; compare `output_tokens` and task
-success separately.
+success separately. Every ledger file and the decompressed gzip total are capped
+at 64 MiB, so oversized or expanding ledgers are refused, never read.
 
 ## Screen generation cost before buying an artifact
 
@@ -1941,7 +1949,7 @@ expect coverage and a hold respectively. This tests the local kernel only.
 
 ### Did the first reply show the evidence, or only a later scroll?
 
-`python -m evolution.verification evidence-exposure plan.json receipts.json --sha256 DIGEST`
+`evolve verify evidence-exposure plan.json receipts.json --sha256 DIGEST`
 compares two arms of a recall experiment without a model. A better scroll page
 cannot help a reader who never opens it, so first replies and all replies
 together are graded separately.
@@ -2388,11 +2396,9 @@ as groundwork for issue #116.
   Treat the public fixture as a smoke test only; the paper universe is known.
   Year is derivable from the identifier. Pin the manifest and freeze record externally.
   Reuse of a holdout for adaptive search invalidates its p-value.
-- Only arXiv retrieval facts are covered (new-style IDs only). The code-patch
-  target, patch/revert trace and rejection cache items of #118 are now covered
-  by the two-stage sealed verifier in `evolution/code/verified_search.py`
-  (see `docs/verified-repair.md`); a residue-driven curriculum is still open
-  (#118 item, needed for #116).
+- Only arXiv retrieval facts are covered (new-style IDs only). There is no
+  code-patch target, patch/revert trace, rejection cache or curriculum yet
+  (#118 items, needed for #116).
 - Not yet wired into `evolve_skill.py` fitness.
 - Seeds are deterministic, so whoever can choose the seed can choose the
   split. Fix the seed before looking at candidates.
@@ -2734,7 +2740,8 @@ report lists skipped ones in `unobserved` and does not credit the fix. An ID mis
 collection (a typo, or a whole module that skipped itself, which `skipped` cannot count) exits 2.
 SOURCE, `--also` files and any `--overlay REL=FILE` are restored byte for byte
 on return or handled errors, not if the process is killed.
-Temporary pytest reports stay under `.evidence-plugin/`; existing
+For upstream's Python checkout runner (N/A in this pure-Rust workspace),
+temporary pytest reports stay under `.evidence-plugin/`; existing
 `.evidence-*.json` files at the checkout root are left alone.
 For these files and their tracked symlink aliases, local cached
 bytecode (`__pycache__/<name>.*.pyc`) is deleted before each run and at the end,
