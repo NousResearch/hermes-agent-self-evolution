@@ -77,7 +77,7 @@ port, not a translation of upstream source code:
   `hermes-evolve-continuation`, `hermes-evolve-factory`,
   `hermes-evolve-targets`, `hermes-evolve-report`,
   `hermes-evolve-pipeline`, `hermes-evolve-cli`, and `hermes-evolve-http`),
-  built with Rust `1.100.1` on Edition 2024 with
+  built with Rust `1.101.0` on Edition 2024 with
   `#![forbid(unsafe_code)]` across the workspace.
 - The repository tracks 0 `.py` files. The single `hermes-evolve-code`
   crate keeps an isolated test-only `cpython-reference` opt-in feature for

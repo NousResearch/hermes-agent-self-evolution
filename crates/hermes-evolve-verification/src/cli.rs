@@ -751,6 +751,16 @@ fn run_three_arm_order(transport: &dyn CliTransport, args: &Args) -> Result<CliO
     })
 }
 
+fn run_selection_order(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
+    let panel = read_doc(transport, positional(args, 0, 1)?, false)?;
+    let result = crate::selection_order::audit_panel(&panel)?;
+    Ok(CliOutcome {
+        exit_code: 0,
+        stdout: pretty_line(&result)?,
+        stderr: String::new(),
+    })
+}
+
 fn run_paired_gain(transport: &dyn CliTransport, args: &Args) -> Result<CliOutcome> {
     let verdict_path = positional(args, 0, 1)?;
     let plan_path = required(args, "--plan")?;
@@ -1035,7 +1045,7 @@ fn run_queue_outcome(transport: &dyn CliTransport, args: &Args) -> Result<CliOut
     let plan = parse(&plan_raw)?;
     let traces = parse(&traces_raw)?;
     let labels = parse(&labels_raw)?;
-    let order_weights = order_weights_raw.as_deref().map(&parse).transpose()?;
+    let order_weights = order_weights_raw.as_deref().map(parse).transpose()?;
     let mut result = crate::queue_outcome::evaluate(&plan, &traces, &labels)?;
     let labels_sha256 = sha256(&labels_raw);
     if plan.get("labels_sha256").and_then(Value::as_str) != Some(labels_sha256.as_str()) {
@@ -1674,6 +1684,7 @@ fn dispatch_analysis(
             run_order_payback(transport, &args)?
         }
         "generation-budget" => plain(run_generation_budget)?,
+        "selection-order" => plain(run_selection_order)?,
         "three-arm-order" => plain(run_three_arm_order)?,
         "paired-gain" => {
             let args = parse_args(rest, &["--plan", "--plan-sha256"], &[])?;

@@ -1,0 +1,77 @@
+# mad-hermes-agent-self-evolution
+
+> Independent, MIT-licensed Rust port and evolution of `NousResearch/hermes-agent-self-evolution` (by Nous Research), maintained separately by Madronis. Zero upstream affiliation or endorsement is claimed.
+
+## Overview
+
+`mad-hermes-agent-self-evolution` builds a single Edition 2024 Rust binary, `evolve` (root package `hermes-evolve`), that unifies skill evolution (`GEPA`/`MIPRO`), tool-description and prompt-target search, offline verification instruments, paired confirmation gates, continuation benchmarks, routing evaluation, dataset audits, and skill-library monitoring without retraining models or spawning subprocesses.
+
+- **Upstream pin (`SYNC_STATE`):** `NousResearch/hermes-agent-self-evolution@f2f35d5e4248820b092d25c17641792577e57f65` (`f2f35d5e4248`), comparison base `NousResearch/hermes-agent-self-evolution:main`.
+- **License:** MIT. `Copyright (c) 2026 Madronis` covers the Rust workspace, tests, container packaging, scripts, benchmarks, and port documentation; `Copyright (c) 2026 Nous Research` is preserved on mirrored and adapted upstream research guides, datasets, examples, and frozen fixtures (`LICENSE`, `NOTICE`, `UPSTREAM_ATTRIBUTION.md`).
+
+## Workspace architecture and Python elimination
+
+| Aspect | mad-hermes-agent-self-evolution | Upstream (`f2f35d5e4248`) | Scope and notes |
+|---|---:|---:|---|
+| Workspace shape | 21 acyclic crates (1 binary + 20 libs) | Python package tree | Edition 2024, Rust `1.101.0`, MSRV `1.100`; 19 libs linked via `hermes-evolve-cli`; standalone `hermes-evolve-code` isolated behind opt-in, test-only `cpython-reference` |
+| Tracked `.py` files | 0 | 375 | `-100.0%`; enforced by `manifest_contracts::no_python_sources_exist_anywhere` |
+| Runtime `evolution/` `.py` files | 0 | 176 | `-100.0%` |
+| Python source lines | 0 | 51,327 | `-100.0%` |
+| Python runtime dependencies | 0 | 5 | Single native binary vs upstream `pyproject.toml` dependencies |
+
+For live generator-computed tracked-tree totals (file, line, source-code line, and byte counts), read [`docs/generated/stats.json`](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/docs/generated/stats.json). The Rust repository tree is larger than the upstream Python tree because it carries the full Rust implementation, test suite, verification instruments, and documentation; tracked-tree size is not a runtime performance or memory metric.
+
+## Verification, tests, and parity
+
+- **Offline verification surface:** 68 offline `evolve verify` subcommands (58 unified upstream subcommands plus 10 standalone verification module entry points) replaying digest-pinned evidence with deterministic exit statuses.
+- **Frozen fixtures:** 31 SHA-256 frozen fixtures in `assets/MANIFEST.sha256` verified by `manifest_contracts`; SHA-256 digests also bind campaign contracts, grader controls, attempt ledgers, response evidence, and holdout replay.
+- **Test inventory:** 1,655 listed Rust tests (0 ignored), including 548 security-focused tests, recorded in `docs/generated/stats.json`.
+- **Parity (`PARITY.md`):** 92 of 93 audited rows `verified` (`98.9%`), 1 `diverged`, 0 `ported`, 0 `todo`. The single divergence (`PAR-15`) is intentional: `hermes-evolve-targets` uses a bounded lexical literal parser rather than a full abstract-syntax-tree parser and never imports or executes Python source. The matrix is an audited capability inventory at the recorded pin, not complete behavioral equivalence for every research workflow.
+
+## Security boundaries, supply chain, and container runtime
+
+- **Memory safety and lints:** `#![forbid(unsafe_code)]` is enforced across 21/21 workspace crates (24 source files under `crates/` and `src/`; upstream baseline records 0). Workspace lints enable `clippy::pedantic` and guard `unwrap_used` and `expect_used`, with warnings denied in CI.
+- **Filesystem and process boundaries:** File operations refuse symlink and reparse-point components and enforce hard byte caps (`util::read_bounded`); output artifacts use checked temporary files, atomic staging, and rename inside verified parent directories. The CLI runs zero subprocesses (`--run-tests` and `--test-cmd` are always refused, including during dry runs).
+- **Network and credential boundaries:** Guarded OpenAI-compatible HTTP defaults to loopback and private LAN endpoints. Public remote endpoints require explicit `--allow-remote-endpoint`, HTTPS, and DNS-pinned public address filtering; link-local and metadata endpoints are refused unconditionally; proxies and redirects are disabled. Credential-shaped flags and ambient CI variables are blocked, key files require owner-only `0400` or `0600` permissions, zeroized secrets are never printed or persisted, and callers share explicit call-count and wall-clock budgets.
+- **Consent and data boundary:** Building datasets from local session history requires explicit `--consent-sessions` or `--allow-session-data`. Secret filtering is not anonymization; private trajectories, raw session data, and credentials must not be published.
+- **Supply-chain CI gates:** 6 fail-closed CI gates (`cargo audit`, `cargo deny check`, `gitleaks`, CodeQL, OpenSSF Scorecard, and `zizmor`) run alongside the workspace test suite; 33 security-hardening commits are recorded in `docs/generated/stats.json`.
+- **Distroless container runtime:** The two-stage `Containerfile` builds with digest-pinned `rust:1.100-slim` and copies the verified `evolve` ELF binary into digest-pinned `gcr.io/distroless/cc-debian12:nonroot`, running as non-root UID/GID `65532:65532` with zero `.py`, `python3`, `pip`, or shell artifacts. The container image builds locally from `Containerfile` and is not published to a registry yet.
+- **Audit status:** No independent third-party security audit has been completed. Compiler lints, tests, verification instruments, and CI gates are reviewable evidence, not proof that vulnerabilities are absent. Repository-root [`SECURITY.md`](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/SECURITY.md) documents supported versions, private GitHub Security Advisory reporting, trust boundaries, and artifact verification; report vulnerabilities through GitHub Security Advisories rather than public issues.
+
+## Commit-pinned same-host benchmarks
+
+Measured at Rust commit `a14c81acb3b7` (`a14c81acb3b76e5a815549de5e20ff4789dc891c`) versus upstream `04bb6eda8112` (`04bb6eda811214decc8a70ebbaff632aa3796079`) on Linux `x86_64`, 24 CPUs, 25 measured runs after 3 warm-ups, with a fresh child process per sample (compiled Rust release binary size: 23,139,904 bytes / 22.1 MiB):
+
+| Workload | Rust (`a14c81acb3b7`) | Upstream (`04bb6eda8112`) | Ratio / caveat |
+|---|---:|---:|---|
+| Cold CLI startup (`--help`, median; min..max) | 1.652 ms (1.406..1.975) | 60.772 ms (58.557..62.915) | `36.8x` faster in capture |
+| Matched `patch-union` (`preserved.json`, median) | 1.776 ms | 63.090 ms | `35.5x` faster; compares supplied fixture outcomes, runs no patches |
+| Matched `continuation verify` (72 instances, median) | 64.757 ms | 172.649 ms | `2.7x` faster in capture |
+| Peak per-child RSS (`continuation verify`) | 14,824 KiB (14.5 MiB) | 22,708 KiB (22.2 MiB) | `-34.7%` RAM on the measured process |
+
+Caveat: this capture predates the current upstream pin `f2f35d5e4248`, and no signed release artifact has been benchmarked. These workloads cover local CLI startup, fixture verification, and manifest verification only; they do not imply a general application speedup and do not measure LLM-API-bound optimization loops, whose wall-clock time is dominated by model calls.
+
+## Release and distribution status
+
+`.github/workflows/release.yml` is configured for four targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc`): `workflow_dispatch` runs a strict non-publishing dry-run, while a `v*.*.*` tag push validates tag/version binding and publishes archives, CycloneDX SBOMs, per-target and aggregate `SHA256SUMS`, keyless Cosign `.bundle` signatures, and SLSA build-provenance attestations.
+
+No signed `v0.1.0` tag, published binary release, or registry package exists yet (no crates.io, Homebrew, Arch AUR, Nix flake, or GHCR package; workspace packages set `publish = false`). Build and verify locally from source with Cargo (`README.md`) or the checked-in `Containerfile`.
+
+## Canonical repository links
+
+- [README.md](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/README.md)
+- [SECURITY.md](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/SECURITY.md)
+- [docs/generated/stats.json](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/docs/generated/stats.json)
+- [docs/generated/upstream-baseline.json](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/docs/generated/upstream-baseline.json)
+- [docs/BENCHMARKS.md](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/docs/BENCHMARKS.md)
+- [docs/ARCHITECTURE.md](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/docs/ARCHITECTURE.md)
+- [docs/rust-cli.md](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/docs/rust-cli.md)
+- [PARITY.md](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/PARITY.md)
+- [SYNC_STATE](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/SYNC_STATE)
+- [UPSTREAM.md](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/UPSTREAM.md)
+- [UPSTREAM_ATTRIBUTION.md](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/UPSTREAM_ATTRIBUTION.md)
+- [GitHub Security](https://github.com/madronis/mad-hermes-agent-self-evolution/security)
+- [LICENSE](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/LICENSE)
+- [NOTICE](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/NOTICE)
+- [CITATION.cff](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/CITATION.cff)
+- [codemeta.json](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/codemeta.json)

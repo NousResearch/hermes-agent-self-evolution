@@ -11,9 +11,11 @@ on:
 permissions:
   contents: read
 
+# Runs on main and version tags are never cancelled; elsewhere the newest run
+# replaces the older ones.
 concurrency:
-  group: scorecard-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   analysis:
@@ -48,6 +50,6 @@ jobs:
           if-no-files-found: error
 
       - name: Upload SARIF to code scanning
-        uses: github/codeql-action/upload-sarif@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: scorecard-results.sarif

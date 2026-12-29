@@ -791,14 +791,12 @@ fn collect_rows(placebo: &PlaceboPlan<'_>, rows: &[Value]) -> Result<PanelScores
             .as_array()
             .map_or(&[][..], Vec::as_slice)
             .iter()
-            .try_fold(0_i64, |total, one| {
-                let requests = one.get("requests").and_then(Value::as_i64).unwrap_or(0);
+            .try_fold(0_u64, |total, one| {
+                let requests = one.get("requests").and_then(Value::as_u64).unwrap_or(0);
                 total
                     .checked_add(requests)
                     .ok_or_else(|| value_error("request total exceeds the JSON integer range"))
             })?;
-        let total = u64::try_from(total)
-            .map_err(|_| value_error("request total exceeds the JSON integer range"))?;
         if let Some(entry) = requests.get_mut(arm) {
             *entry = entry
                 .checked_add(total)

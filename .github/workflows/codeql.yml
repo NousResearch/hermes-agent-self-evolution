@@ -12,25 +12,24 @@ on:
 permissions:
   contents: read
 
+# Runs on main and version tags are never cancelled; elsewhere the newest run
+# replaces the older ones.
 concurrency:
-  group: codeql-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     permissions:
       security-events: write # Required to upload SARIF results to code scanning.
       contents: read
     strategy:
       fail-fast: false
-      # Rust analysis is not enabled: CodeQL's Rust support needs a
-      # build-mode decision for this workspace. The Actions language is the
-      # only source this repository ships that CodeQL can analyze today.
       matrix:
-        language: [actions]
+        language: [actions, rust]
     steps:
       # Same actions/checkout pin as tests.yml (the v7.0.1 tag commit).
       - name: Check out repository
@@ -38,13 +37,21 @@ jobs:
         with:
           persist-credentials: false
 
+      # Rust analysis needs no cargo build, but it resolves the code with the
+      # pinned toolchain and the standard library sources.
+      - name: Install the pinned Rust toolchain
+        if: matrix.language == 'rust'
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          rustup component add rust-src
+
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
+          build-mode: none
 
-      # The Actions language is interpreted, so there is no build to run.
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: /language:${{ matrix.language }}

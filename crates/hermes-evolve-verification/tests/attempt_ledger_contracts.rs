@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -574,6 +575,196 @@ fn overlapping_retry_cannot_displace_a_live_attempt() -> TestResult {
         .as_array()
         .ok_or_else(|| failure("missing attempts"))?;
     assert_eq!(attempts.len(), 1);
+    Ok(())
+}
+
+/// Poll `ready` every 10 ms for up to 10 seconds.
+fn wait_until(what: &str, mut ready: impl FnMut() -> bool) -> TestResult {
+    for _ in 0..1000 {
+        if ready() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err(failure(format!("timed out waiting for {what}")))
+}
+
+/// The `passed` value of every recorded attempt of the first cell.
+fn passed_values(panel: &Panel) -> TestResult<Vec<Value>> {
+    let rows = panel.results()?;
+    rows["rows"][0]["attempts"]
+        .as_array()
+        .ok_or_else(|| failure("missing attempts"))
+        .map(|attempts| {
+            attempts
+                .iter()
+                .map(|attempt| attempt["passed"].clone())
+                .collect()
+        })
+}
+
+/// Body of the recorder process that `retry_waits_for_command_after_recorder_exit`
+/// interrupts. The test binary re-executes this test with the ledger arguments
+/// in the environment; without them it is an ordinary passing test.
+#[test]
+fn interrupted_recorder_child() {
+    let Some(ledger) = std::env::var_os("HERMES_LEDGER_TEST_LEDGER") else {
+        return;
+    };
+    let value = |name: &str| std::env::var(name).unwrap_or_default();
+    let args = vec![
+        "run".to_owned(),
+        ledger.to_string_lossy().into_owned(),
+        "--plan".to_owned(),
+        value("HERMES_LEDGER_TEST_PLAN"),
+        "--arm".to_owned(),
+        "absent".to_owned(),
+        "--task".to_owned(),
+        "t0".to_owned(),
+        "--variant".to_owned(),
+        "new".to_owned(),
+        "--repeat".to_owned(),
+        "0".to_owned(),
+        "--".to_owned(),
+        "sh".to_owned(),
+        "-c".to_owned(),
+        value("HERMES_LEDGER_TEST_SCRIPT"),
+    ];
+    let _ = ledger_run(&args);
+}
+
+struct RecorderGuard {
+    child: std::process::Child,
+    release: PathBuf,
+}
+
+impl Drop for RecorderGuard {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.release, b"");
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn retry_waits_for_command_after_recorder_exit() -> TestResult {
+    let panel = Panel::new()?;
+    let ready = panel.dir.path().join("ready");
+    let release = panel.dir.path().join("release");
+    // The command signals that it runs, then ends once released. The loop
+    // bound keeps a failing test from leaking the orphaned command.
+    let script = format!(
+        "touch {ready:?}; n=0; while [ ! -e {release:?} ] && [ $n -lt 300 ]; do sleep 0.05; n=$((n + 1)); done"
+    );
+    let child = Command::new(std::env::current_exe()?)
+        .args(["--exact", "interrupted_recorder_child"])
+        .env("HERMES_LEDGER_TEST_LEDGER", panel.path(&panel.ledger))
+        .env("HERMES_LEDGER_TEST_PLAN", panel.path(&panel.plan))
+        .env("HERMES_LEDGER_TEST_SCRIPT", script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut recorder = RecorderGuard {
+        child,
+        release: release.clone(),
+    };
+    wait_until("the recorder to launch its command", || ready.exists())?;
+    recorder.child.kill()?;
+    recorder.child.wait()?;
+
+    // Losing the recorder alone leaves its command holding the cell lock.
+    let refused = panel.launch("absent", 0, "ok", None, None)?;
+    assert_eq!(refused.exit_code, 2, "{}", refused.stderr);
+    assert!(
+        refused.stderr.contains("already running"),
+        "{}",
+        refused.stderr
+    );
+
+    // Once the orphaned command ends the retry is admitted, and the
+    // interrupted attempt stays on the ledger as an unscored attempt.
+    fs::write(&release, b"")?;
+    let mut saved = None;
+    for _ in 0..500 {
+        let outcome = panel.launch("absent", 0, "ok", Some(true), None)?;
+        if outcome.exit_code == 0 {
+            saved = Some(outcome);
+            break;
+        }
+        assert!(
+            outcome.stderr.contains("already running"),
+            "{}",
+            outcome.stderr
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let saved = saved.ok_or_else(|| failure("the orphaned command never released its cell"))?;
+    assert_eq!(saved.exit_code, 0, "{}", saved.stderr);
+    assert_eq!(passed_values(&panel)?, vec![Value::Null, Value::Bool(true)]);
+    Ok(())
+}
+
+#[test]
+fn retry_waits_for_background_descendant_after_clean_exit() -> TestResult {
+    let panel = Panel::new()?;
+    let release = panel.dir.path().join("release-background");
+    // Detach output so the foreground command can finish, but copy the locked
+    // standard input to another descriptor first: POSIX shells redirect an
+    // asynchronous command's standard input to the null device before applying
+    // explicit redirections, so a direct `<&0` would copy the null device. The
+    // bounded background descendant keeps descriptor 3 and with it the cell lock.
+    let script = format!(
+        "exec 3<&0; sh -c 'n=0; while [ ! -e {release:?} ] && [ $n -lt 300 ]; do sleep 0.05; n=$((n + 1)); done' <&3 >/dev/null 2>&1 & printf '%s' '{}'",
+        child_payload("absent", Value::Null)?
+    );
+    let foreground = panel.do_command(
+        "run",
+        &[
+            "--arm",
+            "absent",
+            "--task",
+            "t0",
+            "--variant",
+            "new",
+            "--repeat",
+            "0",
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ],
+    );
+    assert_eq!(foreground.exit_code, 0, "{}", foreground.stderr);
+
+    // Closing the recorder's descriptor must not unlock the descendant's copy.
+    let refused = panel.launch("absent", 0, "ok", Some(true), None)?;
+    assert_eq!(refused.exit_code, 2, "{}", refused.stderr);
+    assert!(
+        refused.stderr.contains("already running"),
+        "{}",
+        refused.stderr
+    );
+
+    fs::write(&release, b"")?;
+    let mut saved = None;
+    for _ in 0..500 {
+        let outcome = panel.launch("absent", 0, "ok", Some(true), None)?;
+        if outcome.exit_code == 0 {
+            saved = Some(outcome);
+            break;
+        }
+        assert!(
+            outcome.stderr.contains("already running"),
+            "{}",
+            outcome.stderr
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let saved =
+        saved.ok_or_else(|| failure("the background descendant never released its cell"))?;
+    assert_eq!(saved.exit_code, 0, "{}", saved.stderr);
+    assert_eq!(passed_values(&panel)?, vec![Value::Null, Value::Bool(true)]);
     Ok(())
 }
 

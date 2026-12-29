@@ -26,8 +26,128 @@ pub const MAX_DIR_ENTRIES: usize = 10_000;
 /// Maximum total bytes inspected during workspace walks.
 pub const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 
-/// A file lock released explicitly before its descriptor is closed.
-pub(crate) struct FileLock(File);
+/// A file lock released explicitly on drop unless its handle is closed without unlocking.
+pub(crate) struct FileLock {
+    file: File,
+    unlock_on_drop: bool,
+}
+
+#[cfg(unix)]
+const SAFE_SUBPROCESS_ENV: [&str; 6] = ["PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
+#[cfg(unix)]
+const DEFAULT_SUBPROCESS_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+#[cfg(windows)]
+const SAFE_SUBPROCESS_ENV: [&str; 7] = [
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+];
+
+#[cfg(not(any(unix, windows)))]
+const SAFE_SUBPROCESS_ENV: [&str; 8] = [
+    "PATH", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+];
+
+/// Clear inherited environment variables on `command` and retain only minimal
+/// non-secret OS runtime variables from `parent_env`.
+pub(crate) fn sanitize_subprocess_env_from<I, K, V>(command: &mut Command, parent_env: I)
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    command.env_clear();
+    let mut saw_path = false;
+    for (key, value) in parent_env {
+        let Some(name) = key.as_ref().to_str() else {
+            continue;
+        };
+        #[cfg(windows)]
+        let allowed = SAFE_SUBPROCESS_ENV
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(name));
+        #[cfg(not(windows))]
+        let allowed = SAFE_SUBPROCESS_ENV.contains(&name);
+        if !allowed {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("PATH") {
+            if value.as_ref().is_empty() {
+                continue;
+            }
+            saw_path = true;
+        }
+        command.env(key.as_ref(), value.as_ref());
+    }
+    #[cfg(unix)]
+    if !saw_path {
+        command.env("PATH", DEFAULT_SUBPROCESS_PATH);
+    }
+    #[cfg(not(unix))]
+    let _ = saw_path;
+}
+
+/// Place a child command in its own process group so timeout termination
+/// reaches descendants holding pipes open.
+pub(crate) fn isolate_process_group(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = command;
+    }
+}
+
+/// Terminate an un-reaped child process together with its isolated process
+/// group or tree, then reap it.
+pub(crate) fn terminate_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        use std::process::Stdio;
+        let target = format!("-{}", child.id());
+        let sent = Command::new("/bin/kill")
+            .args(["-KILL", &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok();
+        if !sent {
+            let _ = Command::new("kill")
+                .args(["-KILL", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::process::Stdio;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 #[cfg(unix)]
 const SAFE_SUBPROCESS_ENV: [&str; 6] = ["PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
@@ -149,23 +269,34 @@ pub(crate) fn terminate_process_group(child: &mut Child) {
 impl FileLock {
     /// Take ownership of a file handle whose lock will be released on drop; the caller acquires the lock.
     pub(crate) fn new(file: File) -> Self {
-        Self(file)
+        Self {
+            file,
+            unlock_on_drop: true,
+        }
     }
 
     /// Borrow the locked file.
     pub(crate) fn file(&self) -> &File {
-        &self.0
+        &self.file
     }
 
     /// Borrow the locked file mutably.
     pub(crate) fn file_mut(&mut self) -> &mut File {
-        &mut self.0
+        &mut self.file
+    }
+
+    /// Close the file without explicitly unlocking it, leaving any duplicated descriptors locked.
+    #[cfg(unix)]
+    pub(crate) fn close_without_unlock(mut self) {
+        self.unlock_on_drop = false;
     }
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        if self.unlock_on_drop {
+            let _ = self.file.unlock();
+        }
     }
 }
 

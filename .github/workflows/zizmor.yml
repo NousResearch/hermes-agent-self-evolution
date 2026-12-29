@@ -13,9 +13,11 @@ on:
 permissions:
   contents: read
 
+# Runs on main and version tags are never cancelled; elsewhere the newest run
+# replaces the older ones.
 concurrency:
-  group: workflow-security-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   zizmor:

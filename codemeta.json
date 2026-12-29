@@ -1,0 +1,32 @@
+{
+  "@context": "https://doi.org/10.5063/schema/codemeta-2.0",
+  "@type": "SoftwareSourceCode",
+  "name": "mad-hermes-agent-self-evolution",
+  "description": "Independent, MIT-licensed pure-Rust port of Hermes Agent Self-Evolution providing a single Edition 2024 binary for skill evolution, target search, offline verification instruments, paired confirmation gates, continuation benchmarks, routing evaluation, and dataset audits.",
+  "codeRepository": "https://github.com/madronis/mad-hermes-agent-self-evolution",
+  "url": "https://github.com/madronis/mad-hermes-agent-self-evolution",
+  "license": "https://spdx.org/licenses/MIT",
+  "programmingLanguage": [
+    "Rust"
+  ],
+  "runtimePlatform": "Linux, macOS, Windows",
+  "keywords": [
+    "rust",
+    "ai-agent",
+    "self-evolution",
+    "hermes-agent",
+    "dspy",
+    "gepa",
+    "verification",
+    "security",
+    "cli"
+  ],
+  "author": [
+    {
+      "@type": "Organization",
+      "name": "Madronis",
+      "url": "https://github.com/madronis"
+    }
+  ],
+  "isBasedOn": "https://github.com/NousResearch/hermes-agent-self-evolution"
+}

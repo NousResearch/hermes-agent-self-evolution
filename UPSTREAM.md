@@ -1,10 +1,14 @@
 # Upstream tracking
 
 The current recorded upstream snapshot is
-`f2f35d5e4248` (2026-12-25). The previous recorded snapshot was
-`e121778b6f94`.
+`dd4883ff7ce4` (2026-12-28). The previous recorded snapshot was
+`f2f35d5e4248`.
 
 ## Recorded delta
+
+- `f2f35d5e4248..dd4883ff7ce4` is **verified** (`dd4883ff7ce44082244befda8897108f16343e2f`; 2 upstream commits, fully ported in pure Rust):
+  - `3f009d0`: detect order-only shortcuts in selection benchmarks (`hermes-evolve-verification::selection_order`, positional hit, reversed-hit, trivial/nontrivial counts, and exact-rational expected shuffled hits via `BigRational` + `fsum`, 13 contract tests in `selection_order_contracts`, 6 unit tests in `selection_order`, and `docs/content-placebo.md` updated).
+  - `dd4883f`: keep an interrupted experiment locked while its command or background descendants still run (`hermes-evolve-verification::attempt_ledger`, kernel `flock` descriptor inheritance via `close_without_unlock`, 12 contract tests in `attempt_ledger_contracts`).
 
 - `e121778b..f2f35d5e4248` is **verified** as PR #589
   (`f2f35d5e4248`, `f2f35d5e4248820b092d25c17641792577e57f65`; 1 upstream Python
