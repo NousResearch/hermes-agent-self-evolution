@@ -68,7 +68,7 @@ def score_text(policy: Policy, suite: Suite, text: str, examples: list[DecisionE
     """Exact-match scores. ``PolicyError`` propagates: incomplete is not zero."""
     cards = suite.cards_with(text)
     preds = [policy.decide(cards, e.request) for e in examples]
-    return Scored([1.0 if p == e.gold else 0.0 for p, e in zip(preds, examples)], preds)
+    return Scored([1.0 if p != NO_DECISION and p == e.gold else 0.0 for p, e in zip(preds, examples)], preds)
 
 
 class TargetAdapter:

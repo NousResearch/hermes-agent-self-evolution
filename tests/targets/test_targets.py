@@ -28,6 +28,25 @@ def test_example_suite_splits_are_disjoint_and_deterministic():
     assert sum(map(len, ids)) == len(s.examples)
 
 
+def test_abstention_cannot_be_a_gold_label():
+    r = raw()
+    r["labels"][NO_DECISION] = "None of these tools apply"
+    r["examples"][0].update(request="unrelated", gold=NO_DECISION)
+    with pytest.raises(ContractError, match="__none__"):
+        parse_suite(r)
+
+
+def test_programmatic_suites_cannot_score_an_abstention_as_correct():
+    from dataclasses import replace
+    from evolution.targets.search import score_text
+
+    suite = parse_suite(raw())
+    suite.cards[NO_DECISION] = "None of these tools apply"
+    example = replace(suite.examples[0], request="unrelated", gold=NO_DECISION)
+    result = score_text(LexicalPolicy(), suite, suite.target.text, [example])
+    assert result.predictions == [NO_DECISION] and result.scores == [0.0]
+
+
 def test_duplicate_request_with_conflicting_groups_is_a_leak():
     r = raw()
     r["examples"].append({"id": "dup1", "request": "Grep the repo for TODO comments!", "gold": "search_files", "group": "g1"})

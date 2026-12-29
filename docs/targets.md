@@ -12,7 +12,7 @@ Exit codes: `0` improved (writes `candidate.txt`), `1` no deployable improvement
 
 ## Objective contract (`contract.py`)
 - A suite contains the target (`kind`, `label`, baseline `text`, `max_chars`, `max_growth`, `protected` literal phrases), a closed label set with a frozen card per label, at least one fixed handwritten alternative, and examples with exactly one gold label each.
-- The score is exact label match. There is no judge in the loop. A policy abstention (`__none__`) or an unknown label scores 0.
+- The score is exact label match. There is no judge in the loop. A policy abstention (`__none__`) or an unknown label scores 0. The label `__none__` is reserved for abstentions. Use a distinct label such as `none_of_the_above` for an explicit negative option.
 - Splits are deterministic and group-aware (main's `split_examples`). Requests with no explicit group are grouped by their normalized text, and train/val/test are asserted disjoint by group and by normalized request. A normalized request assigned to different groups (including explicit versus absent) invalidates the suite even within one partition. Otherwise an identical win relabeled as five sessions can turn a one-sided paired p of 0.5 into 0.03125. A suite with an empty split, a leak, a missing alternative, an undeclared gold label, or a protected pattern absent from the baseline is rejected.
 
 ## Search (`search.py`)
