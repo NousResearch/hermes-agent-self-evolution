@@ -261,7 +261,13 @@ def build_manifest() -> dict[str, Any]:
 
 def verify_manifest(path: Path = MANIFEST_PATH) -> dict[str, Any]:
     """Fail closed if regenerated instances drift from the frozen manifest."""
-    frozen = json.loads(Path(path).read_text())
+    path = Path(path)
+    try:
+        frozen = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"invalid manifest JSON in {path}: {exc}") from exc
+    if not isinstance(frozen, dict):
+        raise ValueError(f"manifest JSON in {path} must be an object")
     now = build_manifest()
     if frozen != now:
         bad = sorted(k for k in set(frozen.get("instances", {})) | set(now["instances"])
