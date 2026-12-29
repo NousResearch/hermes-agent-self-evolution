@@ -108,11 +108,23 @@ def _mean_tail(before: list[Fraction], after: list[Fraction]) -> float:
                 # Flip subsets from the all-positive endpoint, counting ties.
                 # Complementing subsets turns costs > losses into costs < wins.
                 limit = min(losses, wins - 1)
-                ways = [1] + [0] * limit
-                for w in map(abs, weights):
-                    for cost in range(limit, w - 1, -1):
-                        ways[cost] += ways[cost - w]
-                hits = sum(ways)
+                abs_weights = list(map(abs, weights))
+                hits = None
+                import os
+
+                if os.environ.get("HERMES_DISABLE_NYTRO") != "1":
+                    try:
+                        from nytro.stdlib.stats import subset_sum_ways_i64
+
+                        hits = subset_sum_ways_i64(abs_weights, limit)
+                    except Exception:
+                        hits = None
+                if hits is None:
+                    ways = [1] + [0] * limit
+                    for w in abs_weights:
+                        for cost in range(limit, w - 1, -1):
+                            ways[cost] += ways[cost - w]
+                    hits = sum(ways)
                 total = 1 << len(weights)
                 return (total - hits if wins <= losses else hits) / total
     return paired_permutation_pvalue(before, after)
