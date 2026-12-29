@@ -340,21 +340,83 @@ def parse_single(src: str) -> ast.FunctionDef:
     return tree.body[0]
 
 
+def _int_literal(node: ast.expr | None) -> int | None:
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        val = _int_literal(node.operand)
+        return None if val is None else (-val if isinstance(node.op, ast.USub) else val)
+    return None
+
+
+def _module_writes(node: ast.AST) -> tuple[set[str], bool]:
+    """Module-scope names bound or deleted by `node`, plus wildcard-import flag."""
+    names: set[str] = set()
+    star = False
+
+    def walk(n: ast.AST) -> None:
+        nonlocal star
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            if not isinstance(n, ast.Lambda):
+                names.add(n.name)
+            outer = ((*n.decorator_list, *n.bases, *(kw.value for kw in n.keywords)) if isinstance(n, ast.ClassDef)
+                     else (*getattr(n, "decorator_list", ()), *n.args.defaults,
+                           *(d for d in n.args.kw_defaults if d is not None)))
+            for sub in outer:
+                walk(sub)
+            return
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            names.update(s.target.id for s in ast.walk(n)
+                         if isinstance(s, ast.NamedExpr) and isinstance(s.target, ast.Name))
+            return
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            names.add(n.id)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            for a in n.names:
+                star = star or a.name == "*"
+                if a.name != "*":
+                    names.add(a.asname or a.name.split(".")[0])
+        elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name:
+            names.add(n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            names.add(n.rest)
+        for child in ast.iter_child_nodes(n):
+            walk(child)
+
+    walk(node)
+    return names, star
+
+
 def extract_function(path: str | Path, name: str) -> tuple[str, dict[str, int]]:
     """Pull one top-level def plus module-level `NAME = <int literal>` constants from a file
     (parsed, never imported)."""
     source = Path(path).read_text(encoding="utf-8")
     tree = ast.parse(source)
+    globals_used = {g for n in ast.walk(tree) if isinstance(n, ast.Global) for g in n.names}
+    if name in globals_used:
+        raise Reject(f"reference function {name!r} declared global")
     consts: dict[str, int] = {}
     src = None
     for node in tree.body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) \
-                and isinstance(node.value, ast.Constant) and type(node.value.value) is int:
-            consts[node.targets[0].id] = node.value.value
         if isinstance(node, ast.FunctionDef) and node.name == name:
             if node.decorator_list or src is not None:
                 raise Reject("decorated or duplicate reference function")
+            consts.pop(name, None)
             src = ast.get_source_segment(source, node)
+            continue
+        writes, star = _module_writes(node)
+        if src is not None and (star or name in writes):
+            raise Reject(f"reference function {name!r} rebound or deleted after def")
+        if star:
+            consts.clear()
+        else:
+            for k in writes:
+                consts.pop(k, None)
+        target = (node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1
+                  else node.target if isinstance(node, ast.AnnAssign) and node.simple else None)
+        val = _int_literal(node.value) if isinstance(target, ast.Name) else None
+        if val is not None and target.id not in globals_used:
+            consts[target.id] = val
     if src is None:
         raise Reject(f"no top-level def {name!r} in {path}")
     return src, consts
@@ -498,12 +560,35 @@ def _sha(*parts: str) -> str:
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
 
-def challenge(ref: Unit, opt: Unit, pre: Unit | None, witness: list | None) -> tuple[str, str, str]:
-    """Frozen challenge text, theorem header, and the trailer audit (whose line we pin)."""
+_AUDIT_LEAN = r'''
+import Lean.CoreM
+import Lean.Util.CollectAxioms
+open Lean
+
+def main (args : List String) : IO Unit := do
+  let modName := args.head!.toName
+  initSearchPath (← findSysroot) ["."]
+  let env ← importModules #[{ module := modName }] {} (trustLevel := 0)
+  let some sIdx := env.getModuleIdxFor? `opt_equiv_stmt | throw (IO.userError "missing spec")
+  if env.header.moduleNames[sIdx.toNat]! != `Spec then throw (IO.userError "wrong spec module")
+  let some (.defnInfo spec) := env.checked.get.find? `opt_equiv_stmt | throw (IO.userError "missing spec def")
+  let some tIdx := env.getModuleIdxFor? `opt_equiv | throw (IO.userError "missing opt_equiv")
+  if env.header.moduleNames[tIdx.toNat]! != modName then throw (IO.userError "wrong proof module")
+  let some (.thmInfo thm) := env.checked.get.find? `opt_equiv | throw (IO.userError "opt_equiv is not a theorem")
+  if !thm.levelParams.isEmpty then throw (IO.userError "unexpected universe params")
+  if thm.type != spec.value then throw (IO.userError "type mismatch")
+  let (axs, _) ← ((collectAxioms `opt_equiv : CoreM _).toIO { fileName := "", fileMap := default } { env })
+  IO.println ("AXIOMS:" ++ String.intercalate "," (axs.toList.map toString))
+'''.strip() + "\n"
+
+
+def challenge(ref: Unit, opt: Unit, pre: Unit | None, witness: list | None) -> tuple[str, str]:
+    """Frozen Spec.lean source and Proof module theorem header."""
     binders = " ".join(f"(x{i} : {t})" for i, (_, t) in enumerate(ref.params))
     args = " ".join(f"x{i}" for i in range(len(ref.params)))
     hyp = f" (h : pre_fn {args} = .ok true)" if pre else ""
     stmt = f"opt_fn {args} = ref_fn {args}"
+    stmt_type = f"∀ {binders}{hyp}, {stmt}" if (binders or hyp) else stmt
     parts = [f"-- {VERSION} sha256={_sha(ref.src, opt.src, pre.src if pre else '', PRELUDE)}",
              PRELUDE, prelude_guards(), ref.lean, opt.lean]
     if pre:
@@ -511,16 +596,25 @@ def challenge(ref: Unit, opt: Unit, pre: Unit | None, witness: list | None) -> t
         lits = " ".join(_lean_lit(v, t) for v, (_, t) in zip(witness, ref.params))
         parts.append(f"-- precondition is satisfiable (non-vacuity, kernel-checked)\n"
                      f"example : pre_fn {lits} = .ok true := by decide")
-    header = f"theorem opt_equiv {binders}{hyp} :\n    {stmt} := by\n"
-    trailer = (f"\n\n-- statement pin: the constant really has the frozen type\n"
-               f"example {binders}{hyp} : {stmt} := opt_equiv {args}{' h' if pre else ''}\n"
-               f"#print axioms opt_equiv\n")
-    return "\n\n".join(parts) + "\n\n", header, trailer
+    parts.append(f"set_option linter.unusedVariables false in\ndef opt_equiv_stmt : Prop := {stmt_type}")
+    header = f"import Spec\n\ntheorem opt_equiv {binders}{hyp} :\n    {stmt} := by\n"
+    return "\n\n".join(parts) + "\n", header
 
 
-def lean_messages(lean: Path, path: Path) -> tuple[int, list[dict]]:
-    r = subprocess.run([str(lean), "--json", str(path)], capture_output=True, text=True, timeout=300,
-                       cwd=path.parent)
+def _lean_env(workdir: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    prev = env.get("LEAN_PATH", "")
+    env["LEAN_PATH"] = f"{workdir}{os.pathsep}{prev}" if prev else str(workdir)
+    return env
+
+
+def lean_messages(lean: Path, path: Path, *, olean: Path | None = None) -> tuple[int, list[dict]]:
+    cmd = [str(lean), "--json"]
+    if olean is not None:
+        cmd += ["--trust=0", "-o", str(olean)]
+    cmd.append(str(path))
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+                       cwd=path.parent, env=_lean_env(path.parent))
     msgs = []
     for line in r.stdout.splitlines():
         try:
@@ -530,22 +624,27 @@ def lean_messages(lean: Path, path: Path) -> tuple[int, list[dict]]:
     return r.returncode, msgs
 
 
-_AX = re.compile(r"^'opt_equiv' (?:depends on axioms: \[(.*)\]|does not depend on any axioms)$")
-
-
-def audit(lean: Path, text: str, axiom_line: int, workdir: Path) -> dict:
-    f = workdir / "Equiv.lean"
-    f.write_text(text)
-    rc, msgs = lean_messages(lean, f)
+def audit(lean: Path, mod: str, proof_text: str, spec_olean: Path, spec_hash: str,
+          audit_file: Path, workdir: Path) -> dict:
+    """Compile proof against frozen Spec.olean and audit the resulting .olean in a fresh Lean process."""
+    proof_file = workdir / f"{mod}.lean"
+    proof_olean = workdir / f"{mod}.olean"
+    proof_olean.unlink(missing_ok=True)
+    proof_file.write_text(proof_text, encoding="utf-8")
+    rc, msgs = lean_messages(lean, proof_file, olean=proof_olean)
     errors = [m.get("data", "")[:300] for m in msgs if m.get("severity") not in ("information", "warning")]
     warnings = [m.get("data", "")[:120] for m in msgs if m.get("severity") == "warning"]
-    pinned = [m for m in msgs if m.get("pos", {}).get("line") == axiom_line
-              and m.get("severity") == "information"]
     axioms = None
-    if len(pinned) == 1:
-        mm = _AX.match(pinned[0].get("data", "").strip())
-        if mm:
-            axioms = sorted(a.strip() for a in (mm.group(1) or "").split(",") if a.strip())
+    if not spec_olean.is_file() or hashlib.sha256(spec_olean.read_bytes()).hexdigest() != spec_hash:
+        errors.append("frozen Spec.olean changed during proof compilation")
+    elif rc == 0 and not errors and proof_olean.is_file():
+        r = subprocess.run([str(lean), "--run", str(audit_file), mod], capture_output=True, text=True,
+                           timeout=300, cwd=workdir, env=_lean_env(workdir))
+        lines = r.stdout.splitlines()
+        if r.returncode == 0 and len(lines) == 1 and lines[0].startswith("AXIOMS:"):
+            axioms = sorted(a for a in lines[0].removeprefix("AXIOMS:").split(",") if a)
+        else:
+            errors.append((r.stderr or r.stdout or f"audit rc={r.returncode}").strip()[:300])
     ok = rc == 0 and not errors and axioms is not None and set(axioms) <= STANDARD_AXIOMS
     return {"ok": ok, "rc": rc, "errors": errors[:3], "warnings": len(warnings), "axioms": axioms}
 
@@ -606,20 +705,27 @@ def check(ref_src: str, opt_src: str, *, pre_src: str | None = None, consts: dic
                                            "kernel_confirmed": kernel, **diff})
         if pre and not live:
             return Verdict("UNVERIFIED", {"reason": "no sampled input satisfies precondition", **diff})
-        base, header, trailer = challenge(ref, opt, pre, cases[live[0]] if pre else None)
+        spec_text, header = challenge(ref, opt, pre, cases[live[0]] if pre else None)
+        spec_file, spec_olean, audit_file = wd / "Spec.lean", wd / "Spec.olean", wd / "Audit.lean"
+        spec_file.write_text(spec_text, encoding="utf-8")
+        spec_olean.unlink(missing_ok=True)
+        s_rc, s_msgs = lean_messages(lean, spec_file, olean=spec_olean)
+        s_errs = [m.get("data", "")[:300] for m in s_msgs if m.get("severity") not in ("information", "warning")]
+        if s_rc != 0 or s_errs or not spec_olean.is_file():
+            return Verdict("BRIDGE_ERROR", {"reason": "frozen spec failed to compile", "errors": s_errs[:3], **diff})
+        spec_hash = hashlib.sha256(spec_olean.read_bytes()).hexdigest()
+        audit_file.write_text(_AUDIT_LEAN, encoding="utf-8")
         fns = "ref_fn opt_fn" + (" pre_fn" if pre else "")
         attempts = []
         tries = [("user", user_tactics)] if user_tactics is not None else \
             [(k, v.format(fns=fns)) for k, v in TEMPLATES.items()]
-        for name, tac in tries:
-            body = "\n".join("  " + ln for ln in textwrap.dedent(tac).strip("\n").splitlines())
-            text = base + header + body + trailer
-            axiom_line = text.count("\n", 0, text.index("#print axioms opt_equiv")) + 1
-            res = audit(lean, text, axiom_line, wd)
+        for idx, (name, tac) in enumerate(tries):
+            body = "\n".join("  " + ln for ln in textwrap.dedent("\n".join(tac.splitlines())).strip("\n").splitlines())
+            res = audit(lean, f"Proof{idx}", header + body + "\n", spec_olean, spec_hash, audit_file, wd)
             attempts.append({"template": name, **res})
             if res["ok"]:
                 return Verdict("VERIFIED", {"template": name, "axioms": res["axioms"],
-                                            "challenge_sha256": _sha(base + header), **diff,
+                                            "challenge_sha256": _sha(spec_text + header), **diff,
                                             "attempts": attempts})
         return Verdict("UNVERIFIED", {"reason": "no closed template proved it (tested equal only)",
                                       **diff, "attempts": attempts})

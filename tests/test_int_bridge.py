@@ -83,11 +83,18 @@ def test_screen_rejects_tampering(tac):
     assert v.status == "UNSUPPORTED"
 
 
-@pytest.mark.parametrize("tac", ["sorry", "exact sorry",
-                                 "run_tac Lean.logInfo \"'opt_equiv' depends on axioms: [propext]\"\n  sorry"])
+@pytest.mark.parametrize("tac", [
+    "sorry",
+    "exact sorry",
+    "run_tac Lean.logInfo \"'opt_equiv' depends on axioms: [propext]\"\n  sorry",
+    "run_tac Lean.logInfo \"'opt_equiv' depends on axioms: [propext]\" -- #print axioms opt_equiv\nsorry",
+    "sorry\nmacro \"#print\" \"axioms\" ident : command => `(#eval IO.println \"'opt_equiv' depends on axioms: [propext]\")",
+    "sorry)\nmacro \"#print\" \"axioms\" ident : command => `(#eval IO.println \"'opt_equiv' depends on axioms: [propext]\")\nexample : True := (by trivial",
+    "{ sorry }\nmacro \"#print\" \"axioms\" ident : command => `(#eval IO.println \"'opt_equiv' depends on axioms: [propext]\")",
+])
 @needs_lean
 def test_axiom_gate_without_screen(tac):
-    # Defence in depth: even if the prefilter were bypassed the pinned axiom audit refuses.
+    # Defence in depth: even if the prefilter were bypassed the olean kernel audit refuses.
     v = b.check(ex("neghalf_ref.py"), "def neg_half(x: int) -> int:\n    return -(x // 2) + 0\n",
                 n_cases=20, user_tactics=tac, _skip_screen=True)
     assert v.status == "UNVERIFIED"
@@ -116,6 +123,82 @@ def test_corrupted_floordiv_model_fails_closed(monkeypatch):
 def test_no_silent_decorator_loss(tmp_path):
     path = tmp_path / "example.py"
     path.write_text("@wrap\ndef f(x: int) -> int:\n    return x\n")
+    with pytest.raises(b.Reject):
+        b.extract_function(path, "f")
+
+
+def test_challenge_separates_frozen_spec_from_proof():
+    ref = b.translate("def f(x: int) -> int:\n    return x\n", "ref_fn")
+    spec, header = b.challenge(ref, b.translate("def f(x: int) -> int:\n    return x\n", "opt_fn"), None, None)
+    assert "def opt_equiv_stmt : Prop := ∀ (x0 : Int), opt_fn x0 = ref_fn x0" in spec
+    assert header.startswith("import Spec\n")
+    assert "#print axioms" not in spec and "#print axioms" not in header
+
+
+def test_audit_rejects_tampered_spec_olean_without_lean(monkeypatch, tmp_path):
+    spec_olean = tmp_path / "Spec.olean"
+    spec_olean.write_bytes(b"original")
+    audit_file = tmp_path / "Audit.lean"
+    audit_file.write_text("-- stub\n")
+
+    def tamper(lean, path, *, olean=None):
+        spec_olean.write_bytes(b"tampered")
+        if olean is not None:
+            olean.write_bytes(b"proof")
+        return 0, []
+
+    monkeypatch.setattr(b, "lean_messages", tamper)
+    res = b.audit(Path("/fake/lean"), "Proof0", "import Spec\n", spec_olean,
+                  b.hashlib.sha256(b"original").hexdigest(), audit_file, tmp_path)
+    assert not res["ok"] and any("Spec.olean" in e for e in res["errors"])
+
+
+@pytest.mark.parametrize("module, expected", [
+    ("OFFSET = -1\ndef f(x: int) -> int:\n    return x + OFFSET\n", -1),
+    ("OFFSET = +3\ndef f(x: int) -> int:\n    return x + OFFSET\n", 3),
+    ("OFFSET = 0\nOFFSET = -1\ndef f(x: int) -> int:\n    return x + OFFSET\n", -1),
+    ("OFFSET = 0\nOFFSET: int = 20\ndef f(x: int) -> int:\n    return x + OFFSET\n", 20),
+])
+def test_extract_function_tracks_signed_and_updated_constants(tmp_path, module, expected):
+    path = tmp_path / "mod.py"
+    path.write_text(module)
+    src, consts = b.extract_function(path, "f")
+    assert consts["OFFSET"] == expected
+    assert f"({expected} : Int)" in b.translate(src, "ref_fn", consts).lean
+
+
+@pytest.mark.parametrize("suffix", [
+    "OFFSET = foo()\n",
+    "OFFSET += 1\n",
+    "if flag:\n    OFFSET = 1\n",
+    "del OFFSET\n",
+    "OFFSET: int = foo()\n",
+    "import OFFSET\n",
+    "from other import *\n",
+    "def OFFSET():\n    return 1\n",
+    "def bump():\n    global OFFSET\n    OFFSET = 1\n",
+])
+def test_extract_function_drops_invalidated_constants(tmp_path, suffix):
+    path = tmp_path / "mod.py"
+    path.write_text(f"OFFSET = 0\n{suffix}def f(x: int) -> int:\n    return x + OFFSET\n")
+    src, consts = b.extract_function(path, "f")
+    assert "OFFSET" not in consts
+    with pytest.raises(b.Reject, match="unbound"):
+        b.translate(src, "ref_fn", consts)
+
+
+@pytest.mark.parametrize("suffix", [
+    "f = wrap(f)\n",
+    "del f\n",
+    "if flag:\n    f = other\n",
+    "from other import f\n",
+    "from other import *\n",
+    "class f:\n    pass\n",
+    "def swap():\n    global f\n    f = other\n",
+])
+def test_extract_function_rejects_post_def_rebinding(tmp_path, suffix):
+    path = tmp_path / "mod.py"
+    path.write_text(f"def f(x: int) -> int:\n    return x\n{suffix}")
     with pytest.raises(b.Reject):
         b.extract_function(path, "f")
 
