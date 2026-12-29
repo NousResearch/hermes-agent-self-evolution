@@ -572,11 +572,19 @@ fn inherited_lock(_lock: &File) -> Result<Stdio> {
     Ok(Stdio::null())
 }
 
+#[cfg(all(test, unix))]
 fn bounded_output_with_timeout(
     program: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
-    let mut child = program.spawn()?;
+    let child = program.spawn()?;
+    bounded_output_of_child(child, timeout)
+}
+
+fn bounded_output_of_child(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
     let Some(stdout) = child.stdout.take() else {
         terminate_process_group(&mut child);
         return Err(std::io::Error::other("missing child stdout"));
@@ -682,11 +690,30 @@ where
         &Value::Object(start.clone()),
         admit,
     )?;
-    let mut program = attempt_command_with_env(command, &name, std::env::vars_os())?;
-    program.stdin(inherited_lock(lock)?);
-    let output = match bounded_output_with_timeout(&mut program, timeout) {
-        Ok(output) => output,
-        Err(error) => return Ok((name, Launch::Unfinished(error.to_string()))),
+    let mut remaining = 5_u32;
+    let output = loop {
+        let mut program = attempt_command_with_env(command, &name, std::env::vars_os())?;
+        program.stdin(inherited_lock(lock)?);
+        let child = match program.spawn() {
+            Ok(child) => child,
+            Err(error)
+                if remaining > 1
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+            {
+                remaining -= 1;
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(error) => return Ok((name, Launch::Unfinished(error.to_string()))),
+        };
+        drop(program);
+        match bounded_output_of_child(child, timeout) {
+            Ok(output) => break output,
+            Err(error) => return Ok((name, Launch::Unfinished(error.to_string()))),
+        }
     };
     let outcome = (|| -> Result<Map<String, Value>> {
         let text = std::str::from_utf8(&output.stdout)

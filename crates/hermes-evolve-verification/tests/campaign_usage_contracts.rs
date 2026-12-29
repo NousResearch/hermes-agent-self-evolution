@@ -471,7 +471,7 @@ fn child_script(log: &Path, mode: &str, artifact: &str, won: bool, requests: u64
     let payload_text = payload.to_string();
     let log_text = log.display().to_string();
     let mut script = format!(
-        "printf '{{\"run\":\"%s\",\"requests\":%s,\"mode\":\"%s\"}}\\n' \"$ATTEMPT_RUN\" {requests} {mode} >> {}\n",
+        "exec </dev/null\nprintf '{{\"run\":\"%s\",\"requests\":%s,\"mode\":\"%s\"}}\\n' \"$ATTEMPT_RUN\" {requests} {mode} >> {}\n",
         shell_quote(&log_text)
     );
     match mode {
