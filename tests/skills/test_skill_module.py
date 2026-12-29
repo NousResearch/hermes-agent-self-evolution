@@ -118,3 +118,13 @@ class TestSkillModuleIsOptimizable:
         skill = load_skill(skill_file)
         assert skill["description"] == "folded text"
         assert skill["body"] == "Intro\n\n---\n\nAfter rule"
+
+
+def test_load_skill_parses_utf8_bom_without_losing_raw_content(tmp_path):
+    skill_file = tmp_path / 'SKILL.md'
+    skill_file.write_text(SAMPLE_SKILL, encoding='utf-8-sig')
+    skill = load_skill(skill_file)
+    assert skill['name'] == 'test-skill'
+    assert skill['description'] == 'A skill for testing things'
+    assert skill['body'].startswith('# Test Skill')
+    assert skill['raw'] == '\ufeff' + SAMPLE_SKILL
