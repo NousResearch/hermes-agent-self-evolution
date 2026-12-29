@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from evolution.core.dataset_builder import EvalExample, split_examples
+from evolution.targets.policy import NO_DECISION
 
 KINDS = ("tool_description", "prompt_section")
 
@@ -176,6 +177,8 @@ def validate_suite(suite: Suite) -> None:
     t = suite.target
     if t.kind not in KINDS:
         raise ContractError(f"target.kind must be one of {KINDS}, got {t.kind!r}")
+    if NO_DECISION in suite.cards:
+        raise ContractError(f"{NO_DECISION!r} is reserved for policy abstentions")
     if t.label not in suite.cards:
         raise ContractError(f"target.label {t.label!r} is not a declared label")
     if len(suite.cards) < 2:
