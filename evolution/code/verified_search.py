@@ -342,16 +342,21 @@ def _check_frozen(manifest, frozen, report, workspace, roster):
     # Search selects the first survivor. Replaying just the winner misses a
     # different earlier candidate (including a cached rejection).
     attempts = [e for e in report["events"] if e["kind"] in ("apply", "cache_hit")]
-    if not attempts or len(attempts) > len(roster) or attempts[-1]["candidate"] != winner["id"]:
+    if (not attempts or len(attempts) > len(roster)
+            or attempts[-1]["candidate"] != winner["id"]
+            or attempts[-1]["kind"] != "apply"):
         raise ValueError("search prefix does not match the roster")
-    for event, candidate in zip(attempts, roster):
+    for index, (event, candidate) in enumerate(zip(attempts, roster)):
         digest = sha256(candidate["source"].encode())
+        key = cache_key(digest, frozen["contract"])
         if event["kind"] == "apply":
             matches = event["patch_sha256"] == digest
         else:
-            matches = event["key"] == cache_key(digest, frozen["contract"])
+            matches = event["key"] == key
         if event["candidate"] != candidate["id"] or not matches:
             raise ValueError("search prefix does not match the roster")
+        if index < len(attempts) - 1 and key not in report["cache"]:
+            raise ValueError("earlier candidate lacks a cached rejection")
     return winner
 
 
@@ -359,11 +364,14 @@ def _confirm(manifest, sealed, frozen, report, workspace, candidates, *, store, 
     sel, con = _open(manifest, sealed)
     roster = _roster(candidates, con)
     winner = _check_frozen(manifest, frozen, report, workspace, roster)
-    replay_cache(report["cache"], frozen["contract"], fixture.check)
+    replay_cache(report["cache"], frozen["contract"], fixture.check,
+                 stages={"visible": manifest["visible"], "selection": sel})
     with tempfile.TemporaryDirectory() as directory:
         replay_ws = Path(directory)
         (replay_ws / TOOL_FILE).write_bytes(fixture.BUGGY_SOURCE.encode())
         replay_patches(replay_ws, report["events"], fixture.BUGGY_SOURCE)
+    if any(fixture.check(winner["source"], c) is not None for c in sel):
+        raise ValueError("frozen winner fails the sealed selection set")
     visible_failures = [c["id"] for c in manifest["visible"]
                         if fixture.check(winner["source"], c) is not None]
     reasons = []
