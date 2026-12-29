@@ -46,6 +46,33 @@ def test_hallucinated_names_score_wrong_on_no_skill_examples():
     assert m.abstention_recall == 0.0 and m.accuracy == 0.0 and m.unknown_rate == 1.0
 
 
+@pytest.mark.parametrize("invalid", [
+    Decision("unlisted"),
+    Decision(None),
+    Decision("github", abstained=True),
+])
+def test_gate_counts_invalid_custom_decisions_as_unknown(invalid):
+    live = LexicalSelector()
+    candidate = CAT.with_descriptions({"maps": "Driving routes."})
+
+    def select(query, catalog):
+        return invalid if query == DS.examples[0].query else live(query, catalog)
+
+    result = regression_gate(DS, CAT, candidate, select)
+    assert not result.accepted and result.checks["unknown_rate"] == 0.25
+    assert any("unknown" in reason for reason in result.reasons)
+    assert regression_gate(DS, CAT, candidate, live).accepted
+
+
+def test_unlisted_selection_matches_text_parser_on_no_skill_requests():
+    held = DS.split("test")
+    custom = evaluate(held, CAT, lambda q, c: Decision("unlisted"))
+    parsed = evaluate(held, CAT, text_selector(lambda prompt: "unlisted"))
+    assert custom == parsed
+    with pytest.raises(ValueError, match="prediction"):
+        compare(held, CAT, CAT, lambda q, c: Decision("unlisted", replayed=True))
+
+
 def test_metrics_vector():
     sel = LexicalSelector()
     m = evaluate(DS.split("test"), CAT, sel)
