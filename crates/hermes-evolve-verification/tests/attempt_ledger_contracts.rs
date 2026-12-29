@@ -525,8 +525,11 @@ fn child_script(mode: &str, arm: &str, won: bool) -> TestResult<String> {
 fn overlapping_retry_cannot_displace_a_live_attempt() -> TestResult {
     let panel = Panel::new()?;
     let marker = panel.dir.path().join("started");
+    let release = panel.dir.path().join("release");
+    // The command signals that it runs, then ends once released. The loop
+    // bound keeps a failing test from leaking the recorder.
     let script = format!(
-        "touch {marker:?}; sleep 2; printf '%s' '{}'",
+        "touch {marker:?}; n=0; while [ ! -e {release:?} ] && [ $n -lt 300 ]; do sleep 0.05; n=$((n + 1)); done; printf '%s' '{}'",
         child_payload("learned", Value::Bool(false))?
     );
     let ledger = panel.path(&panel.ledger);
@@ -552,6 +555,12 @@ fn overlapping_retry_cannot_displace_a_live_attempt() -> TestResult {
         ];
         ledger_run(&args)
     });
+    // Keep the release path and recorder handle in a Drop guard so every exit
+    // path releases the command and joins the recorder thread.
+    let guard = ReleaseRecorderGuard {
+        release,
+        handle: Some(handle),
+    };
     for _ in 0..500 {
         if marker.exists() {
             break;
@@ -566,9 +575,7 @@ fn overlapping_retry_cannot_displace_a_live_attempt() -> TestResult {
         "{}",
         outcome.stderr
     );
-    let saved = handle
-        .join()
-        .map_err(|_| failure("panic in the recorder thread"))?;
+    let saved = guard.finish()?;
     assert_eq!(saved.exit_code, 0, "{}", saved.stderr);
     let rows = panel.results()?;
     let attempts = rows["rows"][0]["attempts"]
@@ -576,6 +583,32 @@ fn overlapping_retry_cannot_displace_a_live_attempt() -> TestResult {
         .ok_or_else(|| failure("missing attempts"))?;
     assert_eq!(attempts.len(), 1);
     Ok(())
+}
+
+struct ReleaseRecorderGuard {
+    release: PathBuf,
+    handle: Option<thread::JoinHandle<LedgerOutcome>>,
+}
+
+impl ReleaseRecorderGuard {
+    fn finish(mut self) -> TestResult<LedgerOutcome> {
+        fs::write(&self.release, b"")?;
+        let Some(handle) = self.handle.take() else {
+            return Err(failure("recorder handle already joined"));
+        };
+        handle
+            .join()
+            .map_err(|_| failure("panic in the recorder thread"))
+    }
+}
+
+impl Drop for ReleaseRecorderGuard {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.release, b"");
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Poll `ready` every 10 ms for up to 10 seconds.
