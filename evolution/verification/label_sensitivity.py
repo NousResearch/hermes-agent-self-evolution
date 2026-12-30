@@ -17,8 +17,6 @@ from hashlib import sha256
 from itertools import combinations_with_replacement
 from pathlib import Path
 
-import numpy as np
-
 from . import attempt_ledger, learned_selection, rival_confirmation, shared_confirmation
 from .content_placebo import ALPHA, ARMS, _cell, _contrast
 from .matched_baselines import need
@@ -134,55 +132,102 @@ def _tail(rows, top, enough):
 
     # room[u][k][edge + y]: no k labels on units u onward make more of their subsets sum to y or less. The labels
     # may be split anew for each choice of the units before, which can only help, so this is a limit, not a count.
-    room = [None] * n + [np.tile(np.arange(-edge, edge + 1) >= 0, (top + 1, 1)).astype(float)]
+    base_row = [0.0] * edge + [1.0] * (edge + 1)
+    room = [None] * n + [[base_row[:] for _ in ks]]
     for u in reversed(range(n)):
-        room[u] = np.zeros((top + 1, size))
+        nxt = room[u + 1]
+        cur = [[0.0] * size for _ in ks]
+        power = float(2 ** (n - u - 1))
         for j, x in moves[u]:
-            rest = room[u + 1][:top + 1 - j]
-            both = rest.copy()
-            if x >= 0:
-                both[:, x:] += rest[:, :max(0, size - x)]
-            else:
-                both[:, :x] += rest[:, -x:]
-                both[:, x:] += 2 ** (n - u - 1)
-            np.maximum(room[u][j:], both, out=room[u][j:])
+            for kk in range(j, top + 1):
+                rest = nxt[kk - j]
+                dst = cur[kk]
+                if x >= 0:
+                    lim = x if x < size else size
+                    for i in range(lim):
+                        v = rest[i]
+                        if v > dst[i]:
+                            dst[i] = v
+                    for i in range(lim, size):
+                        v = rest[i] + rest[i - x]
+                        if v > dst[i]:
+                            dst[i] = v
+                else:
+                    split = size + x
+                    if split < 0:
+                        split = 0
+                    neg_x = -x
+                    for i in range(split):
+                        v = rest[i] + rest[i + neg_x]
+                        if v > dst[i]:
+                            dst[i] = v
+                    for i in range(split, size):
+                        v = rest[i] + power
+                        if v > dst[i]:
+                            dst[i] = v
+        room[u] = cur
 
     def find(k, width):
         """Split k labels unit by unit. State: how many subsets of the units so far have each sum, and labels spent."""
-        count, spent, back, proof = np.zeros((1, size)), np.zeros(1, int), [], True
-        count[0, edge] = 1
+        init = [0.0] * size
+        init[edge] = 1.0
+        states = [(init, 0)]
+        back, proof = [], True
+        stride = max(1, size // 16)
         for u in range(n):
+            nxt = room[u + 1]
             made = []
             for j, x in moves[u]:
-                old = np.nonzero(spent + j <= k)[0]
-                new, used = count[old], spent[old] + j
-                if x >= 0:
-                    new[:, x:] += count[old][:, :max(0, size - x)]
-                else:
-                    new[:, :x] += count[old][:, -x:]
-                limit = np.einsum("ij,ij->i", new, room[u + 1][k - used][:, ::-1])
-                on = limit >= enough
-                made.append((new[on], used[on], old[on], np.full(on.sum(), j), limit[on]))
-            count, spent, old, took, limit = map(np.concatenate, zip(*made))
-            order = np.argsort(-limit, kind="stable")
-            if len(order) > 4 * width:
-                order, proof = order[:4 * width], False
-            # Drop a state if another spent no more and has at least as many subsets at or below every sum.
-            order = order[np.argsort(spent[order], kind="stable")]
-            below, keep = np.cumsum(count[order], axis=1), []
-            peek = below[:, ::max(1, size // 16)]
-            for i in range(len(order)):
-                near = np.array(keep, int)
-                near = near[(peek[near] >= peek[i]).all(axis=1)]
-                if not any((below[m] >= below[i]).all() for m in near):
-                    keep.append(i)
-            order = order[keep]
-            if len(order) > width:
-                order, proof = order[np.argsort(-limit[order], kind="stable")[:width]], False
-            if not len(order):
+                for s_idx, (c_row, s_used) in enumerate(states):
+                    used = s_used + j
+                    if used > k:
+                        continue
+                    if x >= 0:
+                        new = c_row[:]
+                        for i in range(x, size):
+                            new[i] += c_row[i - x]
+                    else:
+                        new = c_row[:]
+                        neg_x = -x
+                        for i in range(size + x):
+                            new[i] += c_row[i + neg_x]
+                    r_row = nxt[k - used]
+                    limit = 0.0
+                    for i in range(size):
+                        limit += new[i] * r_row[size - 1 - i]
+                    if limit >= enough:
+                        made.append((new, used, s_idx, j, limit))
+            if not made:
                 return None, proof
-            count, spent = count[order], spent[order]
-            back.append((old[order], took[order]))
+            made.sort(key=lambda m: -m[4])
+            if len(made) > 4 * width:
+                made, proof = made[:4 * width], False
+            # Drop a state if another spent no more and has at least as many subsets at or below every sum.
+            made.sort(key=lambda m: m[1])
+            keep = []
+            for m in made:
+                c_row = m[0]
+                acc = 0.0
+                below = [0.0] * size
+                for i in range(size):
+                    acc += c_row[i]
+                    below[i] = acc
+                peek = below[::stride]
+                dominated = False
+                for _, kb, kp in keep:
+                    if all(kp[t] >= peek[t] for t in range(len(peek))) and all(kb[t] >= below[t] for t in range(size)):
+                        dominated = True
+                        break
+                if not dominated:
+                    keep.append((m, below, peek))
+            kept = [m for m, _, _ in keep]
+            if len(kept) > width:
+                kept.sort(key=lambda m: -m[4])
+                kept, proof = kept[:width], False
+            if not kept:
+                return None, proof
+            states = [(m[0], m[1]) for m in kept]
+            back.append(([m[2] for m in kept], [m[3] for m in kept]))
         i, out = 0, []
         for (old, took), (_, _, chains) in zip(reversed(back), reversed(rows)):
             out += _cells(chains[took[i]])

@@ -118,13 +118,43 @@ class QueryCache:
     def rank(self, v, query):
         """Same arithmetic and order as ``LexicalSelector._rank(partial=True)``."""
         avg, k1, b = v[1], self.k1, self.b
-        scores = {}
-        for t in self.toks(query):
-            idf, rows = self._term(v, t)
-            for i, f, dl in rows:
-                if i not in scores:
-                    scores[i] = 0.0
-                scores[i] += idf * f * (k1 + 1) / (f + k1 * (1 - b + b * dl / avg))
+        term_data = [self._term(v, t) for t in self.toks(query)]
+        n_posts = sum(len(rows) for _, rows in term_data)
+        scores = None
+        if n_posts >= 16:
+            import os
+
+            if os.environ.get("HERMES_DISABLE_NYTRO") != "1":
+                try:
+                    from nytro.stdlib.stats import bm25_score_csr_f64
+
+                    term_idf = []
+                    term_ptr = [0]
+                    doc_ids = []
+                    tfs = []
+                    doc_lens = [float(x) if x else 1.0 for x in self.len]
+                    doc_map = {}
+                    for idf, rows in term_data:
+                        term_idf.append(float(idf))
+                        for i, f, dl in rows:
+                            doc_ids.append(i)
+                            tfs.append(float(f))
+                            if dl != doc_lens[i]:
+                                doc_lens[i] = float(dl)
+                            doc_map[i] = True
+                        term_ptr.append(len(doc_ids))
+                    if doc_ids:
+                        arr = bm25_score_csr_f64(term_idf, term_ptr, doc_ids, tfs, doc_lens, float(avg), float(k1), float(b))
+                        scores = {i: float(arr[i]) for i in doc_map}
+                except Exception:
+                    scores = None
+        if scores is None:
+            scores = {}
+            for idf, rows in term_data:
+                for i, f, dl in rows:
+                    if i not in scores:
+                        scores[i] = 0.0
+                    scores[i] += idf * f * (k1 + 1) / (f + k1 * (1 - b + b * dl / avg))
         out = [(self.names[i], s) for i, s in scores.items()]
         if len(out) < 3:
             seen = {n for n, _ in out}
