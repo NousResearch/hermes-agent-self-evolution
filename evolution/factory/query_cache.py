@@ -121,7 +121,7 @@ class QueryCache:
         term_data = [self._term(v, t) for t in self.toks(query)]
         n_posts = sum(len(rows) for _, rows in term_data)
         scores = None
-        if n_posts >= 64:
+        if n_posts >= 16:
             import os
 
             if os.environ.get("HERMES_DISABLE_NYTRO") != "1":
